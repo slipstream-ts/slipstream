@@ -413,7 +413,7 @@ describe("a commit that could not be stored is sent again", () => {
     });
     try {
       for (const sql of ["SELECT id, score FROM items ORDER BY score", "SELECT id, score FROM items ORDER BY score LIMIT 2"]) {
-        const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
+        const url = `http://localhost/v1/query?sort_keys=1&sql=${encodeURIComponent(sql)}`;
         await readQuery(server, url);
       }
       // A row ahead of the others.
@@ -423,7 +423,7 @@ describe("a commit that could not be stored is sent again", () => {
         ["SELECT id, score FROM items ORDER BY score", [4, 1, 2, 3]],
         ["SELECT id, score FROM items ORDER BY score LIMIT 2", [4, 1]],
       ] as const) {
-        const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
+        const url = `http://localhost/v1/query?sort_keys=1&sql=${encodeURIComponent(sql)}`;
         assert.deepEqual(idsInOrder((await readQuery(server, url)).rows), expected, sql);
       }
     } finally {

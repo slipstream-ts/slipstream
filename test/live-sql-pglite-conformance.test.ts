@@ -241,7 +241,7 @@ class PgliteIvmOracleHarness {
     }
   ): Promise<TrackedSubscription> {
     const params = options?.params ?? [];
-    const { instance } = await this.manager.getOrCreateQuery({ sql, params });
+    const { instance } = await this.manager.getOrCreateQuery({ sql, params, sortKeys: true });
     const sub: TrackedSubscription = {
       label: options?.label ?? sql,
       sql,

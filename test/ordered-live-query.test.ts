@@ -389,7 +389,7 @@ class FoldingClient {
   async read(): Promise<WireMessage[]> {
     const changes: WireMessage[] = [];
     for (let page = 0; page < 50; page++) {
-      const query = new URLSearchParams({ sql: this.sql, offset: this.offset });
+      const query = new URLSearchParams({ sql: this.sql, offset: this.offset, sort_keys: "1" });
       if (this.handle) query.set("handle", this.handle);
       const res = await this.server.handler(new Request(`http://localhost/v1/query?${query}`));
       const text = await res.text();
@@ -448,7 +448,7 @@ function assertResult(actual: RowData[], query: OrderedQuery, db: Database, what
 
 async function rowsFormat(server: RunningElectricServer, sql: string): Promise<RowData[]> {
   const res = await server.handler(
-    new Request(`http://localhost/v1/query?${new URLSearchParams({ sql, format: "rows" })}`)
+    new Request(`http://localhost/v1/query?${new URLSearchParams({ sql, format: "rows", sort_keys: "1" })}`)
   );
   const body = (await res.json()) as { rows: RowData[] };
   assert.equal(res.status, 200, JSON.stringify(body));
@@ -529,6 +529,67 @@ describe("sort keys", () => {
 });
 
 describe("ordered live queries", () => {
+  it("keeps old clients ordered after inserts and isolates the two replay logs", async () => {
+    const db = new Database();
+    db.items.set(1, { id: 1, grp: 1, score: 1, label: "a" });
+    const server = await startServer(db);
+    const sql = QUERIES[0]!.sql;
+    const read = (offset: string, handle?: string, keys = false) => {
+      const params = new URLSearchParams({ sql, offset });
+      if (handle) params.set("handle", handle);
+      if (keys) params.set("sort_keys", "1");
+      return server.handler(new Request("http://localhost/v1/query?" + params));
+    };
+    try {
+      const old = await read("-1");
+      const handle = old.headers.get("electric-handle")!;
+      const offset = old.headers.get("electric-offset")!;
+      const first = (await old.json())[0];
+      assert.equal(first.headers.op_position, 0);
+      assert.equal(first.headers.sort_key, undefined);
+      const modern = new FoldingClient(server, sql);
+      await modern.read();
+      assert.notEqual(modern.handle, handle);
+      server.liveQueryManager.applyTransaction(
+        db.commit(tx => tx.insertItem({ id: 2, grp: 1, score: 9, label: "b" }))
+      );
+      const messages = (await (await read(offset, handle)).json()) as WireMessage[];
+      const ordered = messages.filter(m => m.key).sort((a, b) =>
+        Number(a.headers.op_position) - Number(b.headers.op_position));
+      assert.deepEqual(ordered.map(m => m.value?.id), [2, 1]);
+      assert.ok(ordered.every(m => m.headers.sort_key === undefined));
+      assert.equal((await modern.read()).length, 1);
+      assert.deepEqual(modern.ordered().map(row => row.id), [2, 1]);
+      assert.equal((await read(offset, handle, true)).headers.get("electric-handle"), handle);
+      assert.equal((await read(modern.offset, modern.handle)).status, 409);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("never exposes a hidden named-query sort value through a capability flag", async () => {
+    const db = new Database();
+    db.items.set(1, { id: 1, grp: 1, score: 1, label: "a" });
+    const server = await startElectricServer({
+      listenHttp: false, snapshotProvider: db.snapshotProvider,
+      authorizeQuery: () => ({ sql: "SELECT id FROM items ORDER BY score" }),
+    });
+    try {
+      for (const request of ["name=private", "sql=SELECT%201"]) {
+        const response = await server.handler(new Request(
+          "http://localhost/v1/query?offset=-1&sort_keys=1&" + request
+        ));
+        assert.equal(response.status, 200);
+        const first = (await response.json())[0];
+        assert.deepEqual(first.value, { id: 1 });
+        assert.equal(first.headers.sort_key, undefined);
+        assert.equal(first.headers.op_position, 0);
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("a row added, changed or removed in a large ordered result is one message and reads no stored result", async () => {
     const db = new Database();
     for (let id = 1; id <= 3_000; id++) db.items.set(id, { id, grp: 1, score: id, label: "row" });

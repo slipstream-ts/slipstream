@@ -323,6 +323,7 @@ export class LiveQueryStream<T extends RowData = RowData> {
       Boolean(args.handle) && args.offset !== "-1" && args.offset !== "now";
 
     u.searchParams.set("offset", args.offset);
+    u.searchParams.set("sort_keys", "1");
     if (hasConcreteHandle && args.handle) {
       u.searchParams.set("handle", args.handle);
     }

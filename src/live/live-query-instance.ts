@@ -114,6 +114,8 @@ export interface TableSnapshotMeta {
 
 /** In-memory state of a query from before a WAL apply, to put back if its store transaction rolls back. */
 export interface LiveQueryRollbackPoint {
+  /** Each positional diff replaces the entire rank map, so this reference is stable. */
+  positions?: Map<string, number>;
   globalLastSeenLsn: bigint;
   circuit: CompiledLiveSqlCircuit | null;
   accounting?: LiveCircuitAccounting;
@@ -409,7 +411,15 @@ const EMPTY_SHARED_RIGHT_TABLES: ReadonlyMap<
 const EMPTY_TABLE_DELTAS: ReadonlyMap<string, Array<[RowData, number]>> =
   new Map();
 
+export const SORT_KEY_SUFFIX = ":sort-keys-v1";
+
 export class LiveQueryInstance {
+  private positions?: Map<string, number>;
+
+  private get positionalOrder(): boolean {
+    return !!this.circuit?.hasOrderBy && !this.queryKey.endsWith(SORT_KEY_SUFFIX);
+  }
+
   public readonly handle: string;
   public readonly queryKey: string;
   public readonly sql: string;
@@ -1085,6 +1095,7 @@ export class LiveQueryInstance {
    * state; put back what lives only in memory, so the resent commit is applied as new.
    */
   public discardRolledBackApply(point: LiveQueryRollbackPoint): void {
+    this.positions = point.positions;
     this.globalLastSeenLsn = point.globalLastSeenLsn;
     // The log entries are gone: a waiter at the last stored offset must wait again, not
     // be told of changes that it can never read.
@@ -1107,6 +1118,7 @@ export class LiveQueryInstance {
       globalLastSeenLsn: this.globalLastSeenLsn,
       circuit: this.circuit,
       accounting: this.circuit?.saveAccounting(),
+      positions: this.positions,
       latestOffset: this.latestOffset,
       snapshotEndOffset: this.snapshotEndOffset,
       minValidOffset: this.minValidOffset,
@@ -1441,6 +1453,7 @@ export class LiveQueryInstance {
       }
     } else if (this.circuit) {
       const keyedMap = this.circuit.getKeyedOutput();
+      this.positions = this.positionalOrder ? new Map() : undefined;
 
       this.snapshotEndOffset = this.shapeConfig ? "0_0" : LAST_SNAPSHOT_OFFSET;
       this.latestOffset = this.shapeConfig ? "0_0" : LAST_SNAPSHOT_OFFSET;
@@ -1465,7 +1478,8 @@ export class LiveQueryInstance {
 
       for (const [rawRowKey, rawRowOut] of keyedMap) {
         const rawRowVal = rawRowOut.row;
-        const sortKey = rawRowOut.sortKey;
+        this.positions?.set(rawRowKey, opIdx);
+        const sortKey = this.positions ? undefined : rawRowOut.sortKey;
         const primaryRel = this.shapeConfig ? this.getPrimaryRelation() : undefined;
         let rowKey = rawRowKey;
         let rowVal = rawRowVal;
@@ -1502,6 +1516,7 @@ export class LiveQueryInstance {
           headers: {
             operation: "insert",
             relation: this.getHeaderRelation(),
+            ...(this.positions ? { op_position: opIdx } : {}),
             ...(sortKey !== undefined ? { sort_key: sortKey } : {}),
           },
           offset,
@@ -1700,6 +1715,10 @@ export class LiveQueryInstance {
         return false;
       }
       this.circuit = compiledCircuit;
+      if (this.positionalOrder) {
+        this.positions = new Map();
+        for (const key of compiledCircuit.getKeyedOutput().keys()) this.positions.set(key, this.positions.size);
+      }
       this.columns = this.circuit.columns;
       if (persisted.planSignature === undefined) {
         this.persistQueryMetaToIvmStore(persisted.lastAppliedLsn);
@@ -1908,6 +1927,7 @@ export class LiveQueryInstance {
       return false;
     }
     this.circuit = null;
+    this.positions = undefined;
     this.statelessPlan = null;
     this.ivmStore.deleteQueryAll(this.handle);
     this.hibernated = true;
@@ -2245,7 +2265,7 @@ export class LiveQueryInstance {
       const incrementalOps = activeCircuit.tryConsumeIncrementalOps(
         (key) => this.store.getRowState(this.handle, key) ?? undefined
       );
-      if (incrementalOps !== null) {
+      if (incrementalOps !== null && (!this.positionalOrder || incrementalOps.length === 0)) {
         this.appendPendingChangeOps(incrementalOps, txOffset, tx.xid, tx.lsn);
       } else {
         this.emitFullReconciledDiffBatch(txOffset, tx.xid, tx.lsn);
@@ -2522,6 +2542,7 @@ export class LiveQueryInstance {
     this.invalidated = true;
     this.replacementHandle = replacementHandle ?? null;
     this.circuit = null;
+    this.positions = undefined;
     this.statelessPlan = null;
     try {
       this.ivmStore.deleteQueryAll(this.handle);
@@ -2927,6 +2948,7 @@ export class LiveQueryInstance {
   ): void {
     if (!this.circuit) return;
     const nextRows = this.circuit.getKeyedOutput();
+    const positions = this.positionalOrder ? new Map<string, number>() : undefined;
     const prevRows = this.store.getAllRowStates(this.handle);
 
     const pendingOps: Array<{
@@ -2935,6 +2957,7 @@ export class LiveQueryInstance {
       value: RowData;
       oldValue?: RowData;
       sortKey?: string;
+      position?: number;
     }> = [];
 
     for (const [oldKey, oldVal] of prevRows) {
@@ -2949,24 +2972,30 @@ export class LiveQueryInstance {
 
     for (const [newKey, next] of nextRows) {
       const newVal = next.row;
-      const sortKey = next.sortKey;
+      const position = positions?.size;
+      if (positions) positions.set(newKey, positions.size);
+      const sortKey = positions ? undefined : next.sortKey;
       const oldVal = prevRows.get(newKey);
       if (oldVal === undefined) {
         pendingOps.push({
           operation: "insert",
           key: newKey,
           value: newVal,
+          position,
           sortKey,
         });
       } else {
         const mayHaveMoved =
-          sortKey !== undefined && (resendSortKeys || next.entered === true);
+          position !== undefined
+            ? this.positions?.get(newKey) !== position
+            : sortKey !== undefined && (resendSortKeys || next.entered === true);
         if (mayHaveMoved || !shallowEqualRows(oldVal, newVal)) {
           pendingOps.push({
             operation: "update",
             key: newKey,
             value: newVal,
             oldValue: oldVal,
+            position,
             sortKey,
           });
         }
@@ -2974,6 +3003,7 @@ export class LiveQueryInstance {
     }
 
     this.appendPendingChangeOps(pendingOps, txOffset, xid, lsn);
+    this.positions = positions;
   }
 
   private appendPendingChangeOps(
@@ -2983,6 +3013,7 @@ export class LiveQueryInstance {
       value: RowData;
       oldValue?: RowData;
       sortKey?: string;
+      position?: number;
       keyChangeTo?: string;
       keyChangeFrom?: string;
       storedRow?: RowData;
@@ -3131,6 +3162,7 @@ export class LiveQueryInstance {
           relation: headerRelation,
           ...(xid !== undefined ? { txids: [xid] } : {}),
           ...(lsn !== undefined && lsn > 0n ? { lsn: String(lsn) } : {}),
+          ...(op.position !== undefined ? { op_position: op.position } : {}),
           ...(op.sortKey !== undefined ? { sort_key: op.sortKey } : {}),
           ...(op.keyChangeTo ? { key_change_to: op.keyChangeTo } : {}),
           ...(op.keyChangeFrom ? { key_change_from: op.keyChangeFrom } : {}),
