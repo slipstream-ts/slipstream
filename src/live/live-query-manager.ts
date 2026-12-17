@@ -2165,9 +2165,17 @@ export class LiveQueryManager {
         }
 
         if (router.equalityIndex.size > 0) {
-          if ((change.kind !== "insert" && !change.oldRow) ||
-              (change.kind === "update" && change.unchangedToastColumns.size > 0)) {
+          if (change.kind !== "insert" && !change.oldRow) {
             slices = undefined;
+          } else if (slices && change.kind === "update" && change.unchangedToastColumns.size) {
+            // An omitted payload does not obscure either tenant. Fall back
+            // only when a routing column itself is missing from the update.
+            for (const column of change.unchangedToastColumns) {
+              if (router.equalityIndex.has(column)) {
+                slices = undefined;
+                break;
+              }
+            }
           }
           this.collectPartitionedCandidates(router, change, rel, cacheEntry, route);
         }
