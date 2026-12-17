@@ -70,7 +70,6 @@ import type {
 } from "../types.ts";
 import {
   coerceBaseRow,
-  getCoercedKeyRow,
   getCoercedNewRow,
   getCoercedOldRow,
   LiveQueryInstance,
@@ -2069,11 +2068,7 @@ export class LiveQueryManager {
               `${change.relation.schema}.${change.relation.table}`
             );
             if (entries) {
-              let cacheEntry = coercedCache.get(change);
-              if (!cacheEntry) {
-                cacheEntry = {};
-                coercedCache.set(change, cacheEntry);
-              }
+              getOrCreateCoercedCacheEntry(coercedCache, change);
               for (const e of entries) touchedSharedEntries.add(e);
             }
           }
@@ -2183,11 +2178,7 @@ export class LiveQueryManager {
           continue;
         }
 
-        let cacheEntry = coercedCache.get(change);
-        if (!cacheEntry) {
-          cacheEntry = {};
-          coercedCache.set(change, cacheEntry);
-        }
+        getOrCreateCoercedCacheEntry(coercedCache, change);
 
         for (const inst of router.unpartitioned) {
           affected.add(inst);
@@ -2206,7 +2197,7 @@ export class LiveQueryManager {
               }
             }
           }
-          this.collectPartitionedCandidates(router, change, rel, cacheEntry, route);
+          this.collectPartitionedCandidates(router, change, route);
         }
       }
 
@@ -2399,18 +2390,16 @@ export class LiveQueryManager {
   private collectPartitionedCandidates(
     router: LiveTableRouter,
     change: Exclude<WalChange, { kind: "truncate" }>,
-    rel: RelationInfo,
-    cacheEntry: PreCoercedChangeCache,
     route: (inst: LiveQueryInstance, change: WalChange) => void
   ): void {
-    const next = change.kind === "delete" ? null : getCoercedNewRow(change, rel, cacheEntry);
-    const prev = change.kind === "insert" ? null : change.oldRow
-      ? getCoercedOldRow(change, rel, cacheEntry)
-      : getCoercedKeyRow(change, rel, cacheEntry);
+    const next = change.kind === "delete" ? null : change.newRow;
+    const prev = change.kind === "insert" ? null : change.oldRow ?? change.keyRow;
 
-    // Each instance registers in exactly one bucket per table. Visit both
-    // sides of a move, but visit an unchanged bucket only once per WAL op.
-    for (const [col, buckets] of router.equalityIndex) {
+    // Only routing columns decide which queries receive a row. In particular,
+    // avoid parsing JSON and arrays for writes to unsubscribed tenants.
+    for (const { name: col, typeName, dimensions } of change.relation.columns) {
+      const buckets = router.equalityIndex.get(col);
+      if (!buckets) continue;
       // Coercion turns absent keys into null, so test the raw key here.
       if (change.kind !== "insert" && (change.oldRow
         ? change.kind === "update" && change.unchangedToastColumns.has(col)
@@ -2420,10 +2409,10 @@ export class LiveQueryManager {
         }
         continue;
       }
-      const after = next ? getOwn(next, col) : undefined;
-      const before = prev ? getOwn(prev, col) : undefined;
+      const after = next && coerceTypedValue(getOwn(next, col), typeName, dimensions);
+      const before = prev && coerceTypedValue(getOwn(prev, col), typeName, dimensions);
       const to = after == null ? undefined : buckets.get(canonicalValueKey(after));
-      const from = before == null ? undefined : buckets.get(canonicalValueKey(before));
+      const from = before == null || before === after ? undefined : buckets.get(canonicalValueKey(before));
       if (to) for (const inst of to) route(inst, change);
       if (from && from !== to) for (const inst of from) route(inst, change);
     }
