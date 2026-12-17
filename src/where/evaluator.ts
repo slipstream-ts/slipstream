@@ -1724,10 +1724,13 @@ function evalExpr(
               const v = coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
               return nodeInfo(ast, colMap).bpchar ? trimBpcharValue(v) : v;
             }
-            const elemType = arrayElementInfo(ast, colMap).type;
-            return typeof val === "string"
-              ? asArrayOf(val, elemType)
-              : coerceArrayElements(val, arrayElementInfo(argAst, colMap).type, elemType);
+            const elem = arrayElementInfo(ast, colMap);
+            const arr = typeof val === "string"
+              ? asArrayOf(val, elem.type)
+              : coerceArrayElements(val, arrayElementInfo(argAst, colMap).type, elem.type);
+            // A char(n)[] result is read without its elements' padding, like a char(n)[] column
+            // (the padded form is printed through paddedArray) (#309).
+            return elem.bpchar ? trimBpcharValue(arr) : arr;
           }
         }
         return null;
@@ -1764,12 +1767,14 @@ function evalExpr(
       });
       if ((ast.fnName === "GREATEST" || ast.fnName === "LEAST") && isArrayNode(ast, colMap)) {
         // Array arguments are compared, and returned, in the common element type.
-        const elemType = arrayElementInfo(ast, colMap).type;
-        args = args.map((v, i) =>
-          typeof v === "string"
-            ? asArrayOf(v, elemType)
-            : coerceArrayElements(v, arrayElementInfo(ast.args[i]!, colMap).type, elemType)
-        );
+        const elem = arrayElementInfo(ast, colMap);
+        args = args.map((v, i) => {
+          const arr = typeof v === "string"
+            ? asArrayOf(v, elem.type)
+            : coerceArrayElements(v, arrayElementInfo(ast.args[i]!, colMap).type, elem.type);
+          // In a char(n)[] the elements compare (and are read) without their padding.
+          return elem.bpchar ? trimBpcharValue(arr) : arr;
+        });
       } else if (ast.fnName === "NULLIF") {
         const elem = nodeInfo(ast, colMap).arrayElem;
         if (elem !== undefined) args = args.map((v) => asArrayOf(v, elem));

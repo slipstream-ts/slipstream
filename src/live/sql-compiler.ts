@@ -2304,17 +2304,39 @@ function compileSetOperation(
     const rt = right.outputColumns[i]?.typeName;
     return leftUntyped[i] && rt !== undefined ? { ...c, typeName: rt } : c;
   });
-  const rightStream: ScopedStream = rightToText.some(Boolean)
-    ? right.stream.pipe(
-        map(([corrKey, tuple]) => {
-          const next = [...tuple];
-          for (let i = 0; i < colCount; i++) {
-            if (rightToText[i]) next[i] = trimBpcharValue(next[i]);
-          }
-          return [corrKey, next] as KeyValue<string, TupleValues>;
-        })
-      )
-    : right.stream;
+  // Rows of different field types in one column (ROW(ch) UNION ALL ROW(t)) have no common
+  // padding shape: each branch's rows are held as compared, their char(n) fields without the
+  // padding, and the column gets no shape (like CASE / COALESCE branches that disagree).
+  const objectShape = (s: PadShape | undefined) => (typeof s === "object" ? s : undefined);
+  const shapeMismatch = left.outputColumns.map((_c, i) => {
+    if (leftUntyped[i] || left.untypedOutputs?.[i] || right.untypedOutputs?.[i]) return false;
+    const ls = objectShape(left.rowPadShapes?.[i]);
+    const rs = objectShape(right.rowPadShapes?.[i]);
+    return (ls !== undefined || rs !== undefined) && JSON.stringify(ls ?? null) !== JSON.stringify(rs ?? null);
+  });
+  const settleBranch = (
+    stream: ScopedStream,
+    shapes: CompiledRelation["rowPadShapes"],
+    toText: readonly boolean[] | undefined
+  ): ScopedStream =>
+    stream.pipe(
+      map(([corrKey, tuple]) => {
+        const next = [...tuple];
+        for (let i = 0; i < colCount; i++) {
+          if (toText?.[i]) next[i] = trimBpcharValue(next[i]);
+          const shape = shapeMismatch[i] ? objectShape(shapes?.[i]) : undefined;
+          if (shape !== undefined) next[i] = applyPadShape(shape, next[i]);
+        }
+        return [corrKey, next] as KeyValue<string, TupleValues>;
+      })
+    );
+  const leftStream: ScopedStream = shapeMismatch.some((m, i) => m && objectShape(left.rowPadShapes?.[i]))
+    ? settleBranch(left.stream, left.rowPadShapes, undefined)
+    : left.stream;
+  const rightStream: ScopedStream =
+    rightToText.some(Boolean) || shapeMismatch.some((m, i) => m && objectShape(right.rowPadShapes?.[i]))
+      ? settleBranch(right.stream, right.rowPadShapes, rightToText)
+      : right.stream;
   // A row's char(n) fields compare without their padding too, read by each branch's own field
   // types (record equality needs the same field types on both sides).
   const setRowKey = (proj: TupleValues, rowNorm?: CompiledRelation["rowKeyNormalizers"]): string =>
@@ -2327,10 +2349,10 @@ function compileSetOperation(
   // Fast path for `UNION ALL`: direct Z-set sum (`concat`)!
   let combinedStream: ScopedStream;
   if (op === "SETOP_UNION" && isAll) {
-    combinedStream = left.stream.pipe(concat(rightStream));
+    combinedStream = leftStream.pipe(concat(rightStream));
   } else {
     const interner = new TupleInterner<KeyValue<string, TupleValues>>();
-    const leftTagged = left.stream.pipe(
+    const leftTagged = leftStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
         const rowKey = setRowKey(proj, left.rowKeyNormalizers);
@@ -2403,7 +2425,7 @@ function compileSetOperation(
   // and holds the right branch's rows with their char(n) fields' padding (NULL UNION ROW(ch)).
   const untypedRightShape = (i: number): PadShape | undefined =>
     i < colCount && leftUntyped[i] ? right.rowPadShapes?.[i] : undefined;
-  const setLayout = leftUntyped.some(Boolean)
+  const setLayout = leftUntyped.some(Boolean) || shapeMismatch.some(Boolean)
     ? new RowLayout(
         left.layout.slots.map((slot, i) => {
           let out = slot;
@@ -2412,14 +2434,24 @@ function compileSetOperation(
           }
           const shape = untypedRightShape(i);
           if (shape !== undefined) out = { ...out, padShape: shape };
+          if (i < colCount && shapeMismatch[i] && typeof out.padShape === "object") {
+            const { padShape: _dropped, ...rest } = out;
+            out = rest;
+          }
           return out;
         }),
         { parent: left.layout.parent }
       )
     : left.layout;
-  const setPadShapes = Array.from({ length: colCount }, (_, i) => untypedRightShape(i) ?? left.rowPadShapes?.[i]);
+  const setPadShapes = Array.from({ length: colCount }, (_, i) =>
+    shapeMismatch[i] ? undefined : untypedRightShape(i) ?? left.rowPadShapes?.[i]
+  );
   const setKeyNorms = Array.from({ length: colCount }, (_, i) =>
-    untypedRightShape(i) !== undefined ? right.rowKeyNormalizers?.[i] : left.rowKeyNormalizers?.[i]
+    shapeMismatch[i]
+      ? undefined
+      : untypedRightShape(i) !== undefined
+        ? right.rowKeyNormalizers?.[i]
+        : left.rowKeyNormalizers?.[i]
   );
   let resultRel: CompiledRelation = {
     stream: combinedStream,

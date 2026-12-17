@@ -109,6 +109,9 @@ describe("char(n) in shape filters, without Postgres", () => {
     assert.equal(holds(`ARRAY[ch] && '{"a "}'`), true);
     assert.equal(holds(`ARRAY[ch] IN ('{"a "}', '{z}')`), true);
     assert.equal(holds(`ARRAY[vc] = '{"a"}'`), false); // varchar[]: 'a ' <> 'a'
+    // A char(n)[] picked by COALESCE / GREATEST is read without its elements' padding.
+    assert.equal(holds(`coalesce(NULL::bpchar[], '{"a  "}')::text[] = ARRAY[ch::text]`), true);
+    assert.equal(holds(`greatest('{"a  "}'::bpchar[], '{"a "}'::bpchar[])::text[] = ARRAY[ch::text]`), true);
   });
 
   it("BETWEEN SYMMETRIC is the forward test or the reversed one", () => {
@@ -614,6 +617,13 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape(`ARRAY[ch] = '{"a  "}'`),
     shape(`ARRAY[ch] @> '{"a  "}'`),
     shape(`ARRAY[ch] IN ('{"a  "}', '{z}')`),
+    shape(`coalesce(NULL::bpchar[], '{"a  "}')::text[] = ARRAY[ch::text]`),
+    // ARRAY[ch] || vc is a char(n)[]: its varchar element loses its padding.
+    valueQuery("SELECT id, ((ARRAY[ch] || vc)[2]::text = ch::text)::text AS v FROM {t}"),
+    // UNION ALL of rows with other field types keeps each branch's fields as compared.
+    valueQuery("SELECT s.n AS id, (v = ROW(t.t))::text AS v FROM (SELECT 0 AS n, ROW(ch) AS v FROM {t} WHERE false UNION ALL SELECT id, ROW(t) FROM {t}) s JOIN {t} t ON t.id = s.n WHERE t.t IS NOT NULL"),
+    valueQuery("SELECT s.n AS id, (v = ROW(t.ch))::text AS v FROM (SELECT 0 AS n, ROW(t) AS v FROM {t} WHERE false UNION ALL SELECT id, ROW(ch) FROM {t}) s JOIN {t} t ON t.id = s.n WHERE t.ch IS NOT NULL"),
+    valueQuery("SELECT s.n AS id, (v = ROW(t.ch))::text AS v FROM (SELECT id AS n, ROW(ch) AS v FROM {t} UNION ALL SELECT 0, ROW(t) FROM {t} WHERE false) s JOIN {t} t ON t.id = s.n WHERE t.ch IS NOT NULL"),
     shape(`ARRAY[ch, 'b']::text = '{"a  ",b}'`),
     shape(`ARRAY['x', ch]::text = '{x,"a  "}'`),
     shape(`ARRAY[ch]::bpchar[]::text = '{"a  "}'`),

@@ -2535,7 +2535,13 @@ function evalAExpr(
     const [lc, rc] = bpcharOperands(expr.lexpr, expr.rexpr, l, r, ctx);
     return evalBinaryOperator(opName, lc, rc);
   }
-  return evalBinaryOperator(opName, l, r);
+  const result = evalBinaryOperator(opName, l, r);
+  // A char(n)[] built by || (ARRAY[ch] || vc) is read without its elements' padding, like any
+  // other char(n)[] value: the varchar side keeps its spaces until it becomes a char(n) element.
+  if (opName === "||" && Array.isArray(result) && arrayStringKind({ A_Expr: expr } as Node, ctx) === "bpchar") {
+    return trimBpcharValue(result);
+  }
+  return result;
 }
 
 /** The string type of an array operand's elements, as `stringKindOf` gives it for scalars. */
