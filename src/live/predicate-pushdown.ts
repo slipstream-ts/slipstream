@@ -88,6 +88,7 @@ export interface StatelessLinearOutputRow {
 }
 
 export interface StatelessLinearPlan {
+  readonly inputColumns?: readonly string[];
   readonly schema: string;
   readonly table: string;
   readonly tableKey: string;
@@ -402,7 +403,10 @@ export function tryCompileStatelessLinearQuery(options: {
     return `live/g/${hashLiveRowKeyShort(parts.join("|"))}`;
   }
 
+  const projection = snapshotProjection(options.parsed);
+  const inputs = projection && [...new Set([...projection.targets, ...projection.filters])];
   return {
+    inputColumns: inputs?.every(name => relCols.some(c => c.name === name)) ? inputs : undefined,
     schema,
     table: relname,
     tableKey,
