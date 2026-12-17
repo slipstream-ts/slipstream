@@ -735,6 +735,8 @@ export async function serveLiveLongPollPlan(opts: {
 // Adjacent followers usually read the same SQLite page. Match the actual
 // immutable strings, since a handle and offset alone can survive compaction.
 // One weak entry across streams, with no references to a request or socket.
+let previousHandle: string | undefined;
+let previousCursor: string | undefined;
 let lastSseFrame: WeakRef<{
   items: string[];
   offset: string | undefined;
@@ -742,8 +744,13 @@ let lastSseFrame: WeakRef<{
   frame: string;
 }> | undefined;
 
-function sseFrame(items: string[], offset?: string, lsn?: string): string {
-  const prev = lastSseFrame?.deref();
+function sseFrame(handle: string, cursor: string, items: string[], offset?: string, lsn?: string): string {
+  // Only start caching on the second read of a page. Single readers and
+  // independent streams should pay neither a WeakRef nor an array copy.
+  const shared = previousHandle === handle && previousCursor === cursor;
+  previousHandle = handle.length <= 256 ? handle : undefined;
+  previousCursor = cursor.length <= 64 ? cursor : undefined;
+  const prev = shared ? lastSseFrame?.deref() : undefined;
   if (prev && prev.offset === offset && prev.lsn === lsn &&
       prev.items.length === items.length && items.every((item, i) => item === prev.items[i])) {
     return prev.frame;
@@ -753,7 +760,7 @@ function sseFrame(items: string[], offset?: string, lsn?: string): string {
     const msg = { headers: { control: "up-to-date", global_last_seen_lsn: lsn }, offset };
     frame += `data: ${JSON.stringify(msg)}\n\n`;
   }
-  if (frame.length <= 65536) {
+  if (shared && frame.length <= 65536) {
     lastSseFrame = new WeakRef({ items: items.slice(), offset, lsn, frame });
   }
   return frame;
@@ -827,12 +834,13 @@ export function serveLiveSsePlan(opts: {
         }
         const items = batch.rawJsonItems;
         if (!items.length && !final) return true;
+        const from = cursorOffset;
         if (items.length) cursorOffset = batch.nextOffset;
         if (!items.length || !batch.hasMore) {
-          return write(sseFrame(items, includeOffsetInUpToDate ? cursorOffset : undefined,
+          return write(sseFrame(source.handle, from, items, includeOffsetInUpToDate ? cursorOffset : undefined,
             computeSseUpToDateLsn(cursorOffset)));
         }
-        if (!(await write(sseFrame(items)))) return false;
+        if (!(await write(sseFrame(source.handle, from, items)))) return false;
         if (connection.aborted) return false;
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
