@@ -203,6 +203,27 @@ describe("Upstream Port: Structured Subset Queries, Snapshot Visibility & Byte C
         data.map((d) => d.value.id),
         [3, 1]
       );
+
+      // A real expired handle must recover through the same subset endpoint.
+      const statuses: number[] = [];
+      const stale = new ShapeStream({
+        url: "http://localhost:3000/v1/shape",
+        params: { table: "items", log: "changes_only" },
+        handle: "gone", offset: "123_0", autoStart: false,
+        fetchClient: async (input, init) => {
+          const res = await server.handler(new Request(input, init));
+          statuses.push(res.status);
+          return res;
+        },
+      });
+      try {
+        const recovered = await stale.requestSnapshot({ method: "POST", orderBy: "id", limit: 1 });
+        assert.deepEqual(statuses, [409, 200]);
+        assert.equal(stale.shapeHandle, stream.shapeHandle);
+        assert.deepEqual(recovered.data.map(row => row.value.id), [1]);
+      } finally {
+        stale.stop();
+      }
     } finally {
       await server.stop();
     }
