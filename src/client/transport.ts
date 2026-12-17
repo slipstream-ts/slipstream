@@ -650,6 +650,26 @@ export function raceWithWatchdog<T>(
   return Promise.race([op, watchdog.timedOutPromise]);
 }
 
+// Cancel the body once on abort. Racing every read against a single pending
+// timeout promise retains all settled results and their bytes until disconnect.
+function watchBody(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
+  const reader = body.getReader();
+  const cancel = () => {
+    // The underlying source may take arbitrarily long to acknowledge cancellation.
+    void reader.cancel().catch(() => {});
+  };
+  if (signal.aborted) cancel();
+  else signal.addEventListener("abort", cancel, { once: true });
+  return {
+    reader,
+    cancel,
+    release() {
+      signal.removeEventListener("abort", cancel);
+      reader.releaseLock();
+    },
+  };
+}
+
 /**
  * Reads an HTTP `Response` body incrementally while rearming `watchdog` on every arriving
  * byte chunk so slow/large responses that are actively streaming bytes never spuriously
@@ -664,18 +684,13 @@ export async function readResponseTextWithWatchdog(
     watchdog.rearm();
     return text;
   }
-  const reader = res.body.getReader();
+  const { reader, release } = watchBody(res.body, watchdog.signal);
   const decoder = new TextDecoder("utf-8");
   const chunks: string[] = [];
   try {
     while (true) {
-      let readRes: ReadableStreamReadResult<Uint8Array>;
-      try {
-        readRes = await raceWithWatchdog(reader.read(), watchdog);
-      } catch (err) {
-        await reader.cancel().catch(() => {});
-        throw err;
-      }
+      const readRes = await reader.read();
+      if (watchdog.signal.aborted) throw watchdog.signal.reason;
       if (readRes.done) {
         const tail = decoder.decode();
         if (tail) chunks.push(tail);
@@ -687,11 +702,7 @@ export async function readResponseTextWithWatchdog(
       }
     }
   } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore lock release errors
-    }
+    release();
   }
 }
 
@@ -727,7 +738,7 @@ export interface ConsumeSseResult {
 export async function consumeSseStreamAtomic(
   options: ConsumeSseOptions
 ): Promise<ConsumeSseResult> {
-  const reader = options.body.getReader();
+  const { reader, cancel, release } = watchBody(options.body, options.watchdog.signal);
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let trailingCr = false;
@@ -756,36 +767,12 @@ export async function consumeSseStreamAtomic(
     while (!options.watchdog.isAborted()) {
       let readRes: ReadableStreamReadResult<Uint8Array>;
       try {
-        readRes = await raceWithWatchdog(reader.read(), options.watchdog);
+        readRes = await reader.read();
       } catch (err) {
-        if (options.watchdog.didTimeout()) {
-          await reader.cancel().catch(() => {});
-          return {
-            outcome: "timed-out",
-            hadUnflushedMessages: pendingMessages.length > 0,
-          };
-        }
-        if (options.watchdog.isAborted()) {
-          await reader.cancel().catch(() => {});
-          return {
-            outcome: "aborted",
-            hadUnflushedMessages: pendingMessages.length > 0,
-          };
-        }
+        if (options.watchdog.isAborted()) break;
         throw err;
       }
-
-      if (options.watchdog.isAborted()) {
-        await reader.cancel().catch(() => {});
-        return {
-          outcome: options.watchdog.didTimeout() ? "timed-out" : "aborted",
-          hadUnflushedMessages: pendingMessages.length > 0,
-        };
-      }
-
-      if (readRes.done) {
-        break;
-      }
+      if (readRes.done || options.watchdog.isAborted()) break;
 
       // Rearm silence watchdog on EVERY byte chunk — including `: keep-alive` comments (#4840)!
       options.watchdog.rearm();
@@ -836,7 +823,7 @@ export async function consumeSseStreamAtomic(
           if (isControlMessage(msg) && msg.headers.control === "must-refetch") {
             pendingMessages.length = 0;
             await options.onMustRefetch();
-            await reader.cancel().catch(() => {});
+            cancel();
             return { outcome: "must-refetch", hadUnflushedMessages: false };
           }
 
@@ -868,30 +855,24 @@ export async function consumeSseStreamAtomic(
               committedOffset
             );
             if (shouldStop === true) {
-              await reader.cancel().catch(() => {});
+              cancel();
               return { outcome: "closed", hadUnflushedMessages: false };
             }
           }
         }
       }
     }
-
-    return {
-      outcome: "closed",
-      hadUnflushedMessages: pendingMessages.length > 0,
-    };
   } catch (err) {
-    // A parse or delivery failure can leave a live response open during retry.
-    // Don't let a pending cancel operation delay reporting the original error.
-    void reader.cancel().catch(() => {});
+    cancel();
     throw err;
   } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore if lock already released
-    }
+    release();
   }
+  return {
+    outcome: options.watchdog.didTimeout() ? "timed-out"
+      : options.watchdog.isAborted() ? "aborted" : "closed",
+    hadUnflushedMessages: pendingMessages.length > 0,
+  };
 }
 
 // ============================================================================
