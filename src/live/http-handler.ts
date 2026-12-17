@@ -15,11 +15,12 @@ import {
   initialChangesOnlyPlan,
   isTransientDatabaseError,
   jsonPlan,
+  snapshotPlan,
   MAX_REQUEST_BODY_BYTES,
   mergeHeaderToken,
   type SyncResponsePlan,
   applyCorsToResponse,
-  checkSecretAuth,
+  secretAuthSource,
   invalidPlainObjectReason,
   mustRefetchPlan,
   retryableUnavailablePlan,
@@ -33,7 +34,12 @@ import { baseCorsHeaders, parseCorsOrigins } from "../http/headers.ts";
 import { webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
 import { isValidShapeOffset } from "../offset.ts";
+import { getOwn } from "../own-keys.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
+import {
+  isInsufficientPrivilegeError,
+  rowSecurityRefusalMessage,
+} from "../pg/row-security.ts";
 import {
   LiveQueryManager,
   LiveQueryQuotaExceededError,
@@ -118,8 +124,8 @@ export interface ElectricLiveQueryAuthTransform {
    */
   principalId?: string;
   /**
-   * Override `Cache-Control` visibility (defaults to `"private"` when `authorizeQuery` is active
-   * to prevent cross-user CDN caching, or `"public"` when `"public"` is specified).
+   * Responses default to private. A request that authenticates the server secret
+   * only through a bearer header stays private even when this is set to "public".
    */
   cache?: "private" | "public";
   /** Extra HTTP headers to attach to the `/v1/query` response */
@@ -719,9 +725,11 @@ export function applyLiveQueryAuthTransform(
       const tKey = `${schema}.${table}`;
       if (resolvedByTableKey.has(tKey)) continue;
 
+      // Own members only: a table named `constructor`, `toString` or `__proto__` must not
+      // find Object.prototype's members and pass as an unfiltered policy (issue 306).
       const tp =
-        policiesRecord[tKey] ??
-        (schema === defaultSchema ? policiesRecord[table] : undefined);
+        getOwn(policiesRecord, tKey) ??
+        (schema === defaultSchema ? getOwn(policiesRecord, table) : undefined);
       if (!tp) {
         throw new LiveSqlValidationError(
           `Table "${tKey}" is not permitted by tablePolicies`
@@ -918,11 +926,13 @@ export function createLiveQueryCoreHandler(
       return retryableUnavailablePlan("Sync service is starting replication, retry shortly", sendCacheHeaders);
     }
 
-    const hasValidSecret = checkSecretAuth(
+    const secretSource = secretAuthSource(
       url,
       request.getHeader("authorization"),
       options.secret
     );
+    const hasValidSecret = secretSource !== null;
+    const secretOnlyInHeader = secretSource === "header";
 
     // When no query auth hook can handle this method, enforce `options.secret` if set
     const canDelegateToAuth =
@@ -1116,7 +1126,7 @@ export function createLiveQueryCoreHandler(
         } else if (authRes.andWhere !== undefined) {
           principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
         }
-        if (authRes.cache === "public") {
+        if (authRes.cache === "public" && !secretOnlyInHeader) {
           forcePrivateCache = false;
         }
         extraAuthHeaders = authRes.headers;
@@ -1161,25 +1171,25 @@ export function createLiveQueryCoreHandler(
       url.searchParams.get("offset");
 
     const effectiveSendCache = !forcePrivateCache && sendCacheHeaders;
+    // A sort key encodes the ORDER BY values. A named or rewritten query may
+    // sort by data the caller is never allowed to see, even with a new client.
+    const sortKeys = !queryName && !options.authorizeQuery && url.searchParams.get("sort_keys") === "1";
 
     // Convenience direct snapshot mode (`?format=rows`) returning `{ handle, offset, columns, rows }`
     if (format === "rows") {
       try {
         const { instance } = await liveQueryManager.getOrCreateQuery({
+          sortKeys,
           sql,
           params,
           principalId: quotaPrincipalId,
         });
         return attachExtraHeaders(
-          jsonResponse(
-            {
-              handle: instance.handle,
-              offset: instance.getLatestOffset(),
-              columns: instance.getColumns(),
-              rows: instance.getCurrentOrderedRows(),
-            },
-            200,
-            false
+          snapshotPlan(
+            { ...baseCorsHeaders(), "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+            { handle: instance.handle, offset: instance.getLatestOffset(), columns: instance.getColumns() },
+            "rows",
+            instance.getCurrentOrderedRows()
           ),
           extraAuthHeaders,
           forcePrivateCache
@@ -1241,6 +1251,7 @@ export function createLiveQueryCoreHandler(
     let handleStale: boolean;
     try {
       const resolved = await liveQueryManager.getOrCreateQuery({
+        sortKeys,
         sql,
         params,
         handle: requestedHandle,
@@ -1297,6 +1308,7 @@ export function createLiveQueryCoreHandler(
         instance.isOffsetBelowPurgedWatermark(offset),
       recreateOnInvalidation: async () => {
         const fresh = await liveQueryManager.getOrCreateQuery({
+          sortKeys,
           sql,
           params,
           principalId: quotaPrincipalId,
@@ -1534,6 +1546,19 @@ function mapQueryErrorToResponse(
       400,
       sendCacheHeaders
     );
+  }
+  // A table the server cannot follow as Postgres is configured (not in the operator's
+  // publication, replica identity not FULL, dropped meanwhile): the operator has to change
+  // something, and a 5xx would make clients retry forever (#121). A lock timeout is "not
+  // now", not a configuration problem, so it is answered 503 above.
+  if (err instanceof DbConfigurationError && err.type !== "table_lock_timeout") {
+    return jsonResponse({ message: err.message }, 400, sendCacheHeaders);
+  }
+  // The role may not read a table or column the query touches, or row-level security
+  // applies to it (#114): what was asked for is not available, which is no server fault.
+  if (isInsufficientPrivilegeError(err)) {
+    const message = rowSecurityRefusalMessage(err) ?? (err as Error).message;
+    return jsonResponse({ message }, 400, sendCacheHeaders);
   }
   const message = err instanceof Error ? err.message : String(err);
   if (/does not exist/i.test(message)) {

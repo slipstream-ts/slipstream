@@ -83,6 +83,16 @@ export const REFERENCE_GROUP: DocGroup = {
               "Set `true` or `1` to disable authentication for local development.",
             ],
             [
+              "`ELECTRIC_DASHBOARD`",
+              "on when a secret is set",
+              "Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`). Any other value stops the server at startup.",
+            ],
+            [
+              "`ELECTRIC_DASHBOARD_SECRET`",
+              "`ELECTRIC_SECRET`",
+              "Secret for the dashboard API (`/dashboard/api/*`). With an auth file and no `ELECTRIC_SECRET`, set this to use the dashboard: without any secret its API answers `401` to everyone (open only with `ELECTRIC_INSECURE`).",
+            ],
+            [
               "`ELECTRIC_CORS_ORIGIN`",
               "`*`",
               "Allowed browser origin(s), comma-separated. Explicit origins enable `Access-Control-Allow-Credentials: true`.",
@@ -209,6 +219,10 @@ export const REFERENCE_GROUP: DocGroup = {
               "Set `live=true` for long-polling or `live=true&live_sse=true` for Server-Sent Events.",
             ],
           ],
+        },
+        {
+          type: "paragraph",
+          text: "Older clients, named queries and servers with an authorization hook receive absolute positions in `headers.op_position`. The updated client automatically requests `sort_keys=1`. For direct SQL without a query authorization hook, each ordered row then carries `headers.sort_key`, a string that orders the way the query does. To show the result in order, sort rows by `sort_key` with plain string comparison (code units, not locale-aware), then by message `key`. Every `insert` carries one; an `update` carries one too, and a row moves when its `sort_key` changes. A row that is added, moved or removed is one message, however many rows the result has. `LiveQueryStream`, `LiveQuery` and `useLiveQuery` in `slipstream-ts` do this for you.",
         },
         {
           type: "heading",

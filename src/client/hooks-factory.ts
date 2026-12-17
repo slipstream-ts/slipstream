@@ -18,6 +18,7 @@
  */
 
 import type { RowData, ShapeSchema } from "../types.ts";
+import { setOwn } from "../own-keys.ts";
 import {
   LiveQuery,
   type HeaderValueProvider,
@@ -164,7 +165,7 @@ function stableSerializeKey(value: unknown): string {
     if (v && typeof v === "object" && !Array.isArray(v)) {
       const sorted: Record<string, unknown> = {};
       for (const key of Object.keys(v as Record<string, unknown>).sort()) {
-        sorted[key] = (v as Record<string, unknown>)[key];
+        setOwn(sorted, key, (v as Record<string, unknown>)[key]);
       }
       return sorted;
     }

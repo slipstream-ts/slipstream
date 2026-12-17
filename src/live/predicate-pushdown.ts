@@ -38,6 +38,7 @@ import type {
 import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
 export { hashLiveRowKeyShort } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -59,6 +60,7 @@ import {
   type EvalContext,
   type TupleValues,
 } from "./sql-evaluator.ts";
+import { checkTemporalConstants } from "./temporal-constants.ts";
 
 export interface RawEqualityCandidate {
   readonly column: string;
@@ -88,6 +90,7 @@ export interface StatelessLinearOutputRow {
 }
 
 export interface StatelessLinearPlan {
+  readonly inputColumns?: readonly string[];
   readonly schema: string;
   readonly table: string;
   readonly tableKey: string;
@@ -106,27 +109,62 @@ export interface StatelessLinearPlan {
 // 1. Stateless `O(1)`-RAM Linear Single-Table Fast-Path Compiler
 // ============================================================================
 
+function isLinearCandidate(stmt: SelectStmt): stmt is SelectStmt & { fromClause: Node[]; targetList: Node[] } {
+  if (stmt.withClause?.ctes && stmt.withClause.ctes.length > 0) return false;
+  if (stmt.op && stmt.op !== "SETOP_NONE") return false;
+  if (stmt.distinctClause && stmt.distinctClause.length > 0) return false;
+  if (stmt.groupClause && stmt.groupClause.length > 0) return false;
+  if (stmt.havingClause) return false;
+  if (stmt.windowClause && stmt.windowClause.length > 0) return false;
+  if (stmt.sortClause && stmt.sortClause.length > 0) return false;
+  if (stmt.limitCount || stmt.limitOffset) return false;
+  if (stmt.valuesLists && stmt.valuesLists.length > 0) return false;
+  if (!stmt.fromClause || stmt.fromClause.length !== 1) return false;
+  if (!stmt.targetList || stmt.targetList.length === 0) return false;
+
+  return true;
+}
+
+// The worker learns the actual PK from Postgres before narrowing the SELECT.
+// Include predicate columns too: the in-process row gate rechecks the filter.
+export function snapshotProjection({ stmt }: ParsedLiveSelect) {
+  if (!isLinearCandidate(stmt)) return;
+  const from = stmt.fromClause[0]!;
+  if (!("RangeVar" in from) || !from.RangeVar || from.RangeVar.alias?.colnames?.length) return;
+  if (containsNonLinearExpr(stmt.whereClause)) return;
+  const names = new Set<string>();
+  const targets: string[] = [];
+  for (const target of stmt.targetList) {
+    if (!("ResTarget" in target)) return;
+    const val = target.ResTarget.val;
+    if (!val || !("ColumnRef" in val)) return;
+    const column = extractPgString(val.ColumnRef.fields?.at(-1));
+    if (!column) return; // SELECT * or table.*
+    const name = target.ResTarget.name || column;
+    if (names.has(name)) return;
+    names.add(name);
+    targets.push(column);
+  }
+  const refs = collectColumnRefsInExpr(stmt.whereClause);
+  if (stmt.whereClause && !refs.length) return;
+  return { targets, filters: refs.map(ref => ref.column) };
+}
+
 export function tryCompileStatelessLinearQuery(options: {
   parsed: ParsedLiveSelect;
   params: readonly unknown[];
   catalog: TableSchemaCatalog;
   defaultSchema?: string;
+  /**
+   * The caller only asks whether the query is linear and evaluates the filter itself (a plain
+   * `/v1/shape`, whose constants Postgres has already put in canonical form).
+   */
+  filterEvaluatedByCaller?: boolean;
 }): StatelessLinearPlan | null {
   const defaultSchema = options.defaultSchema ?? "public";
   const stmt = options.parsed.stmt;
 
-  if (stmt.withClause?.ctes && stmt.withClause.ctes.length > 0) return null;
-  if (stmt.op && stmt.op !== "SETOP_NONE") return null;
-  if (stmt.distinctClause && stmt.distinctClause.length > 0) return null;
-  if (stmt.groupClause && stmt.groupClause.length > 0) return null;
-  if (stmt.havingClause) return null;
-  if (stmt.windowClause && stmt.windowClause.length > 0) return null;
-  if (stmt.sortClause && stmt.sortClause.length > 0) return null;
-  if (stmt.limitCount || stmt.limitOffset) return null;
-  if (stmt.valuesLists && stmt.valuesLists.length > 0) return null;
-  if (!stmt.fromClause || stmt.fromClause.length !== 1) return null;
-  if (!stmt.targetList || stmt.targetList.length === 0) return null;
-
+  if (!isLinearCandidate(stmt)) return null;
   const fromItem = stmt.fromClause[0]!;
   let rv: RangeVar;
   let outerAliasName: string | undefined;
@@ -346,6 +384,12 @@ export function tryCompileStatelessLinearQuery(options: {
     params: options.params,
   };
   const whereNode = stmt.whereClause;
+  // A date or timestamp constant the evaluator cannot read is refused when the query is
+  // created, and not on the first changed row that is compared with it (#321).
+  if (!options.filterEvaluatedByCaller) {
+    checkTemporalConstants(whereNode, layout, options.params);
+    checkTemporalConstants(innerWhereNode, innerLayout, options.params);
+  }
   const relCols = relation.columns;
   const outputColumns: CompiledColumnMeta[] = expanded.map((e) => ({
     name: e.name,
@@ -355,7 +399,7 @@ export function tryCompileStatelessLinearQuery(options: {
   function baseRowToTuple(row: RowData): TupleValues {
     const tup = new Array<unknown>(relCols.length);
     for (let i = 0; i < relCols.length; i++) {
-      const v = row[relCols[i]!.name];
+      const v = getOwn(row, relCols[i]!.name);
       tup[i] = v === undefined ? null : v;
     }
     return tup;
@@ -365,14 +409,17 @@ export function tryCompileStatelessLinearQuery(options: {
     const parts: string[] = [];
     for (let i = 0; i < pkColumns.length; i++) {
       const col = pkColumns[i]!;
-      if (!(col in row) || row[col] === undefined) return null;
-      if (row[col] === null) return null;
-      parts.push(canonicalValueKey(row[col]));
+      const v = getOwn(row, col);
+      if (v === undefined || v === null) return null;
+      parts.push(canonicalValueKey(v));
     }
     return `live/g/${hashLiveRowKeyShort(parts.join("|"))}`;
   }
 
+  const projection = snapshotProjection(options.parsed);
+  const inputs = projection && [...new Set([...projection.targets, ...projection.filters])];
   return {
+    inputColumns: inputs?.every(name => relCols.some(c => c.name === name)) ? inputs : undefined,
     schema,
     table: relname,
     tableKey,
@@ -403,7 +450,7 @@ export function tryCompileStatelessLinearQuery(options: {
         const isScalarJson =
           item.typeName === "json" || item.typeName === "jsonb";
         outTuple[i] = normalizeOutputValue(rawVal, false, false);
-        outRow[item.name] = normalizeOutputValue(rawVal, isScalarJson, true);
+        setOwn(outRow, item.name, normalizeOutputValue(rawVal, isScalarJson, true));
       }
 
       return {
@@ -421,7 +468,8 @@ export function tryCompileStatelessLinearQuery(options: {
       const outTuple = new Array<unknown>(expanded.length);
       for (let i = 0; i < expanded.length; i++) {
         const name = expanded[i]!.name;
-        outTuple[i] = outputRow[name] === undefined ? null : outputRow[name];
+        const v = getOwn(outputRow, name);
+        outTuple[i] = v === undefined ? null : v;
       }
       return canonicalTupleKey(outTuple);
     },
@@ -850,7 +898,7 @@ export function compileTableRowGate(
   return (coercedRow: RowData): boolean => {
     const tuple = new Array<unknown>(relCols.length);
     for (let i = 0; i < relCols.length; i++) {
-      const v = coercedRow[relCols[i]!.name];
+      const v = getOwn(coercedRow, relCols[i]!.name);
       tuple[i] = v === undefined ? null : v;
     }
     for (let i = 0; i < validConjuncts.length; i++) {
@@ -1414,7 +1462,7 @@ function cloneRewritingColumnRefs(curr: unknown): unknown {
   }
   const copy: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) {
-    copy[k] = v && typeof v === "object" ? cloneRewritingColumnRefs(v) : v;
+    setOwn(copy, k, v && typeof v === "object" ? cloneRewritingColumnRefs(v) : v);
   }
   return copy;
 }
