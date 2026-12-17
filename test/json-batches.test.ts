@@ -49,12 +49,13 @@ it("streams shape and query pages and direct SQL rows over native gzip", { timeo
     const snapshot = await res.json();
     assert.equal(snapshot.rows.length, rows.length);
     assert.ok(snapshot.handle && snapshot.offset);
-    assert.equal(batches, 1);
+    assert.equal(res.headers.has(JSON_BATCH_HEADER), false);
+    assert.equal(res.headers.get("content-encoding"), "gzip");
     const calls: number[] = [];
     query.subscribe(result => { calls.push(result.length); });
     query.resume();
     const received = await query.waitForUpToDate();
-    assert.equal(batches, 2);
+    assert.equal(batches, 1);
     assert.equal(received.length, rows.length);
     for (const row of received) assert.equal(row.body, rows[Number(row.id)]!.body);
     assert.deepEqual(calls.filter(n => n > 0).slice(0, 1), [rows.length]);
@@ -68,7 +69,7 @@ it("streams shape and query pages and direct SQL rows over native gzip", { timeo
       });
     });
     assert.equal(inserts, rows.length);
-    assert.equal(batches, 3);
+    assert.equal(batches, 2);
   } finally {
     shape.stop();
     query.close();
@@ -134,4 +135,18 @@ it("cancels an unfinished page on abort, even when the source never acknowledges
   } finally {
     watchdog.stop();
   }
+});
+
+it("tracks wire batches even when a transform drops the first group", async () => {
+  const body = new Response('[\n1\n,2\n]').body!;
+  const page = await readJsonBatches<number>(body, rows => rows.filter(n => n > 1), new AbortController().signal);
+  assert.deepEqual(page.data, [2]);
+});
+
+it("rejects rows outside a subset's data array before parsing them", async () => {
+  const body = new Response('{"metadata":{},"data":[],"other":[\n1\n]}').body!;
+  await assert.rejects(
+    readJsonBatches(body, () => assert.fail("unexpected rows"), new AbortController().signal),
+    /Invalid snapshot header/
+  );
 });

@@ -125,6 +125,8 @@ export function snapshotPlan(
   if (index === rows.length && first.length < STREAMING_JSON_SLICE_TARGET_CHARS) {
     return { status: 200, headers, body: { kind: "text", text: prefix + first + "]}" } };
   }
+  // Direct SQL rows stream as ordinary JSON. Only sync clients decode lines-v1.
+  if (key === "data") headers[JSON_BATCH_HEADER] = "lines-v1";
   return {
     status: 200,
     headers,
@@ -140,9 +142,9 @@ export function prepareJsonBody(
 ) {
   if (body.kind === "raw-json-array") {
     if (!rawJsonArrayExceedsChars(body.rawItems, body.trailingJson)) return body;
+    headers[JSON_BATCH_HEADER] = "lines-v1";
     body = { kind: "json-slices", slices: yieldRawJsonArraySlices(body.rawItems, body.trailingJson) };
   }
-  headers[JSON_BATCH_HEADER] = "lines-v1";
   return body;
 }
 

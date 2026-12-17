@@ -724,6 +724,7 @@ export async function readJsonBatches<T>(
   signal: AbortSignal,
   watchdog?: LiveRequestWatchdog
 ): Promise<{ metadata?: SnapshotMetadata; data: T[] }> {
+  let batchCount = 0;
   let opened = false;
   const data: T[] = [];
   let metadata: SnapshotMetadata | undefined;
@@ -737,6 +738,7 @@ export async function readJsonBatches<T>(
       if (!opened) {
         opened = true;
         if (line === "[") continue;
+        if (!line.endsWith(',"data":[')) throw new Error("Invalid snapshot header");
         const head = JSON.parse(line + "]}");
         if (!head.metadata || !Array.isArray(head.data) || head.data.length) {
           throw new Error("Invalid snapshot header");
@@ -744,16 +746,17 @@ export async function readJsonBatches<T>(
         metadata = head.metadata;
         continue;
       }
-      if (!line || (data.length && !line.startsWith(","))) {
+      if (!line || (batchCount && !line.startsWith(","))) {
         throw new Error("Invalid JSON batch");
       }
-      const rows = JSON.parse("[" + (data.length ? line.slice(1) : line) + "]");
+      const rows = JSON.parse("[" + (batchCount ? line.slice(1) : line) + "]");
       if (!rows.length) throw new Error("Empty JSON batch");
+      batchCount++;
       for (const row of parse(rows)) data.push(row);
     }
     parts.push(lines[lines.length - 1]!);
   });
-  if (!data.length || parts.join("") !== (metadata ? "]}" : "]")) {
+  if (!batchCount || parts.join("") !== (metadata ? "]}" : "]")) {
     throw new Error("Incomplete JSON page");
   }
   return { metadata, data };
