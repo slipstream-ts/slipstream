@@ -90,6 +90,7 @@ import {
 import {
   compileTableRowGate,
   extractTablePushdownPredicates,
+  snapshotProjection,
   type CompiledRowGate,
   type TablePushdownPredicate,
 } from "./predicate-pushdown.ts";
@@ -3460,7 +3461,10 @@ export class LiveQueryManager {
         };
       }
       const push = pushdowns.get(`${qt.schema}.${qt.table}`);
+      const snapshotColumns = !shapeDef && parsed.baseTables.length === 1
+        ? snapshotProjection(parsed) : undefined;
       return {
+        ...(snapshotColumns ? { snapshotColumns } : {}),
         schema: qt.schema,
         table: qt.table,
         ...(push?.whereSql ? { where: push.whereSql } : {}),
