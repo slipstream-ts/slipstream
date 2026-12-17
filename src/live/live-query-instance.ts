@@ -691,6 +691,7 @@ export class LiveQueryInstance {
         coercedRow,
         -1
       );
+      this.dropUnusedKeylessWireKey(lookupKey);
       return;
     }
     this.ivmStore.deletePkBaseRow(this.handle, "__shape_raw__", lookupKey);
@@ -3129,6 +3130,21 @@ export class LiveQueryInstance {
     } else if (!this.ivmStore.getBaseRow(this.handle, "__shape_raw__", canonical)) {
       this.ivmStore.deletePkBaseRow(this.handle, KEYLESS_WIRE_KEYS, canonical);
     }
+  }
+
+  /**
+   * Drops the wire key of a keyless row once its last copy is gone from the table and the
+   * shape no longer holds it. A row that left the shape earlier (its subquery stopped
+   * matching) gets no delete out of the circuit when its last copy goes, so
+   * `noteKeylessWireKey` never sees it. A row the shape still holds keeps its wire key
+   * until the delete that follows in this transaction has used it.
+   */
+  private dropUnusedKeylessWireKey(canonical: string): void {
+    if (this.ivmStore.getBaseRow(this.handle, "__shape_raw__", canonical)) return;
+    const held = this.ivmStore.getBaseRow(this.handle, KEYLESS_WIRE_KEYS, canonical);
+    if (!held) return;
+    if (typeof held.k === "string" && this.store.getRowState(this.handle, held.k)) return;
+    this.ivmStore.deletePkBaseRow(this.handle, KEYLESS_WIRE_KEYS, canonical);
   }
 
   private appendPendingChangeOps(

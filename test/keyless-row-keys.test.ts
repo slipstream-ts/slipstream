@@ -12,6 +12,7 @@
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -318,6 +319,45 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
       await settle(withSubquery, []);
     } finally {
       await admin.query(`DROP TABLE IF EXISTS "${t}"`);
+    }
+  });
+
+  it("forgets the key of a row that left the shape once the table no longer has it", async () => {
+    const t = `${table}_gone`;
+    const ids = `${table}_goneids`;
+    await admin.query(`CREATE TABLE "${t}" (n int, c numeric(10,2))`);
+    await admin.query(`CREATE TABLE "${ids}" (id int PRIMARY KEY)`);
+    try {
+      await admin.query(`INSERT INTO "${ids}" VALUES (1)`);
+      await admin.query(`INSERT INTO "${t}" VALUES (1, 4.50)`);
+      const where = encodeURIComponent(`n IN (SELECT id FROM "${ids}")`);
+      const follower = new Follower(base, `table=${t}&where=${where}`);
+      const plain = new Follower(base, `table=${t}`);
+      const row = [JSON.stringify([["c", "4.50"], ["n", "1"]])];
+      await settle(follower, row);
+      await settle(plain, row);
+      // The row leaves the shape but stays in the table, then its last copy goes from the
+      // table: nothing comes out of the shape for that.
+      await admin.query(`DELETE FROM "${ids}" WHERE id = 1`);
+      await settle(follower, []);
+      await admin.query(`DELETE FROM "${t}"`);
+      await settle(plain, []);
+      // The server holds its storage exclusively: look once it has stopped.
+      await server.stop();
+      const db = new DatabaseSync(path.join(dir, "shapes.db"), { readOnly: true });
+      try {
+        const held = db
+          .prepare(`SELECT count(*) AS n FROM ivm_base_rows WHERE handle = ? AND table_key = '__shape_wire_key__'`)
+          .get(follower.handle) as { n: number };
+        assert.equal(held.n, 0, "the key of a row no copy of which is left is kept");
+      } finally {
+        db.close();
+        server = await start();
+      }
+      await follower.catchUp();
+      assert.deepEqual(follower.view(), []);
+    } finally {
+      await admin.query(`DROP TABLE IF EXISTS "${t}", "${ids}"`);
     }
   });
 
