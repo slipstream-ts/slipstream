@@ -42,6 +42,13 @@ export const PG_DISPLAY_SETTINGS = [
   // Must hold on every connection that receives client-written text: our lexer and
   // `quoteLiteral` treat a backslash inside '...' as an ordinary character.
   "SET standard_conforming_strings = on",
+  // Not a display setting either (#114). Postgres applies row-level security to queries
+  // but not to logical replication, so a role subject to a policy would get a filtered
+  // first sync and then every later change, hidden rows included. With `off` a query
+  // that a policy would filter fails instead (42501), as `pg_dump` does, and the request
+  // is refused. Roles that bypass row-level security (superuser, BYPASSRLS, an owner
+  // without FORCE) are not affected.
+  "SET row_security = off",
   "SET bytea_output = 'hex'",
   "SET DateStyle = 'ISO, DMY'",
   "SET TimeZone = 'UTC'",

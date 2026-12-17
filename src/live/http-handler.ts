@@ -36,6 +36,10 @@ import { isValidShapeOffset } from "../offset.ts";
 import { getOwn } from "../own-keys.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import {
+  isInsufficientPrivilegeError,
+  rowSecurityRefusalMessage,
+} from "../pg/row-security.ts";
+import {
   LiveQueryManager,
   LiveQueryQuotaExceededError,
   SnapshotWalBufferOverflowError,
@@ -1543,6 +1547,19 @@ function mapQueryErrorToResponse(
       400,
       sendCacheHeaders
     );
+  }
+  // A table the server cannot follow as Postgres is configured (not in the operator's
+  // publication, replica identity not FULL, dropped meanwhile): the operator has to change
+  // something, and a 5xx would make clients retry forever (#121). A lock timeout is "not
+  // now", not a configuration problem, so it is answered 503 above.
+  if (err instanceof DbConfigurationError && err.type !== "table_lock_timeout") {
+    return jsonResponse({ message: err.message }, 400, sendCacheHeaders);
+  }
+  // The role may not read a table or column the query touches, or row-level security
+  // applies to it (#114): what was asked for is not available, which is no server fault.
+  if (isInsufficientPrivilegeError(err)) {
+    const message = rowSecurityRefusalMessage(err) ?? (err as Error).message;
+    return jsonResponse({ message }, 400, sendCacheHeaders);
   }
   const message = err instanceof Error ? err.message : String(err);
   if (/does not exist/i.test(message)) {
