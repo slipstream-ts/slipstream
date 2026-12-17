@@ -12,6 +12,7 @@ import {
   SHAPE_HANDLE_HEADER,
   JSON_BATCH_HEADER,
 } from "../http/headers.ts";
+import { parseConcreteOffset } from "../offset.ts";
 import type { ScalarParserFn } from "../pg/oids.ts";
 import {
   isControlMessage,
@@ -289,8 +290,8 @@ export class ShapeStream {
   private async fetchSnapshotInternal(subset: SubsetParams): Promise<{
     metadata: SnapshotMetadata;
     data: ChangeMessage[];
-    responseHandle: string | null;
-    responseOffset: string | null;
+    responseHandle: string;
+    responseOffset: string;
   }> {
     const fetchFn = this.options.fetchClient ?? fetch;
     const method = subset.method ?? this.options.subsetMethod ?? "GET";
@@ -362,6 +363,7 @@ export class ShapeStream {
     let attemptBackoff = 200;
     for (let attempt = 0; ; attempt++) {
       try {
+        abortSignal.throwIfAborted();
         res = await fetchFn(url.toString(), init);
         if (
           isRetryableHttpStatus(res.status) &&
@@ -372,7 +374,7 @@ export class ShapeStream {
             attemptBackoffMs: attemptBackoff,
             retryAfterMs: parseRetryAfterMs(res.headers.get("retry-after")),
           });
-          await res.body?.cancel().catch(() => {});
+          void res.body?.cancel().catch(() => {});
           await abortableSleep(waitMs, abortSignal);
           attemptBackoff = Math.min(attemptBackoff * 2, 4_000);
           continue;
@@ -393,6 +395,16 @@ export class ShapeStream {
         `Electric subset HTTP ${res.status}: ${text}`,
         res.status,
         retryAfterMs
+      );
+    }
+
+    const responseHandle = res.headers.get(SHAPE_HANDLE_HEADER);
+    const responseOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
+    if (!responseHandle || !responseOffset || !parseConcreteOffset(responseOffset)) {
+      void res.body?.cancel().catch(() => {});
+      throw new FetchBackoffError(
+        "Electric subset expected electric-handle and a concrete electric-offset",
+        res.status
       );
     }
 
@@ -423,8 +435,8 @@ export class ShapeStream {
     return {
       metadata: payload.metadata,
       data: payload.data,
-      responseHandle: res.headers.get(SHAPE_HANDLE_HEADER),
-      responseOffset: res.headers.get(CHUNK_LAST_OFFSET_HEADER),
+      responseHandle,
+      responseOffset,
     };
   }
 
@@ -449,11 +461,11 @@ export class ShapeStream {
       }
 
       if (this.engine.currentOffset === "now") {
-        if (responseHandle) this.engine.currentHandle = responseHandle;
-        if (responseOffset) this.engine.currentOffset = responseOffset;
+        this.engine.currentHandle = responseHandle;
+        this.engine.currentOffset = responseOffset;
         this.engine.upToDate = true;
         this.engine.lastSyncedAtMs = Date.now();
-      } else if (!this.engine.currentHandle && responseHandle) {
+      } else if (!this.engine.currentHandle) {
         this.engine.currentHandle = responseHandle;
       }
 
