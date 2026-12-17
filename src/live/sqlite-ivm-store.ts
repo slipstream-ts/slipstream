@@ -491,7 +491,7 @@ function parsePgTemporalEpochMicros(raw: string): bigint | null {
   return utcMicros;
 }
 
-function encodeNonNullValuePrefixFree(
+export function encodeNonNullValuePrefixFree(
   out: number[],
   val: unknown,
   temporalMode: TemporalEncodingMode = "iso-heuristic"

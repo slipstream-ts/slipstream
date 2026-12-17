@@ -211,6 +211,10 @@ export const REFERENCE_GROUP: DocGroup = {
           ],
         },
         {
+          type: "paragraph",
+          text: "Older clients, named queries and servers with an authorization hook receive absolute positions in `headers.op_position`. The updated client automatically requests `sort_keys=1`. For direct SQL without a query authorization hook, each ordered row then carries `headers.sort_key`, a string that orders the way the query does. To show the result in order, sort rows by `sort_key` with plain string comparison (code units, not locale-aware), then by message `key`. Every `insert` carries one; an `update` carries one too, and a row moves when its `sort_key` changes. A row that is added, moved or removed is one message, however many rows the result has. `LiveQueryStream`, `LiveQuery` and `useLiveQuery` in `slipstream-ts` do this for you.",
+        },
+        {
           type: "heading",
           id: "get-shape",
           level: 2,
