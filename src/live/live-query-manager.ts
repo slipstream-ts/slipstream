@@ -2007,7 +2007,16 @@ export class LiveQueryManager {
     }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
     /** Shared joins this commit wrote to, to rebuild if their state cannot roll back. */
-    const sharedEntriesWritten = new Set<SharedRightJoinEntry>();
+    let sharedEntriesWritten: readonly SharedRightJoinEntry[] = [];
+    /**
+     * Shared joins whose rows this commit could not be evaluated for (a division by zero in
+     * a pushed-down condition, a value the evaluator cannot read). Their queries are dropped
+     * (409 for their followers) and the commit is applied for everyone else (#321).
+     */
+    const failedSharedEntries = new Map<SharedRightJoinEntry, Error>();
+    let failedSharedHandles: Set<string> | undefined;
+    /** Every shared join this commit reached, failed or not. */
+    const sharedEntriesReached: SharedRightJoinEntry[] = [];
 
     const truncatedInstances: LiveQueryInstance[] = [];
     const runBody = () => {
@@ -2071,11 +2080,30 @@ export class LiveQueryManager {
         }
       }
 
-      const activeSharedEntriesForTx: SharedRightJoinEntry[] = [];
       for (const entry of touchedSharedEntries) {
         if (!this.shouldApplyTxToSharedEntry(tx, entry)) continue;
-        activeSharedEntriesForTx.push(entry);
-        const deltaB = this.buildSharedJoinDeltaForTx(entry, tx, coercedCache);
+        sharedEntriesReached.push(entry);
+        let deltaB: Map<string, DeltaBucket<string, [string, TupleValues]>>;
+        try {
+          deltaB = this.buildSharedJoinDeltaForTx(entry, tx, coercedCache);
+        } catch (err) {
+          if (isStorageWriteError(err)) throw err;
+          // The row gate or the join key of this shared table failed on a row of this
+          // commit. That is the fault of the queries reading it, not of the commit: an
+          // error leaving here would end the replication stream, Postgres would send the
+          // same commit again, and no table would advance again (#321).
+          const error = err instanceof Error ? err : new Error(String(err));
+          failedSharedEntries.set(entry, error);
+          failedSharedHandles ??= new Set();
+          for (const qh of entry.refHandles) {
+            failedSharedHandles.add(qh);
+            const inFlightState = this.inFlightPhase2ByHandle.get(qh);
+            if (inFlightState && inFlightState.error === null) {
+              inFlightState.error = error;
+            }
+          }
+          continue;
+        }
         if (deltaB.size > 0) {
           externalSharedDeltas.set(entry.sharedHandle, deltaB);
           const subHandles = this.ivmStore.getSharedKeySubscribers(
@@ -2192,6 +2220,9 @@ export class LiveQueryManager {
           externalSharedDeltas.size > 0 ? externalSharedDeltas : undefined;
         for (const inst of affected) {
           if (inst.isInvalidated()) continue;
+          // Its shared join failed above: it is dropped below, with the join's partly
+          // written state, so it must not read that state now.
+          if (failedSharedHandles?.has(inst.handle)) continue;
           const changes = slices?.get(inst);
           const routedTx = changes ? { ...tx, changes } : tx;
           if (inst.shouldInvalidateOnTruncate(routedTx)) {
@@ -2228,14 +2259,15 @@ export class LiveQueryManager {
         }
       }
       {
-        for (const entry of activeSharedEntriesForTx) {
-          sharedEntriesWritten.add(entry);
-        }
+        // Entries came from a Set. Only a failed filter needs a shorter list.
+        sharedEntriesWritten = failedSharedEntries.size === 0
+          ? sharedEntriesReached
+          : sharedEntriesReached.filter(entry => !failedSharedEntries.has(entry));
         for (const [sharedHandle, deltaB] of externalSharedDeltas) {
           this.ivmStore.commitSharedDeltaMap(sharedHandle, deltaB);
         }
         if (tx.lsn > 0n) {
-          for (const entry of activeSharedEntriesForTx) {
+          for (const entry of sharedEntriesWritten) {
             if (tx.lsn > entry.lastAppliedLsn) {
               if (!prevSharedEntryLsns.has(entry)) {
                 prevSharedEntryLsns.set(entry, entry.lastAppliedLsn);
@@ -2253,6 +2285,9 @@ export class LiveQueryManager {
 
       for (const { inst, err } of failing) {
         this.isolateQueryError(inst, err);
+      }
+      for (const [entry, err] of failedSharedEntries) {
+        this.dropFailedSharedJoin(entry, err);
       }
 
       if (tx.lsn > 0n) {
@@ -2341,6 +2376,16 @@ export class LiveQueryManager {
       for (const inst of affected) {
         if (!inst.isInvalidated()) {
           this.isolateQueryError(inst, error);
+        }
+      }
+      // The same for the shared joins this commit reached. Postgres sends the commit again;
+      // if a shared join is what failed and it were kept, the commit would fail the same
+      // way every time and no table would advance (#321).
+      for (const entry of sharedEntriesReached) {
+        try {
+          this.dropFailedSharedJoin(entry, failedSharedEntries.get(entry) ?? error);
+        } catch {
+          // Its queries are dropped on the next attempt.
         }
       }
       throw err;
@@ -3355,9 +3400,10 @@ export class LiveQueryManager {
             }
           }
         );
-        if (expectedEpoch !== this.resetEpoch) {
-          throw new LiveQuerySnapshotSupersededError();
-        }
+        this.throwIfSupersededSince(expectedEpoch);
+        this.unregisterInFlightWalBuffer(walBuf);
+        this.replayBufferedWalOnInstance(inst, walBuf);
+        this.throwIfSupersededSince(expectedEpoch);
       } catch (err) {
         this.unregisterInFlightWalBuffer(walBuf);
         this.detachSharedJoinsForHandle(handle);
@@ -3372,38 +3418,6 @@ export class LiveQueryManager {
           await this.publicationManager.removeShape(handle).catch(() => {});
         }
         throw err;
-      }
-
-      this.unregisterInFlightWalBuffer(walBuf);
-      try {
-        this.replayBufferedWalOnInstance(inst, walBuf);
-      } catch (err) {
-        this.detachSharedJoinsForHandle(handle);
-        this.pushdownsByHandle.delete(handle);
-        this.ivmStore.deleteQueryAll(handle);
-        try {
-          this.store.deleteShape(handle);
-        } catch {
-          // Best-effort cleanup
-        }
-        if (this.publicationManager && parsed.baseTables.length > 0) {
-          await this.publicationManager.removeShape(handle).catch(() => {});
-        }
-        throw err;
-      }
-      if (expectedEpoch !== this.resetEpoch) {
-        this.detachSharedJoinsForHandle(handle);
-        this.pushdownsByHandle.delete(handle);
-        this.ivmStore.deleteQueryAll(handle);
-        try {
-          this.store.deleteShape(handle);
-        } catch {
-          // Best-effort cleanup
-        }
-        if (this.publicationManager && parsed.baseTables.length > 0) {
-          await this.publicationManager.removeShape(handle).catch(() => {});
-        }
-        throw new LiveQuerySnapshotSupersededError();
       }
       this.registerInstance(inst);
       return inst;
@@ -3883,14 +3897,7 @@ export class LiveQueryManager {
       if (!entry) continue;
       entry.refHandles.delete(queryHandle);
       if (entry.refHandles.size === 0) {
-        this.activeSharedJoins.delete(sh);
-        const byTable = this.sharedJoinsByTable.get(entry.tableKey);
-        if (byTable) {
-          byTable.delete(entry);
-          if (byTable.size === 0) {
-            this.sharedJoinsByTable.delete(entry.tableKey);
-          }
-        }
+        this.unregisterSharedJoin(entry);
         this.ivmStore.clearSharedIndex(sh);
       }
     }
@@ -3906,6 +3913,46 @@ export class LiveQueryManager {
   private throwIfSupersededSince(epoch: number): void {
     if (epoch !== this.resetEpoch) {
       throw new LiveQuerySnapshotSupersededError();
+    }
+  }
+
+  /**
+   * Retires a shared join whose state can no longer be trusted (a row of a commit could not
+   * be evaluated for it, so only part of that commit is in it) and drops every query that
+   * reads it: their followers get `409 must-refetch`, and a new request loads the table
+   * again, where Postgres answers for the condition itself.
+   */
+  private dropFailedSharedJoin(entry: SharedRightJoinEntry, error: Error): void {
+    const handles = [...entry.refHandles];
+    // Retire the entry first, so that nothing binds to it while its queries are dropped.
+    this.unregisterSharedJoin(entry);
+    entry.refHandles.clear();
+    for (const qh of handles) {
+      const bound = this.instanceSharedHandles.get(qh);
+      if (bound) {
+        bound.delete(entry.sharedHandle);
+        if (bound.size === 0) this.instanceSharedHandles.delete(qh);
+      }
+    }
+    for (const qh of handles) {
+      const inFlightState = this.inFlightPhase2ByHandle.get(qh);
+      if (inFlightState && inFlightState.error === null) {
+        inFlightState.error = error;
+      }
+      const inst = this.byHandle.get(qh);
+      if (inst && !inst.isInvalidated()) this.isolateQueryError(inst, error);
+    }
+    this.ivmStore.clearSharedIndex(entry.sharedHandle);
+  }
+
+  private unregisterSharedJoin(entry: SharedRightJoinEntry): void {
+    if (this.activeSharedJoins.get(entry.sharedHandle) === entry) {
+      this.activeSharedJoins.delete(entry.sharedHandle);
+    }
+    const byTable = this.sharedJoinsByTable.get(entry.tableKey);
+    if (byTable) {
+      byTable.delete(entry);
+      if (byTable.size === 0) this.sharedJoinsByTable.delete(entry.tableKey);
     }
   }
 
