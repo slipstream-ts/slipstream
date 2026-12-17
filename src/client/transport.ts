@@ -1367,7 +1367,7 @@ export class ElectricSyncEngine {
         const startedAt = useSse ? Date.now() : 0;
         const res = await raceWithWatchdog(fetchFn(reqUrl, init), watchdog);
         if (watchdog.isAborted()) {
-          await res.body?.cancel().catch(() => {});
+          void res.body?.cancel().catch(() => {});
           continue;
         }
         watchdog.rearm();
@@ -1377,7 +1377,7 @@ export class ElectricSyncEngine {
         const respNextOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
 
         if (res.status === 409) {
-          await res.body?.cancel().catch(() => {});
+          void res.body?.cancel().catch(() => {});
           await this.triggerReset(
             cacheKey,
             this.currentHandle,
@@ -1415,7 +1415,7 @@ export class ElectricSyncEngine {
           expiredHandle &&
           respHandle === expiredHandle
         ) {
-          await res.body?.cancel().catch(() => {});
+          void res.body?.cancel().catch(() => {});
           forceOneShotCacheBuster = true;
           continue;
         }

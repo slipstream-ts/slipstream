@@ -170,7 +170,7 @@ it("cancels unread bodies on invalid schema without waiting for the source", { t
           cancelled = true;
           return new Promise<void>(() => {});
         },
-      }), { headers: { "electric-schema": "{" } }),
+      }), { headers: { ...subsetHeaders, "electric-schema": "{" } }),
       onError(error) { report(error); return { retry: false }; },
     });
     try {
@@ -216,5 +216,60 @@ it("rejects invalid subset metadata before committing any snapshot state", async
         stream.stop();
       }
     }
+  }
+});
+
+const subsetBody = {
+  metadata: { snapshot_mark: 1, database_lsn: "1", xmin: "1", xmax: "2", xip_list: [] },
+  data: [insert],
+};
+const subsetHeaders = { "electric-handle": "items", "electric-offset": "1_0" };
+
+it("requires a usable handle and offset before publishing a subset", { timeout: 2000 }, async () => {
+  for (const headers of [
+    { "electric-handle": "items" },
+    { "electric-offset": "1_0" },
+    { ...subsetHeaders, "electric-offset": "now" },
+  ]) {
+    let cancelled = false;
+    const stream = new ShapeStream({
+      ...options, offset: "now", autoStart: false,
+      fetchClient: async () => new Response(new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode(JSON.stringify(subsetBody))); },
+        cancel() { cancelled = true; },
+      }), { headers: new Headers(Object.entries(headers)) }),
+    });
+    let published = false;
+    stream.subscribe(() => { published = true; });
+    try {
+      await assert.rejects(stream.requestSnapshot({ limit: 1 }), /electric-handle.*electric-offset/);
+      assert.equal(cancelled, true);
+      assert.equal(published, false);
+      assert.equal(stream.shapeHandle, undefined);
+      assert.equal(stream.lastOffset, "now");
+      assert.equal(stream.isUpToDate, false);
+    } finally {
+      stream.stop();
+    }
+  }
+});
+
+it("retries a transient subset failure even when cancellation stalls", { timeout: 2000 }, async () => {
+  let calls = 0;
+  let cancelled = false;
+  const stream = new ShapeStream({
+    ...options, autoStart: false,
+    fetchClient: async () => ++calls === 1
+      ? new Response(new ReadableStream({
+          cancel() { cancelled = true; return new Promise<void>(() => {}); },
+        }), { status: 503 })
+      : Response.json(subsetBody, { headers: subsetHeaders }),
+  });
+  try {
+    assert.deepEqual(await stream.requestSnapshot({ limit: 1 }), subsetBody);
+    assert.equal(cancelled, true);
+    assert.equal(calls, 2);
+  } finally {
+    stream.stop();
   }
 });
