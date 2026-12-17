@@ -792,6 +792,16 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // A subscript known only at run time picks a ROW(t) item with its text field as is.
     valueQuery("SELECT id, (v = ROW(t))::text AS v FROM (SELECT id, t, (ARRAY[ROW(ch), ROW(t)])[id - id + 2] AS v FROM {t}) s WHERE t IS NOT NULL"),
     valueQuery("SELECT id, (v = ROW(ch))::text AS v FROM (SELECT id, ch, (ARRAY[ROW(ch), ROW(t)])[id - id + 1] AS v FROM {t}) s WHERE ch IS NOT NULL"),
+    // ROW(t) appended to or prepended before ARRAY[ROW(ch)] keeps its text field as is.
+    valueQuery("SELECT id, (v[2] = ROW(t))::text AS v FROM (SELECT id, t, ARRAY[ROW(ch)] || ROW(t) AS v FROM {t}) s WHERE t IS NOT NULL"),
+    valueQuery("SELECT id, (v[1] = ROW(ch))::text AS v FROM (SELECT id, ch, ARRAY[ROW(ch)] || ROW(t) AS v FROM {t}) s WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, (v[1] = ROW(t))::text AS v FROM (SELECT id, t, ROW(t) || ARRAY[ROW(ch)] AS v FROM {t}) s WHERE t IS NOT NULL"),
+    valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, ARRAY[ROW(ch)] || ROW(t) AS v FROM {t}) s`),
+    // A USING column of rows reads its char(n) fields without the padding.
+    valueQuery("SELECT t.id, (v = ROW(t.ch))::text AS v FROM (SELECT ROW(ch) AS v FROM {t} WHERE id = 10) a JOIN (SELECT ROW(ch) AS v FROM {t} WHERE id = 10) b USING (v) CROSS JOIN {t} t WHERE t.ch IS NOT NULL"),
+    // A scalar subquery over VALUES (ROW(ch)) compares the row without the padding.
+    valueQuery("SELECT id, ((VALUES (ROW(ch))) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, ((VALUES (ROW(ch))) = ROW('a'::char(3)))::text AS v FROM {t} WHERE ch IS NOT NULL"),
     // Subscripts of a two-dimensional ARRAY[...] of rows keep their fields' padding.
     valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (ARRAY[ARRAY[ROW(ch)]])[1][1] AS v FROM {t}) s`),
     valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (ARRAY[ARRAY[ROW(ch)]])[1:1][1:1] AS v FROM {t}) s`),

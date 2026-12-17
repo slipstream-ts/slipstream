@@ -2615,6 +2615,13 @@ function compileValuesStmt(
     layout,
     outerSlotMap,
     outputColumns: colNames.map((name, i) => ({ name, typeName: colTypes[i] ?? "text" })),
+    // Scalar and IN/ANY subqueries over VALUES compare its ROW(ch) cells without the padding.
+    ...(colShapes.some(Boolean)
+      ? {
+          rowPadShapes: colShapes,
+          rowKeyNormalizers: colShapes.map((shape) => (shape ? (v: unknown) => applyPadShape(shape, v) : undefined)),
+        }
+      : {}),
   };
 
   if (
@@ -3376,6 +3383,8 @@ function combineStreamsWithJoin(
     varchar?: boolean;
     /** The merged column is a char(n)[] or varchar[] (both sides are, other pairs have no `=`). */
     arrayType?: string;
+    /** The merged column holds rows with padded char(n) fields, as its inputs do. */
+    padShape?: PadShape;
   }> = [];
 
   if (usingCols && usingCols.length > 0) {
@@ -3415,6 +3424,7 @@ function combineStreamsWithJoin(
         ...(varchar ? { varchar } : {}),
         ...(trimRight ? { trimRight } : {}),
         ...(arrayType ? { arrayType } : {}),
+        ...withPadShape(typeof lRes.padShape === "object" ? lRes.padShape : typeof rRes.padShape === "object" ? rRes.padShape : undefined),
       });
     }
   }
@@ -3435,6 +3445,7 @@ function combineStreamsWithJoin(
       ...(usingResolved[u]!.bpchar ? { typeName: "bpchar" } : {}),
       ...(usingResolved[u]!.varchar ? { typeName: "varchar" } : {}),
       ...(usingResolved[u]!.arrayType ? { typeName: usingResolved[u]!.arrayType } : {}),
+      ...withPadShape(usingResolved[u]!.padShape),
     });
     mergedUsingMap.set(usingResolved[u]!.name, u);
   }

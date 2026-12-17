@@ -1978,16 +1978,28 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
   }
   if (isArrayConcat(node)) {
     // ARRAY[ROW(ch)] || ARRAY[ROW(ch)] (or || ROW(ch)) keeps the padding of its rows' fields.
-    const l = padShapeOf(node.A_Expr.lexpr, ctx);
-    const r = padShapeOf(node.A_Expr.rexpr, ctx);
+    const lexpr = node.A_Expr.lexpr;
+    const rexpr = node.A_Expr.rexpr;
+    const l = padShapeOf(lexpr, ctx);
+    const r = padShapeOf(rexpr, ctx);
     if (typeof l === "object" || typeof r === "object") {
-      if (typeof l === "object" && "items" in l && typeof r === "object" && "items" in r) {
-        return { items: [...l.items, ...r.items] };
-      }
+      const isItems = (x: PadShape | undefined): x is { items: (PadShape | undefined)[] } =>
+        typeof x === "object" && "items" in x;
+      const isRowExpr = (n: Node | undefined): boolean => !!n && "RowExpr" in n && !!n.RowExpr;
+      // Constructors keep their items' shapes by position, and so does a ROW(...) appended or
+      // prepended to one: ARRAY[ROW(ch)] || ROW(t) holds a ROW(t) element with no padding.
+      if (isItems(l) && isItems(r)) return { items: [...l.items, ...r.items] };
+      if (isItems(l) && isRowExpr(rexpr)) return { items: [...l.items, typeof r === "object" ? r : undefined] };
+      if (isRowExpr(lexpr) && isItems(r)) return { items: [typeof l === "object" ? l : undefined, ...r.items] };
+      // Otherwise one element shape for all elements, only when both sides agree on it.
       const asElement = (x: PadShape | undefined): PadShape | undefined =>
         typeof x === "object" && "row" in x ? x : elementPadShape(x);
-      const each = asElement(l) ?? asElement(r);
-      if (each !== undefined) return { each };
+      const sides = [lexpr, rexpr].filter((n): n is Node => !!n && !isNullConstant(n));
+      const shapes = sides.map((n) => asElement(padShapeOf(n, ctx)));
+      const key = JSON.stringify(shapes[0] ?? null);
+      if (shapes[0] !== undefined && shapes.every((x) => JSON.stringify(x ?? null) === key)) {
+        return { each: shapes[0] };
+      }
     }
   }
   if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
@@ -2143,7 +2155,11 @@ function isArrayConcat(node: Node): node is Node & { A_Expr: A_Expr } {
 function elementPadShape(shape: PadShape | undefined): PadShape | undefined {
   if (typeof shape !== "object") return undefined;
   if ("each" in shape) return shape.each;
-  if ("items" in shape) return shape.items.find((i) => i !== undefined);
+  if ("items" in shape) {
+    // The shape all items share (none when the constructor mixes row types).
+    const key = JSON.stringify(shape.items[0] ?? null);
+    return shape.items.every((i) => JSON.stringify(i ?? null) === key) ? shape.items[0] : undefined;
+  }
   return undefined;
 }
 
