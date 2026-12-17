@@ -115,6 +115,7 @@ import {
   type JoinMode,
   type SqliteIvmStateStore,
 } from "./sqlite-ivm-store.ts";
+import { encodeRowSortKey, type SortKeyColumn } from "./sort-key.ts";
 import type { TablePushdownPredicate } from "./predicate-pushdown.ts";
 
 function unwrapSelectStmt(node: Node | undefined): SelectStmt | undefined {
@@ -181,6 +182,21 @@ export interface IncrementalChangeOp {
   readonly key: string;
   readonly value: RowData;
   readonly oldValue?: RowData;
+  /** The row's place in a top-level `ORDER BY` (`headers.sort_key`); on inserts and updates of ordered circuits. */
+  readonly sortKey?: string;
+}
+
+/** One row of the current result, as `getKeyedOutput` returns it. */
+export interface KeyedOutputRow {
+  readonly row: RowData;
+  /** Present when the circuit has a top-level `ORDER BY`. */
+  readonly sortKey?: string;
+  /**
+   * The row's tuple entered the result in the step whose incremental diff was refused
+   * (`tryConsumeIncrementalOps` returned `null`), so its sort key may differ from the one
+   * that was sent for this key before, even when its visible columns are the same.
+   */
+  readonly entered?: boolean;
 }
 
 /** Running work-budget totals of a compiled circuit. */
@@ -213,12 +229,19 @@ export interface CompiledLiveSqlCircuit {
   ): void;
   /** Returns the current materialized SQL result rows (in `ORDER BY` order if specified, with bag duplicates preserved). */
   getOrderedRows(): RowData[];
-  /** Returns the current keyed row state map (`ChangeMessage.key -> RowData`) for diffing into `ShapeLogStore`. */
-  getKeyedRowMap(): Map<string, RowData>;
+  /**
+   * The current keyed rows (`ChangeMessage.key -> row`) in result order, for diffing into
+   * `ShapeLogStore`, each with its sort key when the circuit has a top-level `ORDER BY`.
+   * Reads and sorts the whole result: for the first snapshot and for the full diff after
+   * `tryConsumeIncrementalOps` returned `null`, not for every change.
+   */
+  getKeyedOutput(): Map<string, KeyedOutputRow>;
   /**
    * Computes `O(|Δout|)` incremental `insert`/`update`/`delete` operations for the latest
    * `pushTableDeltas` batch via point lookups (`getPrevRow`) without scanning all output rows.
-   * Returns `null` when top-level `ORDER BY` rank recalculation or a semantic-key collision requires full diffing.
+   * With a top-level `ORDER BY` every insert and update carries the row's `sortKey`, and a
+   * row whose sort key changed is an update even when its visible columns did not (#304).
+   * Returns `null` when a semantic-key collision requires full diffing.
    */
   tryConsumeIncrementalOps(
     getPrevRow: (key: string) => RowData | undefined
@@ -286,8 +309,17 @@ interface CompiledRelation {
   readonly untypedOutputs?: readonly boolean[];
   /** Optional indices inside `tuple` that uniquely identify a semantic group/PK row (when multiplicity is 1). */
   readonly semanticKeyIndices?: readonly number[];
-  /** Optional comparator over projected `TupleValues` when top-level `ORDER BY` is active. */
+  /**
+   * Optional comparator over projected `TupleValues` when top-level `ORDER BY` is active.
+   * It marks the relation as ordered; the output itself is ordered by `outputSortKey`.
+   */
   readonly outputComparator?: (a: TupleValues, b: TupleValues) => number;
+  /**
+   * Set together with `outputComparator`: a string that orders output tuples, sent to
+   * clients as `headers.sort_key` (#304) and used for the order of the output. For values
+   * of one type it orders the way the comparator does.
+   */
+  readonly outputSortKey?: (tuple: TupleValues) => string;
   /** Present when this relation is an unaliased-column root scan of a single physical base table. */
   readonly directBaseTable?: {
     readonly tableKey: string;
@@ -833,6 +865,81 @@ export function compileLiveSqlCircuit(options: {
   );
   const semanticIndices = compiled.semanticKeyIndices;
   const outComparator = compiled.outputComparator;
+  const outSortKey = outComparator ? compiled.outputSortKey : undefined;
+  if (outComparator && !outSortKey) {
+    throw new Error("ordered live query compiled without a sort key encoder");
+  }
+  /**
+   * Tuples that entered the result in the step whose incremental diff was refused. Only
+   * for ordered circuits, and only until the full diff that follows reads it.
+   */
+  let enteredInRefusedStep: Set<string> | null = null;
+
+  /** Ends `tryConsumeIncrementalOps` with "do a full diff". */
+  function refuseIncremental(): null {
+    if (outSortKey) {
+      const entered = new Set<string>();
+      for (const [tKey, info] of lastTickTouched) {
+        if (info.endMult > 0 && info.endMult > Math.max(0, info.startMult)) {
+          entered.add(tKey);
+        }
+      }
+      enteredInRefusedStep = entered;
+    }
+    lastTickTouched.clear();
+    return null;
+  }
+
+  function buildKeyedOutput(): Map<string, KeyedOutputRow> {
+    const sorted = getSortedEntries();
+    const mapOut = new Map<string, KeyedOutputRow>();
+    const entered = enteredInRefusedStep;
+    enteredInRefusedStep = null;
+
+    // Check if semantic keys are unique across current active rows (e.g. GROUP BY or single-table PK)
+    let useSemanticKeys =
+      Boolean(semanticIndices && semanticIndices.length > 0) &&
+      sorted.every((e) => e.count === 1);
+    if (useSemanticKeys && semanticIndices) {
+      const seenSem = new Set<string>();
+      for (const e of sorted) {
+        const sk = semanticIndices
+          .map((idx) => canonicalValueKey(e.tuple[idx]))
+          .join("|");
+        if (seenSem.has(sk)) {
+          useSemanticKeys = false;
+          break;
+        }
+        seenSem.add(sk);
+      }
+    }
+
+    for (const entry of sorted) {
+      const rowObj = tupleToRowObject(entry.tuple);
+      const sortKey = entry.sortKey;
+      const isEntered = entered?.has(entry.tKey) ? true : undefined;
+      if (useSemanticKeys && semanticIndices) {
+        const sk = semanticIndices
+          .map((idx) => canonicalValueKey(entry.tuple[idx]))
+          .join("|");
+        mapOut.set(`live/g/${hashLiveRowKeyShort(sk)}`, {
+          row: rowObj,
+          sortKey,
+          entered: isEntered,
+        });
+      } else {
+        const baseHash = hashLiveRowKeyShort(entry.tKey);
+        for (let c = 0; c < entry.count; c++) {
+          mapOut.set(`live/r/${baseHash}#${c}`, {
+            row: c === 0 ? rowObj : { ...rowObj },
+            sortKey,
+            entered: isEntered,
+          });
+        }
+      }
+    }
+    return mapOut;
+  }
 
   function tupleToRowObject(tuple: TupleValues, forWire = true): RowData {
     const obj: RowData = {};
@@ -850,8 +957,15 @@ export function compileLiveSqlCircuit(options: {
     tKey: string;
     tuple: TupleValues;
     count: number;
+    /** Only for an ordered circuit. */
+    sortKey?: string;
   }> {
-    let list: Array<{ tKey: string; tuple: TupleValues; count: number }>;
+    let list: Array<{
+      tKey: string;
+      tuple: TupleValues;
+      count: number;
+      sortKey?: string;
+    }>;
     if (ivmState) {
       list = ivmState.store.getPositiveOutputs(ivmState.handle);
     } else {
@@ -862,12 +976,26 @@ export function compileLiveSqlCircuit(options: {
         }
       }
     }
-    if (outComparator) {
-      list.sort((a, b) => {
-        const cmp = outComparator(a.tuple, b.tuple);
-        if (cmp !== 0) return cmp;
-        return a.tKey < b.tKey ? -1 : a.tKey > b.tKey ? 1 : 0;
-      });
+    if (outSortKey) {
+      // By the sort key that clients get, not by `outputComparator`: `format=rows`, the
+      // first snapshot and a client that orders by `headers.sort_key` then always agree,
+      // and so does the choice of rows under `LIMIT`, which uses the same bytes. For
+      // values of one type the two orders are the same. For an expression whose values
+      // mix types (`payload->'v'` over JSON numbers and strings) the comparator is not a
+      // total order (2 < '10' as numbers, '10' < '1a' and '1a' < '2' as text), so the
+      // result of sorting with it depends on the order the rows come in.
+      for (const entry of list) entry.sortKey = outSortKey(entry.tuple);
+      list.sort((a, b) =>
+        a.sortKey! < b.sortKey!
+          ? -1
+          : a.sortKey! > b.sortKey!
+            ? 1
+            : a.tKey < b.tKey
+              ? -1
+              : a.tKey > b.tKey
+                ? 1
+                : 0
+      );
     } else {
       list.sort((a, b) => (a.tKey < b.tKey ? -1 : a.tKey > b.tKey ? 1 : 0));
     }
@@ -879,7 +1007,10 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
-    planSignature: `v6:${planRecorder.tokens.join(";")}`,
+    // The suffix marks stored logs whose ordered rows carry `sort_key` and not the
+    // `op_position` of before #304: state saved without it is rebuilt at restart, and
+    // that sends every kept row its sort key.
+    planSignature: `v6:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
@@ -887,6 +1018,7 @@ export function compileLiveSqlCircuit(options: {
     pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
       stepWorkUnits = 0;
       lastTickTouched.clear();
+      enteredInRefusedStep = null;
       const prevMaterializedOutputRows = totalMaterializedOutputRows;
       const prevMaterializedStateUnits = totalMaterializedStateUnits;
       const exec = () => {
@@ -963,10 +1095,6 @@ export function compileLiveSqlCircuit(options: {
       if (lastTickTouched.size === 0) {
         return [];
       }
-      if (outComparator) {
-        lastTickTouched.clear();
-        return null;
-      }
 
       if (!semanticIndices || semanticIndices.length === 0) {
         const ops: IncrementalChangeOp[] = [];
@@ -986,12 +1114,16 @@ export function compileLiveSqlCircuit(options: {
               });
             }
           } else {
+            // The key is a hash of the whole tuple, sort values included, so a key never
+            // changes its sort key: inserts are the only messages that need one.
             const rowObj = tupleToRowObject(info.tuple);
+            const sortKey = outSortKey ? outSortKey(info.tuple) : undefined;
             for (let c = oldC; c < newC; c++) {
               ops.push({
                 operation: "insert",
                 key: `live/r/${baseHash}#${c}`,
                 value: c === oldC ? rowObj : { ...rowObj },
+                ...(sortKey !== undefined ? { sortKey } : {}),
               });
             }
           }
@@ -1010,8 +1142,7 @@ export function compileLiveSqlCircuit(options: {
         const oldC = Math.max(0, info.startMult);
         const newC = Math.max(0, info.endMult);
         if (oldC > 1 || newC > 1) {
-          lastTickTouched.clear();
-          return null;
+          return refuseIncremental();
         }
         if (oldC === newC) continue;
         const sk = semanticIndices
@@ -1033,15 +1164,13 @@ export function compileLiveSqlCircuit(options: {
       const ops: IncrementalChangeOp[] = [];
       for (const [semRowKey, group] of bySemKey) {
         if (group.removed.length > 1 || group.added.length > 1) {
-          lastTickTouched.clear();
-          return null;
+          return refuseIncremental();
         }
         if (group.removed.length === 1 && group.added.length === 0) {
           const prev = getPrevRow(semRowKey);
           if (!prev) {
             // Previously collided under `live/r/...` -> let full diff reconcile
-            lastTickTouched.clear();
-            return null;
+            return refuseIncremental();
           }
           ops.push({
             operation: "delete",
@@ -1051,29 +1180,36 @@ export function compileLiveSqlCircuit(options: {
         } else if (group.removed.length === 1 && group.added.length === 1) {
           const prev = getPrevRow(semRowKey);
           if (!prev) {
-            lastTickTouched.clear();
-            return null;
+            return refuseIncremental();
           }
           const nextObj = tupleToRowObject(group.added[0]!);
-          if (!shallowEqualRows(prev, nextObj)) {
+          const sortKey = outSortKey ? outSortKey(group.added[0]!) : undefined;
+          // An `ORDER BY` expression need not be a selected column: the row can move
+          // while every visible column stays the same.
+          const moved =
+            outSortKey !== undefined &&
+            sortKey !== outSortKey(group.removed[0]!);
+          if (moved || !shallowEqualRows(prev, nextObj)) {
             ops.push({
               operation: "update",
               key: semRowKey,
               value: nextObj,
               oldValue: prev,
+              ...(sortKey !== undefined ? { sortKey } : {}),
             });
           }
         } else if (group.removed.length === 0 && group.added.length === 1) {
           const existing = getPrevRow(semRowKey);
           if (existing !== undefined) {
             // Another active row already owns `semRowKey` -> collision!
-            lastTickTouched.clear();
-            return null;
+            return refuseIncremental();
           }
+          const sortKey = outSortKey ? outSortKey(group.added[0]!) : undefined;
           ops.push({
             operation: "insert",
             key: semRowKey,
             value: tupleToRowObject(group.added[0]!),
+            ...(sortKey !== undefined ? { sortKey } : {}),
           });
         }
       }
@@ -1094,46 +1230,8 @@ export function compileLiveSqlCircuit(options: {
       return rows;
     },
 
-    getKeyedRowMap() {
-      const sorted = getSortedEntries();
-      const mapOut = new Map<string, RowData>();
-
-      // Check if semantic keys are unique across current active rows (e.g. GROUP BY or single-table PK)
-      let useSemanticKeys =
-        Boolean(semanticIndices && semanticIndices.length > 0) &&
-        sorted.every((e) => e.count === 1);
-      if (useSemanticKeys && semanticIndices) {
-        const seenSem = new Set<string>();
-        for (const e of sorted) {
-          const sk = semanticIndices
-            .map((idx) => canonicalValueKey(e.tuple[idx]))
-            .join("|");
-          if (seenSem.has(sk)) {
-            useSemanticKeys = false;
-            break;
-          }
-          seenSem.add(sk);
-        }
-      }
-
-      for (const entry of sorted) {
-        const rowObj = tupleToRowObject(entry.tuple);
-        if (useSemanticKeys && semanticIndices) {
-          const sk = semanticIndices
-            .map((idx) => canonicalValueKey(entry.tuple[idx]))
-            .join("|");
-          mapOut.set(`live/g/${hashLiveRowKeyShort(sk)}`, rowObj);
-        } else {
-          const baseHash = hashLiveRowKeyShort(entry.tKey);
-          for (let c = 0; c < entry.count; c++) {
-            mapOut.set(
-              `live/r/${baseHash}#${c}`,
-              c === 0 ? rowObj : { ...rowObj }
-            );
-          }
-        }
-      }
-      return mapOut;
+    getKeyedOutput() {
+      return buildKeyedOutput();
     },
   };
 }
@@ -1592,6 +1690,17 @@ function compileSelectFrom(
     );
 
     const specsCopy = hiddenSortSpecs;
+    const sortKeyColumns: SortKeyColumn[] = specsCopy.map((sp) => ({
+      dir: sp.dir,
+      nulls: sp.nulls,
+    }));
+    const sortKeyValues = new Array<unknown>(specsCopy.length);
+    const rootProjectedSortKey = (tuple: TupleValues): string => {
+      for (let i = 0; i < specsCopy.length; i++) {
+        sortKeyValues[i] = tuple[specsCopy[i]!.slotOffset];
+      }
+      return encodeRowSortKey(sortKeyValues, sortKeyColumns);
+    };
     rootProjectedComparator = (a, b) => {
       for (const sp of specsCopy) {
         const cmp = sqlCompareTotalOrder(
@@ -1633,6 +1742,7 @@ function compileSelectFrom(
       ...rowKeyNormalizersOf(expandedTargets, evalCtxForProjection),
       ...untypedOutputsOf(expandedTargets, evalCtxForProjection),
       outputComparator: rootProjectedComparator,
+      outputSortKey: rootProjectedSortKey,
     };
   }
 
@@ -2335,7 +2445,11 @@ function compileSetOperation(
     }
 
     if (isRootQuery && sortCmp) {
-      resultRel = { ...resultRel, outputComparator: sortCmp };
+      resultRel = {
+        ...resultRel,
+        outputComparator: sortCmp,
+        outputSortKey: buildTupleSortKeyEncoder(resolvedSort, ctx),
+      };
     }
   }
 
@@ -2364,6 +2478,35 @@ function valuesColumnStringType(
     return undefined;
   }
   return undefined;
+}
+
+/** The `headers.sort_key` counterpart of `buildTupleSortComparator`: same expressions, same order. */
+function buildTupleSortKeyEncoder(
+  sortClause: readonly Node[],
+  ctx: EvalContext
+): (tuple: TupleValues) => string {
+  const exprs: Node[] = [];
+  const columns: SortKeyColumn[] = [];
+  for (const n of sortClause) {
+    if (!("SortBy" in n) || !n.SortBy || !n.SortBy.node) continue;
+    exprs.push(n.SortBy.node);
+    columns.push({
+      dir: n.SortBy.sortby_dir === "SORTBY_DESC" ? "desc" : "asc",
+      nulls:
+        n.SortBy.sortby_nulls === "SORTBY_NULLS_FIRST"
+          ? "first"
+          : n.SortBy.sortby_nulls === "SORTBY_NULLS_LAST"
+            ? "last"
+            : undefined,
+    });
+  }
+  const values = new Array<unknown>(exprs.length);
+  return (tuple) => {
+    for (let i = 0; i < exprs.length; i++) {
+      values[i] = evalSqlExpr(exprs[i]!, tuple, ctx);
+    }
+    return encodeRowSortKey(values, columns);
+  };
 }
 
 function compileValuesStmt(
@@ -2492,7 +2635,11 @@ function compileValuesStmt(
     }
 
     if (isRootQuery && sortCmp) {
-      resultRel = { ...resultRel, outputComparator: sortCmp };
+      resultRel = {
+        ...resultRel,
+        outputComparator: sortCmp,
+        outputSortKey: buildTupleSortKeyEncoder(resolvedSort, ctx),
+      };
     }
   }
 

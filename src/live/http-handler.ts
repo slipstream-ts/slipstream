@@ -1161,11 +1161,15 @@ export function createLiveQueryCoreHandler(
       url.searchParams.get("offset");
 
     const effectiveSendCache = !forcePrivateCache && sendCacheHeaders;
+    // A sort key encodes the ORDER BY values. A named or rewritten query may
+    // sort by data the caller is never allowed to see, even with a new client.
+    const sortKeys = !queryName && !options.authorizeQuery && url.searchParams.get("sort_keys") === "1";
 
     // Convenience direct snapshot mode (`?format=rows`) returning `{ handle, offset, columns, rows }`
     if (format === "rows") {
       try {
         const { instance } = await liveQueryManager.getOrCreateQuery({
+          sortKeys,
           sql,
           params,
           principalId: quotaPrincipalId,
@@ -1241,6 +1245,7 @@ export function createLiveQueryCoreHandler(
     let handleStale: boolean;
     try {
       const resolved = await liveQueryManager.getOrCreateQuery({
+        sortKeys,
         sql,
         params,
         handle: requestedHandle,
@@ -1297,6 +1302,7 @@ export function createLiveQueryCoreHandler(
         instance.isOffsetBelowPurgedWatermark(offset),
       recreateOnInvalidation: async () => {
         const fresh = await liveQueryManager.getOrCreateQuery({
+          sortKeys,
           sql,
           params,
           principalId: quotaPrincipalId,
