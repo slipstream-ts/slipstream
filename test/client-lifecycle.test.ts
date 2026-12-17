@@ -116,3 +116,44 @@ it("detaches the external abort listener and skips visibility on pre-abort", () 
     },
   }).stop();
 });
+
+it("aborts a pending read even when the underlying body never acknowledges cancellation", { timeout: 3000 }, async () => {
+  const { consumeSseStreamAtomic, createLiveRequestWatchdog, readResponseTextWithWatchdog } =
+    await import("../src/client/transport.ts");
+  for (const sse of [true, false]) {
+    const parent = new AbortController();
+    const watchdog = createLiveRequestWatchdog(parent.signal, false);
+    let cancelled = 0;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(insert)}\n\n`));
+      },
+      cancel() {
+        cancelled++;
+        return new Promise<void>(() => {});
+      },
+    });
+    try {
+      const reading = sse
+        ? consumeSseStreamAtomic({
+            body, watchdog, initialOffset: "0_0", responseHeaderOffset: null,
+            onMustRefetch: () => assert.fail("unexpected reset"),
+            onUpToDateBatch: () => assert.fail("incomplete batch committed"),
+          })
+        : readResponseTextWithWatchdog(new Response(body), watchdog);
+      // Let the first chunk arrive before interrupting the second read.
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      parent.abort(new Error("parent aborted"));
+      if (sse) {
+        assert.deepEqual(await reading, { outcome: "aborted", hadUnflushedMessages: true });
+      } else {
+        await assert.rejects(reading, /parent aborted/);
+      }
+      assert.equal(cancelled, 1);
+      assert.equal(body.locked, false);
+      assert.equal(getEventListeners(watchdog.signal, "abort").length, 0);
+    } finally {
+      watchdog.stop();
+    }
+  }
+});
