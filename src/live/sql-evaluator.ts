@@ -1564,7 +1564,12 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       if (Array.isArray(r)) return [l, ...r];
       if (isPlainJsonObject(l) && isPlainJsonObject(r)) {
         // jsonb || jsonb on two objects: the members of both, the right one winning.
-        chargeBuiltValue(approxValueBytes(l) + approxValueBytes(r), "the || operator");
+        // Members the right object replaces are not part of the result.
+        let mergedBytes = approxValueBytes(l) + approxValueBytes(r) - 8;
+        for (const k of Object.keys(r)) {
+          if (Object.hasOwn(l, k)) mergedBytes -= k.length + approxValueBytes(l[k]);
+        }
+        chargeBuiltValue(mergedBytes, "the || operator");
         const merged: Record<string, unknown> = { ...l };
         for (const k of Object.keys(r)) setOwn(merged, k, r[k]);
         return merged;
@@ -1955,7 +1960,11 @@ function evalScalarFuncCall(
       return chars.slice(Math.min(chars.length, -n)).join("");
     }
     case "replace": {
-      const parts = String(args[0]).split(String(args[1]));
+      const source = String(args[0]);
+      const search = String(args[1]);
+      // PostgreSQL returns the string unchanged when it or the search string is empty.
+      if (source.length === 0 || search.length === 0) return source;
+      const parts = source.split(search);
       const replacement = String(args[2]);
       chargeBuiltValue(
         totalLength(parts) + replacement.length * (parts.length - 1),

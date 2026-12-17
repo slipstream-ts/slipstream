@@ -177,6 +177,8 @@ export function checkValueSize(bytes: number, what: string): void {
  * `maxBuiltBytes` in total.
  */
 export function chargeBuiltValue(bytes: number, what: string): void {
+  // Built values are never given back within a slice: a negative or NaN size charges nothing.
+  if (!(bytes > 0)) bytes = 0;
   checkValueSize(bytes, what);
   const guard = active;
   if (guard === null) return;

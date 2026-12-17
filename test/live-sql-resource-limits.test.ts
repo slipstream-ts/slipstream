@@ -124,6 +124,18 @@ describe("live SQL regular expressions never backtrack", () => {
     );
   });
 
+  it("never gives built bytes back within a slice", () => {
+    assert.throws(
+      () =>
+        runWithEvalLimits({ maxEvalMs: 0, maxValueBytes: 0, maxBuiltBytes: 100 }, () => {
+          chargeBuiltValue(80, "first");
+          chargeBuiltValue(-80, "a negative size");
+          chargeBuiltValue(80, "second");
+        }),
+      (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxBuiltBytes"
+    );
+  });
+
   it("records at most nine groups, so many groups cannot exhaust memory", () => {
     const started = performance.now();
     const rssBefore = process.memoryUsage().rss;
@@ -324,6 +336,21 @@ describe("one /v1/query request cannot take the server down", () => {
     const res = await query("select concat_ws(repeat('x', 1048576), 'a') as v");
     assert.equal(res.status, 200, res.body);
     assert.ok(res.body.includes('"v":"a"'), res.body);
+  });
+
+  it("charges jsonb || only for the members the merged object keeps", async () => {
+    // Both objects hold a 600 kB member under the same key; the result holds one of them.
+    const res = await query(
+      "select length((jsonb_build_object('a', repeat('x', 600000)) || jsonb_build_object('a', repeat('y', 600000)))->>'a') as n"
+    );
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"n":600000'), res.body);
+  });
+
+  it("returns the string unchanged from replace() with an empty search string, like PostgreSQL", async () => {
+    const res = await query("select replace('abc', '', 'x') as a, replace('', '', 'y') as b");
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"a":"abc"') && res.body.includes('"b":""'), res.body);
   });
 
   it("charges lpad and rpad for what they return when the fill is empty", async () => {
