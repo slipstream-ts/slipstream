@@ -2363,6 +2363,15 @@ export class LiveQueryInstance {
           setEffectiveRow(oldKey, null);
         }
       } else if (change.kind === "update") {
+        // Only simple SQL projections with a complete before image. Shapes
+        // retain unprojected fields to reconstruct later partial WAL updates.
+        if (!("shape" in plan) && plan.inputColumns && change.oldRow &&
+            !change.unchangedToastColumns.size) {
+          const old = change.oldRow;
+          if (plan.inputColumns.every(c => old[c] !== undefined &&
+              Object.is(old[c], change.newRow[c]) && Object.hasOwn(old, c) &&
+              Object.hasOwn(change.newRow, c))) continue;
+        }
         let oldKey: string | null = null;
         let hasOldKey = false;
         let precomputedNewEvaluated:
