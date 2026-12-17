@@ -24,6 +24,7 @@ import {
   unregisterEqualityRoute,
 } from "../engine/table-router.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 import {
   compileShapeDefinitionToSql,
   prepareShapeWhereFilter,
@@ -131,7 +132,7 @@ function normalizeQueryParamForKey(value: unknown): unknown {
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const k of Object.keys(value as Record<string, unknown>).sort()) {
-      out[k] = normalizeQueryParamForKey((value as Record<string, unknown>)[k]);
+      setOwn(out, k, normalizeQueryParamForKey((value as Record<string, unknown>)[k]));
     }
     return out;
   }
@@ -2368,14 +2369,14 @@ export class LiveQueryManager {
       // Coercion turns absent keys into null, so test the raw key here.
       if (change.kind !== "insert" && (change.oldRow
         ? change.kind === "update" && change.unchangedToastColumns.has(col)
-        : change.keyRow?.[col] === undefined)) {
+        : (change.keyRow ? getOwn(change.keyRow, col) : undefined) === undefined)) {
         for (const bucket of buckets.values()) {
           for (const inst of bucket) route(inst, change);
         }
         continue;
       }
-      const after = next?.[col];
-      const before = prev?.[col];
+      const after = next ? getOwn(next, col) : undefined;
+      const before = prev ? getOwn(prev, col) : undefined;
       const to = after == null ? undefined : buckets.get(canonicalValueKey(after));
       const from = before == null ? undefined : buckets.get(canonicalValueKey(before));
       if (to) for (const inst of to) route(inst, change);
@@ -4341,13 +4342,13 @@ export class LiveQueryManager {
     if (entry.pkColumns.length > 0) {
       let k = "PK";
       for (const pk of entry.pkColumns) {
-        k += `|${canonicalValueKey(row[pk])}`;
+        k += `|${canonicalValueKey(getOwn(row, pk))}`;
       }
       return k;
     }
     let k = "FULL";
     for (const col of entry.relation.columns) {
-      k += `|${canonicalValueKey(row[col.name])}`;
+      k += `|${canonicalValueKey(getOwn(row, col.name))}`;
     }
     return k;
   }
@@ -4513,8 +4514,8 @@ export class LiveQueryManager {
         if (change.unchangedToastColumns.size > 0 && resolvedOld) {
           const mergedRawNew: RowData = { ...change.newRow };
           for (const toastCol of change.unchangedToastColumns) {
-            if (mergedRawNew[toastCol] === undefined) {
-              mergedRawNew[toastCol] = resolvedOld[toastCol];
+            if (getOwn(mergedRawNew, toastCol) === undefined) {
+              setOwn(mergedRawNew, toastCol, getOwn(resolvedOld, toastCol));
             }
           }
           coercedNew = coerceBaseRow(mergedRawNew, entry.relation);

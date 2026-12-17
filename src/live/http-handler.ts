@@ -33,6 +33,7 @@ import { baseCorsHeaders, parseCorsOrigins } from "../http/headers.ts";
 import { webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
 import { isValidShapeOffset } from "../offset.ts";
+import { getOwn } from "../own-keys.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import {
   LiveQueryManager,
@@ -719,9 +720,11 @@ export function applyLiveQueryAuthTransform(
       const tKey = `${schema}.${table}`;
       if (resolvedByTableKey.has(tKey)) continue;
 
+      // Own members only: a table named `constructor`, `toString` or `__proto__` must not
+      // find Object.prototype's members and pass as an unfiltered policy (issue 306).
       const tp =
-        policiesRecord[tKey] ??
-        (schema === defaultSchema ? policiesRecord[table] : undefined);
+        getOwn(policiesRecord, tKey) ??
+        (schema === defaultSchema ? getOwn(policiesRecord, table) : undefined);
       if (!tp) {
         throw new LiveSqlValidationError(
           `Table "${tKey}" is not permitted by tablePolicies`

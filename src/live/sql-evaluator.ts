@@ -14,6 +14,7 @@ import type {
 } from "libpg-query";
 import type { RowData } from "../types.ts";
 import { JSON_NULL, pgArrayParser } from "../pg/oids.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 import {
   codePointLength,
   matchSqlLike,
@@ -1067,7 +1068,7 @@ export function evalSqlExpr(
       if ("A_Star" in fields[0]!) {
         const obj: Record<string, unknown> = {};
         for (const col of ctx.layout.expandStar()) {
-          obj[col.name] = tuple[col.index] ?? null;
+          setOwn(obj, col.name, tuple[col.index] ?? null);
         }
         return obj;
       }
@@ -1081,7 +1082,7 @@ export function evalSqlExpr(
       if ("A_Star" in last) {
         const obj: Record<string, unknown> = {};
         for (const col of ctx.layout.expandStar(qualifier)) {
-          obj[col.name] = tuple[col.index] ?? null;
+          setOwn(obj, col.name, tuple[col.index] ?? null);
         }
         return obj;
       }
@@ -1249,7 +1250,7 @@ export function evalSqlExpr(
       } else if ("String" in ind) {
         const field = extractPgString(ind);
         if (field !== null && typeof cur === "object" && cur !== null) {
-          cur = (cur as Record<string, unknown>)[field] ?? null;
+          cur = getOwn(cur as Record<string, unknown>, field) ?? null;
         } else {
           cur = null;
         }
@@ -1555,7 +1556,13 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       if (Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
       if (Array.isArray(l)) return [...l, r];
       if (Array.isArray(r)) return [l, ...r];
-      return `${String(l)}${String(r)}`;
+      if (isPlainJsonObject(l) && isPlainJsonObject(r)) {
+        // jsonb || jsonb on two objects: the members of both, the right one winning.
+        const merged: Record<string, unknown> = { ...l };
+        for (const k of Object.keys(r)) setOwn(merged, k, r[k]);
+        return merged;
+      }
+      return `${operandText(l)}${operandText(r)}`;
     }
     case "+":
     case "-":
@@ -1571,13 +1578,13 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       return evalNumericOp(op, l, r);
 
     case "~~":
-      return matchSqlLike(String(l), String(r), false);
+      return matchSqlLike(operandText(l), operandText(r), false);
     case "!~~":
-      return !matchSqlLike(String(l), String(r), false);
+      return !matchSqlLike(operandText(l), operandText(r), false);
     case "~~*":
-      return matchSqlLike(String(l), String(r), true);
+      return matchSqlLike(operandText(l), operandText(r), true);
     case "!~~*":
-      return !matchSqlLike(String(l), String(r), true);
+      return !matchSqlLike(operandText(l), operandText(r), true);
 
     case "~":
       return new RegExp(String(r)).test(String(l));
@@ -1692,6 +1699,45 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
   }
 }
 
+/** A JSON object: what `JSON.parse` and the JSON functions build (not a Date, tuple or Set). */
+function isPlainJsonObject(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Text of an operand of `||`, `concat`, `LIKE` and the like. A JSON object is written as
+ * JSON text: `String(obj)` throws for a document with a member named `toString` or
+ * `valueOf` (issue 306), which turned one written row into a 500 for every client.
+ * Everything else converts as before.
+ */
+function operandText(v: unknown): string {
+  if (isPlainJsonObject(v)) return JSON.stringify(v, jsonTextMember);
+  if (Array.isArray(v)) {
+    return v.map((e) => (e === null || e === undefined ? "" : operandText(e))).join(",");
+  }
+  return String(v);
+}
+
+const rawJson = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
+
+/**
+ * `JSON.stringify` replacer for {@link operandText}: an int8 value (a bigint, e.g. from
+ * `jsonb_build_object('id', id)`) is written as an exact JSON number instead of throwing.
+ */
+function jsonTextMember(_key: string, v: unknown): unknown {
+  if (typeof v !== "bigint") return v;
+  return rawJson ? rawJson(v.toString()) : v.toString();
+}
+
+/** `Number(v)` that never runs a `toString` or `valueOf` member of a JSON document (issue 306). */
+function operandNumber(v: unknown): number {
+  if (isPlainJsonObject(v)) return Number.NaN;
+  if (Array.isArray(v)) return Number(operandText(v));
+  return Number(v);
+}
+
 function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
   if (typeof l === "bigint" && typeof r === "bigint") {
     switch (op) {
@@ -1720,15 +1766,15 @@ function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
     }
   }
 
-  const nl = Number(l);
-  const nr = Number(r);
+  const nl = operandNumber(l);
+  const nr = operandNumber(r);
   const bothInts =
     Number.isInteger(nl) &&
     Number.isInteger(nr) &&
     typeof l !== "string" &&
     typeof r !== "string" &&
-    !/\./.test(String(l)) &&
-    !/\./.test(String(r));
+    !/\./.test(operandText(l)) &&
+    !/\./.test(operandText(r));
 
   switch (op) {
     case "+":
@@ -1797,15 +1843,15 @@ function evalScalarFuncCall(
   // Non-strict functions (handle NULL args themselves)
   switch (fnName) {
     case "concat":
-      return args.map((a) => (a === null || a === undefined ? "" : String(a))).join("");
+      return args.map((a) => (a === null || a === undefined ? "" : operandText(a))).join("");
     case "concat_ws": {
       const sep = args[0];
       if (sep === null || sep === undefined) return null;
       return args
         .slice(1)
         .filter((a) => a !== null && a !== undefined)
-        .map(String)
-        .join(String(sep));
+        .map(operandText)
+        .join(operandText(sep));
     }
     case "json_build_object":
     case "jsonb_build_object": {
@@ -1815,7 +1861,7 @@ function evalScalarFuncCall(
         if (k === null || k === undefined) {
           throw new LiveSqlValidationError("null value not allowed for object key");
         }
-        out[String(k)] = args[i + 1] ?? null;
+        setOwn(out, operandText(k), args[i + 1] ?? null);
       }
       return out;
     }

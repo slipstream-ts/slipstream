@@ -30,6 +30,7 @@ import type {
 import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
 import { normalizeWireValue, resolvePgTypeOid } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
@@ -195,14 +196,45 @@ function toPgFieldDesc(f: pg.FieldDef): PgFieldDesc {
   };
 }
 
-function toPgQueryResult(res: pg.QueryResult<Record<string, string | null>>): PgQueryResult {
+/**
+ * Turns rows fetched with `rowMode: "array"` into objects keyed by column name.
+ *
+ * `pg` builds object rows with `row[name] = value`, which loses a column named
+ * `__proto__` (issue 306): the assignment changes the row's prototype instead of
+ * creating a member. Building the objects here with `setOwn` keeps every column; a
+ * name used twice keeps its last value, as `pg` does.
+ */
+function rowsFromArrays(
+  fields: readonly pg.FieldDef[] | undefined,
+  rows: readonly unknown[][] | undefined
+): Array<Record<string, string | null>> {
+  if (!rows || rows.length === 0) return [];
+  const names = (fields ?? []).map((f) => f.name);
+  // Every row starts as a copy of a template that already has each column as an own
+  // member (spread copies `__proto__` as a member too), so plain assignment is safe below
+  // and all rows share one shape.
+  const template: Record<string, string | null> = {};
+  for (const name of names) setOwn(template, name, null);
+  const out = new Array<Record<string, string | null>>(rows.length);
+  for (let r = 0; r < rows.length; r++) {
+    const values = rows[r]!;
+    const obj = { ...template };
+    for (let i = 0; i < names.length; i++) {
+      obj[names[i]!] = (values[i] ?? null) as string | null;
+    }
+    out[r] = obj;
+  }
+  return out;
+}
+
+function toPgQueryResult(res: pg.QueryResult<unknown[]>): PgQueryResult {
   const tag =
     res.command && res.rowCount !== null && res.rowCount !== undefined
       ? `${res.command} ${res.rowCount}`
       : (res.command ?? "");
   return {
     fields: (res.fields ?? []).map(toPgFieldDesc),
-    rows: res.rows ?? [],
+    rows: rowsFromArrays(res.fields, res.rows),
     commandTag: tag,
   };
 }
@@ -756,7 +788,7 @@ export class PostgresWireClient {
   async query(sql: string): Promise<PgQueryResult[]> {
     if (!this.pgClient) throw new Error("PostgresWireClient is not connected");
     try {
-      const res = await this.pgClient.query<Record<string, string | null>>(sql);
+      const res = await this.pgClient.query<unknown[]>({ text: sql, rowMode: "array" });
       return Array.isArray(res) ? res.map(toPgQueryResult) : [toPgQueryResult(res)];
     } catch (err) {
       throw wrapPgError(err);
@@ -770,7 +802,11 @@ export class PostgresWireClient {
     }
     try {
       const serialized = params.map(serializeParamForPg);
-      const res = await this.pgClient.query<Record<string, string | null>>(sql, serialized);
+      const res = await this.pgClient.query<unknown[]>({
+        text: sql,
+        values: serialized,
+        rowMode: "array",
+      });
       return Array.isArray(res) ? res.map(toPgQueryResult) : [toPgQueryResult(res)];
     } catch (err) {
       throw wrapPgError(err);
@@ -794,24 +830,24 @@ export class PostgresWireClient {
     const effectiveBatch = Math.max(1, Math.floor(batchSize));
     const serialized = params.map(serializeParamForPg);
     const cursor = this.pgClient.query(
-      new Cursor<Record<string, string | null>>(sql, serialized, {
+      new Cursor<unknown[]>(sql, serialized, {
         types: RAW_TEXT_TYPES,
+        rowMode: "array",
       })
     );
 
     try {
       while (true) {
-        let rows: Array<Record<string, string | null>>;
+        let rawRows: unknown[][];
         try {
-          rows = await cursor.read(effectiveBatch);
+          rawRows = await cursor.read(effectiveBatch);
         } catch (err) {
           throw wrapPgError(err);
         }
-        if (rows.length === 0) break;
-        const fields = (
-          (cursor as unknown as { _result?: { fields?: pg.FieldDef[] } })._result?.fields ?? []
-        ).map(toPgFieldDesc);
-        await onBatch(rows, fields);
+        if (rawRows.length === 0) break;
+        const pgFields =
+          (cursor as unknown as { _result?: { fields?: pg.FieldDef[] } })._result?.fields ?? [];
+        await onBatch(rowsFromArrays(pgFields, rawRows), pgFields.map(toPgFieldDesc));
       }
     } finally {
       if (this.isConnected) {
@@ -1852,11 +1888,11 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     return rawRows.map((raw) => {
       const normalized: RowData = {};
       for (const col of relation.columns) {
-        const v = raw[col.name] ?? null;
-        normalized[col.name] = normalizeWireValue(
-          v,
-          col.typeName,
-          col.dimensions ?? 0
+        const v = getOwn(raw, col.name) ?? null;
+        setOwn(
+          normalized,
+          col.name,
+          normalizeWireValue(v, col.typeName, col.dimensions ?? 0)
         );
       }
       return normalized;
