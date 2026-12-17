@@ -1078,9 +1078,11 @@ export async function startElectricServer(
           );
           return;
         }
+        case "json-slices":
         case "raw-json-array": {
-          const { rawItems, trailingJson } = plan.body;
-          if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
+          const body = plan.body;
+          if (body.kind === "raw-json-array" && !rawJsonArrayExceedsChars(body.rawItems, body.trailingJson)) {
+            const { rawItems, trailingJson } = body;
             if (parsedUrl.searchParams.get("offset") === "-1") {
               hasSnapshotSlot = await initialPages.acquire(getSignal());
               if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
@@ -1100,12 +1102,11 @@ export async function startElectricServer(
           const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
           const useGzip =
             plan.status === 200 && acceptsGzipEncoding(acceptEnc);
-          await streamLargeRawJsonArray(
+          await streamJsonSlices(
             res,
             plan.status,
             plan.headers,
-            rawItems,
-            trailingJson,
+            body.kind === "json-slices" ? body.slices : yieldRawJsonArraySlices(body.rawItems, body.trailingJson),
             useGzip
           );
           return;
@@ -2203,12 +2204,11 @@ async function writeBackpressured(
   });
 }
 
-async function streamLargeRawJsonArray(
+async function streamJsonSlices(
   res: CompatServerResponse,
   status: number,
   headers: Record<string, string>,
-  rawItems: string[],
-  trailingJson: string | null,
+  slices: Iterable<string>,
   useGzip: boolean
 ): Promise<void> {
   addVaryAcceptEncoding(headers);
@@ -2236,7 +2236,7 @@ async function streamLargeRawJsonArray(
 
     let completed = true;
     try {
-      for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
+      for (const sliceStr of slices) {
         if (isResponseDestroyed(res) || gzip.destroyed) {
           completed = false;
           break;
@@ -2270,7 +2270,7 @@ async function streamLargeRawJsonArray(
     return;
   }
 
-  for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
+  for (const sliceStr of slices) {
     if (isResponseDestroyed(res)) return;
     const ok = await writeBackpressured(res, sliceStr);
     if (!ok) {

@@ -315,3 +315,83 @@ describe("Upstream Port: Structured Subset Queries, Snapshot Visibility & Byte C
     }
   });
 });
+
+it("streams large subsets as ordinary JSON and decodes batches across arbitrary byte splits", async () => {
+  const meta = { relation: itemsRel, lsn: 50n, pgSnapshot: parsePgSnapshot("100:105:102") };
+  const rows = Array.from({ length: 9 }, (_, i) => ({
+    id: String(i), title: "🦊\n,]}\\\"".padEnd(190_000, String(i)), score: null, category: "a",
+  }));
+  const server = await startElectricServer({
+    listenHttp: false,
+    corsOrigin: "https://example.org",
+    snapshotProvider: {
+      async queryTableSnapshot() { return { ...meta, rows: [] }; },
+      async querySubsetSnapshot() { return { ...meta, rows }; },
+    },
+  });
+  try {
+    const url = "http://localhost/v1/shape?table=items&log=changes_only&offset=-1&subset__order_by=id";
+    const response = await server.handler(new Request(url, { headers: { origin: "https://example.org" } }));
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("access-control-expose-headers")!, /slipstream-subset-format/);
+    assert.equal(response.headers.get("slipstream-subset-format"), "lines-v1");
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const wire = JSON.parse(new TextDecoder().decode(bytes));
+    assert.equal(wire.data.length, rows.length);
+    const split = bytes.indexOf(0xf0) + 1;
+    assert.ok(split > 0);
+    const stream = new ShapeStream({
+      url, params: { table: "items" }, subscribe: false, offset: "now",
+      fetchClient: async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes.slice(0, split));
+            controller.enqueue(bytes.slice(split, -1));
+            controller.enqueue(bytes.slice(-1));
+            controller.close();
+          },
+        });
+        const res = new Response(body, { headers: response.headers });
+        res.json = async () => { throw new Error("buffered whole response"); };
+        return res;
+      },
+    });
+    stream.pause();
+    const batches: ShapeLogMessage[][] = [];
+    stream.subscribe(messages => { batches.push(messages); });
+    const { data, metadata } = await stream.requestSnapshot({ orderBy: "id" });
+    assert.equal(batches.length, 1);
+    assert.equal(batches[0]!.length, rows.length + 2);
+    assert.deepEqual(metadata, wire.metadata);
+    assert.equal(data.length, rows.length);
+    for (const [i, msg] of data.entries()) {
+      assert.equal(msg.value.id, i);
+      assert.equal(msg.value.title, rows[i]!.title);
+      assert.equal(msg.headers.snapshot_mark, metadata.snapshot_mark);
+    }
+    stream.stop();
+  } finally {
+    await server.stop();
+  }
+});
+
+it("does not commit a partial subset or advance its cursor on truncation", async () => {
+  const first = '{"metadata":{"snapshot_mark":7},"data":[\n{"value":{"id":1}}\n';
+  for (const tail of ["", "]", "]}junk", '{"value":{"id":2}}\n]}', ',{\n]}']) {
+    const stream = new ShapeStream({
+      url: "http://localhost/v1/shape", params: { table: "items" }, offset: "now",
+      fetchClient: async () => new Response(first + tail, { headers: {
+        "slipstream-subset-format": "lines-v1", "electric-handle": "new", "electric-offset": "50_0",
+      } }),
+    });
+    stream.pause();
+    let calls = 0;
+    stream.subscribe(() => { calls++; });
+    await assert.rejects(stream.requestSnapshot({ orderBy: "id" }));
+    assert.equal(calls, 0);
+    assert.equal(stream.shapeHandle, undefined);
+    assert.equal(stream.lastOffset, "now");
+    assert.equal(stream.isUpToDate, false);
+    stream.stop();
+  }
+});

@@ -17,6 +17,11 @@ if (url) {
   const stream = new ShapeStream({
     url, subscribe: false, params: { table: "messages", log: "changes_only" },
     headers: { "accept-encoding": encoding },
+    fetchClient: async (input, init) => {
+      const response = await fetch(input, init);
+      assert.equal(response.headers.get("content-encoding") ?? "identity", encoding);
+      return response;
+    },
   });
   const start = performance.now();
   const { data, metadata } = await stream.fetchSnapshot({ orderBy: "id", limit: count });

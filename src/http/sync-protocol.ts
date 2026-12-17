@@ -105,6 +105,7 @@ type SendEvents = (
 export type SyncResponseBody =
   | { kind: "empty" }
   | { kind: "text"; text: string }
+  | { kind: "json-slices"; slices: Generator<string, void, undefined> }
   | { kind: "raw-json-array"; rawItems: string[]; trailingJson: string | null }
   | { kind: "sse"; signal: AbortSignal; send: SendEvents }
   | { kind: "web-response"; response: Response };
@@ -520,9 +521,10 @@ export function syncPlanToWebResponse(plan: SyncResponsePlan): Response {
     }, { highWaterMark: 4 });
     return new Response(stream, { status: plan.status, headers: plan.headers });
   }
-  const { rawItems, trailingJson } = body;
-  if (rawJsonArrayExceedsChars(rawItems, trailingJson)) {
-    const slices = yieldRawJsonArraySlices(rawItems, trailingJson);
+  if (body.kind === "json-slices" || rawJsonArrayExceedsChars(body.rawItems, body.trailingJson)) {
+    const slices = body.kind === "json-slices"
+      ? body.slices
+      : yieldRawJsonArraySlices(body.rawItems, body.trailingJson);
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
         const slice = slices.next();
@@ -535,6 +537,7 @@ export function syncPlanToWebResponse(plan: SyncResponsePlan): Response {
     });
     return new Response(stream, { status: plan.status, headers: plan.headers });
   }
+  const { rawItems, trailingJson } = body;
   let json: string;
   if (rawItems.length === 0) {
     json = trailingJson ? `[${trailingJson}]` : "[]";

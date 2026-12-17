@@ -30,6 +30,19 @@ stream.subscribe(messages => console.log(messages))
 - Servers can import `startServer` and `defineAuth` from `slipstream-ts/server`.
 - Run `npx slipstream-ts --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
 
+### Lower peak memory for large snapshots
+
+Slipstream streams large subset responses as a single valid JSON document. Its bundled `ShapeStream` parses groups of rows as they arrive, without a configuration change. Both `fetchSnapshot()` and `requestSnapshot()` still deliver a complete snapshot. The requested rows must fit in memory, and a single large row can exceed the batch size.
+
+In a [synthetic benchmark](bench/subset-memory.ts) of 715 messages with 339 MiB of text, **peak memory fell 65% on the server and 58% on the client** compared with Slipstream’s previous whole-response buffering.
+
+| Median peak RSS | Whole response | Incremental |
+| --- | ---: | ---: |
+| Server | 1,703 MiB | 595 MiB |
+| Bundled client | 1,530 MiB | 636 MiB |
+
+Five runs per version on Node 24.22.3, macOS ARM64, separate server and client processes, uncompressed HTTP. Run `node bench/subset-memory.ts 339` to measure your machine. The test starts with rows in memory and excludes Postgres, Electron rendering, and TanStack DB. Clients that call `response.json()` still buffer the full response.
+
 ## Local Quick Start
 
 Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because the server uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
