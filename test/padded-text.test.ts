@@ -112,6 +112,10 @@ describe("char(n) in shape filters, without Postgres", () => {
     // A char(n)[] picked by COALESCE / GREATEST is read without its elements' padding.
     assert.equal(holds(`coalesce(NULL::bpchar[], '{"a  "}')::text[] = ARRAY[ch::text]`), true);
     assert.equal(holds(`greatest('{"a  "}'::bpchar[], '{"a "}'::bpchar[])::text[] = ARRAY[ch::text]`), true);
+    // So is ARRAY[ch] || vc, a char(n)[]: its varchar element compares without its spaces,
+    // and printed it keeps them.
+    assert.equal(holds(`(ARRAY[ch] || vc)::text[] = ARRAY[ch::text, ch::text]`), true);
+    assert.equal(holds(`(ARRAY[ch] || vc)::text = '{"a  ","a "}'`), true);
   });
 
   it("BETWEEN SYMMETRIC is the forward test or the reversed one", () => {
@@ -618,6 +622,7 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape(`ARRAY[ch] @> '{"a  "}'`),
     shape(`ARRAY[ch] IN ('{"a  "}', '{z}')`),
     shape(`coalesce(NULL::bpchar[], '{"a  "}')::text[] = ARRAY[ch::text]`),
+    shape(`(ARRAY[ch] || vc)::text[] = ARRAY[ch::text, ch::text]`),
     // ARRAY[ch] || vc is a char(n)[]: its varchar element loses its padding.
     valueQuery("SELECT id, ((ARRAY[ch] || vc)[2]::text = ch::text)::text AS v FROM {t}"),
     // UNION ALL of rows with other field types keeps each branch's fields as compared.

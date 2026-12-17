@@ -1319,7 +1319,7 @@ function evalExpr(
       const r = evalExpr(ast.right, row, params, colMap, subqueryValues, precompiled);
       if (l === null || l === undefined || r === null || r === undefined) {
         // Array concatenation is the one operator here that isn't strict: NULL || arr is arr.
-        if (ast.op === "||" && isArrayNode(ast, colMap)) return concatArrays(ast, l, r, colMap);
+        if (ast.op === "||" && isArrayNode(ast, colMap)) return heldConcat(ast, l, r, colMap);
         return null;
       }
 
@@ -1373,7 +1373,7 @@ function evalExpr(
           );
         }
         case "||": {
-          if (Array.isArray(l) || Array.isArray(r)) return concatArrays(ast, l, r, colMap);
+          if (Array.isArray(l) || Array.isArray(r)) return heldConcat(ast, l, r, colMap);
           // `||` casts a non-text operand to text (true -> 'true'); concat() uses the output
           // function instead (true -> 't').
           return (
@@ -1895,6 +1895,20 @@ function evalExpr(
  * not an element: rs || '{0.1}' appends the elements of a real[]. A NULL array adds nothing
  * (NULL || arr is arr) and a NULL element is appended as NULL; only NULL || NULL is NULL.
  */
+/**
+ * `a || b` of arrays as compared: a char(n)[] result (ARRAY[ch] || vc) holds its elements
+ * without their padding, like a char(n)[] column; paddedArray keeps the padded form (#309).
+ */
+function heldConcat(
+  ast: Extract<WhereAst, { kind: "binary" }>,
+  l: unknown,
+  r: unknown,
+  colMap: Map<string, RelationColumn> | undefined
+): unknown {
+  const v = concatArrays(ast, l, r, colMap);
+  return arrayElementInfo(ast, colMap).bpchar ? trimBpcharValue(v) : v;
+}
+
 function concatArrays(
   ast: Extract<WhereAst, { kind: "binary" }>,
   l: unknown,
