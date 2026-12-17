@@ -68,6 +68,8 @@ Slipstream runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over c
 
 PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`) — ideally **colocated in the same region as your Postgres database** for lowest WAL replication latency.
 
+The database role in `DATABASE_URL` needs `REPLICATION`, `SELECT` on the synced tables, and must bypass row-level security on them (superuser, `BYPASSRLS`, or table owner without `FORCE ROW LEVEL SECURITY`): Postgres does not apply row-level security to logical replication, so a table whose policies apply to the role is refused. See [The database role](docs/deploy-tuning.md#the-database-role).
+
 ```bash
 npm run deploy          # Interactive deployer (Railway, Fly.io, Render, or VPS)
                         # Auto-detects DB region from DATABASE_URL and recommends the closest provider region
@@ -237,6 +239,8 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
 | `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
+| `ELECTRIC_DASHBOARD` | on when a secret is set | Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`); any other value stops the server at startup |
+| `ELECTRIC_DASHBOARD_SECRET` | `ELECTRIC_SECRET` | Secret for the dashboard API. Without any secret the API answers `401` to everyone (open only with `ELECTRIC_INSECURE`), so set this to use the dashboard with an auth file |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP/HTTPS listen port |
 | `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
@@ -245,7 +249,7 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
-| `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
+| `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream, and row-level security that starts to apply to the server's role. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
 | `ELECTRIC_SNAPSHOT_BATCH_SIZE` | `2000` | Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips. |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |

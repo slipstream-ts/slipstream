@@ -9,6 +9,7 @@ import https from "node:https";
 import net from "node:net";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+import { createPageEncoder, gzipPage, MIN_GZIP_BYTES, type BufferedPage } from "./buffered-page.ts";
 import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
@@ -149,9 +150,14 @@ export interface ElectricServerConfig {
   secret?: string;
   /**
    * Built-in observability status dashboard at `/dashboard` (or custom `{ path }`).
-   * Defaults to enabled when `secret` is configured, and disabled otherwise unless explicitly `true`.
+   * Defaults to enabled when `secret` (or `dashboard.secret`) is configured, and disabled
+   * otherwise unless explicitly turned on. Its API needs `dashboard.secret`, else `secret`; with
+   * neither, the API answers 401 to everyone unless `allowUnauthenticated` is set (local
+   * development only).
    */
-  dashboard?: boolean | { path?: string };
+  dashboard?:
+    | boolean
+    | { path?: string; secret?: string; allowUnauthenticated?: boolean };
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
   chunkBytesThreshold?: number;
@@ -610,6 +616,9 @@ export async function startElectricServer(
   let inFlightHandlerCalls = 0;
   let onHandlerCallDone: (() => void) | null = null;
   let getOpenConnections: (() => number) | undefined;
+  const dashboardConfig =
+    typeof config.dashboard === "object" ? config.dashboard : undefined;
+  const dashboardSecret = dashboardConfig?.secret || config.secret || undefined;
   const dashboardEnabled =
     config.dashboard !== undefined
       ? Boolean(config.dashboard)
@@ -618,9 +627,9 @@ export async function startElectricServer(
     ? createDashboard({
         liveQueryManager,
         store,
-        secret: config.secret,
-        basePath:
-          typeof config.dashboard === "object" ? config.dashboard.path : undefined,
+        secret: dashboardSecret,
+        allowUnauthenticated: dashboardConfig?.allowUnauthenticated === true,
+        basePath: dashboardConfig?.path,
         sqlitePath: config.store ? config.sqlitePath : (config.sqlitePath ?? ":memory:"),
         databaseUrl: config.databaseUrl,
         pgStreamFactory: config.pgStreamFactory,
@@ -712,8 +721,10 @@ export async function startElectricServer(
     };
   }
 
+  const encodePage = createPageEncoder();
   const initialPages = new InitialPageQueue();
   const gzipAsync = promisify(zlib.gzip);
+  const compressPage = (raw: Buffer) => gzipAsync(raw, { level: 4 });
   const utf8BodyDecoder = new TextDecoder();
   const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
   let defaultOrigin = `${scheme}://${hostname}:${requestedPort}`;
@@ -857,10 +868,6 @@ export async function startElectricServer(
         return;
       }
 
-      if (dashboard && (await dashboard.handleNode(req, rawRes))) {
-        return;
-      }
-
       const authorityHeader = headerToSingleString(req.headers[":authority"]);
       const hostHeader = headerToSingleString(req.headers.host);
       const effectiveHost = authorityHeader ?? hostHeader;
@@ -902,6 +909,12 @@ export async function startElectricServer(
           "content-length": String(Buffer.byteLength(body)),
         });
         res.end(body);
+        return;
+      }
+
+      // The dashboard runs after the Host and method checks above, so a malformed Host or a
+      // TRACE on a dashboard path gets the same 400/405 as any other path.
+      if (dashboard && (await dashboard.handleNode(req, rawRes, parsedUrl))) {
         return;
       }
 
@@ -1060,8 +1073,8 @@ export async function startElectricServer(
             res,
             plan.status,
             plan.headers,
-            plan.body.text,
-            gzipAsync
+            { raw: Buffer.from(plan.body.text) },
+            compressPage
           );
           return;
         }
@@ -1072,21 +1085,14 @@ export async function startElectricServer(
               hasSnapshotSlot = await initialPages.acquire(getSignal());
               if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
             }
-            const text =
-              rawItems.length === 0
-                ? trailingJson
-                  ? `[${trailingJson}]`
-                  : "[]"
-                : trailingJson
-                  ? `[${rawItems.join(",")},${trailingJson}]`
-                  : `[${rawItems.join(",")}]`;
+            const share = parsedUrl.searchParams.get("live") === "true" && rawItems.length <= 256;
             await sendBufferedText(
               req,
               res,
               plan.status,
               plan.headers,
-              text,
-              gzipAsync
+              encodePage(rawItems, trailingJson, share),
+              compressPage
             );
             return;
           }
@@ -2134,19 +2140,16 @@ async function sendBufferedText(
   res: CompatServerResponse,
   status: number,
   headers: Record<string, string>,
-  text: string,
-  gzipAsyncFn: (
-    buf: zlib.InputType,
-    options?: zlib.ZlibOptions
-  ) => Promise<Buffer>
+  page: BufferedPage,
+  compress: (raw: Buffer) => Promise<Buffer>
 ): Promise<void> {
-  const rawBuf = Buffer.from(text, "utf8");
+  const rawBuf = page.raw;
   const contentType = headers["content-type"] ?? "";
   if (status === 200 && contentType.includes("application/json")) {
     addVaryAcceptEncoding(headers);
     const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
-    if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
-      const compressed = await gzipAsyncFn(rawBuf, { level: 4 });
+    if (rawBuf.byteLength >= MIN_GZIP_BYTES && acceptsGzipEncoding(acceptEnc)) {
+      const compressed = await gzipPage(page, compress);
       if (isResponseDestroyed(res) || res.writableEnded) return;
       headers["content-encoding"] = "gzip";
       headers["content-length"] = String(compressed.byteLength);

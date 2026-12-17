@@ -24,6 +24,7 @@ import {
   unregisterEqualityRoute,
 } from "../engine/table-router.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 import {
   compileShapeDefinitionToSql,
   prepareShapeWhereFilter,
@@ -73,6 +74,7 @@ import {
   getCoercedNewRow,
   getCoercedOldRow,
   LiveQueryInstance,
+  SORT_KEY_SUFFIX,
   recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
   type LiveQueryRollbackPoint,
@@ -85,11 +87,13 @@ import {
   LiveSqlValidationError,
   normalizeSqlForQueryKey,
   parseLiveSelect,
+  parseLiveSelectSync,
   type ParsedLiveSelect,
 } from "./pg-ast.ts";
 import {
   compileTableRowGate,
   extractTablePushdownPredicates,
+  snapshotProjection,
   type CompiledRowGate,
   type TablePushdownPredicate,
 } from "./predicate-pushdown.ts";
@@ -128,7 +132,7 @@ function normalizeQueryParamForKey(value: unknown): unknown {
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const k of Object.keys(value as Record<string, unknown>).sort()) {
-      out[k] = normalizeQueryParamForKey((value as Record<string, unknown>)[k]);
+      setOwn(out, k, normalizeQueryParamForKey((value as Record<string, unknown>)[k]));
     }
     return out;
   }
@@ -276,6 +280,8 @@ export interface LiveQueryManagerOptions {
 }
 
 export interface SubscribeLiveQueryRequest {
+  /** The consumer supports incremental order keys and may read the order values. */
+  sortKeys?: boolean;
   sql: string;
   params?: readonly unknown[];
   handle?: string;
@@ -1640,9 +1646,17 @@ export class LiveQueryManager {
 
     const params = req.params ?? [];
     const effectiveSchema = req.defaultSchema ?? this.defaultSchema;
-    const queryKey =
-      req.customQueryKey ??
-      computeLiveQueryKey(req.sql, params, effectiveSchema);
+    let queryKey = req.customQueryKey ?? computeLiveQueryKey(req.sql, params, effectiveSchema);
+    // Different ordering formats cannot share a replay log. Keep the existing
+    // handle for a capable client resuming a positional stream. Do not parse
+    // SQL on each poll of an already materialized sort-key query.
+    if (req.sortKeys && !req.customQueryKey && /\border\b/i.test(req.sql) &&
+        !(req.handle && this.byHandle.get(req.handle)?.queryKey === queryKey)) {
+      const orderedKey = queryKey + SORT_KEY_SUFFIX;
+      if (this.byQueryKey.has(orderedKey) || parseLiveSelectSync(req.sql, effectiveSchema).stmt.sortClause?.length) {
+        queryKey = orderedKey;
+      }
+    }
 
     if (req.handle) {
       const existingByHandle = this.byHandle.get(req.handle);
@@ -2152,9 +2166,17 @@ export class LiveQueryManager {
         }
 
         if (router.equalityIndex.size > 0) {
-          if ((change.kind !== "insert" && !change.oldRow) ||
-              (change.kind === "update" && change.unchangedToastColumns.size > 0)) {
+          if (change.kind !== "insert" && !change.oldRow) {
             slices = undefined;
+          } else if (slices && change.kind === "update" && change.unchangedToastColumns.size) {
+            // An omitted payload does not obscure either tenant. Fall back
+            // only when a routing column itself is missing from the update.
+            for (const column of change.unchangedToastColumns) {
+              if (router.equalityIndex.has(column)) {
+                slices = undefined;
+                break;
+              }
+            }
           }
           this.collectPartitionedCandidates(router, change, rel, cacheEntry, route);
         }
@@ -2347,14 +2369,14 @@ export class LiveQueryManager {
       // Coercion turns absent keys into null, so test the raw key here.
       if (change.kind !== "insert" && (change.oldRow
         ? change.kind === "update" && change.unchangedToastColumns.has(col)
-        : change.keyRow?.[col] === undefined)) {
+        : (change.keyRow ? getOwn(change.keyRow, col) : undefined) === undefined)) {
         for (const bucket of buckets.values()) {
           for (const inst of bucket) route(inst, change);
         }
         continue;
       }
-      const after = next?.[col];
-      const before = prev?.[col];
+      const after = next ? getOwn(next, col) : undefined;
+      const before = prev ? getOwn(prev, col) : undefined;
       const to = after == null ? undefined : buckets.get(canonicalValueKey(after));
       const from = before == null ? undefined : buckets.get(canonicalValueKey(before));
       if (to) for (const inst of to) route(inst, change);
@@ -3405,6 +3427,11 @@ export class LiveQueryManager {
     ) => Promise<void>
   ): Promise<Map<string, TableSnapshotMeta>> {
     const metas = new Map<string, TableSnapshotMeta>();
+    // Read before anything waits: the caller created `preSnapshotWalBuf` in this same turn.
+    const epoch = this.resetEpoch;
+    // From here until `replayBufferedWalOnInstance` has run, what is stored for this query
+    // is not the whole truth: see `ShapeLogStore.setShapeRebuilding`.
+    this.store.setShapeRebuilding?.(inst.handle, true);
 
     if (parsed.baseTables.length === 0) {
       inst.beginStreamingInit(metas, { isRehydrate });
@@ -3460,7 +3487,10 @@ export class LiveQueryManager {
         };
       }
       const push = pushdowns.get(`${qt.schema}.${qt.table}`);
+      const snapshotColumns = !shapeDef && parsed.baseTables.length === 1
+        ? snapshotProjection(parsed) : undefined;
       return {
+        ...(snapshotColumns ? { snapshotColumns } : {}),
         schema: qt.schema,
         table: qt.table,
         ...(push?.whereSql ? { where: push.whereSql } : {}),
@@ -3721,7 +3751,8 @@ export class LiveQueryManager {
         desc,
         pushdowns.get(tKey),
         snap,
-        preSnapshotWalBuf
+        preSnapshotWalBuf,
+        epoch
       );
       this.bindHandleToSharedJoin(inst.handle, sharedEntry);
       metas.set(tKey, {
@@ -3865,6 +3896,19 @@ export class LiveQueryManager {
     }
   }
 
+  /**
+   * `resetAllQueries` or `resetAllShapes` ran since `epoch` was read. A reset of all
+   * queries disposed the buffer that held the commits arriving during a snapshot (a
+   * disposed buffer does not throw) and deleted what the snapshot had stored so far, so
+   * whatever that snapshot was building has missed commits and must not be registered:
+   * another query could pick it up before its creator notices (issue 297).
+   */
+  private throwIfSupersededSince(epoch: number): void {
+    if (epoch !== this.resetEpoch) {
+      throw new LiveQuerySnapshotSupersededError();
+    }
+  }
+
   private registerSharedJoinEntry(entry: SharedRightJoinEntry): void {
     this.activeSharedJoins.set(entry.sharedHandle, entry);
     let set = this.sharedJoinsByTable.get(entry.tableKey);
@@ -3906,6 +3950,7 @@ export class LiveQueryManager {
       const again = this.activeSharedJoins.get(desc.sharedHandle);
       if (again) return again;
 
+      const epoch = this.resetEpoch;
       this.ivmStore.clearSharedIndex(desc.sharedHandle);
       const [schema, table] = desc.tableKey.split(".") as [string, string];
       const def: ShapeDefinition = {
@@ -3950,6 +3995,7 @@ export class LiveQueryManager {
                   await yieldToEventLoop();
                 }
                 walBuf.throwIfOverflowed();
+                this.throwIfSupersededSince(epoch);
                 entry.relation = batchMeta.relation;
                 entry.snapshotLsn = batchMeta.lsn;
                 entry.pgSnapshot = batchMeta.pgSnapshot;
@@ -3959,12 +4005,14 @@ export class LiveQueryManager {
               this.knownRelationsByName.get(desc.tableKey) ?? desc.relation
             );
             walBuf.throwIfOverflowed();
+            this.throwIfSupersededSince(epoch);
             entry.relation = finalMeta.relation;
             entry.snapshotLsn = finalMeta.lsn;
             entry.pgSnapshot = finalMeta.pgSnapshot;
           } else {
             const snap = await this.snapshotProvider.queryTableSnapshot(def);
             walBuf.throwIfOverflowed();
+            this.throwIfSupersededSince(epoch);
             entry.relation = snap.relation;
             entry.snapshotLsn = snap.lsn;
             entry.pgSnapshot = snap.pgSnapshot;
@@ -3973,12 +4021,16 @@ export class LiveQueryManager {
                 await yieldToEventLoop();
               }
               walBuf.throwIfOverflowed();
+              this.throwIfSupersededSince(epoch);
               this.ingestSharedJoinSnapshotBatch(
                 entry,
                 snap.rows.slice(i, i + this.snapshotBatchSize)
               );
             }
           }
+          // Nothing below waits, so from here to `registerSharedJoinEntry` no reset can
+          // come in between.
+          this.throwIfSupersededSince(epoch);
         } catch (err) {
           this.ivmStore.clearSharedIndex(desc.sharedHandle);
           throw err;
@@ -4015,7 +4067,9 @@ export class LiveQueryManager {
     desc: SharedRightTableDescriptor,
     pushdown: TablePushdownPredicate | undefined,
     snap: TableSnapshot,
-    preSnapshotWalBuf?: BoundedSnapshotWalBuffer
+    preSnapshotWalBuf: BoundedSnapshotWalBuffer | undefined,
+    /** `resetEpoch` from before `snap` was read. */
+    epoch: number
   ): Promise<SharedRightJoinEntry> {
     const existing = this.activeSharedJoins.get(desc.sharedHandle);
     if (existing) return existing;
@@ -4026,6 +4080,7 @@ export class LiveQueryManager {
     const initPromise = (async (): Promise<SharedRightJoinEntry> => {
       const again = this.activeSharedJoins.get(desc.sharedHandle);
       if (again) return again;
+      this.throwIfSupersededSince(epoch);
 
       const pushdownMap = pushdown
         ? new Map([[desc.tableKey, pushdown]])
@@ -4065,11 +4120,14 @@ export class LiveQueryManager {
               await yieldToEventLoop();
             }
             walBuf.throwIfOverflowed();
+            this.throwIfSupersededSince(epoch);
             this.ingestSharedJoinSnapshotBatch(
               entry,
               snap.rows.slice(i, i + this.snapshotBatchSize)
             );
           }
+          // Nothing below waits: no reset can come in before `registerSharedJoinEntry`.
+          this.throwIfSupersededSince(epoch);
         } catch (err) {
           this.ivmStore.clearSharedIndex(desc.sharedHandle);
           throw err;
@@ -4130,32 +4188,42 @@ export class LiveQueryManager {
     walBuf: BoundedSnapshotWalBuffer
   ): void {
     walBuf.throwIfOverflowed();
-    if (!walBuf.hasEntries()) {
-      inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
-      return;
-    }
     const sharedDescs = inst.getSharedRightTables();
-    try {
-      this.ivmStore.runInLazyBatch(() => {
-        walBuf.forEachTransaction((tx) => {
-          if (sharedDescs.size > 0) {
-            const privateChanges = tx.changes.filter((c) => {
-              if (c.kind === "truncate") {
-                return c.relations.some(
-                  (r) => !sharedDescs.has(`${r.schema}.${r.table}`)
+    // The buffered commits are behind the saved replication position, so Postgres will
+    // not send them again: what is stored for this query only becomes usable for a
+    // restart in the store transaction that also holds them. Until that transaction
+    // commits the query keeps its rebuilding mark (issue 297).
+    const replay = () => {
+      if (walBuf.hasEntries()) {
+        this.ivmStore.runInLazyBatch(() => {
+          walBuf.forEachTransaction((tx) => {
+            if (sharedDescs.size > 0) {
+              const privateChanges = tx.changes.filter((c) => {
+                if (c.kind === "truncate") {
+                  return c.relations.some(
+                    (r) => !sharedDescs.has(`${r.schema}.${r.table}`)
+                  );
+                }
+                return !sharedDescs.has(
+                  `${c.relation.schema}.${c.relation.table}`
                 );
-              }
-              return !sharedDescs.has(
-                `${c.relation.schema}.${c.relation.table}`
-              );
-            });
-            if (privateChanges.length === 0) return;
-            inst.applyTransaction({ ...tx, changes: privateChanges });
-          } else {
-            inst.applyTransaction(tx);
-          }
+              });
+              if (privateChanges.length === 0) return;
+              inst.applyTransaction({ ...tx, changes: privateChanges });
+            } else {
+              inst.applyTransaction(tx);
+            }
+          });
         });
-      });
+      }
+      this.store.setShapeRebuilding?.(inst.handle, false);
+    };
+    try {
+      if (this.store.transaction) {
+        this.store.transaction(replay);
+      } else {
+        replay();
+      }
       inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
     } catch (err) {
       // Also for a storage failure (#130): these transactions were buffered while the
@@ -4274,13 +4342,13 @@ export class LiveQueryManager {
     if (entry.pkColumns.length > 0) {
       let k = "PK";
       for (const pk of entry.pkColumns) {
-        k += `|${canonicalValueKey(row[pk])}`;
+        k += `|${canonicalValueKey(getOwn(row, pk))}`;
       }
       return k;
     }
     let k = "FULL";
     for (const col of entry.relation.columns) {
-      k += `|${canonicalValueKey(row[col.name])}`;
+      k += `|${canonicalValueKey(getOwn(row, col.name))}`;
     }
     return k;
   }
@@ -4446,8 +4514,8 @@ export class LiveQueryManager {
         if (change.unchangedToastColumns.size > 0 && resolvedOld) {
           const mergedRawNew: RowData = { ...change.newRow };
           for (const toastCol of change.unchangedToastColumns) {
-            if (mergedRawNew[toastCol] === undefined) {
-              mergedRawNew[toastCol] = resolvedOld[toastCol];
+            if (getOwn(mergedRawNew, toastCol) === undefined) {
+              setOwn(mergedRawNew, toastCol, getOwn(resolvedOld, toastCol));
             }
           }
           coercedNew = coerceBaseRow(mergedRawNew, entry.relation);
@@ -4703,6 +4771,11 @@ export class LiveQueryManager {
         this.store.deleteShape(handle);
         continue;
       }
+      if (this.store.isShapeRebuilding?.(handle)) {
+        // Its rows miss commits that were held in memory when the process stopped
+        // (issue 297). `rehydratePersistedQueries` rebuilds it from a new snapshot.
+        continue;
+      }
       try {
         let whereFilter: CompiledWhereFilter | undefined;
         if (meta.definition.where) {
@@ -4940,8 +5013,12 @@ export class LiveQueryManager {
         const parsed = await parseLiveSelect(sql, schema);
 
         // Fast Path: Zero-Resnapshot Instant Restart from persisted `SqliteIvmStateStore`!
+        // Not for a query that was still loading when the process stopped: commits held
+        // for it in memory are gone, and behind the saved position (issue 297). It is
+        // rebuilt below from a new snapshot, under the same handle.
         const persistedIvm =
-          this.rehydrateMode === "persisted"
+          this.rehydrateMode === "persisted" &&
+          !this.store.isShapeRebuilding?.(handle)
             ? this.ivmStore.getQueryState(handle)
             : null;
 

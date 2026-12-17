@@ -16,6 +16,37 @@ On managed Postgres these are usually parameter-group or dashboard settings (for
 `rds.logical_replication = 1` on Amazon RDS, or the logical replication toggle on Neon). Check your
 provider's docs for which ones you can change and whether a restart is needed.
 
+### The database role
+
+The role in `DATABASE_URL` needs:
+
+- `LOGIN` and `REPLICATION`.
+- `SELECT` on every table you sync. Column grants are not enough: a shape or live query on a
+  table the role cannot read in full is refused with a 400, even with `columns=` or a `SELECT` that
+  names only granted columns.
+- Either the right to create the publication (`CREATE` on the database) and own the synced tables,
+  or a publication you create for it, named by `ELECTRIC_PUBLICATION_NAME` (default
+  `electric_ts_publication_default`), that lists the tables to sync.
+- **To bypass row-level security on the tables it syncs.** Postgres applies row-level security to
+  queries but not to logical replication, so a policy cannot limit what the replication stream
+  carries. electric-ts therefore reads tables with `row_security = off` (as `pg_dump` does): if a
+  policy applies to the role on a table, that table is refused with a 400 that says so, instead of a
+  first sync filtered by the policy followed by every later change unfiltered. A role bypasses
+  row-level security when it is a superuser, has `BYPASSRLS`, or owns the table and the table does
+  not `FORCE ROW LEVEL SECURITY`. On Supabase, where every table has row-level security and
+  policies for the application's roles, give the sync role `BYPASSRLS`
+  (`ALTER ROLE sync_role BYPASSRLS`, as a role allowed to grant it).
+
+Row-level security that starts to apply after shapes were built on a table (`ENABLE ROW LEVEL
+SECURITY`, `FORCE ROW LEVEL SECURITY`, or `BYPASSRLS` taken from the role) is found by the schema
+check (`ELECTRIC_SCHEMA_CHECK_INTERVAL_MS`, every 5 s by default, and at startup). The shapes and
+live queries on that table are dropped, so clients get `409 must-refetch` and then the refusal.
+Changes written between the switch and the next check still reach clients. With the check
+disabled (`0`) the switch goes unnoticed.
+
+Scope rows per client with `electric.auth.ts` policies (see the README), not with row-level
+security on the sync role.
+
 ### Why set `max_slot_wal_keep_size`
 
 A replication slot stops Postgres from deleting WAL that the slot's consumer has not confirmed. If

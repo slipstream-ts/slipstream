@@ -934,11 +934,37 @@ it("routes ordered changes to both sides of tenant moves and falls back for inco
     toast.unchangedToastColumns.add("title");
     const partial = { ...tx, xid: 103, lsn: 103n, changes: [insert({ ...second, id: "3" }), toast] };
     manager.applyTransaction(partial);
-    assert.equal(b.received[2], partial);
+    assert.deepEqual(a.received[2]?.changes, [toast]);
+    assert.deepEqual(b.received[2]?.changes, [partial.changes[0]]);
+    assert.equal(all.received[2], partial);
     assert.deepEqual(a.rows(), [{ ...first, status: "closed" }]);
 
+    // The changed routing key must reach both tenants even if title is omitted.
+    const closed = { ...first, status: "closed" };
+    const transfer = update(closed, { ...closed, org_id: "20" });
+    delete transfer.newRow.title;
+    transfer.unchangedToastColumns.add("title");
+    const other = insert({ ...first, id: "4" });
+    manager.applyTransaction({ ...tx, xid: 104, lsn: 104n, changes: [transfer, other] });
+    assert.deepEqual(a.received[3]?.changes, [transfer, other]);
+    assert.deepEqual(b.received[3]?.changes, [transfer]);
+    assert.deepEqual(a.rows(), [other.newRow]);
+    assert.deepEqual(b.rows().find(row => row.id === "1"), { ...closed, org_id: "20" });
+
+    // A missing routing column must keep the conservative whole-commit path.
+    const byTitle = await subscribe("title = 'a'");
+    const hiddenKey = update(other.newRow, { ...other.newRow, status: "closed" });
+    delete hiddenKey.newRow.title;
+    hiddenKey.unchangedToastColumns.add("title");
+    const uncertain = { ...tx, xid: 105, lsn: 105n,
+      changes: [hiddenKey, insert({ ...second, id: "5" })] };
+    manager.applyTransaction(uncertain);
+    assert.equal(byTitle.received[0], uncertain);
+    assert.equal(a.received[4], uncertain);
+    assert.equal(b.received[4], uncertain);
+
     manager.applyTransaction({
-      ...tx, xid: 104, lsn: 104n,
+      ...tx, xid: 106, lsn: 106n,
       changes: [insert(first), { kind: "truncate", relations: [itemsRel], cascade: false, restartIdentity: false }],
     });
     assert.equal(manager.getByHandle(a.handle), undefined);

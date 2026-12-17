@@ -6,7 +6,7 @@ import {
   syncPlanToWebResponse,
 } from "../src/http/sync-protocol.ts";
 
-function queuedChanges(signal: AbortSignal, finalRows?: string[]) {
+function queuedChanges(signal: AbortSignal, finalRows?: string[], lsn = "999", includeOffsetInUpToDate = true) {
   let reads = 0;
   let holds = 0;
   let loaded = 0;
@@ -18,7 +18,7 @@ function queuedChanges(signal: AbortSignal, finalRows?: string[]) {
       nextHandleAfterInvalidation: null,
       getLatestOffset: () => "999_0",
       getSchemaJson: () => "{}",
-      getGlobalLastSeenLsnString: () => "999",
+      getGlobalLastSeenLsnString: () => lsn,
       beginActiveStream() { holds++; },
       endActiveStream() { holds--; },
       readChunkRaw(_cursor, limit) {
@@ -34,6 +34,7 @@ function queuedChanges(signal: AbortSignal, finalRows?: string[]) {
       },
       async waitForChanges() { throw new Error("still draining"); },
     },
+    includeOffsetInUpToDate,
     afterOffset: "0_0",
     limit: finalRows?.length ?? 1,
     heartbeatIntervalMs: 10000,
@@ -107,3 +108,36 @@ for (const action of ["cancel", "abort"]) {
     assert.equal(getLiveClientCounts().sse, before);
   });
 }
+
+it("reuses adjacent identical frames but rechecks rows, offset mode and LSN", async () => {
+  let assemblies = 0;
+  class Page extends Array<string> {
+    override join(separator?: string) {
+      assemblies++;
+      return super.join(separator);
+    }
+  }
+  const rows = new Page('{"key":"first"}', '{"key":"second"}');
+  async function deliver(lsn: string, includeOffset = true) {
+    const { plan } = queuedChanges(new AbortController().signal, rows, lsn, includeOffset);
+    const body = plan.body;
+    assert.ok(body.kind === "sse");
+    let frame = "";
+    await body.send(async data => { frame = data; return false; }, body.signal);
+    return frame;
+  }
+  const first = await deliver("123");
+  assert.equal(await deliver("123"), first);
+  const before = assemblies;
+  assert.equal(await deliver("123"), first);
+  assert.equal(assemblies, before);
+  assert.match(await deliver("124"), /"global_last_seen_lsn":"124"/);
+  assert.doesNotMatch(await deliver("124", false), /"offset"/);
+  rows[1] = '{"key":"changed"}';
+  assert.match(await deliver("124", false), /"key":"changed"/);
+  rows[1] = JSON.stringify({ text: "x".repeat(65537) });
+  await deliver("124");
+  const large = assemblies;
+  await deliver("124");
+  assert.equal(assemblies, large + 1);
+});
