@@ -73,6 +73,7 @@ import {
   getCoercedNewRow,
   getCoercedOldRow,
   LiveQueryInstance,
+  SORT_KEY_SUFFIX,
   recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
   type LiveQueryRollbackPoint,
@@ -85,11 +86,13 @@ import {
   LiveSqlValidationError,
   normalizeSqlForQueryKey,
   parseLiveSelect,
+  parseLiveSelectSync,
   type ParsedLiveSelect,
 } from "./pg-ast.ts";
 import {
   compileTableRowGate,
   extractTablePushdownPredicates,
+  snapshotProjection,
   type CompiledRowGate,
   type TablePushdownPredicate,
 } from "./predicate-pushdown.ts";
@@ -276,6 +279,8 @@ export interface LiveQueryManagerOptions {
 }
 
 export interface SubscribeLiveQueryRequest {
+  /** The consumer supports incremental order keys and may read the order values. */
+  sortKeys?: boolean;
   sql: string;
   params?: readonly unknown[];
   handle?: string;
@@ -1640,9 +1645,17 @@ export class LiveQueryManager {
 
     const params = req.params ?? [];
     const effectiveSchema = req.defaultSchema ?? this.defaultSchema;
-    const queryKey =
-      req.customQueryKey ??
-      computeLiveQueryKey(req.sql, params, effectiveSchema);
+    let queryKey = req.customQueryKey ?? computeLiveQueryKey(req.sql, params, effectiveSchema);
+    // Different ordering formats cannot share a replay log. Keep the existing
+    // handle for a capable client resuming a positional stream. Do not parse
+    // SQL on each poll of an already materialized sort-key query.
+    if (req.sortKeys && !req.customQueryKey && /\border\b/i.test(req.sql) &&
+        !(req.handle && this.byHandle.get(req.handle)?.queryKey === queryKey)) {
+      const orderedKey = queryKey + SORT_KEY_SUFFIX;
+      if (this.byQueryKey.has(orderedKey) || parseLiveSelectSync(req.sql, effectiveSchema).stmt.sortClause?.length) {
+        queryKey = orderedKey;
+      }
+    }
 
     if (req.handle) {
       const existingByHandle = this.byHandle.get(req.handle);
@@ -3460,7 +3473,10 @@ export class LiveQueryManager {
         };
       }
       const push = pushdowns.get(`${qt.schema}.${qt.table}`);
+      const snapshotColumns = !shapeDef && parsed.baseTables.length === 1
+        ? snapshotProjection(parsed) : undefined;
       return {
+        ...(snapshotColumns ? { snapshotColumns } : {}),
         schema: qt.schema,
         table: qt.table,
         ...(push?.whereSql ? { where: push.whereSql } : {}),

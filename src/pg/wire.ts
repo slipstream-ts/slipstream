@@ -1600,6 +1600,20 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     }
   }
 
+  // Keep the full catalog for compilation and WAL decoding. A stateful plan
+  // may need the whole base row for later retractions, so require every PK
+  // column in the output and exact catalog matches before pruning anything.
+  private snapshotSelect(def: ShapeDefinition, relation: RelationInfo): string {
+    const hint = def.snapshotColumns;
+    if (!hint) return "*";
+    const keys = relation.columns.filter(c => c.isKey && c.notNull !== false);
+    if (!keys.length || !keys.every(c => hint.targets.includes(c.name))) return "*";
+    const needed = new Set([...hint.targets, ...hint.filters]);
+    const columns = relation.columns.filter(c => needed.has(c.name));
+    if (columns.length !== needed.size || columns.length === relation.columns.length) return "*";
+    return columns.map(c => quoteIdent(c.name)).join(", ");
+  }
+
   async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
     if (this.streamFactory) {
       return this.withClient(async (client) => {
@@ -1611,7 +1625,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
 
-        let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
+        let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
         let bindParams: unknown[] = [];
         if (def.where) {
           selectSql += ` WHERE ${def.where}`;
@@ -1670,7 +1684,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
       const meta = { relation, lsn, pgSnapshot };
 
-      let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
+      let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
       let bindParams: unknown[] = [];
       if (def.where) {
         selectSql += ` WHERE ${def.where}`;

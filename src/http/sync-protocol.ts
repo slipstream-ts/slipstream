@@ -732,6 +732,40 @@ export async function serveLiveLongPollPlan(opts: {
   };
 }
 
+// Adjacent followers usually read the same SQLite page. Match the actual
+// immutable strings, since a handle and offset alone can survive compaction.
+// One weak entry across streams, with no references to a request or socket.
+let previousHandle: string | undefined;
+let previousCursor: string | undefined;
+let lastSseFrame: WeakRef<{
+  items: string[];
+  offset: string | undefined;
+  lsn: string | undefined;
+  frame: string;
+}> | undefined;
+
+function sseFrame(handle: string, cursor: string, items: string[], offset?: string, lsn?: string): string {
+  // Only start caching on the second read of a page. Single readers and
+  // independent streams should pay neither a WeakRef nor an array copy.
+  const shared = previousHandle === handle && previousCursor === cursor;
+  previousHandle = handle.length <= 256 ? handle : undefined;
+  previousCursor = cursor.length <= 64 ? cursor : undefined;
+  const prev = shared ? lastSseFrame?.deref() : undefined;
+  if (prev && prev.offset === offset && prev.lsn === lsn &&
+      prev.items.length === items.length && items.every((item, i) => item === prev.items[i])) {
+    return prev.frame;
+  }
+  let frame = items.length ? `data: ${items.join("\n\ndata: ")}\n\n` : "";
+  if (lsn !== undefined) {
+    const msg = { headers: { control: "up-to-date", global_last_seen_lsn: lsn }, offset };
+    frame += `data: ${JSON.stringify(msg)}\n\n`;
+  }
+  if (shared && frame.length <= 65536) {
+    lastSseFrame = new WeakRef({ items: items.slice(), offset, lsn, frame });
+  }
+  return frame;
+}
+
 export function serveLiveSsePlan(opts: {
   source: SyncStreamSource;
   signal: AbortSignal;
@@ -784,17 +818,6 @@ export function serveLiveSsePlan(opts: {
     const readStep = Math.max(1, Math.min(limit, 256));
     let cursorOffset = afterOffset;
     const mustRefetch = () => write('data: {"headers":{"control":"must-refetch"}}\n\n');
-    const upToDateFrame = () => {
-      const msg: ShapeLogMessage = {
-        headers: {
-          control: "up-to-date",
-          global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
-        },
-        ...(includeOffsetInUpToDate ? { offset: cursorOffset as ShapeLogOffset } : {}),
-      };
-      return `data: ${JSON.stringify(msg)}\n\n`;
-    };
-
     // The transport waits for socket drain or Web consumer demand before
     // acknowledging a frame. Never fetch another chunk while a write stalls.
     const flushPending = async (final: boolean): Promise<boolean> => {
@@ -810,12 +833,14 @@ export function serveLiveSsePlan(opts: {
           return false;
         }
         const items = batch.rawJsonItems;
-        if (!items.length) return final ? write(upToDateFrame()) : true;
-        cursorOffset = batch.nextOffset;
-        const data = `data: ${items.join("\n\ndata: ")}\n\n`;
-        // Keep separate SSE events and send the final marker with the last page.
-        if (!batch.hasMore) return write(data + upToDateFrame());
-        if (!(await write(data))) return false;
+        if (!items.length && !final) return true;
+        const from = cursorOffset;
+        if (items.length) cursorOffset = batch.nextOffset;
+        if (!items.length || !batch.hasMore) {
+          return write(sseFrame(source.handle, from, items, includeOffsetInUpToDate ? cursorOffset : undefined,
+            computeSseUpToDateLsn(cursorOffset)));
+        }
+        if (!(await write(sseFrame(source.handle, from, items)))) return false;
         if (connection.aborted) return false;
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
