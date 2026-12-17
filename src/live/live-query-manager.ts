@@ -3426,6 +3426,11 @@ export class LiveQueryManager {
     ) => Promise<void>
   ): Promise<Map<string, TableSnapshotMeta>> {
     const metas = new Map<string, TableSnapshotMeta>();
+    // Read before anything waits: the caller created `preSnapshotWalBuf` in this same turn.
+    const epoch = this.resetEpoch;
+    // From here until `replayBufferedWalOnInstance` has run, what is stored for this query
+    // is not the whole truth: see `ShapeLogStore.setShapeRebuilding`.
+    this.store.setShapeRebuilding?.(inst.handle, true);
 
     if (parsed.baseTables.length === 0) {
       inst.beginStreamingInit(metas, { isRehydrate });
@@ -3745,7 +3750,8 @@ export class LiveQueryManager {
         desc,
         pushdowns.get(tKey),
         snap,
-        preSnapshotWalBuf
+        preSnapshotWalBuf,
+        epoch
       );
       this.bindHandleToSharedJoin(inst.handle, sharedEntry);
       metas.set(tKey, {
@@ -3889,6 +3895,19 @@ export class LiveQueryManager {
     }
   }
 
+  /**
+   * `resetAllQueries` or `resetAllShapes` ran since `epoch` was read. A reset of all
+   * queries disposed the buffer that held the commits arriving during a snapshot (a
+   * disposed buffer does not throw) and deleted what the snapshot had stored so far, so
+   * whatever that snapshot was building has missed commits and must not be registered:
+   * another query could pick it up before its creator notices (issue 297).
+   */
+  private throwIfSupersededSince(epoch: number): void {
+    if (epoch !== this.resetEpoch) {
+      throw new LiveQuerySnapshotSupersededError();
+    }
+  }
+
   private registerSharedJoinEntry(entry: SharedRightJoinEntry): void {
     this.activeSharedJoins.set(entry.sharedHandle, entry);
     let set = this.sharedJoinsByTable.get(entry.tableKey);
@@ -3930,6 +3949,7 @@ export class LiveQueryManager {
       const again = this.activeSharedJoins.get(desc.sharedHandle);
       if (again) return again;
 
+      const epoch = this.resetEpoch;
       this.ivmStore.clearSharedIndex(desc.sharedHandle);
       const [schema, table] = desc.tableKey.split(".") as [string, string];
       const def: ShapeDefinition = {
@@ -3974,6 +3994,7 @@ export class LiveQueryManager {
                   await yieldToEventLoop();
                 }
                 walBuf.throwIfOverflowed();
+                this.throwIfSupersededSince(epoch);
                 entry.relation = batchMeta.relation;
                 entry.snapshotLsn = batchMeta.lsn;
                 entry.pgSnapshot = batchMeta.pgSnapshot;
@@ -3983,12 +4004,14 @@ export class LiveQueryManager {
               this.knownRelationsByName.get(desc.tableKey) ?? desc.relation
             );
             walBuf.throwIfOverflowed();
+            this.throwIfSupersededSince(epoch);
             entry.relation = finalMeta.relation;
             entry.snapshotLsn = finalMeta.lsn;
             entry.pgSnapshot = finalMeta.pgSnapshot;
           } else {
             const snap = await this.snapshotProvider.queryTableSnapshot(def);
             walBuf.throwIfOverflowed();
+            this.throwIfSupersededSince(epoch);
             entry.relation = snap.relation;
             entry.snapshotLsn = snap.lsn;
             entry.pgSnapshot = snap.pgSnapshot;
@@ -3997,12 +4020,16 @@ export class LiveQueryManager {
                 await yieldToEventLoop();
               }
               walBuf.throwIfOverflowed();
+              this.throwIfSupersededSince(epoch);
               this.ingestSharedJoinSnapshotBatch(
                 entry,
                 snap.rows.slice(i, i + this.snapshotBatchSize)
               );
             }
           }
+          // Nothing below waits, so from here to `registerSharedJoinEntry` no reset can
+          // come in between.
+          this.throwIfSupersededSince(epoch);
         } catch (err) {
           this.ivmStore.clearSharedIndex(desc.sharedHandle);
           throw err;
@@ -4039,7 +4066,9 @@ export class LiveQueryManager {
     desc: SharedRightTableDescriptor,
     pushdown: TablePushdownPredicate | undefined,
     snap: TableSnapshot,
-    preSnapshotWalBuf?: BoundedSnapshotWalBuffer
+    preSnapshotWalBuf: BoundedSnapshotWalBuffer | undefined,
+    /** `resetEpoch` from before `snap` was read. */
+    epoch: number
   ): Promise<SharedRightJoinEntry> {
     const existing = this.activeSharedJoins.get(desc.sharedHandle);
     if (existing) return existing;
@@ -4050,6 +4079,7 @@ export class LiveQueryManager {
     const initPromise = (async (): Promise<SharedRightJoinEntry> => {
       const again = this.activeSharedJoins.get(desc.sharedHandle);
       if (again) return again;
+      this.throwIfSupersededSince(epoch);
 
       const pushdownMap = pushdown
         ? new Map([[desc.tableKey, pushdown]])
@@ -4089,11 +4119,14 @@ export class LiveQueryManager {
               await yieldToEventLoop();
             }
             walBuf.throwIfOverflowed();
+            this.throwIfSupersededSince(epoch);
             this.ingestSharedJoinSnapshotBatch(
               entry,
               snap.rows.slice(i, i + this.snapshotBatchSize)
             );
           }
+          // Nothing below waits: no reset can come in before `registerSharedJoinEntry`.
+          this.throwIfSupersededSince(epoch);
         } catch (err) {
           this.ivmStore.clearSharedIndex(desc.sharedHandle);
           throw err;
@@ -4154,32 +4187,42 @@ export class LiveQueryManager {
     walBuf: BoundedSnapshotWalBuffer
   ): void {
     walBuf.throwIfOverflowed();
-    if (!walBuf.hasEntries()) {
-      inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
-      return;
-    }
     const sharedDescs = inst.getSharedRightTables();
-    try {
-      this.ivmStore.runInLazyBatch(() => {
-        walBuf.forEachTransaction((tx) => {
-          if (sharedDescs.size > 0) {
-            const privateChanges = tx.changes.filter((c) => {
-              if (c.kind === "truncate") {
-                return c.relations.some(
-                  (r) => !sharedDescs.has(`${r.schema}.${r.table}`)
+    // The buffered commits are behind the saved replication position, so Postgres will
+    // not send them again: what is stored for this query only becomes usable for a
+    // restart in the store transaction that also holds them. Until that transaction
+    // commits the query keeps its rebuilding mark (issue 297).
+    const replay = () => {
+      if (walBuf.hasEntries()) {
+        this.ivmStore.runInLazyBatch(() => {
+          walBuf.forEachTransaction((tx) => {
+            if (sharedDescs.size > 0) {
+              const privateChanges = tx.changes.filter((c) => {
+                if (c.kind === "truncate") {
+                  return c.relations.some(
+                    (r) => !sharedDescs.has(`${r.schema}.${r.table}`)
+                  );
+                }
+                return !sharedDescs.has(
+                  `${c.relation.schema}.${c.relation.table}`
                 );
-              }
-              return !sharedDescs.has(
-                `${c.relation.schema}.${c.relation.table}`
-              );
-            });
-            if (privateChanges.length === 0) return;
-            inst.applyTransaction({ ...tx, changes: privateChanges });
-          } else {
-            inst.applyTransaction(tx);
-          }
+              });
+              if (privateChanges.length === 0) return;
+              inst.applyTransaction({ ...tx, changes: privateChanges });
+            } else {
+              inst.applyTransaction(tx);
+            }
+          });
         });
-      });
+      }
+      this.store.setShapeRebuilding?.(inst.handle, false);
+    };
+    try {
+      if (this.store.transaction) {
+        this.store.transaction(replay);
+      } else {
+        replay();
+      }
       inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
     } catch (err) {
       // Also for a storage failure (#130): these transactions were buffered while the
@@ -4727,6 +4770,11 @@ export class LiveQueryManager {
         this.store.deleteShape(handle);
         continue;
       }
+      if (this.store.isShapeRebuilding?.(handle)) {
+        // Its rows miss commits that were held in memory when the process stopped
+        // (issue 297). `rehydratePersistedQueries` rebuilds it from a new snapshot.
+        continue;
+      }
       try {
         let whereFilter: CompiledWhereFilter | undefined;
         if (meta.definition.where) {
@@ -4964,8 +5012,12 @@ export class LiveQueryManager {
         const parsed = await parseLiveSelect(sql, schema);
 
         // Fast Path: Zero-Resnapshot Instant Restart from persisted `SqliteIvmStateStore`!
+        // Not for a query that was still loading when the process stopped: commits held
+        // for it in memory are gone, and behind the saved position (issue 297). It is
+        // rebuilt below from a new snapshot, under the same handle.
         const persistedIvm =
-          this.rehydrateMode === "persisted"
+          this.rehydrateMode === "persisted" &&
+          !this.store.isShapeRebuilding?.(handle)
             ? this.ivmStore.getQueryState(handle)
             : null;
 

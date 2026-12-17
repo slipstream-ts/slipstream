@@ -119,6 +119,8 @@ function foldChange(
 }
 
 const SQLITE_INF_OP = Number.MAX_SAFE_INTEGER;
+/** `replication_meta` key of a shape's rebuilding mark; see `ShapeLogStore.setShapeRebuilding`. */
+const REBUILDING_KEY_PREFIX = "rebuilding:";
 
 function encodeSortableTx(txOffset: bigint): string {
   return txOffset.toString(10).padStart(20, "0");
@@ -593,6 +595,14 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         `ALTER TABLE shapes ADD COLUMN chunk_bytes_threshold INTEGER`
       );
     }
+    // A rebuilding mark without a shape: the process stopped while a query whose rows
+    // are only stored at the end of its first snapshot was loading. Nothing refers to it.
+    this.db
+      .prepare(
+        `DELETE FROM replication_meta
+          WHERE key LIKE ? AND substr(key, ?) NOT IN (SELECT handle FROM shapes)`
+      )
+      .run(`${REBUILDING_KEY_PREFIX}%`, REBUILDING_KEY_PREFIX.length + 1);
   }
 
   /**
@@ -824,6 +834,22 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     } else {
       this.stmts.setPendingDependencyFlush.run(JSON.stringify(handles));
     }
+  }
+
+  setShapeRebuilding(handle: string, rebuilding: boolean): void {
+    // Through `withWriteTx`, so that inside a store transaction or lazy batch the mark
+    // commits or rolls back with the writes around it.
+    this.withWriteTx(() => {
+      if (rebuilding) {
+        this.stmts.setMetaValue.run(REBUILDING_KEY_PREFIX + handle, "1");
+      } else {
+        this.stmts.deleteMetaValue.run(REBUILDING_KEY_PREFIX + handle);
+      }
+    });
+  }
+
+  isShapeRebuilding(handle: string): boolean {
+    return this.stmts.getMetaValue.get(REBUILDING_KEY_PREFIX + handle) !== undefined;
   }
 
   initShape(meta: StoredShapeMeta): void {
@@ -1596,6 +1622,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.stmts.deleteChunksByHandle.run(handle);
       this.stmts.deleteRowsByHandle.run(handle);
       this.stmts.deleteShapeByHandle.run(handle);
+      this.stmts.deleteMetaValue.run(REBUILDING_KEY_PREFIX + handle);
     });
     this.metaCache.delete(handle);
     this.checkpointsCache.delete(handle);
