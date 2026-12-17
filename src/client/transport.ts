@@ -715,6 +715,31 @@ export async function readResponseTextWithWatchdog(
   return chunks.join("");
 }
 
+// A schema parse failure happens before any reader takes ownership of the body.
+export function readResponseSchema(res: Response): ShapeSchema | undefined {
+  const raw = res.headers.get(SHAPE_SCHEMA_HEADER);
+  if (raw === null) return undefined;
+  try {
+    const schema = JSON.parse(raw);
+    if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+      throw new SyntaxError("Invalid electric-schema header");
+    }
+    return schema;
+  } catch (error) {
+    void res.body?.cancel().catch(() => {});
+    throw error;
+  }
+}
+
+export function isSnapshotMetadata(
+  meta: Partial<SnapshotMetadata> | null | undefined
+): meta is SnapshotMetadata {
+  return !!meta && Number.isSafeInteger(meta.snapshot_mark) &&
+    typeof meta.database_lsn === "string" &&
+    typeof meta.xmin === "string" && typeof meta.xmax === "string" &&
+    Array.isArray(meta.xip_list) && meta.xip_list.every(xid => typeof xid === "string");
+}
+
 // Decode only marked responses. Network reads may split any UTF-8 sequence.
 // Parse complete groups as they arrive, but publish only after the closing
 // delimiter and EOF so a truncated page never commits a partial transaction.
@@ -740,7 +765,7 @@ export async function readJsonBatches<T>(
         if (line === "[") continue;
         if (!line.endsWith(',"data":[')) throw new Error("Invalid snapshot header");
         const head = JSON.parse(line + "]}");
-        if (!head.metadata || !Array.isArray(head.data) || head.data.length) {
+        if (!isSnapshotMetadata(head.metadata) || !Array.isArray(head.data) || head.data.length) {
           throw new Error("Invalid snapshot header");
         }
         metadata = head.metadata;
@@ -1349,7 +1374,6 @@ export class ElectricSyncEngine {
 
         const respHandle = res.headers.get(SHAPE_HANDLE_HEADER);
         const respCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
-        const respSchemaRaw = res.headers.get(SHAPE_SCHEMA_HEADER);
         const respNextOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
 
         if (res.status === 409) {
@@ -1396,6 +1420,7 @@ export class ElectricSyncEngine {
           continue;
         }
 
+        const proposedSchema = readResponseSchema(res) ?? this.currentSchema;
         // A server that ignores live_sse may return a normal JSON batch.
         const contentType = res.headers.get("content-type");
         if (
@@ -1403,9 +1428,6 @@ export class ElectricSyncEngine {
           res.body &&
           (!contentType || /^text\/event-stream\b/i.test(contentType))
         ) {
-          const proposedSchema = respSchemaRaw
-            ? (JSON.parse(respSchemaRaw) as ShapeSchema)
-            : this.currentSchema;
           this.setError(null);
           backoffMs = 100;
           if (respHandle) this.currentHandle = respHandle;
@@ -1459,9 +1481,6 @@ export class ElectricSyncEngine {
           continue;
         }
 
-        const proposedSchema = respSchemaRaw
-          ? (JSON.parse(respSchemaRaw) as ShapeSchema)
-          : this.currentSchema;
         let messages: ShapeLogMessage[];
         if (res.headers.get(JSON_BATCH_HEADER) === "lines-v1" && res.body) {
           const page = await readJsonBatches<ShapeLogMessage>(

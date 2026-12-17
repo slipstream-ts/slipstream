@@ -157,3 +157,64 @@ it("aborts a pending read even when the underlying body never acknowledges cance
     }
   }
 });
+
+it("cancels unread bodies on invalid schema without waiting for the source", { timeout: 3000 }, async () => {
+  for (const method of ["GET", "POST", "sync"] as const) {
+    let cancelled = false;
+    let report!: (error: Error) => void;
+    const failed = new Promise<Error>(resolve => { report = resolve; });
+    const stream = new ShapeStream({
+      ...options, autoStart: false,
+      fetchClient: async () => new Response(new ReadableStream({
+        cancel() {
+          cancelled = true;
+          return new Promise<void>(() => {});
+        },
+      }), { headers: { "electric-schema": "{" } }),
+      onError(error) { report(error); return { retry: false }; },
+    });
+    try {
+      if (method === "sync") {
+        stream.subscribe(() => assert.fail("unexpected page"));
+        stream.resume();
+        assert.ok((await failed) instanceof SyntaxError);
+      } else {
+        await assert.rejects(stream.requestSnapshot({ method, limit: 1 }), SyntaxError);
+      }
+      assert.equal(cancelled, true, method);
+    } finally {
+      stream.stop();
+    }
+  }
+});
+
+it("rejects invalid subset metadata before committing any snapshot state", async () => {
+  for (const batched of [false, true]) {
+    const badList = { xmin: "1", xmax: "2", xip_list: null, snapshot_mark: 1, database_lsn: "5" };
+    for (const metadata of [undefined, null, {}, badList]) {
+      const payload = JSON.stringify({ metadata, data: [insert] });
+      const stream = new ShapeStream({
+        ...options, autoStart: false, offset: "now",
+        fetchClient: async () => new Response(
+          batched ? payload.replace('"data":[', '"data":[\n').replace(/\]\}$/, '\n]}') : payload,
+          { headers: {
+            "electric-schema": "{}", "electric-handle": "new", "electric-offset": "1_0",
+            ...(batched ? { "slipstream-json-batches": "lines-v1" } : {}),
+          } }
+        ),
+      });
+      let calls = 0;
+      stream.subscribe(() => { calls++; });
+      try {
+        await assert.rejects(stream.requestSnapshot({ limit: 1 }));
+        assert.equal(stream.lastOffset, "now");
+        assert.equal(stream.shapeHandle, undefined);
+        assert.equal(stream.currentSchema, undefined);
+        assert.equal(stream.isUpToDate, false);
+        assert.equal(calls, 0);
+      } finally {
+        stream.stop();
+      }
+    }
+  }
+});

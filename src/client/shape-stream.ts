@@ -10,7 +10,6 @@
 import {
   CHUNK_LAST_OFFSET_HEADER,
   SHAPE_HANDLE_HEADER,
-  SHAPE_SCHEMA_HEADER,
   JSON_BATCH_HEADER,
 } from "../http/headers.ts";
 import type { ScalarParserFn } from "../pg/oids.ts";
@@ -36,6 +35,8 @@ import {
   isRetryableHttpStatus,
   parseRetryAfterMs,
   readJsonBatches,
+  readResponseSchema,
+  isSnapshotMetadata,
   resolveClientUrl,
   resolveHeaderRecord,
   serializeBigIntSafe,
@@ -395,11 +396,7 @@ export class ShapeStream {
       );
     }
 
-    const respSchema = res.headers.get(SHAPE_SCHEMA_HEADER);
-    const activeSchema = respSchema
-      ? (JSON.parse(respSchema) as ShapeSchema)
-      : this.engine.currentSchema;
-
+    const activeSchema = readResponseSchema(res) ?? this.engine.currentSchema;
     const parse = (rows: ChangeMessage[]) => activeSchema
       ? this.engine.deserializeMessages(rows, activeSchema) as ChangeMessage[]
       : rows;
@@ -410,9 +407,9 @@ export class ShapeStream {
       payload = { metadata, data };
     } else {
       payload = await res.json();
-      if (!payload || !Array.isArray(payload.data)) {
+      if (!isSnapshotMetadata(payload?.metadata) || !Array.isArray(payload.data)) {
         throw new FetchBackoffError(
-          "Electric subset expected JSON object with `data` array",
+          "Electric subset expected snapshot metadata and a data array",
           res.status
         );
       }
