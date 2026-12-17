@@ -15,7 +15,7 @@ import {
   baseCorsHeaders,
   parseCorsOrigins,
 } from "./headers.ts";
-import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken } from "./sync-protocol.ts";
+import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken, prepareJsonBody } from "./sync-protocol.ts";
 import {
   checkDatabaseHistory,
   HistoryDivergedError,
@@ -58,8 +58,6 @@ import {
   createElectricCoreHandler,
   webHandlerFromCore,
   PayloadTooLargeError,
-  rawJsonArrayExceedsChars,
-  yieldRawJsonArraySlices,
   type ElectricHttpHandlerOptions,
   type ElectricResponsePlan,
 } from "./handler.ts";
@@ -1078,9 +1076,11 @@ export async function startElectricServer(
           );
           return;
         }
+        case "json-slices":
         case "raw-json-array": {
-          const { rawItems, trailingJson } = plan.body;
-          if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
+          const body = prepareJsonBody(plan.body, plan.headers);
+          if (body.kind === "raw-json-array") {
+            const { rawItems, trailingJson } = body;
             if (parsedUrl.searchParams.get("offset") === "-1") {
               hasSnapshotSlot = await initialPages.acquire(getSignal());
               if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
@@ -1100,12 +1100,11 @@ export async function startElectricServer(
           const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
           const useGzip =
             plan.status === 200 && acceptsGzipEncoding(acceptEnc);
-          await streamLargeRawJsonArray(
+          await streamJsonSlices(
             res,
             plan.status,
             plan.headers,
-            rawItems,
-            trailingJson,
+            body.slices,
             useGzip
           );
           return;
@@ -2203,12 +2202,11 @@ async function writeBackpressured(
   });
 }
 
-async function streamLargeRawJsonArray(
+async function streamJsonSlices(
   res: CompatServerResponse,
   status: number,
   headers: Record<string, string>,
-  rawItems: string[],
-  trailingJson: string | null,
+  slices: Iterable<string>,
   useGzip: boolean
 ): Promise<void> {
   addVaryAcceptEncoding(headers);
@@ -2236,7 +2234,7 @@ async function streamLargeRawJsonArray(
 
     let completed = true;
     try {
-      for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
+      for (const sliceStr of slices) {
         if (isResponseDestroyed(res) || gzip.destroyed) {
           completed = false;
           break;
@@ -2270,7 +2268,7 @@ async function streamLargeRawJsonArray(
     return;
   }
 
-  for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
+  for (const sliceStr of slices) {
     if (isResponseDestroyed(res)) return;
     const ok = await writeBackpressured(res, sliceStr);
     if (!ok) {

@@ -11,6 +11,7 @@ import {
   CHUNK_LAST_OFFSET_HEADER,
   SHAPE_HANDLE_HEADER,
   SHAPE_SCHEMA_HEADER,
+  JSON_BATCH_HEADER,
 } from "../http/headers.ts";
 import type { ScalarParserFn } from "../pg/oids.ts";
 import {
@@ -34,6 +35,7 @@ import {
   FetchBackoffError,
   isRetryableHttpStatus,
   parseRetryAfterMs,
+  readJsonBatches,
   resolveClientUrl,
   resolveHeaderRecord,
   serializeBigIntSafe,
@@ -393,28 +395,29 @@ export class ShapeStream {
       );
     }
 
-    const payload = (await res.json()) as {
-      metadata: SnapshotMetadata;
-      data: ChangeMessage[];
-    };
-    if (!payload || !Array.isArray(payload.data)) {
-      throw new FetchBackoffError(
-        "Electric subset expected JSON object with `data` array",
-        res.status
-      );
-    }
-
     const respSchema = res.headers.get(SHAPE_SCHEMA_HEADER);
     const activeSchema = respSchema
       ? (JSON.parse(respSchema) as ShapeSchema)
       : this.engine.currentSchema;
 
-    const parsedData = activeSchema
-      ? (this.engine.deserializeMessages(
-          payload.data,
-          activeSchema
-        ) as ChangeMessage[])
-      : payload.data;
+    const parse = (rows: ChangeMessage[]) => activeSchema
+      ? this.engine.deserializeMessages(rows, activeSchema) as ChangeMessage[]
+      : rows;
+    let payload: { metadata: SnapshotMetadata; data: ChangeMessage[] };
+    if (res.headers.get(JSON_BATCH_HEADER) === "lines-v1" && res.body) {
+      const { metadata, data } = await readJsonBatches(res.body, parse, abortSignal);
+      if (!metadata) throw new Error("Expected subset metadata");
+      payload = { metadata, data };
+    } else {
+      payload = await res.json();
+      if (!payload || !Array.isArray(payload.data)) {
+        throw new FetchBackoffError(
+          "Electric subset expected JSON object with `data` array",
+          res.status
+        );
+      }
+      payload.data = parse(payload.data);
+    }
 
     if (activeSchema && !this.engine.currentSchema) {
       this.engine.currentSchema = activeSchema;
@@ -422,7 +425,7 @@ export class ShapeStream {
 
     return {
       metadata: payload.metadata,
-      data: parsedData,
+      data: payload.data,
       responseHandle: res.headers.get(SHAPE_HANDLE_HEADER),
       responseOffset: res.headers.get(CHUNK_LAST_OFFSET_HEADER),
     };

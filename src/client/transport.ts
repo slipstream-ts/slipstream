@@ -17,6 +17,7 @@ import {
   LIVE_CACHE_BUSTER_HEADER,
   SHAPE_HANDLE_HEADER,
   SHAPE_SCHEMA_HEADER,
+  JSON_BATCH_HEADER,
 } from "../http/headers.ts";
 import { compareNumericOffsets, parseConcreteOffset } from "../offset.ts";
 import { MessageParser, type ScalarParserFn } from "../pg/oids.ts";
@@ -25,6 +26,7 @@ import {
   isControlMessage,
   isEventMessage,
   type ChangeMessage,
+  type SnapshotMetadata,
   type ShapeLogMessage,
   type ShapeOffset,
   type ShapeSchema,
@@ -670,11 +672,35 @@ function watchBody(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
   };
 }
 
-/**
- * Reads an HTTP `Response` body incrementally while rearming `watchdog` on every arriving
- * byte chunk so slow/large responses that are actively streaming bytes never spuriously
- * trigger the silence watchdog, while genuinely stalled connections abort promptly.
- */
+// All non-SSE response readers share the same cancellation and watchdog
+// rules. A parse error stops the download without waiting for cancellation.
+async function consumeText(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  watchdog: LiveRequestWatchdog | undefined,
+  consume: (text: string) => void
+): Promise<void> {
+  const { reader, cancel, release } = watchBody(body, signal);
+  const decoder = new TextDecoder();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (signal.aborted) throw signal.reason;
+      if (done) break;
+      watchdog?.rearm();
+      const text = decoder.decode(value, { stream: true });
+      if (text) consume(text);
+    }
+    const tail = decoder.decode();
+    if (tail) consume(tail);
+  } catch (error) {
+    cancel();
+    throw error;
+  } finally {
+    release();
+  }
+}
+
 export async function readResponseTextWithWatchdog(
   res: Response,
   watchdog: LiveRequestWatchdog
@@ -684,26 +710,56 @@ export async function readResponseTextWithWatchdog(
     watchdog.rearm();
     return text;
   }
-  const { reader, release } = watchBody(res.body, watchdog.signal);
-  const decoder = new TextDecoder("utf-8");
   const chunks: string[] = [];
-  try {
-    while (true) {
-      const readRes = await reader.read();
-      if (watchdog.signal.aborted) throw watchdog.signal.reason;
-      if (readRes.done) {
-        const tail = decoder.decode();
-        if (tail) chunks.push(tail);
-        return chunks.join("");
+  await consumeText(res.body, watchdog.signal, watchdog, text => chunks.push(text));
+  return chunks.join("");
+}
+
+// Decode only marked responses. Network reads may split any UTF-8 sequence.
+// Parse complete groups as they arrive, but publish only after the closing
+// delimiter and EOF so a truncated page never commits a partial transaction.
+export async function readJsonBatches<T>(
+  body: ReadableStream<Uint8Array>,
+  parse: (rows: T[]) => T[],
+  signal: AbortSignal,
+  watchdog?: LiveRequestWatchdog
+): Promise<{ metadata?: SnapshotMetadata; data: T[] }> {
+  let batchCount = 0;
+  let opened = false;
+  const data: T[] = [];
+  let metadata: SnapshotMetadata | undefined;
+  const parts: string[] = [];
+  await consumeText(body, signal, watchdog, text => {
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length - 1; i++) {
+      parts.push(lines[i]!);
+      const line = parts.join("");
+      parts.length = 0;
+      if (!opened) {
+        opened = true;
+        if (line === "[") continue;
+        if (!line.endsWith(',"data":[')) throw new Error("Invalid snapshot header");
+        const head = JSON.parse(line + "]}");
+        if (!head.metadata || !Array.isArray(head.data) || head.data.length) {
+          throw new Error("Invalid snapshot header");
+        }
+        metadata = head.metadata;
+        continue;
       }
-      watchdog.rearm();
-      if (readRes.value && readRes.value.byteLength > 0) {
-        chunks.push(decoder.decode(readRes.value, { stream: true }));
+      if (!line || (batchCount && !line.startsWith(","))) {
+        throw new Error("Invalid JSON batch");
       }
+      const rows = JSON.parse("[" + (batchCount ? line.slice(1) : line) + "]");
+      if (!rows.length) throw new Error("Empty JSON batch");
+      batchCount++;
+      for (const row of parse(rows)) data.push(row);
     }
-  } finally {
-    release();
+    parts.push(lines[lines.length - 1]!);
+  });
+  if (!batchCount || parts.join("") !== (metadata ? "]}" : "]")) {
+    throw new Error("Incomplete JSON page");
   }
+  return { metadata, data };
 }
 
 export async function readResponseJsonWithWatchdog<T = unknown>(
@@ -1403,21 +1459,28 @@ export class ElectricSyncEngine {
           continue;
         }
 
-        const rawJson = await readResponseJsonWithWatchdog(res, watchdog);
-        if (watchdog.isAborted()) continue;
-        if (!Array.isArray(rawJson)) {
-          throw new FetchBackoffError(
-            `${this.cfg.errorPrefix} expected JSON array response body`,
-            res.status
-          );
-        }
         const proposedSchema = respSchemaRaw
           ? (JSON.parse(respSchemaRaw) as ShapeSchema)
           : this.currentSchema;
-        const messages = this.deserializeMessages(
-          rawJson as ShapeLogMessage[],
-          proposedSchema
-        );
+        let messages: ShapeLogMessage[];
+        if (res.headers.get(JSON_BATCH_HEADER) === "lines-v1" && res.body) {
+          const page = await readJsonBatches<ShapeLogMessage>(
+            res.body, rows => this.deserializeMessages(rows, proposedSchema),
+            watchdog.signal, watchdog
+          );
+          if (page.metadata) throw new FetchBackoffError("Expected a JSON array", res.status);
+          messages = page.data;
+        } else {
+          const rawJson = await readResponseJsonWithWatchdog(res, watchdog);
+          if (watchdog.isAborted()) continue;
+          if (!Array.isArray(rawJson)) {
+            throw new FetchBackoffError(
+              `${this.cfg.errorPrefix} expected JSON array response body`,
+              res.status
+            );
+          }
+          messages = this.deserializeMessages(rawJson, proposedSchema);
+        }
         if (watchdog.isAborted()) continue;
 
         let sawMustRefetch = false;

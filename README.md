@@ -30,6 +30,23 @@ stream.subscribe(messages => console.log(messages))
 - Servers can import `startServer` and `defineAuth` from `slipstream-ts/server`.
 - Run `npx slipstream-ts --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
 
+### Lower peak memory for large sync responses
+
+`ShapeStream` and `LiveQueryStream` parse large HTTP pages in batches as they arrive. This works automatically for initial sync, catch-up, long polling, and shape subsets. Subscribers still receive complete pages. Small responses keep the fast buffered path, and live SSE already streams events.
+
+In a [synthetic benchmark](bench/subset-memory.ts) of 715 messages with 339 MiB of text, **peak memory fell 65% on the server and 59% on the bundled client** for a subset snapshot. We also tested regular sync with a single 32 MiB page.
+
+| Median peak RSS | Before | With batching |
+| --- | ---: | ---: |
+| Shape subset, server | 1,704 MiB | 599 MiB |
+| Shape subset, client | 1,534 MiB | 630 MiB |
+| Shape sync, client | 299 MiB | 253 MiB |
+| Live SQL sync, client | 300 MiB | 253 MiB |
+
+Five runs per version against [the previous implementation](https://github.com/WattsBros/slipstream-ts/commit/eaeedbf), Node 24.22.3 on macOS ARM64, separate processes, uncompressed HTTP. Run `node bench/subset-memory.ts 339 identity subset` or `node bench/subset-memory.ts 32 identity query`. The fixture starts with rows in memory and excludes Postgres, Electron rendering, and TanStack DB.
+
+The requested rows must still fit in memory. A single row can exceed the batch target. The direct `/v1/query?format=rows` endpoint streams large JSON responses after materializing the result. Callers using `response.json()` still buffer that whole document.
+
 ## Local Quick Start
 
 Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because the server uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).

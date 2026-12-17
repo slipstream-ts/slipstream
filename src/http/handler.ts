@@ -13,6 +13,7 @@ import {
   isTransientDatabaseError,
   jsonErrorPlan,
   jsonPlan,
+  snapshotPlan,
   initialChangesOnlyPlan,
   MAX_REQUEST_BODY_BYTES,
   mustRefetchPlan,
@@ -1001,11 +1002,7 @@ async function serveSubsetSnapshotPlan(
       sendCacheHeaders,
     });
 
-    return {
-      status: 200,
-      headers,
-      body: { kind: "text", text: JSON.stringify({ metadata, data }) },
-    };
+    return snapshotPlan(headers, { metadata }, "data", data);
   } catch (err) {
     if (err instanceof ShapeValidationError) {
       return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);

@@ -22,5 +22,7 @@ it("leaves later slices untouched when a large response is cancelled", async () 
 
 it("streams large JSON arrays with intact separators, Unicode and trailing control", async () => {
   const items = Array.from({ length: 17 }, (_, id) => JSON.stringify({ id, text: "é".repeat(65536) }));
-  assert.equal(await response(items).text(), '[' + items.join(',') + ',{"done":true}]');
+  const res = response(items);
+  assert.equal(res.headers.get("slipstream-json-batches"), "lines-v1");
+  assert.equal((await res.text()).replaceAll("\n", ""), '[' + items.join(',') + ',{"done":true}]');
 });
