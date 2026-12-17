@@ -19,7 +19,7 @@ import {
   mergeHeaderToken,
   type SyncResponsePlan,
   applyCorsToResponse,
-  checkSecretAuth,
+  secretAuthSource,
   invalidPlainObjectReason,
   mustRefetchPlan,
   retryableUnavailablePlan,
@@ -123,8 +123,8 @@ export interface ElectricLiveQueryAuthTransform {
    */
   principalId?: string;
   /**
-   * Override `Cache-Control` visibility (defaults to `"private"` when `authorizeQuery` is active
-   * to prevent cross-user CDN caching, or `"public"` when `"public"` is specified).
+   * Responses default to private. A request that authenticates the server secret
+   * only through a bearer header stays private even when this is set to "public".
    */
   cache?: "private" | "public";
   /** Extra HTTP headers to attach to the `/v1/query` response */
@@ -925,11 +925,13 @@ export function createLiveQueryCoreHandler(
       return retryableUnavailablePlan("Sync service is starting replication, retry shortly", sendCacheHeaders);
     }
 
-    const hasValidSecret = checkSecretAuth(
+    const secretSource = secretAuthSource(
       url,
       request.getHeader("authorization"),
       options.secret
     );
+    const hasValidSecret = secretSource !== null;
+    const secretOnlyInHeader = secretSource === "header";
 
     // When no query auth hook can handle this method, enforce `options.secret` if set
     const canDelegateToAuth =
@@ -1123,7 +1125,7 @@ export function createLiveQueryCoreHandler(
         } else if (authRes.andWhere !== undefined) {
           principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
         }
-        if (authRes.cache === "public") {
+        if (authRes.cache === "public" && !secretOnlyInHeader) {
           forcePrivateCache = false;
         }
         extraAuthHeaders = authRes.headers;

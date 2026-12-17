@@ -8,7 +8,7 @@
 import { randomInt } from "node:crypto";
 import {
   applyCorsToPlan,
-  checkSecretAuth,
+  secretAuthSource,
   DEFAULT_STREAMING_JSON_CHAR_THRESHOLD,
   isTransientDatabaseError,
   jsonErrorPlan,
@@ -262,19 +262,13 @@ export function createElectricCoreHandler(
       );
     }
 
-    const hasValidSecret = checkSecretAuth(
+    const secretSource = secretAuthSource(
       url,
       req.getHeader("authorization"),
       options.secret
     );
-    // True when only the `Authorization` header proved the secret. The URL then
-    // carries no credential, so a shared cache keyed on the URL would replay the
-    // response to callers without the secret (#73): such responses stay `private`.
-    const secretOnlyInHeader = Boolean(
-      options.secret &&
-        hasValidSecret &&
-        !checkSecretAuth(url, null, options.secret)
-    );
+    const hasValidSecret = secretSource !== null;
+    const secretOnlyInHeader = secretSource === "header";
     if (secretOnlyInHeader) sendCacheHeaders = false;
     if (options.secret) {
       const canDelegateToAuth =

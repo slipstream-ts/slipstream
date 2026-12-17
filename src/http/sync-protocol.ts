@@ -147,20 +147,18 @@ export function constantTimeSecretEqual(a: string | null, b: string): boolean {
   return timingSafeEqual(da, db);
 }
 
-export function checkSecretAuth(
+/** Header-only credentials cannot authorize a shared cache entry keyed by URL (#73). */
+export function secretAuthSource(
   url: URL,
   authHeader: string | null,
   secret?: string
-): boolean {
-  if (!secret) return false;
-  const qSecret = url.searchParams.get("secret");
-  const bearer = authHeader?.startsWith("Bearer ")
-    ? authHeader.slice(7).trim()
-    : null;
-  return (
-    constantTimeSecretEqual(qSecret, secret) ||
-    constantTimeSecretEqual(bearer, secret)
-  );
+): "url" | "header" | null {
+  if (!secret) return null;
+  if (constantTimeSecretEqual(url.searchParams.get("secret"), secret)) return "url";
+  if (authHeader?.startsWith("Bearer ") && constantTimeSecretEqual(authHeader.slice(7).trim(), secret)) {
+    return "header";
+  }
+  return null;
 }
 
 export function applyCorsToResponse(
