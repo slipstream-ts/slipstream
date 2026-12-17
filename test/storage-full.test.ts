@@ -357,11 +357,11 @@ describe("a commit that could not be stored is sent again", () => {
     }
     await server.liveQueryManager.applyTransaction(tx);
   }
-  /** Reads a live query to up-to-date, folding its messages into key -> row and position. */
+  /** Reads a live query to up-to-date, folding its messages into key -> row and sort key. */
   async function readQuery(
     server: RunningElectricServer,
     url: string,
-    rows = new Map<string, { value: RowData; position?: number }>(),
+    rows = new Map<string, { value: RowData; sortKey?: string }>(),
     from: { handle?: string; offset: string } = { offset: "-1" }
   ) {
     let { handle, offset } = from;
@@ -382,17 +382,24 @@ describe("a commit that could not be stored is sent again", () => {
         const prev = rows.get(m.key);
         rows.set(m.key, {
           value: { ...prev?.value, ...m.value },
-          position: m.headers.op_position ?? prev?.position,
+          sortKey: m.headers.sort_key ?? prev?.sortKey,
         });
       }
       if (upToDate) break;
     }
     return { rows, handle, offset };
   }
-  const byRow = (rows: Map<string, { value: RowData; position?: number }>) =>
-    [...rows.values()].map((r) => `${r.value.id}@${r.position}`).sort();
+  /** The ids in the order a client shows them: by sort key, then by message key. */
+  const idsInOrder = (rows: Map<string, { value: RowData; sortKey?: string }>) => {
+    const entries = [...rows.entries()];
+    for (const [key, r] of entries) assert.equal(typeof r.sortKey, "string", `no sort key for ${key}`);
+    entries.sort(([ka, a], [kb, b]) =>
+      a.sortKey! < b.sortKey! ? -1 : a.sortKey! > b.sortKey! ? 1 : ka < kb ? -1 : ka > kb ? 1 : 0
+    );
+    return entries.map(([, r]) => r.value.id);
+  };
 
-  it("an ordered query's followers get the positions it moved", async () => {
+  it("an ordered query's followers get the row a resent commit put ahead of the others", async () => {
     const rows: RowData[] = [{ id: 1, score: 10 }, { id: 2, score: 20 }, { id: 3, score: 30 }];
     const dir = mkdtempSync(join(tmpdir(), "storage-full-order-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
@@ -406,18 +413,18 @@ describe("a commit that could not be stored is sent again", () => {
     });
     try {
       for (const sql of ["SELECT id, score FROM items ORDER BY score", "SELECT id, score FROM items ORDER BY score LIMIT 2"]) {
-        const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
+        const url = `http://localhost/v1/query?sort_keys=1&sql=${encodeURIComponent(sql)}`;
         await readQuery(server, url);
       }
-      // A row ahead of the others: each of them moves down one place.
+      // A row ahead of the others.
       rows.push({ id: 4, score: 5 });
       await failThenResend(server, store, insertItem(20n, 4, 5));
       for (const [sql, expected] of [
-        ["SELECT id, score FROM items ORDER BY score", ["1@1", "2@2", "3@3", "4@0"]],
-        ["SELECT id, score FROM items ORDER BY score LIMIT 2", ["1@1", "4@0"]],
+        ["SELECT id, score FROM items ORDER BY score", [4, 1, 2, 3]],
+        ["SELECT id, score FROM items ORDER BY score LIMIT 2", [4, 1]],
       ] as const) {
-        const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
-        assert.deepEqual(byRow((await readQuery(server, url)).rows), expected, sql);
+        const url = `http://localhost/v1/query?sort_keys=1&sql=${encodeURIComponent(sql)}`;
+        assert.deepEqual(idsInOrder((await readQuery(server, url)).rows), expected, sql);
       }
     } finally {
       await server.stop();
@@ -593,7 +600,7 @@ describe("a commit that could not be stored is sent again", () => {
         assert.equal(res.status, 200, await res.clone().text());
       }
       const result = await readQuery(server, url);
-      assert.deepEqual(byRow(result.rows).map((r) => r.split("@")[0]).sort(), ["1", "3"]);
+      assert.deepEqual([...result.rows.values()].map((r) => String(r.value.id)).sort(), ["1", "3"]);
     } finally {
       await server.stop();
       store.close();

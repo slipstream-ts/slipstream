@@ -28,6 +28,7 @@ import {
 } from "@tanstack/db-ivm";
 import type { FuncCall, Node, SortBy } from "libpg-query";
 import { JSON_NULL } from "../pg/oids.ts";
+import { hasOwn, setOwn } from "../own-keys.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import { chargeEvalSteps } from "./eval-limits.ts";
 import type {
@@ -150,9 +151,9 @@ function toTaggedJsonValue(val: unknown): unknown {
     const sortedKeys = Object.keys(rec).sort();
     const out: Record<string, unknown> = {};
     for (const k of sortedKeys) {
-      out[k] = toTaggedJsonValue(rec[k]);
+      setOwn(out, k, toTaggedJsonValue(rec[k]));
     }
-    if ("$ivm" in rec) {
+    if (hasOwn(rec, "$ivm")) {
       return { $ivm: "esc", o: out };
     }
     return out;
@@ -204,7 +205,7 @@ function fromTaggedJsonValue(raw: unknown): unknown {
         const inner = (rec.o ?? {}) as Record<string, unknown>;
         const out: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(inner)) {
-          out[k] = fromTaggedJsonValue(v);
+          setOwn(out, k, fromTaggedJsonValue(v));
         }
         return out;
       }
@@ -212,7 +213,7 @@ function fromTaggedJsonValue(raw: unknown): unknown {
   }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) {
-    out[k] = fromTaggedJsonValue(v);
+    setOwn(out, k, fromTaggedJsonValue(v));
   }
   return out;
 }
@@ -492,7 +493,7 @@ function parsePgTemporalEpochMicros(raw: string): bigint | null {
   return utcMicros;
 }
 
-function encodeNonNullValuePrefixFree(
+export function encodeNonNullValuePrefixFree(
   out: number[],
   val: unknown,
   temporalMode: TemporalEncodingMode = "iso-heuristic"

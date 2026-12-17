@@ -18,6 +18,7 @@ import {
 } from "../engine/key.ts";
 import type { ReplicaMode, ShapeDefinition, SubsetParams } from "../types.ts";
 import { compileWhereClause } from "../where/evaluator.ts";
+import { setOwn } from "../own-keys.ts";
 import {
   SqlSyntaxError,
   tokenizeWhereClause,
@@ -836,7 +837,7 @@ function derivePrincipalIdFromUserAndPolicies(
   for (const k of keys) {
     const tp = tablePolicies[k]!;
     if (tp.where !== undefined) {
-      scoped[k] = tp.where;
+      setOwn(scoped, k, tp.where);
       hasWhere = true;
     }
   }
@@ -2258,7 +2259,7 @@ export function normalizeAuthParams(
     const rec = input as Record<string, unknown>;
     for (const [rawKey, value] of Object.entries(rec)) {
       const cleanKey = rawKey.startsWith("$") ? rawKey.slice(1) : rawKey;
-      out[cleanKey] = normalizeJsonSafeParamValue(value);
+      setOwn(out, cleanKey, normalizeJsonSafeParamValue(value));
     }
   }
 

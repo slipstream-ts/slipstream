@@ -65,13 +65,60 @@ export type LiveQuerySubscriber<T extends RowData = RowData> = (
   messages: ShapeLogMessage[]
 ) => void | Promise<void>;
 
+interface RowEntry<T> {
+  readonly key: string;
+  readonly row: T;
+  /** `headers.sort_key`: the row's place in a query with `ORDER BY`. */
+  readonly sortKey?: string;
+  /** `headers.op_position`, from a server older than `sort_key`. */
+  readonly rank?: number;
+}
+
+/** Result order: by sort key (code units), then by message key. */
+function compareBySortKey(
+  aSortKey: string,
+  aKey: string,
+  bSortKey: string,
+  bKey: string
+): number {
+  if (aSortKey < bSortKey) return -1;
+  if (aSortKey > bSortKey) return 1;
+  return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
+}
+
+/** Index of the first entry that does not sort before `(sortKey, key)`. */
+function lowerBound<T>(
+  entries: ReadonlyArray<RowEntry<T>>,
+  sortKey: string,
+  key: string
+): number {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const e = entries[mid]!;
+    if (compareBySortKey(e.sortKey!, e.key, sortKey, key) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** A batch with more changes than this is cheaper to sort once than to place one by one. */
+const MAX_CHANGES_PLACED_ONE_BY_ONE = 64;
+
 export class LiveQueryStream<T extends RowData = RowData> {
   private readonly options: LiveQueryStreamOptions;
   private activeParams: readonly unknown[] | Record<string, unknown> | undefined;
   private readonly engine: ElectricSyncEngine;
   private readonly subscribers = new Set<LiveQuerySubscriber<T>>();
   private readonly stateListeners = new Set<() => void>();
-  private readonly rowsByKey = new Map<string, { row: T; rank?: number }>();
+  private readonly rowsByKey = new Map<string, RowEntry<T>>();
+  /**
+   * The rows in result order when every row has a sort key, kept up to date change by
+   * change. `null` until `rows` is read, after a large batch, and for results without
+   * sort keys.
+   */
+  private ordered: RowEntry<T>[] | null = null;
   private upToDateWaiters: Array<{
     resolve: () => void;
     reject: (err: Error) => void;
@@ -102,6 +149,7 @@ export class LiveQueryStream<T extends RowData = RowData> {
         this.applyValidatedBatch(messages, sawUpToDate),
       onReset: () => {
         this.rowsByKey.clear();
+        this.ordered = null;
         this.notifyStateListeners();
       },
       onErrorStateChange: (err, isFatal) => {
@@ -170,17 +218,52 @@ export class LiveQueryStream<T extends RowData = RowData> {
     };
   }
 
+  /**
+   * The current result. A query with `ORDER BY` is in that order: the server sends a
+   * `sort_key` with every row, and rows are ordered by it, then by message key.
+   */
   public get rows(): T[] {
+    if (this.ordered) return this.ordered.map((e) => e.row);
+
+    let withSortKey = 0;
+    let withRank = false;
     for (const entry of this.rowsByKey.values()) {
-      if (entry.rank === undefined) continue;
-      const entries = [...this.rowsByKey.entries()];
+      if (entry.sortKey !== undefined) withSortKey++;
+      else if (entry.rank !== undefined) withRank = true;
+    }
+
+    if (withSortKey > 0) {
+      const entries = [...this.rowsByKey.values()];
+      if (withSortKey === entries.length) {
+        entries.sort((a, b) =>
+          compareBySortKey(a.sortKey!, a.key, b.sortKey!, b.key)
+        );
+        this.ordered = entries;
+      } else {
+        // Rows without a sort key (read from a log written before the server sent
+        // them) go last until the server has sent theirs.
+        entries.sort((a, b) => {
+          if (a.sortKey === undefined || b.sortKey === undefined) {
+            if (a.sortKey !== undefined) return -1;
+            if (b.sortKey !== undefined) return 1;
+            return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+          }
+          return compareBySortKey(a.sortKey, a.key, b.sortKey, b.key);
+        });
+      }
+      return entries.map((e) => e.row);
+    }
+
+    if (withRank) {
+      // A server from before `sort_key`: absolute positions.
+      const entries = [...this.rowsByKey.values()];
       entries.sort((a, b) => {
-        const ra = a[1].rank ?? Number.MAX_SAFE_INTEGER;
-        const rb = b[1].rank ?? Number.MAX_SAFE_INTEGER;
+        const ra = a.rank ?? Number.MAX_SAFE_INTEGER;
+        const rb = b.rank ?? Number.MAX_SAFE_INTEGER;
         if (ra !== rb) return ra - rb;
-        return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+        return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
       });
-      return entries.map(([, v]) => v.row);
+      return entries.map((e) => e.row);
     }
     return Array.from(this.rowsByKey.values(), (entry) => entry.row);
   }
@@ -240,6 +323,7 @@ export class LiveQueryStream<T extends RowData = RowData> {
       Boolean(args.handle) && args.offset !== "-1" && args.offset !== "now";
 
     u.searchParams.set("offset", args.offset);
+    u.searchParams.set("sort_keys", "1");
     if (hasConcreteHandle && args.handle) {
       u.searchParams.set("handle", args.handle);
     }
@@ -293,25 +377,82 @@ export class LiveQueryStream<T extends RowData = RowData> {
     }
   }
 
+  /** Takes `entry` out of `ordered`; gives the order up if it is not where it should be. */
+  private removeFromOrdered(entry: RowEntry<T>): void {
+    const ordered = this.ordered;
+    if (!ordered) return;
+    if (entry.sortKey === undefined) {
+      this.ordered = null;
+      return;
+    }
+    const at = lowerBound(ordered, entry.sortKey, entry.key);
+    if (ordered[at]?.key !== entry.key) {
+      this.ordered = null;
+      return;
+    }
+    ordered.splice(at, 1);
+  }
+
+  private setRow(entry: RowEntry<T>): void {
+    const prev = this.rowsByKey.get(entry.key);
+    this.rowsByKey.set(entry.key, entry);
+    if (!this.ordered) return;
+    if (entry.sortKey === undefined) {
+      this.ordered = null;
+      return;
+    }
+    if (prev) {
+      if (prev.sortKey === entry.sortKey) {
+        // Same place: swap the row in.
+        const at = lowerBound(this.ordered, entry.sortKey, entry.key);
+        if (this.ordered[at]?.key === entry.key) this.ordered[at] = entry;
+        else this.ordered = null;
+        return;
+      }
+      this.removeFromOrdered(prev);
+      if (!this.ordered) return;
+    }
+    this.ordered.splice(
+      lowerBound(this.ordered, entry.sortKey, entry.key),
+      0,
+      entry
+    );
+  }
+
   private applyValidatedBatch(
     messages: ShapeLogMessage[],
     sawUpToDate: boolean
   ): void {
+    if (this.ordered) {
+      let changes = 0;
+      for (const msg of messages) {
+        if (isChangeMessage(msg)) changes++;
+      }
+      if (changes > MAX_CHANGES_PLACED_ONE_BY_ONE) this.ordered = null;
+    }
+
     for (const msg of messages) {
       if (!isChangeMessage(msg)) continue;
       const op = msg.headers.operation;
+      const sortKey = msg.headers.sort_key;
       const rank = msg.headers.op_position;
       if (op === "delete") {
-        this.rowsByKey.delete(msg.key);
+        const prev = this.rowsByKey.get(msg.key);
+        if (prev) {
+          this.rowsByKey.delete(msg.key);
+          this.removeFromOrdered(prev);
+        }
       } else if (op === "insert") {
-        this.rowsByKey.set(msg.key, { row: msg.value as T, rank });
+        this.setRow({ key: msg.key, row: msg.value as T, sortKey, rank });
       } else if (op === "update") {
         const prev = this.rowsByKey.get(msg.key);
         const merged = prev
           ? ({ ...prev.row, ...msg.value } as T)
           : (msg.value as T);
-        this.rowsByKey.set(msg.key, {
+        this.setRow({
+          key: msg.key,
           row: merged,
+          sortKey: sortKey ?? prev?.sortKey,
           rank: rank ?? prev?.rank,
         });
       }
