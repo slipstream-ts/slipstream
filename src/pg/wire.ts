@@ -954,16 +954,10 @@ export class PostgresWireClient {
     const settings = pgSessionSettings(this.serverVersionNum);
     try {
       await this.query(settings.join("; "));
-      return;
     } catch {
-      // Fallback for mock servers that parse single statements only
-    }
-    for (const stmt of settings) {
-      try {
-        await this.query(stmt);
-      } catch {
-        // Ignore if unsupported on mock server
-      }
+      // Some servers only accept one statement at a time. Never use a
+      // connection if a required setting such as row_security failed.
+      for (const stmt of settings) await this.query(stmt);
     }
   }
 
