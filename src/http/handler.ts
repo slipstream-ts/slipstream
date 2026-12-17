@@ -58,8 +58,10 @@ import {
 } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import { PostgresQueryError } from "../pg/wire.ts";
+import { rowSecurityRefusalMessage } from "../pg/row-security.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
+import { hasOwn } from "../own-keys.ts";
 import { SubsetAnswerOffsets } from "./subset-answer-offsets.ts";
 import type {
   LogMode,
@@ -740,7 +742,7 @@ export function createElectricCoreHandler(
             logCancelledRead(err, parsedReq.definition);
             return transientDatabaseErrorPlan(sendCacheHeaders);
           }
-          return jsonErrorPlan(message, 400, sendCacheHeaders);
+          return jsonErrorPlan(rowSecurityRefusalMessage(err) ?? message, 400, sendCacheHeaders);
         }
       }
     }
@@ -962,7 +964,7 @@ function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean
   const bKeys = Object.keys(bParams);
   if (aKeys.length !== bKeys.length) return false;
   for (const k of aKeys) {
-    if (aParams[k] !== bParams[k]) return false;
+    if (!hasOwn(bParams, k) || aParams[k] !== bParams[k]) return false;
   }
   return true;
 }
@@ -1031,7 +1033,7 @@ async function serveSubsetSnapshotPlan(
     const unavailable = serviceUnavailablePlanFor(err, sendCacheHeaders);
     if (unavailable) return unavailable;
     return jsonErrorPlan(
-      err instanceof Error ? err.message : "Invalid subset query",
+      rowSecurityRefusalMessage(err) ?? (err instanceof Error ? err.message : "Invalid subset query"),
       400,
       sendCacheHeaders
     );
@@ -1273,7 +1275,9 @@ function extractSubsetParams(
 
   let hasAnySubsetParam = method === "POST" || hasQuerySubsetParam;
   const subset: SubsetParams = {};
-  const subsetParamsObj: Record<string, unknown> = {};
+  // No prototype: keys come from the request, and `Object.assign` with a `__proto__`
+  // member would otherwise replace the prototype instead of adding a member (issue 306).
+  const subsetParamsObj = Object.create(null) as Record<string, unknown>;
 
   if (hasQuerySubsetParam) {
     if (sp.has("subset__where")) {

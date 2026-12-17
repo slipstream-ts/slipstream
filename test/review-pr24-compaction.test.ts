@@ -307,3 +307,30 @@ it("keeps larger shared incremental pages independent across clients and writes"
     store.close();
   }
 });
+
+it("leaves checkpoints and resumable pages alone when the head needs no folding", () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  try {
+    initStore(store, 120);
+    const entries = Array.from({ length: 10 }, (_, n) =>
+      change(BigInt(n + 1), 0, String(n), "insert", { id: String(n) }));
+    store.appendBatch(HANDLE, entries, [], "10_0");
+    store.appendBatch(HANDLE, [change(11n, 0, "1", "update", { v: "tail" })], [], "11_0");
+    const pages = () => ["-1", ...entries.map(e => e.offset)].map(offset =>
+      store.readChunkRaw(HANDLE, offset, 100));
+    const expected = pages();
+    const { db } = store.getSharedSqliteHandle();
+    const changes = () => db.prepare("SELECT total_changes() AS n").get();
+    const before = changes();
+    assert.deepEqual(store.compact(HANDLE, { keepTailCount: 1 }), {
+      removedEntries: 0, remainingEntries: 11,
+    });
+    assert.deepEqual(changes(), before);
+    assert.deepEqual(pages(), expected);
+    // Purging still advances the watermark even without a deletion to remove.
+    store.compact(HANDLE, { keepTailCount: 1, purgeTombstones: true });
+    assert.equal(store.getShapeMeta(HANDLE)?.minValidOffset, "10_0");
+  } finally {
+    store.close();
+  }
+});
