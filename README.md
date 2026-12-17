@@ -8,8 +8,10 @@ Connects directly to PostgreSQL logical replication (`wal_level = logical`) over
 
 ## Install
 
+Slipstream is in alpha. The default install follows the current release. If you previously installed `slipstream-ts@alpha`, run the command below to switch to the default.
+
 ```sh
-npm install slipstream-ts@alpha
+npm install slipstream-ts
 ```
 
 Use the browser client in your app. Import React hooks only in React projects and the server only in Node.js or Bun.
@@ -26,7 +28,7 @@ stream.subscribe(messages => console.log(messages))
 
 - React 18+ apps can import `useShape` and `useLiveQuery` from `slipstream-ts/react`.
 - Servers can import `startServer` and `defineAuth` from `slipstream-ts/server`.
-- Run `npx slipstream-ts@alpha --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
+- Run `npx slipstream-ts --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
 
 ## Local Quick Start
 
@@ -35,7 +37,7 @@ Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Nod
 ```bash
 DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
 HOST=127.0.0.1 ELECTRIC_INSECURE="true" \
-npx slipstream-ts@alpha
+npx slipstream-ts
 ```
 
 From a source checkout, run `npm ci` and use `npm start` in place of the npx command. Use insecure mode only for local development.
