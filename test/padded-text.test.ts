@@ -765,6 +765,12 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // A derived-table column holding a scalar subquery's row compares without its fields' padding.
     valueQuery("SELECT id, (v = ROW(ch))::text AS v FROM (SELECT id, ch, (SELECT ROW(ch)) AS v FROM {t}) s WHERE ch IS NOT NULL"),
     valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (SELECT ROW(ch)) AS v FROM {t}) s`),
+    // A char(n)[] tested against a subquery's bpchar[] compares without the elements' padding.
+    valueQuery("SELECT id, (chs IN (SELECT ARRAY['a ', 'zz']::bpchar[]))::text AS v FROM {t}"),
+    valueQuery("SELECT id, (chs = ANY(SELECT ARRAY['a ', 'zz']::bpchar[]))::text AS v FROM {t}"),
+    // A recursive CTE's row column keeps the anchor's row padding: compared without it, sent with it.
+    valueQuery("WITH RECURSIVE r(x) AS (SELECT ROW(ch) FROM {t} WHERE id = 10 UNION ALL SELECT x FROM r WHERE false) SELECT t.id, (r.x = ROW(t.ch))::text AS v FROM r CROSS JOIN {t} t WHERE t.ch IS NOT NULL"),
+    valueQuery(`WITH RECURSIVE r(x) AS (SELECT ROW(ch) FROM {t} WHERE id = 10 UNION ALL SELECT x FROM r WHERE false) SELECT t.id, (to_json(r.x)::text LIKE '%"a  "%')::text AS v FROM r CROSS JOIN {t} t`),
     // So do arrays of rows joined with ||.
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ARRAY[ROW(ch)])::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ROW(ch))::text LIKE '%"a  "%')::text AS v FROM {t}`),

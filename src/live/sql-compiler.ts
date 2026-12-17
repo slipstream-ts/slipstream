@@ -1954,6 +1954,9 @@ function compileRecursiveCte(
   const outColTypes = anchorRel.outputColumns.map((c) =>
     CORRELATED_KEPT_TYPES.has(c.typeName.toLowerCase()) ? c.typeName : undefined
   );
+  // Row columns of the anchor (ROW(ch)) are held with their char(n) fields padded: their slots
+  // carry the shape so comparison reads trim the fields and outputs keep them.
+  const outPadShapes = anchorRel.rowPadShapes;
   const unionKeyNormList = outColTypes.map((t, i): ((v: unknown) => unknown) | undefined =>
     isBpcharTypeName(t) || isBpcharArrayTypeName(t) ? trimBpcharValue : anchorRel.rowKeyNormalizers?.[i]
   );
@@ -2048,6 +2051,7 @@ function compileRecursiveCte(
             cteName,
             outColNames,
             outColTypes,
+            outPadShapes,
             workingTable,
             recursiveStmt,
             baseSnapshot,
@@ -2095,6 +2099,7 @@ function compileRecursiveCte(
     name,
     index: idx,
     ...(outColTypes[idx] ? { typeName: outColTypes[idx] } : {}),
+    ...(outPadShapes?.[idx] ? { padShape: outPadShapes[idx] } : {}),
   }));
 
   return {
@@ -2102,6 +2107,8 @@ function compileRecursiveCte(
     layout: new RowLayout(slots, { parent: env.domain.outerLayout }),
     outerSlotMap: new Map(),
     outputColumns: outColNames.map((name, idx) => ({ name, typeName: outColTypes[idx] ?? "text" })),
+    ...(anchorRel.rowKeyNormalizers ? { rowKeyNormalizers: anchorRel.rowKeyNormalizers } : {}),
+    ...(outPadShapes ? { rowPadShapes: outPadShapes } : {}),
   };
 }
 
@@ -2109,6 +2116,7 @@ function evaluateOneRecursiveStep(
   cteName: string,
   cteColNames: readonly string[],
   cteColTypes: ReadonlyArray<string | undefined>,
+  ctePadShapes: ReadonlyArray<PadShape | undefined> | undefined,
   workingTuples: readonly TupleValues[],
   recursiveStmt: SelectStmt,
   baseSnapshot: ReadonlyMap<string, TupleValues[]>,
@@ -2135,6 +2143,7 @@ function evaluateOneRecursiveStep(
     name,
     index: idx,
     ...(cteColTypes[idx] ? { typeName: cteColTypes[idx] } : {}),
+    ...(ctePadShapes?.[idx] ? { padShape: ctePadShapes[idx] } : {}),
   }));
   const workingRel: CompiledRelation = {
     stream: workingInput,
