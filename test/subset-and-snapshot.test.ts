@@ -376,7 +376,7 @@ it("streams large subsets as ordinary JSON and decodes batches across arbitrary 
 });
 
 it("does not commit a partial subset or advance its cursor on truncation", async () => {
-  const first = '{"metadata":{"snapshot_mark":7},"data":[\n{"value":{"id":1}}\n';
+  const first = '{"metadata":{"snapshot_mark":7,"xmin":"1","xmax":"2","xip_list":[],"database_lsn":"5"},"data":[\n{"value":{"id":1}}\n';
   for (const tail of ["", "]", "]}junk", '{"value":{"id":2}}\n]}', ',{\n]}']) {
     const stream = new ShapeStream({
       url: "http://localhost/v1/shape", params: { table: "items" }, offset: "now",
