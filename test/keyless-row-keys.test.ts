@@ -322,6 +322,55 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
     }
   });
 
+  it("keeps each text of rows the engine finds equal under its own key", async () => {
+    const t = `${table}_texts`;
+    const ids = `${table}_textids`;
+    await admin.query(`CREATE TABLE "${t}" (n int, j json)`);
+    await admin.query(`CREATE TABLE "${ids}" (id int PRIMARY KEY)`);
+    try {
+      await admin.query(`INSERT INTO "${ids}" VALUES (1)`);
+      await admin.query(`INSERT INTO "${t}" VALUES (1, '{"a":1}')`);
+      const rowsOf = async () => {
+        const res = await admin.query(`SELECT n::text, j::text FROM "${t}"`);
+        return res[0]!.rows
+          .map((r) => {
+            const row = r as Record<string, unknown>;
+            return JSON.stringify(Object.keys(row).sort().map((k) => [k, row[k] ?? null]));
+          })
+          .sort();
+      };
+      const plain = new Follower(base, `table=${t}`);
+      const withSubquery = new Follower(
+        base,
+        `table=${t}&where=${encodeURIComponent(`n IN (SELECT id FROM "${ids}")`)}`
+      );
+      const both = async () => {
+        const want = await rowsOf();
+        await settle(plain, want);
+        await settle(withSubquery, want);
+      };
+      await both();
+      // Equal for the engine, not for Postgres: two rows, each as Postgres wrote it.
+      await admin.query(`INSERT INTO "${t}" VALUES (1, '{ "a" : 1 }')`);
+      await both();
+      // The first one goes: the client drops that one, not the other.
+      await admin.query(`DELETE FROM "${t}" WHERE j::text = '{"a":1}'`);
+      await both();
+      // Both leave the subquery shape and come back.
+      await admin.query(`INSERT INTO "${t}" VALUES (1, '{"a": 1}')`);
+      await both();
+      await admin.query(`DELETE FROM "${ids}"`);
+      await settle(withSubquery, []);
+      await admin.query(`INSERT INTO "${ids}" VALUES (1)`);
+      await both();
+      await admin.query(`DELETE FROM "${t}"`);
+      await both();
+      for (const f of [plain, withSubquery]) assert.deepEqual(f.view(), []);
+    } finally {
+      await admin.query(`DROP TABLE IF EXISTS "${t}", "${ids}"`);
+    }
+  });
+
   it("forgets the key of a row that left the shape once the table no longer has it", async () => {
     const t = `${table}_gone`;
     const ids = `${table}_goneids`;
