@@ -10,7 +10,7 @@ export const CHUNK_LAST_OFFSET_HEADER = "electric-offset";
 export const SHAPE_SCHEMA_HEADER = "electric-schema";
 export const CHUNK_UP_TO_DATE_HEADER = "electric-up-to-date";
 export const LIVE_CACHE_BUSTER_HEADER = "electric-cursor";
-export const SUBSET_FORMAT_HEADER = "slipstream-subset-format";
+export const JSON_BATCH_HEADER = "slipstream-json-batches";
 export const SNAPSHOT_HEADER = "electric-snapshot";
 export const ELECTRIC_HAS_DATA_HEADER = "electric-has-data";
 
@@ -21,7 +21,7 @@ export const EXPOSED_ELECTRIC_HEADERS = [
   CHUNK_UP_TO_DATE_HEADER,
   LIVE_CACHE_BUSTER_HEADER,
   SNAPSHOT_HEADER,
-  SUBSET_FORMAT_HEADER,
+  JSON_BATCH_HEADER,
   ELECTRIC_HAS_DATA_HEADER,
   "retry-after",
 ].join(", ");

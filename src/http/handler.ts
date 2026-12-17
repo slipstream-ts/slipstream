@@ -13,6 +13,7 @@ import {
   isTransientDatabaseError,
   jsonErrorPlan,
   jsonPlan,
+  snapshotPlan,
   initialChangesOnlyPlan,
   MAX_REQUEST_BODY_BYTES,
   mustRefetchPlan,
@@ -84,7 +85,6 @@ import {
   computeNextLiveCursor,
   parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
-  SUBSET_FORMAT_HEADER,
 } from "./headers.ts";
 import {
   applyAuthTransformToDefinition,
@@ -950,31 +950,6 @@ function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean
   return true;
 }
 
-// Newlines outside JSON strings mark complete batches. Ordinary JSON clients
-// see the same object. Keep the projection fixed before yielding to other work.
-function subsetBody(metadata: SnapshotMetadata, data: unknown[]): SyncResponseBody {
-  const prefix = '{"metadata":' + JSON.stringify(metadata) + ',"data":[';
-  let i = 0;
-  function takeBatch(limit: number): string {
-    let text = "";
-    while (i < data.length && text.length < limit) {
-      text += (i ? "," : "") + JSON.stringify(data[i++]);
-    }
-    return text;
-  }
-  let batch = takeBatch(DEFAULT_STREAMING_JSON_CHAR_THRESHOLD);
-  if (i === data.length && batch.length < DEFAULT_STREAMING_JSON_CHAR_THRESHOLD) {
-    return { kind: "text", text: prefix + batch + "]}" };
-  }
-  function* slices() {
-    yield prefix + "\n" + batch;
-    batch = "";
-    while (i < data.length) yield "\n" + takeBatch(STREAMING_JSON_SLICE_TARGET_CHARS);
-    yield "\n]}";
-  }
-  return { kind: "json-slices", slices: slices() };
-}
-
 async function serveSubsetSnapshotPlan(
   method: string,
   shape: ShapeHandleView,
@@ -1027,11 +1002,7 @@ async function serveSubsetSnapshotPlan(
       sendCacheHeaders,
     });
 
-    const body = subsetBody(metadata, data);
-    if (body.kind === "json-slices") {
-      headers[SUBSET_FORMAT_HEADER] = "lines-v1";
-    }
-    return { status: 200, headers, body };
+    return snapshotPlan(headers, { metadata }, "data", data);
   } catch (err) {
     if (err instanceof ShapeValidationError) {
       return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);

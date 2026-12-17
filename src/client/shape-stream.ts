@@ -11,7 +11,7 @@ import {
   CHUNK_LAST_OFFSET_HEADER,
   SHAPE_HANDLE_HEADER,
   SHAPE_SCHEMA_HEADER,
-  SUBSET_FORMAT_HEADER,
+  JSON_BATCH_HEADER,
 } from "../http/headers.ts";
 import type { ScalarParserFn } from "../pg/oids.ts";
 import {
@@ -35,6 +35,7 @@ import {
   FetchBackoffError,
   isRetryableHttpStatus,
   parseRetryAfterMs,
+  readJsonBatches,
   resolveClientUrl,
   resolveHeaderRecord,
   serializeBigIntSafe,
@@ -45,56 +46,6 @@ import {
 } from "./transport.ts";
 
 export { FetchBackoffError, parseRetryAfterMs };
-
-// A marked subset is still a JSON object. The server puts the opening
-// envelope, complete groups of array elements, and closing ]} on separate
-// lines. Network chunks may split any character, including a UTF-8 sequence.
-async function readSubsetLines(
-  body: ReadableStream<Uint8Array>,
-  parse: (rows: ChangeMessage[]) => ChangeMessage[]
-): Promise<{ metadata: SnapshotMetadata; data: ChangeMessage[] }> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  const data: ChangeMessage[] = [];
-  let metadata: SnapshotMetadata | undefined;
-  const parts: string[] = [];
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const lines = decoder.decode(value, { stream: true }).split("\n");
-      for (let i = 0; i < lines.length - 1; i++) {
-        parts.push(lines[i]!);
-        const line = parts.join("");
-        parts.length = 0;
-        if (!metadata) {
-          const head = JSON.parse(line + "]}");
-          if (!head.metadata || !Array.isArray(head.data) || head.data.length) {
-            throw new Error("Invalid subset header");
-          }
-          metadata = head.metadata;
-          continue;
-        }
-        if (!line || (data.length && !line.startsWith(","))) {
-          throw new Error("Invalid subset batch");
-        }
-        const rows = JSON.parse("[" + (data.length ? line.slice(1) : line) + "]");
-        if (!rows.length) throw new Error("Empty subset batch");
-        for (const row of parse(rows)) data.push(row);
-      }
-      parts.push(lines[lines.length - 1]!);
-    }
-    if (!metadata || !data.length || parts.join("") + decoder.decode() !== "]}") {
-      throw new Error("Incomplete subset snapshot");
-    }
-    return { metadata, data };
-  } catch (error) {
-    void reader.cancel().catch(() => {});
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
-}
 
 export type ShapeHeaderValueProvider = ClientHeaderValueProvider;
 
@@ -453,8 +404,10 @@ export class ShapeStream {
       ? this.engine.deserializeMessages(rows, activeSchema) as ChangeMessage[]
       : rows;
     let payload: { metadata: SnapshotMetadata; data: ChangeMessage[] };
-    if (res.headers.get(SUBSET_FORMAT_HEADER) === "lines-v1" && res.body) {
-      payload = await readSubsetLines(res.body, parse);
+    if (res.headers.get(JSON_BATCH_HEADER) === "lines-v1" && res.body) {
+      const { metadata, data } = await readJsonBatches(res.body, parse, abortSignal);
+      if (!metadata) throw new Error("Expected subset metadata");
+      payload = { metadata, data };
     } else {
       payload = await res.json();
       if (!payload || !Array.isArray(payload.data)) {

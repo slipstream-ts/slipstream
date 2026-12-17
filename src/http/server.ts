@@ -15,7 +15,7 @@ import {
   baseCorsHeaders,
   parseCorsOrigins,
 } from "./headers.ts";
-import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken } from "./sync-protocol.ts";
+import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken, prepareJsonBody } from "./sync-protocol.ts";
 import {
   checkDatabaseHistory,
   HistoryDivergedError,
@@ -58,8 +58,6 @@ import {
   createElectricCoreHandler,
   webHandlerFromCore,
   PayloadTooLargeError,
-  rawJsonArrayExceedsChars,
-  yieldRawJsonArraySlices,
   type ElectricHttpHandlerOptions,
   type ElectricResponsePlan,
 } from "./handler.ts";
@@ -1080,8 +1078,8 @@ export async function startElectricServer(
         }
         case "json-slices":
         case "raw-json-array": {
-          const body = plan.body;
-          if (body.kind === "raw-json-array" && !rawJsonArrayExceedsChars(body.rawItems, body.trailingJson)) {
+          const body = prepareJsonBody(plan.body, plan.headers);
+          if (body.kind === "raw-json-array") {
             const { rawItems, trailingJson } = body;
             if (parsedUrl.searchParams.get("offset") === "-1") {
               hasSnapshotSlot = await initialPages.acquire(getSignal());
@@ -1106,7 +1104,7 @@ export async function startElectricServer(
             res,
             plan.status,
             plan.headers,
-            body.kind === "json-slices" ? body.slices : yieldRawJsonArraySlices(body.rawItems, body.trailingJson),
+            body.slices,
             useGzip
           );
           return;

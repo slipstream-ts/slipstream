@@ -333,8 +333,8 @@ it("streams large subsets as ordinary JSON and decodes batches across arbitrary 
     const url = "http://localhost/v1/shape?table=items&log=changes_only&offset=-1&subset__order_by=id";
     const response = await server.handler(new Request(url, { headers: { origin: "https://example.org" } }));
     assert.equal(response.status, 200);
-    assert.match(response.headers.get("access-control-expose-headers")!, /slipstream-subset-format/);
-    assert.equal(response.headers.get("slipstream-subset-format"), "lines-v1");
+    assert.match(response.headers.get("access-control-expose-headers")!, /slipstream-json-batches/);
+    assert.equal(response.headers.get("slipstream-json-batches"), "lines-v1");
     const bytes = new Uint8Array(await response.arrayBuffer());
     const wire = JSON.parse(new TextDecoder().decode(bytes));
     assert.equal(wire.data.length, rows.length);
@@ -381,7 +381,7 @@ it("does not commit a partial subset or advance its cursor on truncation", async
     const stream = new ShapeStream({
       url: "http://localhost/v1/shape", params: { table: "items" }, offset: "now",
       fetchClient: async () => new Response(first + tail, { headers: {
-        "slipstream-subset-format": "lines-v1", "electric-handle": "new", "electric-offset": "50_0",
+        "slipstream-json-batches": "lines-v1", "electric-handle": "new", "electric-offset": "50_0",
       } }),
     });
     stream.pause();

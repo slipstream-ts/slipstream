@@ -29,6 +29,7 @@ import {
 import type { ControlMessage, ShapeLogMessage, PostgresSnapshotWire } from "../types.ts";
 import {
   baseCorsHeaders,
+  JSON_BATCH_HEADER,
   buildShapeResponseHeadersRecord,
   computeNextLiveCursor,
   SHAPE_HANDLE_HEADER,
@@ -67,34 +68,82 @@ export function rawJsonArrayExceedsChars(
   return false;
 }
 
+// A single JSON document. Only the whitespace between complete groups
+// changes. Never split a row or rely on HTTP chunk boundaries.
+function* jsonBatches(
+  first: string,
+  next: () => string,
+  prefix: string,
+  suffix: string
+): Generator<string, void, undefined> {
+  yield prefix + "\n" + first;
+  first = "";
+  for (let batch = next(); batch; batch = next()) yield "\n," + batch;
+  yield "\n" + suffix;
+}
+
 export function* yieldRawJsonArraySlices(
   rawItems: readonly string[],
   trailingJson: string | null,
   targetSliceChars = STREAMING_JSON_SLICE_TARGET_CHARS
 ): Generator<string, void, undefined> {
   const len = rawItems.length;
-  if (len === 0) {
-    yield trailingJson ? `[${trailingJson}]` : "[]";
+  if (!len) {
+    yield trailingJson ? `[\n${trailingJson}\n]` : "[]";
     return;
   }
   let offset = 0;
-  while (offset < len) {
-    let sliceChars = rawItems[offset]!.length;
-    let end = offset + 1;
-    while (end < len && sliceChars < targetSliceChars) {
-      sliceChars += 1 + rawItems[end]!.length;
-      end++;
+  const next = () => {
+    if (offset === len) return "";
+    const start = offset++;
+    let size = rawItems[start]!.length;
+    while (offset < len && size < targetSliceChars) size += 1 + rawItems[offset++]!.length;
+    const text = start + 1 === offset ? rawItems[start]! : rawItems.slice(start, offset).join(",");
+    return offset === len && trailingJson ? text + "," + trailingJson : text;
+  };
+  yield* jsonBatches(next(), next, "[", "]");
+}
+
+// Both shape subsets and direct SQL snapshots have metadata followed by a
+// row array. Keep a single batch on the normal buffered compression path.
+export function snapshotPlan(
+  headers: Record<string, string>,
+  fields: Record<string, unknown>,
+  key: "rows" | "data",
+  rows: unknown[]
+): SyncResponsePlan {
+  const prefix = JSON.stringify(fields).slice(0, -1) + ',"' + key + '":[';
+  let index = 0;
+  function next() {
+    let text = "";
+    while (index < rows.length && text.length < STREAMING_JSON_SLICE_TARGET_CHARS) {
+      text += (text ? "," : "") + JSON.stringify(rows[index++]);
     }
-    const prefix = offset === 0 ? "[" : ",";
-    const isLast = end >= len;
-    const suffix = isLast ? (trailingJson ? `,${trailingJson}]` : "]") : "";
-    const body =
-      end === offset + 1
-        ? rawItems[offset]!
-        : rawItems.slice(offset, end).join(",");
-    yield prefix + body + suffix;
-    offset = end;
+    return text;
   }
+  const first = next();
+  if (index === rows.length && first.length < STREAMING_JSON_SLICE_TARGET_CHARS) {
+    return { status: 200, headers, body: { kind: "text", text: prefix + first + "]}" } };
+  }
+  return {
+    status: 200,
+    headers,
+    body: { kind: "json-slices", slices: jsonBatches(first, next, prefix, "]}") },
+  };
+}
+
+// Select framing once for both Web and native HTTP. Keep small raw pages
+// eligible for sharing across followers and their gzip cache.
+export function prepareJsonBody(
+  body: Extract<SyncResponseBody, { kind: "json-slices" | "raw-json-array" }>,
+  headers: Record<string, string>
+) {
+  if (body.kind === "raw-json-array") {
+    if (!rawJsonArrayExceedsChars(body.rawItems, body.trailingJson)) return body;
+    body = { kind: "json-slices", slices: yieldRawJsonArraySlices(body.rawItems, body.trailingJson) };
+  }
+  headers[JSON_BATCH_HEADER] = "lines-v1";
+  return body;
 }
 
 type SendEvents = (
@@ -521,10 +570,9 @@ export function syncPlanToWebResponse(plan: SyncResponsePlan): Response {
     }, { highWaterMark: 4 });
     return new Response(stream, { status: plan.status, headers: plan.headers });
   }
-  if (body.kind === "json-slices" || rawJsonArrayExceedsChars(body.rawItems, body.trailingJson)) {
-    const slices = body.kind === "json-slices"
-      ? body.slices
-      : yieldRawJsonArraySlices(body.rawItems, body.trailingJson);
+  const jsonBody = prepareJsonBody(body, plan.headers);
+  if (jsonBody.kind === "json-slices") {
+    const { slices } = jsonBody;
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
         const slice = slices.next();
@@ -537,7 +585,7 @@ export function syncPlanToWebResponse(plan: SyncResponsePlan): Response {
     });
     return new Response(stream, { status: plan.status, headers: plan.headers });
   }
-  const { rawItems, trailingJson } = body;
+  const { rawItems, trailingJson } = jsonBody;
   let json: string;
   if (rawItems.length === 0) {
     json = trailingJson ? `[${trailingJson}]` : "[]";

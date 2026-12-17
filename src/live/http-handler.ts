@@ -15,6 +15,7 @@ import {
   initialChangesOnlyPlan,
   isTransientDatabaseError,
   jsonPlan,
+  snapshotPlan,
   MAX_REQUEST_BODY_BYTES,
   mergeHeaderToken,
   type SyncResponsePlan,
@@ -1184,15 +1185,11 @@ export function createLiveQueryCoreHandler(
           principalId: quotaPrincipalId,
         });
         return attachExtraHeaders(
-          jsonResponse(
-            {
-              handle: instance.handle,
-              offset: instance.getLatestOffset(),
-              columns: instance.getColumns(),
-              rows: instance.getCurrentOrderedRows(),
-            },
-            200,
-            false
+          snapshotPlan(
+            { ...baseCorsHeaders(), "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+            { handle: instance.handle, offset: instance.getLatestOffset(), columns: instance.getColumns() },
+            "rows",
+            instance.getCurrentOrderedRows()
           ),
           extraAuthHeaders,
           forcePrivateCache
