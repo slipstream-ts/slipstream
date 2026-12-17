@@ -777,7 +777,6 @@ export function serveLiveSsePlan(opts: {
   isDraining: () => boolean;
   sendCacheHeaders: boolean;
   includeOffsetInUpToDate?: boolean;
-  bumpOpOffsetLsn?: boolean;
   contentType?: string;
   accelBufferingNo?: boolean;
 }): SyncResponsePlan {
@@ -792,14 +791,12 @@ export function serveLiveSsePlan(opts: {
     isDraining,
     sendCacheHeaders,
     includeOffsetInUpToDate = true,
-    bumpOpOffsetLsn = true,
     contentType = "text/event-stream",
     accelBufferingNo = false,
   } = opts;
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
     const rawGlobalStr = source.getGlobalLastSeenLsnString();
-    if (!bumpOpOffsetLsn) return rawGlobalStr;
     const parsed = parseConcreteOffset(offsetStr);
     const rawGlobal = BigInt(rawGlobalStr);
     if (!parsed) return rawGlobal.toString(10);
@@ -1005,7 +1002,6 @@ export async function serveSyncStreamPlan(opts: {
   includeEtagOnLongPoll?: boolean;
   exposeEtagInCors?: boolean;
   includeOffsetInSseUpToDate?: boolean;
-  bumpSseOpOffsetLsn?: boolean;
   sseContentType?: string;
   sseAccelBufferingNo?: boolean;
 }): Promise<SyncResponsePlan | null> {
@@ -1031,7 +1027,6 @@ export async function serveSyncStreamPlan(opts: {
       isDraining: opts.isDraining,
       sendCacheHeaders: opts.sendCacheHeaders,
       includeOffsetInUpToDate: opts.includeOffsetInSseUpToDate,
-      bumpOpOffsetLsn: opts.bumpSseOpOffsetLsn,
       contentType: opts.sseContentType,
       accelBufferingNo: opts.sseAccelBufferingNo,
     });
