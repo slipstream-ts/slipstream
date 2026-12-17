@@ -711,8 +711,14 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "in_subquery":
       return BOOL;
     case "row_tuple":
-    case "array":
+    case "array": {
+      // ARRAY[ch] is a char(n)[]: it keeps its elements' flags, like an array cast or column,
+      // so `ARRAY[ch] = '{"a  "}'` compares its elements as bpchar (#309).
+      const elem = arrayElementInfo(node, colMap);
+      if (elem.bpchar) return { type: "other", bpchar: true };
+      if (elem.varchar) return { type: "other", varchar: true };
       return OTHER;
+    }
     case "call": {
       const args = node.args.map((a) => nodeInfo(a, colMap));
       const firstCollation = args.find((a) => a.collation)?.collation;

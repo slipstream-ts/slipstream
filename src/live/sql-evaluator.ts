@@ -3313,12 +3313,17 @@ function windowValueRowExpr(fc: FuncCall, ctx: EvalContext): Node | undefined {
   const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
   if (!VALUE_RETURNING_FNS.has(name)) return undefined;
   const args = fc.args ?? [];
-  const candidates = name === "lag" || name === "lead" ? [args[0], args[2]] : [args[0]];
-  for (const a of candidates) {
-    // ROW(...), ARRAY[ROW(ch)], a derived table's row column, CASE / COALESCE picking a row.
-    if (a && typeof padShapeOf(a, ctx) === "object") return a;
+  if (name === "lag" || name === "lead") {
+    // The value and the default can be rows of different field types (lag(ROW(ch), 1, ROW(t))
+    // returns the default's text field as it is): keep a shape only when every
+    // non-NULL one agrees, like CASE / COALESCE branches (#309).
+    const candidates = [args[0], args[2]];
+    if (typeof agreedBranchShape(candidates, ctx) !== "object") return undefined;
+    return candidates.find((a) => a && !isNullConstant(a) && typeof padShapeOf(a, ctx) === "object");
   }
-  return undefined;
+  // ROW(...), ARRAY[ROW(ch)], a derived table's row column, CASE / COALESCE picking a row.
+  const a = args[0];
+  return a && typeof padShapeOf(a, ctx) === "object" ? a : undefined;
 }
 
 /**

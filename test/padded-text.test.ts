@@ -102,6 +102,13 @@ describe("char(n) in shape filters, without Postgres", () => {
     assert.equal(holds(`coalesce(ARRAY[ch], ARRAY[ch])::text = '{"a  "}'`), true);
     assert.equal(holds(`greatest(ARRAY[ch], ARRAY[ch])::text = '{"a  "}'`), true);
     assert.equal(holds(`least(ARRAY[ch], ARRAY[ch])::text = '{"a  "}'`), true);
+    // ARRAY[ch] compared with an array literal compares its elements as char(n).
+    assert.equal(holds(`ARRAY[ch] = '{"a "}'`), true);
+    assert.equal(holds(`ARRAY[ch] @> '{"a "}'`), true);
+    assert.equal(holds(`ARRAY[ch] <@ '{"a ",b}'`), true);
+    assert.equal(holds(`ARRAY[ch] && '{"a "}'`), true);
+    assert.equal(holds(`ARRAY[ch] IN ('{"a "}', '{z}')`), true);
+    assert.equal(holds(`ARRAY[vc] = '{"a"}'`), false); // varchar[]: 'a ' <> 'a'
   });
 
   it("BETWEEN SYMMETRIC is the forward test or the reversed one", () => {
@@ -603,6 +610,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // ARRAY[ch] is a char(n)[]: cast to text it prints its elements with their padding.
     shape(`ARRAY[ch]::text = '{"a  "}'`),
     shape(`coalesce(ARRAY[ch], ARRAY[ch])::text = '{"a  "}'`),
+    // ARRAY[ch] next to an array literal is a char(n)[] comparison.
+    shape(`ARRAY[ch] = '{"a  "}'`),
+    shape(`ARRAY[ch] @> '{"a  "}'`),
+    shape(`ARRAY[ch] IN ('{"a  "}', '{z}')`),
     shape(`ARRAY[ch, 'b']::text = '{"a  ",b}'`),
     shape(`ARRAY['x', ch]::text = '{x,"a  "}'`),
     shape(`ARRAY[ch]::bpchar[]::text = '{"a  "}'`),
@@ -799,6 +810,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, ARRAY[ROW(ch)] || ROW(t) AS v FROM {t}) s`),
     // A USING column of rows reads its char(n) fields without the padding.
     valueQuery("SELECT t.id, (v = ROW(t.ch))::text AS v FROM (SELECT ROW(ch) AS v FROM {t} WHERE id = 10) a JOIN (SELECT ROW(ch) AS v FROM {t} WHERE id = 10) b USING (v) CROSS JOIN {t} t WHERE t.ch IS NOT NULL"),
+    valueQuery("SELECT a.n AS id, 'hit' AS v FROM (SELECT id AS n, ROW(ch) AS v FROM {t}) a JOIN (SELECT ROW(ch::char(2)) AS v FROM {t} WHERE id = 10) b USING (v)"),
+    // lag/lead returning a default row of other field types keeps that row's text field as is.
+    valueQuery("SELECT id, (lag(ROW(ch), 1, ROW(t)) OVER (PARTITION BY id) = ROW(t))::text AS v FROM {t} WHERE t IS NOT NULL"),
+    valueQuery("SELECT id, (lead(ROW(ch), 1, ROW(t)) OVER (PARTITION BY id) = ROW(t))::text AS v FROM {t} WHERE t IS NOT NULL"),
     // A scalar subquery over VALUES (ROW(ch)) compares the row without the padding.
     valueQuery("SELECT id, ((VALUES (ROW(ch))) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
     valueQuery("SELECT id, ((VALUES (ROW(ch))) = ROW('a'::char(3)))::text AS v FROM {t} WHERE ch IS NOT NULL"),

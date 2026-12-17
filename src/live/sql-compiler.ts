@@ -3977,9 +3977,13 @@ function joinKeyArrayKind(expr: Node, ctx: EvalContext): StringKind {
   return arrayStringKind(expr, ctx);
 }
 
-/** A join key read straight from a slot: a bpchar value is compared without its padding. */
+/** A join key read straight from a slot: a bpchar value (or row field) is compared without its padding. */
 function readDirectSlot(tuple: TupleValues, idx: number, layout: RowLayout): unknown {
   const v = tuple[idx];
+  // A row column held with its char(n) fields padded (derived table's ROW(ch)) is compared
+  // without that padding, like any other read of it (#309).
+  const shape = layout.slots[idx]?.padShape;
+  if (typeof shape === "object") return applyPadShape(shape, v);
   return typeof v === "string" && isBpcharTypeName(layout.slots[idx]?.typeName)
     ? trimBpcharText(v)
     : v;
