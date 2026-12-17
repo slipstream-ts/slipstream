@@ -106,7 +106,7 @@ export interface StatelessLinearPlan {
 // 1. Stateless `O(1)`-RAM Linear Single-Table Fast-Path Compiler
 // ============================================================================
 
-function isLinearCandidate(stmt: SelectStmt): boolean {
+function isLinearCandidate(stmt: SelectStmt): stmt is SelectStmt & { fromClause: Node[]; targetList: Node[] } {
   if (stmt.withClause?.ctes && stmt.withClause.ctes.length > 0) return false;
   if (stmt.op && stmt.op !== "SETOP_NONE") return false;
   if (stmt.distinctClause && stmt.distinctClause.length > 0) return false;
@@ -124,23 +124,27 @@ function isLinearCandidate(stmt: SelectStmt): boolean {
 
 // The worker learns the actual PK from Postgres before narrowing the SELECT.
 // Include predicate columns too: the in-process row gate rechecks the filter.
-export function snapshotProjection({ stmt }: ParsedLiveSelect): string[] | undefined {
+export function snapshotProjection({ stmt }: ParsedLiveSelect) {
   if (!isLinearCandidate(stmt)) return;
-  const from = stmt.fromClause![0]!;
+  const from = stmt.fromClause[0]!;
   if (!("RangeVar" in from) || !from.RangeVar || from.RangeVar.alias?.colnames?.length) return;
   if (containsNonLinearExpr(stmt.whereClause)) return;
   const names = new Set<string>();
-  for (const target of stmt.targetList!) {
-    const val = target.ResTarget?.val;
-    if (!val?.ColumnRef) return;
+  const targets: string[] = [];
+  for (const target of stmt.targetList) {
+    if (!("ResTarget" in target)) return;
+    const val = target.ResTarget.val;
+    if (!val || !("ColumnRef" in val)) return;
     const column = extractPgString(val.ColumnRef.fields?.at(-1));
     if (!column) return; // SELECT * or table.*
-    names.add(column);
+    const name = target.ResTarget.name || column;
+    if (names.has(name)) return;
+    names.add(name);
+    targets.push(column);
   }
   const refs = collectColumnRefsInExpr(stmt.whereClause);
   if (stmt.whereClause && !refs.length) return;
-  for (const ref of refs) names.add(ref.column);
-  return [...names];
+  return { targets, filters: refs.map(ref => ref.column) };
 }
 
 export function tryCompileStatelessLinearQuery(options: {
@@ -153,7 +157,7 @@ export function tryCompileStatelessLinearQuery(options: {
   const stmt = options.parsed.stmt;
 
   if (!isLinearCandidate(stmt)) return null;
-  const fromItem = stmt.fromClause![0]!;
+  const fromItem = stmt.fromClause[0]!;
   let rv: RangeVar;
   let outerAliasName: string | undefined;
   let outerColNames: Node[] | undefined;
@@ -188,7 +192,7 @@ export function tryCompileStatelessLinearQuery(options: {
   const pkColumns = pkColInfos.map((c) => c.name);
 
   // Reject any subqueries, aggregates, or window functions
-  for (const t of stmt.targetList!) {
+  for (const t of stmt.targetList) {
     if (containsNonLinearExpr(t)) return null;
   }
   if (innerWhereNode && containsNonLinearExpr(innerWhereNode)) {
@@ -279,7 +283,7 @@ export function tryCompileStatelessLinearQuery(options: {
     expr?: Node;
   }> = [];
 
-  for (const tNode of stmt.targetList!) {
+  for (const tNode of stmt.targetList) {
     if (!("ResTarget" in tNode) || !tNode.ResTarget || !tNode.ResTarget.val) {
       return null;
     }
