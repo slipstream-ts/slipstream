@@ -1946,16 +1946,12 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
   }
   if ("CaseExpr" in node && node.CaseExpr) {
     const branches = [node.CaseExpr.defresult, ...(node.CaseExpr.args ?? []).map((w) => ("CaseWhen" in w ? w.CaseWhen?.result : undefined))];
-    for (const b of branches) {
-      const shape = padShapeOf(b, ctx);
-      if (typeof shape === "object") return shape;
-    }
+    const shape = agreedBranchShape(branches, ctx);
+    if (shape !== undefined) return shape;
   }
   if ("CoalesceExpr" in node && node.CoalesceExpr) {
-    for (const a of node.CoalesceExpr.args ?? []) {
-      const shape = padShapeOf(a, ctx);
-      if (typeof shape === "object") return shape;
-    }
+    const shape = agreedBranchShape(node.CoalesceExpr.args ?? [], ctx);
+    if (shape !== undefined) return shape;
   }
   if ("A_Indirection" in node && node.A_Indirection) {
     // (array_agg(ROW(ch)))[1] is one of the rows, [1:2] an array of them.
@@ -2015,6 +2011,35 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
   }
   if (stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar") return "bpchar";
   return undefined;
+}
+
+/**
+ * The row padding shape of CASE / COALESCE branches when every branch that can return a row
+ * has the same one. Branches returning rows of other field types (ROW(t) next to ROW(ch)) give
+ * none: the result is then held as evaluated, each branch's char(n) fields without padding.
+ */
+function agreedBranchShape(branches: readonly (Node | undefined)[], ctx: EvalContext): PadShape | undefined {
+  let agreed: PadShape | undefined;
+  let key: string | undefined;
+  for (const b of branches) {
+    if (!b || isNullConstant(b)) continue;
+    const shape = padShapeOf(b, ctx);
+    const k = JSON.stringify(typeof shape === "object" ? shape : null);
+    if (key === undefined) {
+      key = k;
+      agreed = typeof shape === "object" ? shape : undefined;
+    } else if (k !== key) {
+      return undefined;
+    }
+  }
+  return agreed;
+}
+
+/** NULL, or NULL cast to a type. */
+function isNullConstant(node: Node): boolean {
+  if ("A_Const" in node && node.A_Const) return node.A_Const.isnull === true;
+  if ("TypeCast" in node && node.TypeCast?.arg) return isNullConstant(node.TypeCast.arg);
+  return false;
 }
 
 /** An integer constant subscript (`[2]`), else undefined. */

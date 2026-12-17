@@ -1030,7 +1030,14 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
     const meta = colMap?.get(node.name);
     if (meta && (meta.dimensions ?? 0) > 0) return columnValueInfo(meta);
   }
-  if (node.kind === "cast" && node.isArray) return castTargetInfo(node.targetType, colMap);
+  if (node.kind === "cast" && node.isArray) {
+    // `'{"a  "}'::varchar[]` keeps its element string type through COALESCE, || and the like.
+    const target = castTargetInfo(node.targetType, colMap);
+    if (target.type !== "text") return target;
+    if (BPCHAR_NAMES.has(node.targetType)) return { ...target, bpchar: true };
+    if (VARCHAR_NAMES.has(node.targetType)) return { ...target, varchar: true };
+    return target;
+  }
   // Array-valued expressions keep their element type: ARRAY[r] || ARRAY[r] is real[], and
   // array || element appends an element of the array's type.
   const parts =

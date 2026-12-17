@@ -94,6 +94,10 @@ describe("char(n) in shape filters, without Postgres", () => {
     assert.equal(aholds("ch = ANY(greatest(vcs, vcs))"), true);
     assert.equal(aholds("ch = ANY(least(vcs, vcs))"), true);
     assert.equal(aholds("ch::text = ANY(vcs || vcs)"), false); // text 'a' = varchar 'a '
+    // So does a cast to varchar[] inside them.
+    assert.equal(aholds(`ch = ANY(coalesce('{"a  "}'::varchar[], '{z}'::varchar[]))`), true);
+    assert.equal(aholds(`ch = ANY('{"a  "}'::varchar[] || '{z}'::varchar[])`), true);
+    assert.equal(aholds(`ch = ANY(coalesce('{"a  "}'::text[], '{z}'))`), false); // text[]
   });
 
   it("BETWEEN SYMMETRIC is the forward test or the reversed one", () => {
@@ -771,6 +775,9 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // A recursive CTE's row column keeps the anchor's row padding: compared without it, sent with it.
     valueQuery("WITH RECURSIVE r(x) AS (SELECT ROW(ch) FROM {t} WHERE id = 10 UNION ALL SELECT x FROM r WHERE false) SELECT t.id, (r.x = ROW(t.ch))::text AS v FROM r CROSS JOIN {t} t WHERE t.ch IS NOT NULL"),
     valueQuery(`WITH RECURSIVE r(x) AS (SELECT ROW(ch) FROM {t} WHERE id = 10 UNION ALL SELECT x FROM r WHERE false) SELECT t.id, (to_json(r.x)::text LIKE '%"a  "%')::text AS v FROM r CROSS JOIN {t} t`),
+    // CASE picking rows of other field types (text next to char(n)) keeps the text field as it is.
+    valueQuery("SELECT id, (v = ROW(t))::text AS v FROM (SELECT id, t, CASE WHEN true THEN ROW(t) ELSE ROW(ch) END AS v FROM {t}) s WHERE t IS NOT NULL"),
+    valueQuery("SELECT id, (v = ROW(ch))::text AS v FROM (SELECT id, ch, CASE WHEN false THEN ROW(t) ELSE ROW(ch) END AS v FROM {t}) s WHERE ch IS NOT NULL"),
     // So do arrays of rows joined with ||.
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ARRAY[ROW(ch)])::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ROW(ch))::text LIKE '%"a  "%')::text AS v FROM {t}`),
