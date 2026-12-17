@@ -200,7 +200,7 @@ export interface ChangeMessage {
      * insert and update of such a query.
      */
     sort_key?: string;
-    /** Before `sort_key` (#304): the row's absolute position. No longer sent. */
+    /** Absolute position for clients or queries using positional ordering. */
     op_position?: number;
     last?: boolean;
     key_change_to?: string;
