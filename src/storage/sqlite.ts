@@ -1457,6 +1457,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       pendingCounts.set(r.row_key, Number(r.cnt));
     }
 
+    // With no entries to fold the log and its chunk boundaries are unchanged.
+    // Explicit purges must still advance the minimum resumable offset.
+    if (!purgeTombstones && pendingCounts.size === 0) {
+      return { removedEntries: 0, remainingEntries: total };
+    }
+
     // Fold as the cursor advances. Keep one value per unfinished key, even
     // when a single row has thousands of versions. Do not mutate the log
     // until the cursor closes. The survivor retains the last row's exact seq.
