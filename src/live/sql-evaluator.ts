@@ -2421,8 +2421,10 @@ function frameOffsetValue(
   return value;
 }
 
-function parseNumberLiteral(text: string): number | null {
+function parseNumberLiteral(text: string): number | bigint | null {
   const t = text.trim().toLowerCase();
+  // An integer past 2^53 stays exact (for bigint keys); doubles take it as Number later.
+  if (/^[+-]?\d+$/.test(t) && !Number.isSafeInteger(Number(t))) return BigInt(t);
   if (t === "infinity" || t === "+infinity" || t === "inf" || t === "+inf") return Infinity;
   if (t === "-infinity" || t === "-inf") return -Infinity;
   if (t === "nan") return NaN;

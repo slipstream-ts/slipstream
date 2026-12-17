@@ -1330,6 +1330,8 @@ function compileSelectFrom(
     ...expandedTargets.map((t) => t.expr),
     ...(stmt.havingClause ? [stmt.havingClause] : []),
     ...(stmt.sortClause ?? []),
+    // Postgres computes aggregates of the WINDOW clause too, even of a window no call uses.
+    ...(stmt.windowClause ?? []),
   ]);
   const hasGroupBy = groupNodes.length > 0;
   const hasAggregates = aggCalls.length > 0;
@@ -5515,7 +5517,12 @@ function usesWindowSemanticsFixedIn316(node: unknown): boolean {
       wd.name ||
       wd.refname ||
       (opts & FRAMEOPTION_GROUPS) !== 0 ||
-      ((opts & FRAMEOPTION_ROWS) === 0 && (opts & offsets) !== 0)
+      ((opts & FRAMEOPTION_ROWS) === 0 && (opts & offsets) !== 0) ||
+      // ROWS offsets are now rounded to integers (and a negative one is refused): only a
+      // plain non-negative integer literal means what it meant before.
+      ((opts & FRAMEOPTION_ROWS) !== 0 &&
+        (opts & offsets) !== 0 &&
+        [wd.startOffset, wd.endOffset].some((o) => o !== undefined && !isPlainRowCount(o)))
     ) {
       return true;
     }
@@ -5525,6 +5532,13 @@ function usesWindowSemanticsFixedIn316(node: unknown): boolean {
     if (over && usesWindowSemanticsFixedIn316({ WindowDef: over })) return true;
   }
   return Object.values(rec).some(usesWindowSemanticsFixedIn316);
+}
+
+function isPlainRowCount(node: Node): boolean {
+  const c = "A_Const" in node ? node.A_Const : undefined;
+  if (!c) return false;
+  if (c.ival) return (c.ival.ival ?? 0) >= 0;
+  return c.fval !== undefined && /^\d+$/.test(c.fval.fval ?? "");
 }
 
 function astHasColumnRef(node: unknown): boolean {

@@ -161,6 +161,9 @@ describe(
       "SELECT id, row_number() OVER w2 AS r FROM {c} WINDOW w1 AS (PARTITION BY g), w2 AS (w1 ORDER BY id)",
       "SELECT id, sum(v) OVER (w ROWS 1 PRECEDING) AS s FROM {c} WINDOW w AS (PARTITION BY g ORDER BY id)",
       `SELECT id, count(*) OVER "w" AS a, sum(v) OVER "W" AS b FROM {c} WINDOW "w" AS (PARTITION BY pid), "W" AS (PARTITION BY g)`,
+      "SELECT g, rank() OVER w AS r FROM {c} GROUP BY g WINDOW w AS (ORDER BY count(*), g)",
+      "SELECT 1 AS x FROM {c} WINDOW w AS (ORDER BY count(*))",
+      "SELECT id, count(*) OVER (ORDER BY id ROWS 1.5 PRECEDING) AS n FROM {c}",
       // 3. RANGE with an offset and GROUPS frames
       "SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN 15 PRECEDING AND 15 FOLLOWING) AS s FROM {c}",
       "SELECT id, sum(v) OVER (ORDER BY v DESC RANGE BETWEEN 15 PRECEDING AND 5 FOLLOWING) AS s FROM {c}",
@@ -179,6 +182,7 @@ describe(
       "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING) AS n FROM {x}",
       "SELECT id, count(*) OVER (ORDER BY b DESC RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM {x}",
       "SELECT id, count(*) OVER (ORDER BY b NULLS FIRST RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING) AS n FROM {x}",
+      "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN '18014398509481985' PRECEDING AND CURRENT ROW) AS n FROM {x}",
     ];
 
     // Postgres' own errors, and RANGE offsets on dates and times, which live queries refuse.
@@ -225,6 +229,26 @@ describe(
       for (const sql of answered) await assertSame(sql, "after writes");
       // A query text no one has subscribed to yet starts from a fresh snapshot.
       for (const sql of answered) await assertSame(`/* new client */ ${sql}`, "new client");
+    });
+
+    it("marks the plans whose window results changed, so saved state is rebuilt", async () => {
+      const plan = async (sql: string): Promise<string> => {
+        const url = new URL(`${electric.url}/v1/query`);
+        url.searchParams.set("sql", sqlFor(sql));
+        url.searchParams.set("offset", "-1");
+        const handle = (await fetch(url)).headers.get("electric-handle")!;
+        return electric.liveQueryManager.getIvmStore().getQueryState(handle)?.planSignature ?? "";
+      };
+      for (const sql of [
+        "SELECT id, sum(v) OVER w AS s FROM {c} WINDOW w AS (PARTITION BY g)",
+        "SELECT id, count(*) OVER (ORDER BY id ROWS 1.5 PRECEDING) AS n FROM {c}",
+        "SELECT id, count(*) OVER (ORDER BY v RANGE 5 PRECEDING) AS n FROM {c}",
+        "SELECT id, count(*) OVER (ORDER BY v GROUPS 1 PRECEDING) AS n FROM {c}",
+      ]) {
+        assert.match(await plan(`/* plan */ ${sql}`), /W316/, sql);
+      }
+      const plain = "SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 0 FOLLOWING) AS n FROM {c}";
+      assert.doesNotMatch(await plan(`/* plan */ ${plain}`), /W316/, plain);
     });
 
     it("keeps the aggregate row of a join whose private table is empty when the query wakes", async () => {
