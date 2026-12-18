@@ -276,19 +276,24 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "We ran the Node 24 memory sampler on two cloud services, allocated memory in 16 MiB steps, then released it. These are the first readings we observed at each level, rounded to the nearest MiB.",
+          text: "We ran the Node 24 memory sampler on three cloud services, allocated memory in 16 MiB steps, then released it. These are the first readings we observed at each level, rounded to the nearest MiB.",
         },
         {
           type: "table",
-          headers: ["Service and limit", "High", "Critical", "Recovered"],
+          headers: ["Service and size", "High", "Critical", "Recovered"],
           rows: [
             ["Railway · 0.5 GB", "156 MiB", "109 MiB", "381 MiB"],
             ["Render · 512 MiB", "173 MiB", "125 MiB", "478 MiB"],
+            ["Fly.io · 512 MiB", "145 MiB", "115 MiB", "352 MiB"],
           ],
         },
         {
           type: "paragraph",
           text: "On Render, the host reported about 31 GiB of RAM. Slipstream picked up the 512 MiB service limit. On Railway, it distinguished the 500 MB hard limit from the lower threshold where Linux starts throttling.",
+        },
+        {
+          type: "paragraph",
+          text: "On Fly.io, the 512 MiB Machine exposed about 461 MiB of usable RAM to Linux. There was no separate container memory cap. Slipstream used the memory available inside the VM, so the critical threshold was about 115 MiB.",
         },
         {
           type: "paragraph",

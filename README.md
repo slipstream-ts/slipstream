@@ -55,7 +55,7 @@ A filtered list and a live join can have very different memory costs. Slipstream
 - **Disk space runs low.** Slipstream compacts idle logs first. If space stays critical, it can remove up to eight handles idle for at least an hour per pressure episode.
 - **Either resource becomes critical.** Existing subscriptions can keep syncing. Requests that would create a new subscription get `503 Retry-After: 1`. Admission resumes automatically as resources recover.
 
-We verified memory detection and recovery on **Railway (0.5 GB)** and **Render (512 MiB)**. In **Docker (256 MiB)**, we also verified that new subscriptions received a 503 while existing reads returned 200, then new subscriptions succeeded after recovery.
+We verified memory detection and recovery on **Railway (0.5 GB)**, **Render (512 MiB)**, and **Fly.io (512 MiB Machine)**. In **Docker (256 MiB)**, we also verified that new subscriptions received a 503 while existing reads returned 200, then new subscriptions succeeded after recovery.
 
 A single large snapshot or a sudden spike can still exhaust memory. See [Memory & Disk Pressure](https://slipstream-ts.com/docs/memory-disk-pressure) for the test results and [deployment tuning](docs/deploy-tuning.md#live-query-limits) for thresholds and optional limits.
 
