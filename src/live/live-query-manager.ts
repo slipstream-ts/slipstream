@@ -82,6 +82,11 @@ import {
   type TableSnapshotMeta,
 } from "./live-query-instance.ts";
 import {
+  resolveLiveEvalLimits,
+  withAmbientLiveEvalLimits,
+  type LiveEvalLimits,
+} from "./eval-limits.ts";
+import {
   ensurePgParserLoaded,
   LiveSqlValidationError,
   normalizeSqlForQueryKey,
@@ -273,6 +278,12 @@ export interface LiveQueryManagerOptions {
   queryInUseGraceMs?: number;
   /** Per-step and materialized output tuple work budget for stateful DBSP queries (default: `500_000`). */
   maxQueryWorkBudget?: number;
+  /**
+   * Time and size limits for evaluating one query (#70). Fields left out come from
+   * `ELECTRIC_LIVE_MAX_EVAL_MS`, `ELECTRIC_LIVE_MAX_VALUE_BYTES` and
+   * `ELECTRIC_LIVE_MAX_BUILT_BYTES` (defaults 500 ms, 1 MiB, 64 MiB).
+   */
+  evalLimits?: Partial<LiveEvalLimits>;
   defaultSchema?: string;
   chunkBytesThreshold?: number;
   onQueryError?: (handle: string, error: Error) => void;
@@ -1075,6 +1086,7 @@ export class LiveQueryManager {
     { lastLoggedAtMs: number; suppressed: number }
   >();
   private readonly maxQueryWorkBudget?: number;
+  private readonly evalLimits: LiveEvalLimits;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
   private readonly defaultSchema: string;
@@ -1220,6 +1232,7 @@ export class LiveQueryManager {
       options.queryInUseGraceMs ?? DEFAULT_QUERY_IN_USE_GRACE_MS
     );
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
+    this.evalLimits = resolveLiveEvalLimits(options.evalLimits);
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
     this.defaultSchema = options.defaultSchema ?? "public";
@@ -2296,11 +2309,14 @@ export class LiveQueryManager {
     };
 
     try {
-      if (this.store.transaction) {
-        this.store.transaction(runBody);
-      } else {
-        runBody();
-      }
+      // WAL evaluation runs outside a guarded slice; apply this manager's value caps.
+      withAmbientLiveEvalLimits(this.evalLimits, () => {
+        if (this.store.transaction) {
+          this.store.transaction(runBody);
+        } else {
+          runBody();
+        }
+      });
     } catch (err) {
       // Restore in-memory shared-join replay fences so a rolled-back transaction is
       // never skipped when Postgres resends it after recovery.
@@ -3356,6 +3372,7 @@ export class LiveQueryManager {
       autoCompactKeepTail: this.autoCompactKeepTail,
       maxQueryWorkBudget: this.maxQueryWorkBudget,
       shapeConfig,
+      evalLimits: this.evalLimits,
     });
 
     const walBuf = this.createInFlightWalBuffer(
@@ -4288,7 +4305,7 @@ export class LiveQueryManager {
     rawRows: readonly RowData[]
   ): void {
     if (rawRows.length === 0) return;
-    this.ivmStore.runInTransaction(() => {
+    withAmbientLiveEvalLimits(this.evalLimits, () => this.ivmStore.runInTransaction(() => {
       const items: Array<
         [KeyValue<string, [string, TupleValues]>, number]
       > = [];
@@ -4305,7 +4322,7 @@ export class LiveQueryManager {
         const deltaB = buildDeltaMapFromItems(items);
         this.ivmStore.commitSharedDeltaMap(entry.sharedHandle, deltaB);
       }
-    });
+    }));
   }
 
   private tryRestoreSharedJoinsFromDisk(
@@ -5123,6 +5140,7 @@ export class LiveQueryManager {
           autoCompactKeepTail: this.autoCompactKeepTail,
           maxQueryWorkBudget: this.maxQueryWorkBudget,
           shapeConfig,
+          evalLimits: this.evalLimits,
         });
 
         if (canRestore) {

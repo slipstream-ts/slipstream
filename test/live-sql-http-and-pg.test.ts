@@ -1334,7 +1334,8 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       assert.equal(crossRes.status, 400);
       assert.ok(elapsedMs < 2000, `Expected fast rejection, took ${elapsedMs}ms`);
       const crossText = await crossRes.text();
-      assert.match(crossText, /work budget/i);
+      // Under load the evaluation time limit (#70) can trip before the tuple budget does.
+      assert.match(crossText, /work budget|ELECTRIC_LIVE_MAX_EVAL_MS/i);
 
       const lateralStartMs = performance.now();
       const lateralRes = await fetch(

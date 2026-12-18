@@ -53,6 +53,7 @@ import type {
 import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
 import { getOwn, setOwn } from "../own-keys.ts";
+import { chargeEvalSteps } from "./eval-limits.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -614,6 +615,7 @@ export function compileLiveSqlCircuit(options: {
   let totalMaterializedStateUnits = 0;
 
   const chargeWork = (units: number): void => {
+    if (units > 0) chargeEvalSteps(units);
     if (units <= 0 || maxWorkBudget <= 0) return;
     stepWorkUnits += units;
     if (stepWorkUnits > maxWorkBudget) {
@@ -719,6 +721,8 @@ export function compileLiveSqlCircuit(options: {
       chargeWork(inner.length);
       for (const [[_corrKey, tuple], delta] of inner) {
         if (delta === 0) continue;
+        // Each output tuple is also written to the IVM store, in this same slice.
+        chargeEvalSteps(16);
         const tKey = canonicalTupleKey(tuple);
         let prevMult: number;
         let nextMult: number;

@@ -22,6 +22,8 @@ import {
   trimSpaces,
 } from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
+import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
+import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -1040,6 +1042,7 @@ export function evalSqlExpr(
   ctx: EvalContext
 ): unknown {
   if (!node) return null;
+  chargeEvalSteps();
 
   if (ctx.precomputedNodeValues?.has(node)) {
     return ctx.precomputedNodeValues.get(node);
@@ -1559,16 +1562,28 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
 
   switch (op) {
     case "||": {
+      if (Array.isArray(l) || Array.isArray(r)) {
+        chargeBuiltValue(approxValueBytes(l) + approxValueBytes(r), "the || operator");
+      }
       if (Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
       if (Array.isArray(l)) return [...l, r];
       if (Array.isArray(r)) return [l, ...r];
       if (isPlainJsonObject(l) && isPlainJsonObject(r)) {
         // jsonb || jsonb on two objects: the members of both, the right one winning.
+        // Members the right object replaces are not part of the result.
+        let mergedBytes = approxValueBytes(l) + approxValueBytes(r) - 8;
+        for (const k of Object.keys(r)) {
+          if (Object.hasOwn(l, k)) mergedBytes -= k.length + approxValueBytes(l[k]);
+        }
+        chargeBuiltValue(mergedBytes, "the || operator");
         const merged: Record<string, unknown> = { ...l };
         for (const k of Object.keys(r)) setOwn(merged, k, r[k]);
         return merged;
       }
-      return `${operandText(l)}${operandText(r)}`;
+      const ls = operandText(l);
+      const rs = operandText(r);
+      chargeBuiltValue(ls.length + rs.length, "the || operator");
+      return `${ls}${rs}`;
     }
     case "+":
     case "-":
@@ -1592,14 +1607,15 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
     case "!~~*":
       return !matchSqlLike(operandText(l), operandText(r), true);
 
+    // Client patterns never reach `RegExp`: it backtracks without limit (#70).
     case "~":
-      return userRegExp(String(r)).test(String(l));
+      return regexTest(String(l), String(r), false);
     case "!~":
-      return !userRegExp(String(r)).test(String(l));
+      return !regexTest(String(l), String(r), false);
     case "~*":
-      return userRegExp(String(r), "i").test(String(l));
+      return regexTest(String(l), String(r), true);
     case "!~*":
-      return !userRegExp(String(r), "i").test(String(l));
+      return !regexTest(String(l), String(r), true);
 
     // JSON / JSONB extraction & containment operators
     case "->": {
@@ -1824,22 +1840,6 @@ function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
   }
 }
 
-/**
- * A pattern from the query or from a row. An invalid one is the query's or the data's
- * fault, as in Postgres (2201B), so it is a 400 and not a 500 (#313).
- */
-function userRegExp(pattern: string, flags?: string): RegExp {
-  try {
-    return new RegExp(pattern, flags);
-  } catch (err) {
-    const reason = (err instanceof Error ? err.message : String(err)).replace(
-      /^Invalid regular expression: /,
-      ""
-    );
-    throw new LiveSqlValidationError(`invalid regular expression: ${reason}`);
-  }
-}
-
 function safeJsonParse(raw: string): unknown {
   try {
     return JSON.parse(raw);
@@ -1873,16 +1873,24 @@ function evalScalarFuncCall(
 
   // Non-strict functions (handle NULL args themselves)
   switch (fnName) {
-    case "concat":
-      return args.map((a) => (a === null || a === undefined ? "" : operandText(a))).join("");
+    case "concat": {
+      const parts = args.map((a) => (a === null || a === undefined ? "" : operandText(a)));
+      chargeBuiltValue(totalLength(parts), "concat()");
+      return parts.join("");
+    }
     case "concat_ws": {
       const sep = args[0];
       if (sep === null || sep === undefined) return null;
-      return args
+      const parts = args
         .slice(1)
         .filter((a) => a !== null && a !== undefined)
-        .map(operandText)
-        .join(operandText(sep));
+        .map(operandText);
+      const sepText = operandText(sep);
+      chargeBuiltValue(
+        totalLength(parts) + sepText.length * Math.max(0, parts.length - 1),
+        "concat_ws()"
+      );
+      return parts.join(sepText);
     }
     case "json_build_object":
     case "jsonb_build_object": {
@@ -1966,8 +1974,19 @@ function evalScalarFuncCall(
       if (n > 0) return chars.slice(-n).join("");
       return chars.slice(Math.min(chars.length, -n)).join("");
     }
-    case "replace":
-      return String(args[0]).split(String(args[1])).join(String(args[2]));
+    case "replace": {
+      const source = String(args[0]);
+      const search = String(args[1]);
+      // PostgreSQL returns the string unchanged when it or the search string is empty.
+      if (source.length === 0 || search.length === 0) return source;
+      const parts = source.split(search);
+      const replacement = String(args[2]);
+      chargeBuiltValue(
+        totalLength(parts) + replacement.length * (parts.length - 1),
+        "replace()"
+      );
+      return parts.join(replacement);
+    }
     case "split_part": {
       const parts = String(args[0]).split(String(args[1]));
       const idx = Number(args[2]);
@@ -1990,44 +2009,35 @@ function evalScalarFuncCall(
       return String(args[0]).startsWith(String(args[1]));
     case "reverse":
       return [...String(args[0])].reverse().join("");
-    case "repeat":
-      return String(args[0]).repeat(Math.max(0, Number(args[1])));
-    case "lpad": {
-      const chars = [...String(args[0])];
-      const len = Math.max(0, Number(args[1]));
-      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
-      if (chars.length >= len) return chars.slice(0, len).join("");
-      if (fillChars.length === 0) return chars.join("");
-      const needed = len - chars.length;
-      const prefix: string[] = [];
-      for (let i = 0; i < needed; i++) {
-        prefix.push(fillChars[i % fillChars.length]!);
-      }
-      return prefix.join("") + chars.join("");
+    case "repeat": {
+      const unit = String(args[0]);
+      const times = Math.max(0, Math.floor(Number(args[1])) || 0);
+      chargeBuiltValue(unit.length * times, "repeat()");
+      return unit.repeat(times);
     }
+    case "lpad":
     case "rpad": {
-      const chars = [...String(args[0])];
-      const len = Math.max(0, Number(args[1]));
-      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
-      if (chars.length >= len) return chars.slice(0, len).join("");
-      if (fillChars.length === 0) return chars.join("");
-      const needed = len - chars.length;
-      const suffix: string[] = [];
-      for (let i = 0; i < needed; i++) {
-        suffix.push(fillChars[i % fillChars.length]!);
+      const len = Math.max(0, Math.floor(Number(args[1])) || 0);
+      const str = String(args[0]);
+      const fill = args.length >= 3 ? String(args[2]) : " ";
+      // PostgreSQL counts code points. Budget the UTF-16 units before repeating.
+      const input = textPrefix(str, len);
+      const needed = len - input.count;
+      if (!needed || !fill) {
+        chargeBuiltValue(input.end, `${fnName}()`);
+        return str.slice(0, input.end);
       }
-      return chars.join("") + suffix.join("");
+      const prefix = textPrefix(fill, needed);
+      const copies = Math.floor(needed / prefix.count);
+      const tail = textPrefix(fill, needed % prefix.count).end;
+      chargeBuiltValue(str.length + copies * prefix.end + tail, `${fnName}()`);
+      const pad = fill.slice(0, prefix.end).repeat(copies) + fill.slice(0, tail);
+      return fnName === "lpad" ? pad + str : str + pad;
     }
     case "regexp_replace": {
-      const s = String(args[0]);
-      const pat = String(args[1]);
-      const rep = String(args[2]);
+      // PostgreSQL semantics: `\1`..`\9` and `\&` in the replacement, flags g i c n m s p w q.
       const flagsRaw = args.length >= 4 ? String(args[3]) : "";
-      let jsFlags = "";
-      if (flagsRaw.includes("g")) jsFlags += "g";
-      if (flagsRaw.includes("i")) jsFlags += "i";
-      if (flagsRaw.includes("m") || flagsRaw.includes("n")) jsFlags += "m";
-      return s.replace(userRegExp(pat, jsFlags), rep);
+      return regexReplace(String(args[0]), String(args[1]), String(args[2]), flagsRaw);
     }
 
     // Math functions
@@ -2153,6 +2163,22 @@ function evalScalarFuncCall(
         `Unsupported scalar SQL function "${fnName}()"`
       );
   }
+}
+
+function textPrefix(s: string, limit: number): { count: number; end: number } {
+  let count = 0, end = 0;
+  for (const ch of s) {
+    if (count === limit) break;
+    count++;
+    end += ch.length;
+  }
+  return { count, end };
+}
+
+function totalLength(parts: readonly string[]): number {
+  let n = 0;
+  for (const p of parts) n += p.length;
+  return n;
 }
 
 // ============================================================================
@@ -2356,12 +2382,12 @@ export function evaluateAggregateCall(
     case "jsonb_agg": {
       // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
       if (matchingTuples.length === 0) return null;
-      if (isDistinct) {
-        return values.map((v) => v.val ?? null);
-      }
-      return matchingTuples.map((t) =>
-        firstArg ? (evalSqlExpr(firstArg, t, ctx) ?? null) : null
-      );
+      // `values` holds each matching row's argument (deduplicated under DISTINCT).
+      const items = values.map((v) => v.val ?? null);
+      let bytes = 8;
+      for (const item of items) bytes += approxValueBytes(item);
+      chargeBuiltValue(bytes, `${fnName}()`);
+      return items;
     }
     case "string_agg": {
       const secondArg = argExprs[1];
@@ -2373,6 +2399,7 @@ export function evaluateAggregateCall(
         if (pieces.length > 0) pieces.push(String(sep));
         pieces.push(String(item.val));
       }
+      chargeBuiltValue(totalLength(pieces), "string_agg()");
       return pieces.length === 0 && values.every((v) => v.val === null || v.val === undefined)
         ? null
         : pieces.join("");
