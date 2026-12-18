@@ -58,7 +58,7 @@ export interface RegexFlags {
 }
 
 /** Parses a PostgreSQL regular-expression flags string (`regexp_replace`'s 4th argument). */
-export function parseRegexFlags(raw: string, allowGlobal: boolean): RegexFlags {
+function parseRegexFlags(raw: string): RegexFlags {
   const flags: RegexFlags = {
     caseInsensitive: false,
     dotExcludesNewline: false,
@@ -69,7 +69,6 @@ export function parseRegexFlags(raw: string, allowGlobal: boolean): RegexFlags {
   for (const ch of raw) {
     switch (ch) {
       case "g":
-        if (!allowGlobal) throw new LiveSqlValidationError(`invalid regular expression option: "${ch}"`);
         flags.global = true;
         break;
       case "i":
@@ -797,29 +796,6 @@ function cpBefore(s: string, i: number): number {
   return lo;
 }
 
-function assertionHolds(kind: number, s: string, i: number, flags: RegexFlags): boolean {
-  switch (kind) {
-    case ASSERT_BOL:
-      return i === 0 || (flags.lineAnchors && s.charCodeAt(i - 1) === 0x0a);
-    case ASSERT_EOL:
-      return i === s.length || (flags.lineAnchors && s.charCodeAt(i) === 0x0a);
-    case ASSERT_TEXT_START:
-      return i === 0;
-    case ASSERT_TEXT_END:
-      return i === s.length;
-    default: {
-      const before = cpBefore(s, i);
-      const after = cpAt(s, i);
-      const w1 = before >= 0 && isWord(before);
-      const w2 = after >= 0 && isWord(after);
-      if (kind === ASSERT_WORD_BOUNDARY) return w1 !== w2;
-      if (kind === ASSERT_NOT_WORD_BOUNDARY) return w1 === w2;
-      if (kind === ASSERT_WORD_START) return !w1 && w2;
-      return w1 && !w2; // ASSERT_WORD_END
-    }
-  }
-}
-
 function matchesChar(prog: Program, pc: number, cp: number): boolean {
   switch (prog.op[pc]) {
     case OP_CHAR:
@@ -847,16 +823,15 @@ function matchesChar(prog: Program, pc: number, cp: number): boolean {
 
 interface ThreadList {
   pcs: number[];
-  caps: (Int32Array | null)[];
+  caps: Int32Array[];
 }
 
 /**
  * Finds the match of `prog` in `s` (leftmost, then longest or shortest as the RE
  * prefers), starting the search at UTF-16 index `from`. Returns the capture slots (UTF-16 indexes, -1 for a group that did not take
- * part), or null. With `wantCaps` false only slot 0/1 of a match is meaningful and the
- * search stops at the first match found.
+ * part), or null.
  */
-function pikeSearch(prog: Program, s: string, from: number, wantCaps: boolean): Int32Array | null {
+function pikeSearch(prog: Program, s: string, from: number): Int32Array | null {
   const n = prog.op.length;
   const mark = new Int32Array(n).fill(-1);
   let generation = 0;
@@ -864,11 +839,11 @@ function pikeSearch(prog: Program, s: string, from: number, wantCaps: boolean): 
   let nlist: ThreadList = { pcs: [], caps: [] };
   let matched: Int32Array | null = null;
   const stackPc: number[] = [];
-  const stackCaps: (Int32Array | null)[] = [];
+  const stackCaps: Int32Array[] = [];
   let steps = 0;
 
   // Adds `pc` and everything reachable from it without consuming input, in priority order.
-  const addThread = (list: ThreadList, pc0: number, caps0: Int32Array | null, i: number): void => {
+  const addThread = (list: ThreadList, pc0: number, caps0: Int32Array, i: number): void => {
     stackPc.push(pc0);
     stackCaps.push(caps0);
     while (stackPc.length > 0) {
@@ -891,16 +866,14 @@ function pikeSearch(prog: Program, s: string, from: number, wantCaps: boolean): 
           break;
         case OP_SAVE: {
           const slot = prog.a[pc]!;
-          if (caps !== null && (wantCaps || slot < 2)) {
-            caps = caps.slice();
-            caps[slot] = i;
-          }
+          caps = caps.slice();
+          caps[slot] = i;
           stackPc.push(pc + 1);
           stackCaps.push(caps);
           break;
         }
         case OP_ASSERT:
-          if (assertionHolds(prog.a[pc]!, s, i, prog.flags)) {
+          if (assertionHoldsCtx(prog.a[pc]!, ctxBits(cpBefore(s, i)), ctxBits(cpAt(s, i)), prog.flags)) {
             stackPc.push(pc + 1);
             stackCaps.push(caps);
           }
@@ -912,7 +885,7 @@ function pikeSearch(prog: Program, s: string, from: number, wantCaps: boolean): 
     }
   };
 
-  const freshCaps = (): Int32Array => new Int32Array(wantCaps ? prog.slots : 2).fill(-1);
+  const freshCaps = (): Int32Array => new Int32Array(prog.slots).fill(-1);
 
   let i = from;
   for (;;) {
@@ -932,7 +905,6 @@ function pikeSearch(prog: Program, s: string, from: number, wantCaps: boolean): 
       const pc = clist.pcs[t]!;
       const caps = clist.caps[t]!;
       if (prog.op[pc] === OP_MATCH) {
-        if (!wantCaps) return caps;
         // PostgreSQL takes the leftmost match, then the longest (or, for a non-greedy
         // RE, the shortest) one starting there. A later step's match is longer.
         if (
@@ -1032,21 +1004,14 @@ function newDfaCache(prog: Program): DfaCache {
   return cache;
 }
 
-/**
- * Bounded memory: start over, as RE2 does. Every state reachable from `cache.start` is in
- * `cache.states` (transitions only ever point at states interned since the last reset),
- * so dropping all transitions of the interned states and keeping only the start state
- * frees the whole old graph. A state the caller is still standing on may get one new
- * transition, but nothing retained reaches it.
- */
+// Only the start state and the map retain the graph between calls. Drop
+// those edges instead of allocating fresh transition tables for every state.
 function resetDfaCache(cache: DfaCache): void {
-  for (const state of cache.states.values()) {
-    state.ascii = new Array(128);
-    state.other = new Map();
-  }
-  cache.states.clear();
   const start = cache.start;
-  if (start !== undefined) cache.states.set(`${start.before}:${start.pcs.join(",")}`, start);
+  start.ascii.fill(undefined);
+  start.other.clear();
+  cache.states.clear();
+  cache.states.set(`${start.before}:${start.pcs.join(",")}`, start);
 }
 
 /** Test hook: states reachable from the start state of `pattern`'s cached DFA. */
@@ -1242,7 +1207,7 @@ function regexReplaceUnsliced(
   replacement: string,
   flagsRaw: string
 ): string {
-  const flags = parseRegexFlags(flagsRaw, true);
+  const flags = parseRegexFlags(flagsRaw);
   const prog = compileProgram(pattern, flags);
   // Most rows usually do not match; the DFA answers that much faster than the VM.
   if (!dfaTest(prog, s)) return s;
@@ -1252,7 +1217,7 @@ function regexReplaceUnsliced(
   let copiedTo = 0;
   let from = 0;
   while (from <= s.length) {
-    const caps = pikeSearch(prog, s, from, true);
+    const caps = pikeSearch(prog, s, from);
     if (caps === null) break;
     const start = caps[0]!;
     const end = caps[1]!;

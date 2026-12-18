@@ -67,40 +67,6 @@ export function assertLiveSqlLength(sql: string): void {
 }
 
 /**
- * Bounds the size of a parsed statement before planning walks it: parse-node count and
- * SELECT-list length (planning a 20,000-column list held the loop for seconds). Nesting
- * depth is limited separately (#72). Iterative, so it cannot overflow the stack.
- */
-function assertLiveSqlSize(root: unknown): void {
-  let nodes = 0;
-  const stack: unknown[] = [root];
-  while (stack.length > 0) {
-    const value = stack.pop()!;
-    if (++nodes > MAX_LIVE_SQL_NODES) {
-      throw new LiveSqlValidationError(
-        `SQL statement is too large (more than ${MAX_LIVE_SQL_NODES} parse nodes)`
-      );
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (item !== null && typeof item === "object") stack.push(item);
-      }
-      continue;
-    }
-    for (const key in value as Record<string, unknown>) {
-      const child = (value as Record<string, unknown>)[key];
-      if (child === null || typeof child !== "object") continue;
-      if (key === "targetList" && Array.isArray(child) && child.length > MAX_LIVE_SQL_TARGETS) {
-        throw new LiveSqlValidationError(
-          `target lists can have at most ${MAX_LIVE_SQL_TARGETS} entries`
-        );
-      }
-      stack.push(child);
-    }
-  }
-}
-
-/**
  * Initializes the `libpg-query` WebAssembly module once per process.
  */
 export async function ensurePgParserLoaded(): Promise<void> {
@@ -249,13 +215,12 @@ export function parseLiveSelectSync(
     throw new LiveSqlSyntaxError(msg, pos);
   }
 
-  assertLiveSqlNestingWithinLimit(parsed);
+  assertLiveSqlLimits(parsed);
 
   const stmts = parsed.stmts ?? [];
   if (stmts.length === 0) {
     throw new LiveSqlSyntaxError("SQL query contained no statements");
   }
-  assertLiveSqlSize(stmts);
   if (stmts.length > 1) {
     throw new LiveSqlValidationError(
       "Live SQL queries must contain exactly one SELECT statement"
@@ -303,12 +268,12 @@ export function parseLiveSelectSync(
 export const MAX_LIVE_SQL_NESTING_DEPTH = 512;
 
 /**
- * Throws a `LiveSqlValidationError` when the statement nests deeper than
- * `MAX_LIVE_SQL_NESTING_DEPTH`. Iterative, so it cannot overflow the stack itself, and
+ * Check size and SELECT width while resolving CTEs, then bound nesting depth.
+ * Iterative, so it cannot overflow the stack itself, and
  * linear in the size of the tree: each reference links to the one CTE it resolves to,
  * and each subtree's height is computed once.
  */
-function assertLiveSqlNestingWithinLimit(root: ParseResult): void {
+function assertLiveSqlLimits(root: ParseResult): void {
   const limit = MAX_LIVE_SQL_NESTING_DEPTH;
   const tooDeep = (): LiveSqlValidationError =>
     new LiveSqlValidationError(
@@ -322,6 +287,7 @@ function assertLiveSqlNestingWithinLimit(root: ParseResult): void {
   const cteFor = new Map<object, object>();
   const visible = new Map<string, object[]>();
   type Step = { value: unknown } | { leave: string[] };
+  let nodes = 0;
   const steps: Step[] = [{ value: root }];
   while (steps.length > 0) {
     const step = steps.pop()!;
@@ -331,11 +297,21 @@ function assertLiveSqlNestingWithinLimit(root: ParseResult): void {
     }
     const value = step.value;
     if (!value || typeof value !== "object") continue;
+    if (value !== root && ++nodes > MAX_LIVE_SQL_NODES) {
+      throw new LiveSqlValidationError(
+        `SQL statement is too large (more than ${MAX_LIVE_SQL_NODES} parse nodes)`
+      );
+    }
     if (Array.isArray(value)) {
       for (const item of value) steps.push({ value: item });
       continue;
     }
     const rec = value as Record<string, unknown>;
+    if (Array.isArray(rec.targetList) && rec.targetList.length > MAX_LIVE_SQL_TARGETS) {
+      throw new LiveSqlValidationError(
+        `target lists can have at most ${MAX_LIVE_SQL_TARGETS} entries`
+      );
+    }
     const ctes = (rec.withClause as { ctes?: unknown } | undefined)?.ctes;
     if (Array.isArray(ctes)) {
       const names: string[] = [];
