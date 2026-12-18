@@ -2,7 +2,7 @@
 // old first page again with the address of a first visit, because any cache that stored that page
 // answers it and the client loops. These tests put a URL-keyed cache in front of a fake server.
 import assert from "node:assert/strict";
-import { afterEach, it, mock } from "node:test";
+import { afterEach, beforeEach, it, mock } from "node:test";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import {
   LiveQuery,
@@ -114,9 +114,9 @@ async function syncShape(fetchClient: typeof fetch) {
   }
 }
 
-afterEach(() => {
-  clearShapeCaches();
-});
+// Bun can share the expired-handle registry across test files. Start each fake CDN cold.
+beforeEach(clearShapeCaches);
+afterEach(clearShapeCaches);
 
 it("a returning client gets past a cached first page of a replaced shape", { timeout: 5000 }, async () => {
   const server = cachedServer();
