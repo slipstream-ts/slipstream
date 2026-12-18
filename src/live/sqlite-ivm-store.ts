@@ -28,6 +28,7 @@ import {
 } from "@tanstack/db-ivm";
 import type { FuncCall, Node, SortBy } from "libpg-query";
 import { JSON_NULL } from "../pg/oids.ts";
+import { hasOwn, setOwn } from "../own-keys.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   PgSnapshot,
@@ -149,9 +150,9 @@ function toTaggedJsonValue(val: unknown): unknown {
     const sortedKeys = Object.keys(rec).sort();
     const out: Record<string, unknown> = {};
     for (const k of sortedKeys) {
-      out[k] = toTaggedJsonValue(rec[k]);
+      setOwn(out, k, toTaggedJsonValue(rec[k]));
     }
-    if ("$ivm" in rec) {
+    if (hasOwn(rec, "$ivm")) {
       return { $ivm: "esc", o: out };
     }
     return out;
@@ -203,7 +204,7 @@ function fromTaggedJsonValue(raw: unknown): unknown {
         const inner = (rec.o ?? {}) as Record<string, unknown>;
         const out: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(inner)) {
-          out[k] = fromTaggedJsonValue(v);
+          setOwn(out, k, fromTaggedJsonValue(v));
         }
         return out;
       }
@@ -211,7 +212,7 @@ function fromTaggedJsonValue(raw: unknown): unknown {
   }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) {
-    out[k] = fromTaggedJsonValue(v);
+    setOwn(out, k, fromTaggedJsonValue(v));
   }
   return out;
 }
@@ -491,7 +492,7 @@ function parsePgTemporalEpochMicros(raw: string): bigint | null {
   return utcMicros;
 }
 
-function encodeNonNullValuePrefixFree(
+export function encodeNonNullValuePrefixFree(
   out: number[],
   val: unknown,
   temporalMode: TemporalEncodingMode = "iso-heuristic"
@@ -1891,11 +1892,8 @@ export class SqliteIvmStateStore {
     corrKey: string,
     offsetNum: number,
     limitNum: number | null
-  ): Map<string, { valJson: string; tuple: TupleValues; count: number }> {
-    const out = new Map<
-      string,
-      { valJson: string; tuple: TupleValues; count: number }
-    >();
+  ): OutputSlice<TupleValues> {
+    const out: OutputSlice<TupleValues> = new Map();
     if (limitNum !== null && limitNum <= 0) return out;
 
     const endExclusive =
@@ -2946,6 +2944,28 @@ function buildDeltaMap<K, V>(
   return map;
 }
 
+/** The change on each side joins the other side's changes exactly once.
+ * Shared joins supply their uncommitted overlay, including earlier waves. */
+function appendJoinCrossTerm<K, A, B>(
+  left: ReadonlyMap<string, DeltaBucket<K, A>>,
+  right: ReadonlyMap<string, DeltaBucket<K, B>>,
+  results: Array<[KeyValue<K, [A, B] | [A, null] | [null, B]>, number]>,
+  chargeWork?: (units: number) => void
+): void {
+  if (!right.size) return;
+  for (const [key, a] of left) {
+    if (!a.entries.size) continue;
+    const b = right.get(key);
+    if (!b?.entries.size) continue;
+    chargeWork?.(a.entries.size * b.entries.size);
+    for (const x of a.entries.values()) {
+      for (const y of b.entries.values()) {
+        results.push([[a.rawKey, [x.value, y.value]], x.mult * y.mult]);
+      }
+    }
+  }
+}
+
 export function createSqliteSharedRightJoinOperator<K, V1, V2>(
   store: SqliteIvmStateStore,
   queryHandle: string,
@@ -3047,22 +3067,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
           }
         }
 
-        if (deltaA.size > 0 && uncommittedExtOverlay.size > 0) {
-          for (const [idxKey, bucketA] of deltaA) {
-            if (bucketA.entries.size === 0) continue;
-            const bucketB = uncommittedExtOverlay.get(idxKey);
-            if (!bucketB || bucketB.entries.size === 0) continue;
-            chargeWork?.(bucketA.entries.size * bucketB.entries.size);
-            for (const entryA of bucketA.entries.values()) {
-              for (const entryB of bucketB.entries.values()) {
-                results.push([
-                  [bucketA.rawKey, [entryA.value, entryB.value]],
-                  entryA.mult * entryB.mult,
-                ]);
-              }
-            }
-          }
-        }
+        appendJoinCrossTerm(deltaA, uncommittedExtOverlay, results, chargeWork);
 
         // 2. Left outer null-extension transitions
         if (mode === "left") {
@@ -3231,22 +3236,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
             }
           }
 
-          if (deltaA.size > 0 && deltaB.size > 0) {
-            for (const [idxKey, bucketA] of deltaA) {
-              if (bucketA.entries.size === 0) continue;
-              const bucketB = deltaB.get(idxKey);
-              if (!bucketB || bucketB.entries.size === 0) continue;
-              chargeWork?.(bucketA.entries.size * bucketB.entries.size);
-              for (const entryA of bucketA.entries.values()) {
-                for (const entryB of bucketB.entries.values()) {
-                  results.push([
-                    [bucketA.rawKey, [entryA.value, entryB.value]],
-                    entryA.mult * entryB.mult,
-                  ]);
-                }
-              }
-            }
-          }
+          appendJoinCrossTerm(deltaA, deltaB, results, chargeWork);
         }
 
         if (mode === "left" || mode === "full" || mode === "anti") {
@@ -3450,22 +3440,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
             }
           }
 
-          if (deltaA.size > 0 && deltaB.size > 0) {
-            for (const [idxKey, bucketA] of deltaA) {
-              if (bucketA.entries.size === 0) continue;
-              const bucketB = deltaB.get(idxKey);
-              if (!bucketB || bucketB.entries.size === 0) continue;
-              chargeWork?.(bucketA.entries.size * bucketB.entries.size);
-              for (const entryA of bucketA.entries.values()) {
-                for (const entryB of bucketB.entries.values()) {
-                  results.push([
-                    [bucketA.rawKey, [entryA.value, entryB.value]],
-                    entryA.mult * entryB.mult,
-                  ]);
-                }
-              }
-            }
-          }
+          appendJoinCrossTerm(deltaA, deltaB, results, chargeWork);
         }
 
         if (mode === "left" || mode === "full" || mode === "anti") {
@@ -3587,6 +3562,37 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
   };
 }
 
+type OutputSlice<V> = Map<string, { valJson: string; tuple: V; count: number }>;
+
+/** Reduce and Top-K both replace a multiset for one key. Emit removals
+ * before additions, preserving the order of each input and skipping zero deltas. */
+function applyOutputDiff<K, V>(
+  store: SqliteIvmStateStore,
+  handle: string,
+  indexId: number,
+  idxKey: string,
+  rawKey: K,
+  previous: Array<{ valHash: string; valJson: string; value: V; mult: number }>,
+  next: OutputSlice<V>,
+  result: Array<[KeyValue<K, V>, number]>
+): void {
+  const counts = new Map<string, number>();
+  for (const { valHash, valJson, value, mult } of previous) {
+    if (next.has(valHash)) {
+      counts.set(valHash, mult);
+    } else {
+      result.push([[rawKey, value], -mult]);
+      store.addIndexEntryEncoded(handle, indexId, idxKey, valHash, valJson, -mult, false);
+    }
+  }
+  for (const [hash, entry] of next) {
+    const delta = entry.count - (counts.get(hash) ?? 0);
+    if (delta === 0) continue;
+    result.push([[rawKey, entry.tuple], delta]);
+    store.addIndexEntryEncoded(handle, indexId, idxKey, hash, entry.valJson, delta, false);
+  }
+}
+
 export function createSqliteReduceOperator<K, V1, V2>(
   store: SqliteIvmStateStore,
   handle: string,
@@ -3651,79 +3657,21 @@ export function createSqliteReduceOperator<K, V1, V2>(
           );
           const rawNewOut = fn(currPairs);
 
-          const newOutMap = new Map<
-            string,
-            { valJson: string; value: V2; mult: number }
-          >();
+          const newOutMap: OutputSlice<V2> = new Map();
           for (const [val, mult] of rawNewOut) {
             if (mult === 0) continue;
             const valJson = encodeIvmValue(val);
             const valHash = computeCompactValHash(valJson);
             const ex = newOutMap.get(valHash);
             if (ex) {
-              ex.mult += mult;
-              if (ex.mult === 0) newOutMap.delete(valHash);
+              ex.count += mult;
+              if (ex.count === 0) newOutMap.delete(valHash);
             } else {
-              newOutMap.set(valHash, { valJson, value: val, mult });
+              newOutMap.set(valHash, { valJson, tuple: val, count: mult });
             }
           }
 
-          const oldOutMap = new Map<
-            string,
-            { valJson: string; value: V2; mult: number }
-          >();
-          for (const oldE of oldOutEntries) {
-            oldOutMap.set(oldE.valHash, {
-              valJson: oldE.valJson,
-              value: oldE.value,
-              mult: oldE.mult,
-            });
-          }
-
-          for (const [valHash, oldE] of oldOutMap) {
-            if (!newOutMap.has(valHash)) {
-              result.push([[rawKey, oldE.value], -oldE.mult]);
-              store.addIndexEntryEncoded(
-                handle,
-                indexOutId,
-                idxKey,
-                valHash,
-                oldE.valJson,
-                -oldE.mult,
-                false
-              );
-            }
-          }
-
-          for (const [valHash, newE] of newOutMap) {
-            const oldE = oldOutMap.get(valHash);
-            if (!oldE) {
-              result.push([[rawKey, newE.value], newE.mult]);
-              store.addIndexEntryEncoded(
-                handle,
-                indexOutId,
-                idxKey,
-                valHash,
-                newE.valJson,
-                newE.mult,
-                false
-              );
-            } else {
-              const delta = newE.mult - oldE.mult;
-              if (delta !== 0) {
-                result.push([[rawKey, newE.value], delta]);
-                store.addIndexEntryEncoded(
-                  handle,
-                  indexOutId,
-                  idxKey,
-                  valHash,
-                  newE.valJson,
-                  delta,
-                  false
-                );
-              }
-            }
-          }
+          applyOutputDiff(store, handle, indexOutId, idxKey, rawKey, oldOutEntries, newOutMap, result);
         }
 
         if (result.length > 0) {
@@ -3882,10 +3830,7 @@ export function createSqliteTopKOperator(
             corrKey
           );
 
-          let newSliceMap: Map<
-            string,
-            { valJson: string; tuple: TupleValues; count: number }
-          >;
+          let newSliceMap: OutputSlice<TupleValues>;
 
           if (!sampleTuple) {
             newSliceMap = new Map();
@@ -3914,62 +3859,7 @@ export function createSqliteTopKOperator(
             );
           }
 
-          const oldOutMap = new Map<
-            string,
-            { valJson: string; tuple: TupleValues; count: number }
-          >();
-          for (const e of oldOutEntries) {
-            oldOutMap.set(e.valHash, {
-              valJson: e.valJson,
-              tuple: e.value,
-              count: e.mult,
-            });
-          }
-
-          for (const [valHash, oldE] of oldOutMap) {
-            if (!newSliceMap.has(valHash)) {
-              result.push([[corrKey, oldE.tuple], -oldE.count]);
-              store.addIndexEntryEncoded(
-                handle,
-                indexOutId,
-                idxKey,
-                valHash,
-                oldE.valJson,
-                -oldE.count,
-                false
-              );
-            }
-          }
-
-          for (const [valHash, newE] of newSliceMap) {
-            const oldE = oldOutMap.get(valHash);
-            if (!oldE) {
-              result.push([[corrKey, newE.tuple], newE.count]);
-              store.addIndexEntryEncoded(
-                handle,
-                indexOutId,
-                idxKey,
-                valHash,
-                newE.valJson,
-                newE.count,
-                false
-              );
-            } else {
-              const delta = newE.count - oldE.count;
-              if (delta !== 0) {
-                result.push([[corrKey, newE.tuple], delta]);
-                store.addIndexEntryEncoded(
-                  handle,
-                  indexOutId,
-                  idxKey,
-                  valHash,
-                  newE.valJson,
-                  delta,
-                  false
-                );
-              }
-            }
-          }
+          applyOutputDiff(store, handle, indexOutId, idxKey, corrKey, oldOutEntries, newSliceMap, result);
         }
 
         if (result.length > 0) {

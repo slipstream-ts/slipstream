@@ -112,10 +112,24 @@ export function resolveTlsConfig(options: {
   );
 }
 
+/**
+ * Reads `ELECTRIC_DASHBOARD`. Unset or blank means "use the default"; any value that is not a
+ * recognised on or off word is refused, so a typo can never leave the dashboard silently on.
+ */
+export function parseDashboardSwitch(raw: string | undefined): boolean | undefined {
+  const value = raw?.trim().toLowerCase();
+  if (!value) return undefined;
+  if (["true", "1", "yes", "on"].includes(value)) return true;
+  if (["false", "0", "no", "off"].includes(value)) return false;
+  throw new Error(
+    `Invalid ELECTRIC_DASHBOARD value ${JSON.stringify(raw)} (expected on/off, true/false, yes/no or 1/0).`
+  );
+}
+
 async function main(): Promise<void> {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
-      `Usage: slipstream-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --auth <file>            Path to auth/scoping module (auto-discovers electric.auth.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_AUTH            Optional path to auth module (or auto-discovers electric.auth.ts)\n  ELECTRIC_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_AUTH or ELECTRIC_INSECURE=true)\n  ELECTRIC_DASHBOARD       Enable/disable built-in /dashboard status UI (default: on when ELECTRIC_SECRET is set)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  ELECTRIC_TLS_CERT        Path to TLS certificate PEM file\n  ELECTRIC_TLS_KEY         Path to TLS private key PEM file\n  ELECTRIC_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
+      `Usage: slipstream-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --auth <file>            Path to auth/scoping module (auto-discovers electric.auth.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_AUTH            Optional path to auth module (or auto-discovers electric.auth.ts)\n  ELECTRIC_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_AUTH or ELECTRIC_INSECURE=true)\n  ELECTRIC_DASHBOARD       on/off (also true/false, yes/no, 1/0): built-in /dashboard status UI (default: on when a secret is set)\n  ELECTRIC_DASHBOARD_SECRET  Secret for the dashboard API (default: ELECTRIC_SECRET; without either the API answers 401)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  ELECTRIC_TLS_CERT        Path to TLS certificate PEM file\n  ELECTRIC_TLS_KEY         Path to TLS private key PEM file\n  ELECTRIC_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
     );
     process.exit(0);
   }
@@ -221,13 +235,32 @@ async function main(): Promise<void> {
     ? Math.max(0, Number(process.env.ELECTRIC_PRE_DRAIN_DELAY_MS) || 0)
     : undefined;
 
-  const rawDashboard = process.env.ELECTRIC_DASHBOARD?.trim().toLowerCase();
-  const dashboard: boolean | undefined =
-    rawDashboard === "true" || rawDashboard === "1"
-      ? true
-      : rawDashboard === "false" || rawDashboard === "0"
-        ? false
-        : undefined;
+  let dashboardSwitch: boolean | undefined;
+  try {
+    dashboardSwitch = parseDashboardSwitch(process.env.ELECTRIC_DASHBOARD);
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+  const dashboardSecret = process.env.ELECTRIC_DASHBOARD_SECRET?.trim() || undefined;
+  // On by default when there is a secret to guard its API with.
+  const dashboardEnabled =
+    dashboardSwitch !== undefined ? dashboardSwitch : Boolean(secret || dashboardSecret);
+  const dashboard = dashboardEnabled
+    ? {
+        ...(dashboardSecret ? { secret: dashboardSecret } : {}),
+        // ELECTRIC_INSECURE already opens every endpoint; the dashboard follows it.
+        ...(insecure ? { allowUnauthenticated: true } : {}),
+      }
+    : false;
+  if (dashboardEnabled && !insecure && !secret && !dashboardSecret) {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        msg: "ELECTRIC_DASHBOARD is on but no secret is set, so the dashboard API answers 401 to every request. Set ELECTRIC_DASHBOARD_SECRET to use it with a policy file.",
+      })
+    );
+  }
 
   const server = await startElectricServer({
     port,
@@ -253,7 +286,6 @@ async function main(): Promise<void> {
     createSlotIfMissing: true,
   });
 
-  const dashboardEnabled = dashboard !== undefined ? dashboard : Boolean(secret);
   console.log(
     JSON.stringify({
       level: "info",

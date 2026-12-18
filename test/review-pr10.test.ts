@@ -325,6 +325,30 @@ describe("node:http direct dispatch (PR #10 review)", () => {
     assert.deepEqual(await res.json(), { error: "Payload too large" });
   });
 
+  it("gives pending writes time to drain after 413, then closes an unfinished upload", async () => {
+    const short = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      requestTimeoutMs: 140,
+      snapshotProvider: { async queryTableSnapshot() { throw new Error("Unexpected snapshot"); } },
+    });
+    try {
+      const start = performance.now();
+      const result = await sendRaw(short.port,
+        "POST /v1/shape?table=todos&offset=-1 HTTP/1.1\r\nHost: localhost\r\n" +
+        "Content-Length: 1048704\r\n\r\n"
+      );
+      assert.equal(result.status, 413);
+      assert.deepEqual(JSON.parse(result.body.toString()), { error: "Payload too large" });
+      assert.ok(result.closedByServer);
+      // Neither res.end() cutting the drain short nor a second response on timeout.
+      assert.ok(performance.now() - start >= 80);
+      assert.ok(!result.bytes.includes("HTTP/1.1 408"));
+    } finally {
+      await short.stop();
+    }
+  });
+
   it("streams open text/event-stream responses returned by authorizeRequest without buffering", async () => {
     const ac = new AbortController();
     const res = await fetch(`http://127.0.0.1:${port}/v1/shape?table=todos&offset=-1&deny=sse`, {
