@@ -3896,9 +3896,11 @@ function tryIndexedMembership(
   if (!("SubLink" in where) || !where.SubLink || !left.directBaseTable ||
       !env.ivmBinding?.enableSharedRightJoin || env.ctes.size ||
       env.physicalTableOccurrences.get(left.directBaseTable.tableKey) !== 1) return null;
-  // Shared indexes skip per-shape capture of exact numeric wire values.
+  // Shared indexes skip per-shape capture of exact numeric wire values, and of
+  // Postgres's text of a table without a primary key (issue 318).
   const outer = left.directBaseTable.relation;
   if (outer.columns.some(c => c.typeName === "numeric") ||
+      !outer.columns.some(c => c.isKey) ||
       outer.schema.includes(".") || outer.table.includes(".")) return null;
 
   // Older handles keep using their persisted set summary until the next
