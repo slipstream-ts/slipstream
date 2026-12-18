@@ -123,6 +123,9 @@ describe("char(n) in shape filters, without Postgres", () => {
     // An array literal picked by COALESCE next to a bpchar[] prints its elements' spaces.
     assert.equal(holds(`coalesce(NULL::bpchar[], '{"a  "}')::text = '{"a  "}'`), true);
     assert.equal(holds(`greatest(NULL::bpchar[], '{"a  "}')::text = '{"a  "}'`), true);
+    // GREATEST parses an array literal before trimming it, so the picked argument is the same.
+    assert.equal(holds(`greatest(ARRAY[ch, 'z'], '{"a  ",b}')::text = '{"a  ",z}'`), true);
+    assert.equal(holds(`least(ARRAY[ch, 'b'], '{"a  ",z}')::text = '{"a  ",b}'`), true);
     // NULLIF parses an array literal before trimming its elements.
     const crel: RelationInfo = {
       ...rel,
@@ -650,6 +653,8 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape(`chs BETWEEN SYMMETRIC '{"a  ",zz}' AND '{"a ",zz}'`),
     // A char(n)[] or a row with char(n) fields cast to text prints the padding.
     valueQuery("SELECT id, (chs::text LIKE '%  %')::text AS v FROM {t}"),
+    // ARRAY(SELECT chs) is a char(n)[][] too, compared without its elements' padding.
+    valueQuery("SELECT id, (ARRAY(SELECT u.chs FROM {t} u WHERE u.id = t.id AND u.chs IS NOT NULL) = ARRAY[t.chs])::text AS v FROM {t} t WHERE t.chs IS NOT NULL"),
     // ARRAY[chs] is a char(n)[][]: its elements keep their padding in outputs.
     valueQuery("SELECT id, (ARRAY[chs])[1][1] AS v FROM {t}", true),
     valueQuery(`SELECT id, (to_json(ARRAY[chs])::text LIKE '%"a  "%')::text AS v FROM {t}`),

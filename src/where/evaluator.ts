@@ -1038,7 +1038,12 @@ function paddedArray(
       return v === null || v === undefined ? undefined : from(node.args[0]);
     }
     if (node.fnName === "GREATEST" || node.fnName === "LEAST") {
-      const args = node.args.map((a) => trimBpcharValue(eval_(a)));
+      // An array literal is parsed before its elements are trimmed, as in the comparison path.
+      const elemType = arrayElementInfo(node, colMap).type;
+      const args = node.args.map((a) => {
+        const v = eval_(a);
+        return trimBpcharValue(typeof v === "string" ? asArrayOf(v, elemType) : v);
+      });
       const i = extremeArgIndex(node, args, colMap, node.fnName === "GREATEST");
       return i < 0 ? undefined : from(node.args[i]);
     }

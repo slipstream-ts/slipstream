@@ -2596,7 +2596,8 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
   }
   if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
     // ARRAY(SELECT ch ...) is a char(n)[], ARRAY(SELECT vc ...) a varchar[].
-    const k = SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0];
+    // ARRAY(SELECT chs ...) of a char(n)[] column is a char(n)[][].
+    const k = SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0] ?? SUBLINK_OUTPUT_ARRAY_KINDS.get(node.SubLink)?.[0];
     return k === "bpchar" || k === "varchar" ? k : "other";
   }
   // A scalar subquery of a char(n)[] column is a char(n)[].
