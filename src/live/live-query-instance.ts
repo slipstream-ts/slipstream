@@ -2138,10 +2138,35 @@ export class LiveQueryInstance {
           const rawOld = change.oldRow ?? change.keyRow;
           let resolvedOld: RowData | null = null;
           let oldPassedGate = false;
+          // A partition planned with FULL needs the old tuple even for a move
+          // out. A key alone cannot tell us which owner must retract the row.
+          if (fence.rowGate && fence.relation.replicaIdentity === "f" && !change.oldRow) {
+            throw new Error(`Missing old row for "${tKey}" (REPLICA IDENTITY FULL is required)`);
+          }
+          // The ingestor copies unchanged values from FULL tuples. Prefer
+          // complete WAL images over a potentially pre-partition SQLite row.
+          let needsToast = change.unchangedToastColumns.size > 0;
+          if (needsToast && fence.rowGate && change.oldRow) {
+            needsToast = false;
+            for (const col of change.unchangedToastColumns) {
+              if (getOwn(change.oldRow, col) === undefined || getOwn(change.newRow, col) === undefined) {
+                needsToast = true;
+                break;
+              }
+            }
+          }
           let oldWasStored = false;
 
-          if (rawOld) {
-            if (change.oldRow && change.unchangedToastColumns.size === 0) {
+          // DEFAULT omits both old tuples on same-key updates. An ungated
+          // table that retains its rows can look up the previous value by PK.
+          if (!rawOld && !fence.rowGate && !fence.elideCompactBaseRows && fence.pkColumns.length) {
+            const old = this.resolveStoredOldRow(fence, change.newRow);
+            if (old.wasStored) {
+              resolvedOld = old.row;
+              oldPassedGate = true;
+            }
+          } else if (rawOld) {
+            if (change.oldRow && !needsToast) {
               resolvedOld = getCoercedOldRow(change, fence.relation, cCache)!;
               oldPassedGate = !fence.rowGate || fence.rowGate(resolvedOld);
             } else {
@@ -2155,10 +2180,15 @@ export class LiveQueryInstance {
 
           let effectiveRawNew = change.newRow;
           let coercedNew: RowData;
-          if (change.unchangedToastColumns.size > 0 && resolvedOld) {
+          if (needsToast && resolvedOld) {
             const mergedRawNew: RowData = { ...change.newRow };
             for (const toastCol of change.unchangedToastColumns) {
               if (getOwn(mergedRawNew, toastCol) === undefined) {
+                // Coercion turns absent values into null. Check the raw tuple
+                // before evaluating the predicate, including on a move out.
+                if (fence.rowGate && !oldWasStored && getOwn(rawOld!, toastCol) === undefined) {
+                  throw new Error(`Missing unchanged TOAST value for "${tKey}" (REPLICA IDENTITY FULL is required)`);
+                }
                 setOwn(mergedRawNew, toastCol, getOwn(resolvedOld, toastCol));
               }
             }
@@ -2172,27 +2202,6 @@ export class LiveQueryInstance {
 
           if (!oldPassedGate && !newPassedGate) {
             continue;
-          }
-
-          // A gated table keeps only the rows that pass its gate, so a row that moves
-          // in is completed from the WAL's old row alone. If that old row is missing
-          // (the table lost REPLICA IDENTITY FULL), an unchanged TOAST value is unknown:
-          // start the query over instead of keeping a row with a hole in it. The check
-          // reads the rows as they came off the WAL: a key-only old row that was not
-          // found in the store has been coerced with NULL for every column it lacks,
-          // and that NULL is not the value.
-          if (fence.rowGate && newPassedGate && change.unchangedToastColumns.size > 0) {
-            for (const toastCol of change.unchangedToastColumns) {
-              const known =
-                getOwn(change.newRow, toastCol) !== undefined ||
-                oldWasStored ||
-                (rawOld != null && getOwn(rawOld, toastCol) !== undefined);
-              if (!known) {
-                throw new Error(
-                  `Cannot complete the new row of "${tKey}": column "${toastCol}" is an unchanged TOAST value and the old row is not available (REPLICA IDENTITY FULL is required)`
-                );
-              }
-            }
           }
 
           if (resolvedOld && oldPassedGate) {

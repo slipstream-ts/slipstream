@@ -281,40 +281,44 @@ it("partitions membership by parent owner across moves, restart and key-only del
 
 const noteColumn = { name: "note", typeName: "text", typeOid: 25, typeMod: -1, isKey: false };
 
-it("keeps parent rows when a move could need an unchanged TOAST column", async () => {
-  // Without REPLICA IDENTITY FULL the WAL does not carry the whole old row, so an unchanged
-  // TOAST value of a row that moves in can only come from a stored copy: every parent is kept.
-  const withNote: RelationInfo = { ...parents, replicaIdentity: "d", columns: [...parents.columns, noteColumn] };
-  const store = new SqliteShapeLogStore(":memory:");
-  const note = "x".repeat(3000);
-  const manager = new LiveQueryManager({
-    store,
-    snapshotProvider: {
-      async getRelationInfo(_schema, table) { return table === "parents" ? withNote : children; },
-      async queryTableSnapshot(snapshot) {
-        if (snapshot.table !== "parents") return provider.queryTableSnapshot(snapshot);
-        assert.equal(snapshot.where, undefined);
-        return { relation: withNote, lsn: 10n, rows: [{ id: "10", owner: "2", note }] };
+for (const scenario of ["default identity", "partitioned root", "correlated"] as const) {
+  it(`keeps all parent rows for ${scenario}`, async () => {
+    const withNote: RelationInfo = {
+      ...parents, columns: [...parents.columns, noteColumn],
+      replicaIdentity: scenario === "default identity" ? "d" : "f",
+      relkind: scenario === "partitioned root" ? "p" : "r",
+    };
+    const store = new SqliteShapeLogStore(":memory:");
+    const note = "x".repeat(3000);
+    const manager = new LiveQueryManager({
+      store,
+      snapshotProvider: {
+        async getRelationInfo(_schema, table) { return table === "parents" ? withNote : children; },
+        async queryTableSnapshot(snapshot) {
+          if (snapshot.table !== "parents") return provider.queryTableSnapshot(snapshot);
+          assert.equal(snapshot.where, undefined);
+          return { relation: withNote, lsn: 10n, rows: [{ id: "10", owner: "2", note }] };
+        },
       },
-    },
+    });
+    try {
+      const { instance } = await manager.getOrCreateShape({
+        schema: "public", table: "children", replica: "default",
+        where: `parent_id IN (SELECT id FROM parents WHERE owner = 1 AND note IS NOT NULL${scenario === "correlated" ? " AND parents.id = children.parent_id" : ""})`,
+      });
+      assert.equal(store.getAllRowStates(instance.handle).size, 0);
+      manager.applyTransaction({
+        xid: 11, lsn: 11n, commitTimestampUs: 11n,
+        changes: [{ kind: "update", relation: withNote, oldRow: null,
+          newRow: { id: "10", owner: "1" }, keyRow: null, unchangedToastColumns: new Set(["note"]) }],
+      });
+      assert.equal(store.getAllRowStates(instance.handle).size, 2);
+    } finally {
+      manager.close();
+      store.close();
+    }
   });
-  try {
-    const { instance } = await manager.getOrCreateShape({
-      schema: "public", table: "children", replica: "default",
-      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND note IS NOT NULL)",
-    });
-    assert.equal(store.getAllRowStates(instance.handle).size, 0);
-    manager.applyTransaction({
-      xid: 11, lsn: 11n, commitTimestampUs: 11n,
-      changes: [{ kind: "update", relation: withNote, oldRow: { id: "10", owner: "2" },
-        newRow: { id: "10", owner: "1" }, keyRow: null, unchangedToastColumns: new Set(["note"]) }],
-    });
-    assert.equal(store.getAllRowStates(instance.handle).size, 2);
-  } finally {
-    manager.close();
-    store.close();
-  }
-});
+}
 
 it("partitions TOAST-capable parents by owner under REPLICA IDENTITY FULL", async (t) => {
   // Postgres logs the whole old row under REPLICA IDENTITY FULL, unchanged TOAST values
@@ -407,79 +411,52 @@ it("partitions TOAST-capable parents by owner under REPLICA IDENTITY FULL", asyn
   }
 });
 
-// An inherited property such as constructor must never count as a WAL value.
-it("starts the shape over when a parent moves in and its unchanged TOAST value is unknown", async () => {
-  // A table that lost REPLICA IDENTITY FULL after the shape was planned: the WAL has no old
-  // row, and the parent was never kept. The value cannot be known, so the shape must not
-  // go on with a row that has a hole in it.
-  const withNote: RelationInfo = { ...parents, columns: [...parents.columns, { ...noteColumn, name: "constructor" }] };
-  const store = new SqliteShapeLogStore(":memory:");
-  const errors: string[] = [];
-  const manager = new LiveQueryManager({
-    store,
-    onQueryError: (_handle, error) => errors.push(error.message),
-    snapshotProvider: {
-      async getRelationInfo(_schema, table) { return table === "parents" ? withNote : children; },
-      async queryTableSnapshot(snapshot) {
-        if (snapshot.table !== "parents") return provider.queryTableSnapshot(snapshot);
-        return { relation: withNote, lsn: 10n, rows: [] };
+for (const scenario of ["move out", "move in", "key change", "missing constructor"] as const) {
+  it(`resets a gated parent on an incomplete update: ${scenario}`, async () => {
+    const withNote: RelationInfo = {
+      ...parents, columns: [...parents.columns, { ...noteColumn, name: "constructor" }],
+    };
+    const store = new SqliteShapeLogStore(":memory:");
+    const errors: string[] = [];
+    const manager = new LiveQueryManager({
+      store,
+      onQueryError: (_handle, error) => errors.push(error.message),
+      snapshotProvider: {
+        async getRelationInfo(_schema, table) { return table === "parents" ? withNote : children; },
+        async queryTableSnapshot(snapshot) {
+          if (snapshot.table !== "parents") return provider.queryTableSnapshot(snapshot);
+          return { relation: withNote, lsn: 10n, rows: scenario === "move out"
+            ? [{ id: "10", owner: "1", constructor: "present" }] : [] };
+        },
       },
-    },
+    });
+    try {
+      const { instance } = await manager.getOrCreateShape({
+        schema: "public", table: "children", replica: "default",
+        where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND constructor IS NOT NULL)",
+      });
+      assert.equal(store.getAllRowStates(instance.handle).size, scenario === "move out" ? 2 : 0);
+      // DEFAULT can send no old tuple, or only an old key if the key changed.
+      // A partial old tuple must not supply an inherited JS property either.
+      manager.applyTransaction({
+        xid: 11, lsn: 11n, commitTimestampUs: 11n,
+        changes: [{
+          kind: "update", relation: withNote,
+          oldRow: scenario === "missing constructor" ? { id: "10", owner: "2" } : null,
+          keyRow: scenario === "key change" ? { id: "10" } : null,
+          newRow: { id: scenario === "key change" ? "11" : "10", owner: scenario === "move out" ? "2" : "1" },
+          unchangedToastColumns: new Set(["constructor"]),
+        }],
+      });
+      assert.equal(manager.getByHandle(instance.handle), undefined);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0]!, /REPLICA IDENTITY FULL/);
+    } finally {
+      manager.close();
+      store.close();
+    }
   });
-  try {
-    const { instance } = await manager.getOrCreateShape({
-      schema: "public", table: "children", replica: "default",
-      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND constructor IS NOT NULL)",
-    });
-    manager.applyTransaction({
-      xid: 11, lsn: 11n, commitTimestampUs: 11n,
-      changes: [{ kind: "update", relation: withNote, oldRow: null,
-        newRow: { id: "10", owner: "1" }, keyRow: null, unchangedToastColumns: new Set(["constructor"]) }],
-    });
-    assert.equal(manager.getByHandle(instance.handle), undefined);
-    assert.equal(errors.length, 1);
-    assert.match(errors[0]!, /unchanged TOAST value/);
-  } finally {
-    manager.close();
-    store.close();
-  }
-});
-
-it("starts the shape over when a key change moves a parent in with only its old key known", async () => {
-  // The same lost identity, but the update also changes the primary key, so the WAL carries
-  // the old key and nothing else. The columns the key row lacks must not be read as NULL.
-  const withNote: RelationInfo = { ...parents, columns: [...parents.columns, { ...noteColumn, name: "constructor" }] };
-  const store = new SqliteShapeLogStore(":memory:");
-  const errors: string[] = [];
-  const manager = new LiveQueryManager({
-    store,
-    onQueryError: (_handle, error) => errors.push(error.message),
-    snapshotProvider: {
-      async getRelationInfo(_schema, table) { return table === "parents" ? withNote : children; },
-      async queryTableSnapshot(snapshot) {
-        if (snapshot.table !== "parents") return provider.queryTableSnapshot(snapshot);
-        return { relation: withNote, lsn: 10n, rows: [] };
-      },
-    },
-  });
-  try {
-    const { instance } = await manager.getOrCreateShape({
-      schema: "public", table: "children", replica: "default",
-      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND constructor IS NULL)",
-    });
-    manager.applyTransaction({
-      xid: 11, lsn: 11n, commitTimestampUs: 11n,
-      changes: [{ kind: "update", relation: withNote, oldRow: null, keyRow: { id: "10" },
-        newRow: { id: "11", owner: "1" }, unchangedToastColumns: new Set(["constructor"]) }],
-    });
-    assert.equal(manager.getByHandle(instance.handle), undefined);
-    assert.equal(errors.length, 1);
-    assert.match(errors[0]!, /unchanged TOAST value/);
-  } finally {
-    manager.close();
-    store.close();
-  }
-});
+}
 
 it("filters indexed matches after parent moves and child edits in the same commit", async () => {
   const store = new SqliteShapeLogStore(":memory:");

@@ -796,14 +796,17 @@ export function extractTablePushdownPredicates(options: {
   if (inner && inner.whereClause && rv && !rv.alias?.colnames && !stmt.withClause && !inner.withClause) {
     const tableKey = `${rv.schemaname || defaultSchema}.${rv.relname}`;
     const rel = options.knownRelations?.get(tableKey);
-    // A move into the partition must be reconstructible even when the old
-    // row was never stored. Under REPLICA IDENTITY FULL the WAL carries the
-    // whole old row, unchanged TOAST values included (Postgres inlines them),
-    // so the new row can always be completed from it. Without it, stay on the
-    // general path for TOAST-capable tables.
-    if (rel && occurrenceCounts.get(tableKey) === 1 &&
-        (rel.replicaIdentity === "f" ||
-          rel.columns.every(c => !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid)))) {
+    // FULL supplies unchanged TOAST values on owner moves. A partitioned
+    // root cannot promise this for its leaves. Keep correlated plans on
+    // their existing path so persisted join inputs stay compatible.
+    if (rel && occurrenceCounts.get(tableKey) === 1) {
+      const fixedWidth = rel.columns.every(c =>
+        !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid));
+      const refs = !fixedWidth && rel.replicaIdentity === "f" && rel.relkind !== "p"
+        ? collectColumnRefsInExpr(inner) : [];
+      const localOnly = refs.length > 0 && refs.every(ref =>
+        (!ref.qualifier || ref.qualifier === (rv.alias?.aliasname ?? rv.relname)) &&
+        rel.columns.some(c => c.name === ref.column));
       const conjuncts = splitAndConjuncts(inner.whereClause).filter((conj) => {
         const eq = extractSingleColumnEqualityCandidate(conj, options.params);
         if (!eq || typeof eq.rawValue !== "number" || !Number.isInteger(eq.rawValue) ||
@@ -812,7 +815,9 @@ export function extractTablePushdownPredicates(options: {
         if (refs.length !== 1 || refs[0]!.qualifier) return false;
         return rel.columns.some(c => c.name === eq.column && c.typeOid === 23 && !c.dimensions);
       });
-      if (conjuncts.length) perTableConjuncts.set(tableKey, { binding: rel, conjuncts });
+      if ((fixedWidth || localOnly) && conjuncts.length) {
+        perTableConjuncts.set(tableKey, { binding: rel, conjuncts });
+      }
     }
   }
 
