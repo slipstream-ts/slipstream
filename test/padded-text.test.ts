@@ -655,6 +655,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT id, (chs::text LIKE '%  %')::text AS v FROM {t}"),
     // ARRAY(SELECT chs) is a char(n)[][] too, compared without its elements' padding.
     valueQuery("SELECT id, (ARRAY(SELECT u.chs FROM {t} u WHERE u.id = t.id AND u.chs IS NOT NULL) = ARRAY[t.chs])::text AS v FROM {t} t WHERE t.chs IS NOT NULL"),
+    // An array literal picked by COALESCE / GREATEST / CASE next to a bpchar[] is parsed, then trimmed.
+    valueQuery(`SELECT id, (coalesce(NULL::bpchar[], '{"a  "}')::text[] = ARRAY[ch::text])::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (greatest(NULL::bpchar[], '{"a  "}')::text[] = ARRAY[ch::text])::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (CASE WHEN id > 0 THEN '{"a  "}' ELSE NULL::bpchar[] END::text[] = ARRAY[ch::text])::text AS v FROM {t}`),
     // ARRAY[chs] is a char(n)[][]: its elements keep their padding in outputs.
     valueQuery("SELECT id, (ARRAY[chs])[1][1] AS v FROM {t}", true),
     valueQuery(`SELECT id, (to_json(ARRAY[chs])::text LIKE '%"a  "%')::text AS v FROM {t}`),

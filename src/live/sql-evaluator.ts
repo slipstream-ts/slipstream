@@ -1261,17 +1261,14 @@ export function evalSqlExpr(
   if ("CaseExpr" in node && node.CaseExpr) {
     const branch = caseBranch(node.CaseExpr, tuple, ctx);
     if (!branch) return null;
-    const v = evalSqlExpr(branch, tuple, ctx);
-    // In char(n) (or char(n)[]) the value picked compares without its padding.
-    return stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar" ? trimBpcharValue(v) : v;
+    return heldBpcharPick(node, evalSqlExpr(branch, tuple, ctx), ctx);
   }
 
   if ("CoalesceExpr" in node && node.CoalesceExpr) {
     for (const arg of node.CoalesceExpr.args ?? []) {
       const v = evalSqlExpr(arg, tuple, ctx);
       if (v !== null && v !== undefined) {
-        // In char(n) (or char(n)[]) the value picked compares without its padding.
-        return stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar" ? trimBpcharValue(v) : v;
+        return heldBpcharPick(node, v, ctx);
       }
     }
     return null;
@@ -1280,11 +1277,9 @@ export function evalSqlExpr(
   if ("MinMaxExpr" in node && node.MinMaxExpr) {
     const isLeast = node.MinMaxExpr.op === "IS_LEAST";
     // In char(n) or char(n)[] every argument is compared without its padding.
-    const asBpchar = stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar";
     let best: unknown = null;
     for (const arg of node.MinMaxExpr.args ?? []) {
-      const raw = evalSqlExpr(arg, tuple, ctx);
-      const v = asBpchar ? trimBpcharValue(raw) : raw;
+      const v = heldBpcharPick(node, evalSqlExpr(arg, tuple, ctx), ctx);
       if (v === null || v === undefined) continue;
       if (best === null) {
         best = v;
@@ -1411,6 +1406,16 @@ export function trimBpcharText(s: string): string {
   let end = s.length;
   while (end > 0 && s.charCodeAt(end - 1) === 32) end--;
   return end === s.length ? s : s.slice(0, end);
+}
+
+/**
+ * A value COALESCE, CASE, GREATEST or LEAST picks, as compared: in char(n) without its padding;
+ * in char(n)[] an untyped array literal ('{"a  "}') is parsed first, then its elements trimmed.
+ */
+function heldBpcharPick(node: Node, v: unknown, ctx: EvalContext): unknown {
+  if (stringKindOf(node, ctx) === "bpchar") return trimBpcharValue(v);
+  if (arrayStringKind(node, ctx) !== "bpchar") return v;
+  return trimBpcharValue(typeof v === "string" ? pgArrayParser(v) : v);
 }
 
 export function trimBpcharValue(v: unknown): unknown {
