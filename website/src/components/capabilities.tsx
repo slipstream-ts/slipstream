@@ -27,7 +27,7 @@ const CAPABILITIES = [
   {
     code: "06",
     title: "Single-Process Isolation",
-    body: "Runs as one tiny Node 24+ or Bun process with zero external npm dependencies. Per-shape fault boundaries keep replication up even if one shape resets.",
+    body: "Slipstream runs in a single Node.js 24+ or Bun process. If one shape resets, replication continues for the others.",
   },
 ] as const;
 

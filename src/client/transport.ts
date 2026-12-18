@@ -1,5 +1,5 @@
 /**
- * Shared Zero-Dependency Browser-Safe Client Transport Core (`slipstream-ts`).
+ * Shared browser-safe client transport (`slipstream-ts`).
  *
  * Unifies HTTP chunk fetching, live long-polling, Server-Sent Events (SSE),
  * atomic `up-to-date` SSE batching, monotonic offset progression, byte-level
