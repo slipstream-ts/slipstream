@@ -1840,6 +1840,19 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     });
   }
 
+  async getRestoreHorizon(): Promise<{ lsn: bigint; xid: bigint }> {
+    return this.withClient(async (client) => {
+      // Allocate a fresh xid8 *after* reading the insert position. Every
+      // commit through that position must have an earlier transaction ID.
+      const result = await client.query(`
+        WITH position AS MATERIALIZED (SELECT pg_current_wal_insert_lsn() AS lsn)
+        SELECT lsn, pg_current_xact_id()::text AS xid FROM position
+      `);
+      const row = result[0]!.rows[0]!;
+      return { lsn: parseLsn(row.lsn!), xid: BigInt(row.xid!) };
+    });
+  }
+
   async getRelationInfo(
     schema: string,
     table: string
@@ -1873,12 +1886,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     client: PostgresWireClient
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     const res = await client.query(
-      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot"
+      // REPEATABLE READ takes its snapshot before evaluating this SELECT.
+      // Asynchronous commits can already be visible ahead of the WAL write
+      // position, so use the insert position as the visibility upper bound.
+      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot, pg_current_wal_insert_lsn() AS insert_lsn"
     );
     const row = res[0]?.rows[0];
     const lsn = parseLsn(row?.lsn ?? "0/0");
     const snapStr = row?.snapshot ?? null;
     const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
+    if (pgSnapshot && row?.insert_lsn) pgSnapshot.walInsertLsn = parseLsn(row.insert_lsn);
     return { lsn, pgSnapshot };
   }
 

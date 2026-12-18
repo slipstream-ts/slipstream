@@ -42,6 +42,8 @@ export interface PgSnapshot {
   xmin: bigint;
   xmax: bigint;
   xipList: bigint[];
+  /** Upper bound for the end LSN of every commit visible in this snapshot. */
+  walInsertLsn?: bigint;
 }
 
 export interface SnapshotMetadata extends PostgresSnapshotWire {
@@ -373,6 +375,8 @@ export type PgCanonicalizeResult =
   | { ok: false; error: string };
 
 export interface SnapshotProvider {
+  /** One upgrade probe for persisted snapshots that predate WAL insert bounds. */
+  getRestoreHorizon?(): Promise<{ lsn: bigint; xid: bigint }>;
   queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot>;
   queryTableSnapshotStream?(
     def: ShapeDefinition,
