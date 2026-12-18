@@ -6,6 +6,7 @@
 import { JSON_NULL, coerceTypedValue, parsePgArrayLiteral } from "../pg/oids.ts";
 import type { RelationColumn, RelationInfo, RowData } from "../types.ts";
 import { SqlSyntaxError } from "./lexer.ts";
+import { getOwn, hasOwn } from "../own-keys.ts";
 import { pgJsonbContains } from "./jsonb.ts";
 import { PgNumeric, asciiLower, compareCodePoints, compareFloat } from "./numeric.ts";
 import {
@@ -1141,8 +1142,7 @@ function evalExpr(
       return ast.value;
 
     case "column": {
-      if (!(ast.name in row)) return null;
-      const raw = row[ast.name];
+      const raw = getOwn(row, ast.name);
       if (raw === null || raw === undefined) return null;
       const meta = colMap?.get(ast.name);
       if (meta) {
@@ -2826,7 +2826,7 @@ function evalContains(container: unknown, subset: unknown, sqlArrays = false): b
     const containerObj = container as Record<string, unknown>;
     const subsetObj = subset as Record<string, unknown>;
     for (const [k, v] of Object.entries(subsetObj)) {
-      if (!(k in containerObj)) return false;
+      if (!hasOwn(containerObj, k)) return false;
       const cv = containerObj[k];
       if (
         typeof cv === "object" &&

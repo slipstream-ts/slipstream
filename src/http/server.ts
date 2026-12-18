@@ -15,7 +15,7 @@ import {
   baseCorsHeaders,
   parseCorsOrigins,
 } from "./headers.ts";
-import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken } from "./sync-protocol.ts";
+import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken, prepareJsonBody } from "./sync-protocol.ts";
 import {
   checkDatabaseHistory,
   HistoryDivergedError,
@@ -58,8 +58,6 @@ import {
   createElectricCoreHandler,
   webHandlerFromCore,
   PayloadTooLargeError,
-  rawJsonArrayExceedsChars,
-  yieldRawJsonArraySlices,
   type ElectricHttpHandlerOptions,
   type ElectricResponsePlan,
 } from "./handler.ts";
@@ -150,9 +148,14 @@ export interface ElectricServerConfig {
   secret?: string;
   /**
    * Built-in observability status dashboard at `/dashboard` (or custom `{ path }`).
-   * Defaults to enabled when `secret` is configured, and disabled otherwise unless explicitly `true`.
+   * Defaults to enabled when `secret` (or `dashboard.secret`) is configured, and disabled
+   * otherwise unless explicitly turned on. Its API needs `dashboard.secret`, else `secret`; with
+   * neither, the API answers 401 to everyone unless `allowUnauthenticated` is set (local
+   * development only).
    */
-  dashboard?: boolean | { path?: string };
+  dashboard?:
+    | boolean
+    | { path?: string; secret?: string; allowUnauthenticated?: boolean };
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
   chunkBytesThreshold?: number;
@@ -611,6 +614,9 @@ export async function startElectricServer(
   let inFlightHandlerCalls = 0;
   let onHandlerCallDone: (() => void) | null = null;
   let getOpenConnections: (() => number) | undefined;
+  const dashboardConfig =
+    typeof config.dashboard === "object" ? config.dashboard : undefined;
+  const dashboardSecret = dashboardConfig?.secret || config.secret || undefined;
   const dashboardEnabled =
     config.dashboard !== undefined
       ? Boolean(config.dashboard)
@@ -619,9 +625,9 @@ export async function startElectricServer(
     ? createDashboard({
         liveQueryManager,
         store,
-        secret: config.secret,
-        basePath:
-          typeof config.dashboard === "object" ? config.dashboard.path : undefined,
+        secret: dashboardSecret,
+        allowUnauthenticated: dashboardConfig?.allowUnauthenticated === true,
+        basePath: dashboardConfig?.path,
         sqlitePath: config.store ? config.sqlitePath : (config.sqlitePath ?? ":memory:"),
         databaseUrl: config.databaseUrl,
         pgStreamFactory: config.pgStreamFactory,
@@ -860,10 +866,6 @@ export async function startElectricServer(
         return;
       }
 
-      if (dashboard && (await dashboard.handleNode(req, rawRes))) {
-        return;
-      }
-
       const authorityHeader = headerToSingleString(req.headers[":authority"]);
       const hostHeader = headerToSingleString(req.headers.host);
       const effectiveHost = authorityHeader ?? hostHeader;
@@ -905,6 +907,12 @@ export async function startElectricServer(
           "content-length": String(Buffer.byteLength(body)),
         });
         res.end(body);
+        return;
+      }
+
+      // The dashboard runs after the Host and method checks above, so a malformed Host or a
+      // TRACE on a dashboard path gets the same 400/405 as any other path.
+      if (dashboard && (await dashboard.handleNode(req, rawRes, parsedUrl))) {
         return;
       }
 
@@ -1068,9 +1076,11 @@ export async function startElectricServer(
           );
           return;
         }
+        case "json-slices":
         case "raw-json-array": {
-          const { rawItems, trailingJson } = plan.body;
-          if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
+          const body = prepareJsonBody(plan.body, plan.headers);
+          if (body.kind === "raw-json-array") {
+            const { rawItems, trailingJson } = body;
             if (parsedUrl.searchParams.get("offset") === "-1") {
               hasSnapshotSlot = await initialPages.acquire(getSignal());
               if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
@@ -1090,12 +1100,11 @@ export async function startElectricServer(
           const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
           const useGzip =
             plan.status === 200 && acceptsGzipEncoding(acceptEnc);
-          await streamLargeRawJsonArray(
+          await streamJsonSlices(
             res,
             plan.status,
             plan.headers,
-            rawItems,
-            trailingJson,
+            body.slices,
             useGzip
           );
           return;
@@ -1130,16 +1139,15 @@ export async function startElectricServer(
           }
           res.writeHead(413, headers);
           if (isH2) {
-            res.end(payload, () => finishOversizedRequest(req, true));
+            res.end(payload, () => finishOversizedRequest(req, res));
           } else {
-            // Drain & discard any in-flight client body bytes briefly so `fetch`/`undici`
-            // finishes flushing its write buffer and reads the 413 instead of hitting EPIPE,
-            // while still tearing down runaway uploads after 200ms.
-            res.end(payload);
-            finishOversizedRequest(req, false);
+            // The full response is framed by Content-Length. Send it immediately,
+            // but wait to end the connection until pending upload writes drain.
+            res.write(payload);
+            finishOversizedRequest(req, res);
           }
         } else {
-          finishOversizedRequest(req, isH2);
+          finishOversizedRequest(req, res);
         }
         return;
       }
@@ -1159,14 +1167,14 @@ export async function startElectricServer(
           res.writeHead(408, headers);
           res.end(payload, () => {
             if (isH2) {
-              finishOversizedRequest(req, true);
+              finishOversizedRequest(req, res);
             } else if (!req.destroyed) {
               req.destroy();
             }
           });
         } else {
           if (isH2) {
-            finishOversizedRequest(req, true);
+            finishOversizedRequest(req, res);
           } else if (!req.destroyed) {
             req.destroy();
           }
@@ -1598,8 +1606,8 @@ function readStreamBodyWithLimit(
   });
 }
 
-function finishOversizedRequest(req: HttpNodeRequest, isH2: boolean): void {
-  if (isH2) {
+function finishOversizedRequest(req: HttpNodeRequest, res: CompatServerResponse): void {
+  if (req.httpVersionMajor >= 2) {
     const stream = "stream" in req ? req.stream : undefined;
     if (!req.complete && stream && !stream.closed && !stream.destroyed) {
       stream.close(NGHTTP2_NO_ERROR);
@@ -1607,18 +1615,16 @@ function finishOversizedRequest(req: HttpNodeRequest, isH2: boolean): void {
     return;
   }
   if (req.complete || req.destroyed) {
-    if (!req.destroyed) req.destroy();
+    res.end();
     return;
   }
-  const killTimer = setTimeout(() => {
-    if (!req.destroyed) req.destroy();
-  }, 200);
-  killTimer.unref?.();
+  const timer = setTimeout(() => req.destroy(), 200);
+  timer.unref?.();
   req.once("end", () => {
-    clearTimeout(killTimer);
-    if (!req.destroyed) req.destroy();
+    clearTimeout(timer);
+    res.end();
   });
-  req.once("error", () => clearTimeout(killTimer));
+  req.once("close", () => clearTimeout(timer));
   req.resume();
 }
 
@@ -1650,7 +1656,12 @@ function sendHttp1TimeoutAndDestroy(
   res?: http.ServerResponse
 ): void {
   if (socket.destroyed) return;
-  if (res && !res.headersSent && !res.writableEnded) {
+  if (res) {
+    // The body deadline can expire while the 413 is already on the wire.
+    if (res.headersSent || res.writableEnded) {
+      socket.destroy();
+      return;
+    }
     res.shouldKeepAlive = false;
     res.writeHead(408, {
       connection: "close",
@@ -2191,12 +2202,11 @@ async function writeBackpressured(
   });
 }
 
-async function streamLargeRawJsonArray(
+async function streamJsonSlices(
   res: CompatServerResponse,
   status: number,
   headers: Record<string, string>,
-  rawItems: string[],
-  trailingJson: string | null,
+  slices: Iterable<string>,
   useGzip: boolean
 ): Promise<void> {
   addVaryAcceptEncoding(headers);
@@ -2224,7 +2234,7 @@ async function streamLargeRawJsonArray(
 
     let completed = true;
     try {
-      for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
+      for (const sliceStr of slices) {
         if (isResponseDestroyed(res) || gzip.destroyed) {
           completed = false;
           break;
@@ -2258,7 +2268,7 @@ async function streamLargeRawJsonArray(
     return;
   }
 
-  for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
+  for (const sliceStr of slices) {
     if (isResponseDestroyed(res)) return;
     const ok = await writeBackpressured(res, sliceStr);
     if (!ok) {

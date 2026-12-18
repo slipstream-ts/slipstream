@@ -8,8 +8,10 @@ Connects directly to PostgreSQL logical replication (`wal_level = logical`) over
 
 ## Install
 
+Slipstream is in alpha. The default install follows the current release. If you previously installed `slipstream-ts@alpha`, run the command below to switch to the default.
+
 ```sh
-npm install slipstream-ts@alpha
+npm install slipstream-ts
 ```
 
 Use the browser client in your app. Import React hooks only in React projects and the server only in Node.js or Bun.
@@ -26,7 +28,24 @@ stream.subscribe(messages => console.log(messages))
 
 - React 18+ apps can import `useShape` and `useLiveQuery` from `slipstream-ts/react`.
 - Servers can import `startServer` and `defineAuth` from `slipstream-ts/server`.
-- Run `npx slipstream-ts@alpha --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
+- Run `npx slipstream-ts --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
+
+### Lower peak memory for large sync responses
+
+`ShapeStream` and `LiveQueryStream` parse large HTTP pages in batches as they arrive. This works automatically for initial sync, catch-up, long polling, and shape subsets. Subscribers still receive complete pages. Small responses keep the fast buffered path, and live SSE already streams events.
+
+In a [synthetic benchmark](bench/subset-memory.ts) of 715 messages with 339 MiB of text, **peak memory fell 65% on the server and 59% on the bundled client** for a subset snapshot. We also tested regular sync with a single 32 MiB page.
+
+| Median peak RSS | Before | With batching |
+| --- | ---: | ---: |
+| Shape subset, server | 1,704 MiB | 599 MiB |
+| Shape subset, client | 1,534 MiB | 630 MiB |
+| Shape sync, client | 299 MiB | 253 MiB |
+| Live SQL sync, client | 300 MiB | 253 MiB |
+
+Five runs per version against [the previous implementation](https://github.com/WattsBros/slipstream-ts/commit/eaeedbf), Node 24.22.3 on macOS ARM64, separate processes, uncompressed HTTP. Run `node bench/subset-memory.ts 339 identity subset` or `node bench/subset-memory.ts 32 identity query`. The fixture starts with rows in memory and excludes Postgres, Electron rendering, and TanStack DB.
+
+The requested rows must still fit in memory. A single row can exceed the batch target. The direct `/v1/query?format=rows` endpoint streams large JSON responses after materializing the result. Callers using `response.json()` still buffer that whole document.
 
 ## Local Quick Start
 
@@ -35,7 +54,7 @@ Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Nod
 ```bash
 DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
 HOST=127.0.0.1 ELECTRIC_INSECURE="true" \
-npx slipstream-ts@alpha
+npx slipstream-ts
 ```
 
 From a source checkout, run `npm ci` and use `npm start` in place of the npx command. Use insecure mode only for local development.
@@ -67,6 +86,8 @@ Slipstream runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over c
 ## Deploy (Always-On Single Replica)
 
 PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`) — ideally **colocated in the same region as your Postgres database** for lowest WAL replication latency.
+
+The database role in `DATABASE_URL` needs `REPLICATION`, `SELECT` on the synced tables, and must bypass row-level security on them (superuser, `BYPASSRLS`, or table owner without `FORCE ROW LEVEL SECURITY`): Postgres does not apply row-level security to logical replication, so a table whose policies apply to the role is refused. See [The database role](docs/deploy-tuning.md#the-database-role).
 
 ```bash
 npm run deploy          # Interactive deployer (Railway, Fly.io, Render, or VPS)
@@ -237,6 +258,8 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
 | `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
+| `ELECTRIC_DASHBOARD` | on when a secret is set | Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`); any other value stops the server at startup |
+| `ELECTRIC_DASHBOARD_SECRET` | `ELECTRIC_SECRET` | Secret for the dashboard API. Without any secret the API answers `401` to everyone (open only with `ELECTRIC_INSECURE`), so set this to use the dashboard with an auth file |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP/HTTPS listen port |
 | `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
@@ -245,7 +268,7 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
-| `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
+| `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream, and row-level security that starts to apply to the server's role. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
 | `ELECTRIC_SNAPSHOT_BATCH_SIZE` | `2000` | Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips. |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
@@ -256,6 +279,14 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | Most shapes and `/v1/query` live queries kept at once (`0` = no limit). See [live query limits](docs/deploy-tuning.md#live-query-limits) |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `ELECTRIC_SECRET` or `ELECTRIC_INSECURE` callers |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
+| `ELECTRIC_LIVE_MAX_EVAL_MS` | `500` | Time budget in milliseconds for one synchronous evaluation step. The evaluator checks periodically and returns 400 when over budget (`0` disables) |
+| `ELECTRIC_LIVE_MAX_VALUE_BYTES` | `1048576` | Estimated size limit for one value built by a live SQL expression (`repeat`, `lpad`, `\|\|`, `string_agg`, ...) |
+| `ELECTRIC_LIVE_MAX_BUILT_BYTES` | `67108864` | Total estimated size of values built during one live SQL evaluation step |
+| `ELECTRIC_LIVE_MAX_SQL_BYTES` | `262144` | Maximum SQL statement length in UTF-8 bytes |
+
+The evaluation limits use whole numbers. Set either value limit to `0` to disable it. Value sizes are estimates based on JavaScript string lengths and collection contents. They do not cap process memory.
+
+Live SQL regex operators and `regexp_replace` use a non-backtracking matcher. Patterns with backreferences or lookaround return HTTP 400. Capture references in replacement text are supported.
 
 Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
 

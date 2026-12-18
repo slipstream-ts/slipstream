@@ -52,6 +52,8 @@ import type {
 } from "libpg-query";
 import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
+import { chargeEvalSteps } from "./eval-limits.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -101,6 +103,7 @@ import {
   type TupleValues,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
+import { checkTemporalConstants } from "./temporal-constants.ts";
 import {
   createBoundedInMemoryJoinOperator,
   createSqliteAlgebraicGroupByOperator,
@@ -680,6 +683,7 @@ export function compileLiveSqlCircuit(options: {
   let totalMaterializedStateUnits = 0;
 
   const chargeWork = (units: number): void => {
+    if (units > 0) chargeEvalSteps(units);
     if (units <= 0 || maxWorkBudget <= 0) return;
     stepWorkUnits += units;
     if (stepWorkUnits > maxWorkBudget) {
@@ -785,6 +789,8 @@ export function compileLiveSqlCircuit(options: {
       chargeWork(inner.length);
       for (const [[_corrKey, tuple], delta] of inner) {
         if (delta === 0) continue;
+        // Each output tuple is also written to the IVM store, in this same slice.
+        chargeEvalSteps(16);
         const tKey = canonicalTupleKey(tuple);
         let prevMult: number;
         let nextMult: number;
@@ -946,10 +952,11 @@ export function compileLiveSqlCircuit(options: {
     const obj: RowData = {};
     for (let i = 0; i < colNames.length; i++) {
       const v = tuple[i];
-      obj[colNames[i]!] =
-        v === undefined
-          ? null
-          : normalizeOutputValue(v, colIsScalarJson[i]!, forWire);
+      setOwn(
+        obj,
+        colNames[i]!,
+        v === undefined ? null : normalizeOutputValue(v, colIsScalarJson[i]!, forWire)
+      );
     }
     return obj;
   }
@@ -1034,7 +1041,7 @@ export function compileLiveSqlCircuit(options: {
             if (mult === 0) continue;
             const tuple = new Array<unknown>(cols.length);
             for (let i = 0; i < cols.length; i++) {
-              const v = row[cols[i]!.name];
+              const v = getOwn(row, cols[i]!.name);
               tuple[i] = v === undefined ? null : v;
             }
             msItems.push([tuple, mult]);
@@ -1310,6 +1317,10 @@ function compileSelectFrom(
       ),
     };
   }
+
+  // A date or timestamp constant the evaluator cannot read is refused now, and not on the
+  // first changed row that is compared with it (#321).
+  checkTemporalConstants(stmt.whereClause, current.layout, env.params);
 
   // 6. Resolve `GROUP BY` & Aggregates (`SELECT`, `HAVING`, `ORDER BY`)
   const targetList = stmt.targetList ?? [];
@@ -3250,6 +3261,7 @@ function compileLateralJoin(
   const mergedLayout = new RowLayout(mergedSlots, {
     parent: env.domain.outerLayout,
   });
+  checkTemporalConstants(quals, mergedLayout, env.params);
 
   if (joinType === "JOIN_INNER" || !quals) {
     const ivmMode = joinType === "JOIN_LEFT" ? "left" : "inner";
@@ -3530,6 +3542,7 @@ function combineStreamsWithJoin(
     parent: env.domain.outerLayout,
     mergedUsingColumns: mergedUsingMap,
   });
+  checkTemporalConstants(quals, mergedLayout, env.params);
 
   function buildMergedTuple(
     lTup: TupleValues | null,
@@ -3792,7 +3805,7 @@ function combineStreamsWithJoin(
           mapCoercedRowToJoinItem(coercedRow: RowData) {
             const tuple = new Array<unknown>(rightCols.length);
             for (let i = 0; i < rightCols.length; i++) {
-              const v = coercedRow[rightCols[i]!.name];
+              const v = getOwn(coercedRow, rightCols[i]!.name);
               tuple[i] = v === undefined ? null : v;
             }
             for (const f of rightPreFilters) {
@@ -4233,7 +4246,7 @@ function normalizeLocalAstForSharedSig(
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(rec).sort()) {
     if (key === "location") continue;
-    out[key] = normalizeLocalAstForSharedSig(rec[key], layout);
+    setOwn(out, key, normalizeLocalAstForSharedSig(rec[key], layout));
   }
   return out;
 }
