@@ -208,8 +208,15 @@ Disk refusals end once free space rises above the critical threshold.
 
 - Below 35% available memory (reserve capped at 512 MiB), or above 70% V8 heap use,
   the server hibernates idle queries in least-recently-used order. A wake can require
-  a new snapshot. Bun uses available memory with a process RSS check on macOS. Linux containers with a matching
-  cgroup v2 limit get credit for inactive file cache.
+  a new snapshot. Linux checks host availability and visible memory cgroup
+  limits, including parents. It estimates reclaimable cache by subtracting dirty
+  and writeback bytes from inactive file bytes. Reaching cgroup v2 `memory.high`
+  also triggers hibernation. Where supported, `memory.events` prompts an early
+  check. The timer still detects recovery and limits without early notifications.
+  macOS samples the system pressure level asynchronously (warning or critical).
+  Runtime memory estimates provide a fallback when native readings are unavailable.
+  The heap thresholds apply to Node only. Hidden parent limits and sudden spikes
+  can still lead to an out-of-memory kill.
 - Below 5% free disk (reserve capped at 512 MiB), the server tries ordinary log
   compaction on idle handles. At half that reserve it can remove up to eight handles
   idle for at least an hour per pressure episode. SQLite can reuse pages even when
