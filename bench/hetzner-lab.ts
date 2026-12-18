@@ -1,7 +1,7 @@
 /**
  * Ephemeral 2-VM Hetzner Cloud Benchmark Lab Orchestrator (`bench/hetzner-lab.ts`).
  *
- * Zero external dependencies — speaks directly to `https://api.hetzner.cloud/v1` using
+ * Speaks directly to `https://api.hetzner.cloud/v1` using
  * `HCLOUD_TOKEN`. Spins up:
  *   1. Private Hetzner VPC network (`10.10.0.0/16`)
  *   2. VM 1 (`electric-sut`): tiny target box (`cx22` in EU by default, running

@@ -10,8 +10,8 @@
  * - **Zero-leak unmount & StrictMode coalescing**: Microtask-coalesced ref-counted teardown reuses
  *   in-flight streams across React 18/19 `<StrictMode>` double-mounts, and aborts + evicts the
  *   registry entry immediately when the last subscriber unmounts.
- * - **Zero-dependency `selector` & `isEqual` memoization**: Skips React re-renders when derived
- *   selections (e.g. `s => s.rows.length`) are unchanged, without requiring external npm packages.
+ * - **`selector` & `isEqual` memoization**: Skips React re-renders when derived
+ *   selections (e.g. `s => s.rows.length`) are unchanged.
  * - **Bounded-lease preloading (`preloadLiveQuery` / `preloadShape`)**: Warms shared stores in
  *   route loaders or hover handlers (`0ms` first render on mount) and auto-disposes unused preloads
  *   after `leaseMs` (`default: 10_000ms`) so hover-prefetches never leak background connections.
