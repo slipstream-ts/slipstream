@@ -498,7 +498,8 @@ class Parser {
         const name = String.fromCodePoint(...this.cps.slice(start, end));
         this.pos = end + 2;
         if (kind === 0x3a) {
-          const test = POSIX_CLASSES[name];
+          // Own names only: `toString` or `__proto__` must not resolve through the prototype.
+          const test = Object.hasOwn(POSIX_CLASSES, name) ? POSIX_CLASSES[name] : undefined;
           if (!test) invalid("invalid character class");
           cls.tests.push(test);
           continue;

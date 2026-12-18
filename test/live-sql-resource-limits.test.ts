@@ -161,6 +161,14 @@ describe("live SQL regular expressions never backtrack", () => {
     assert.ok(performance.now() - started < 1_000);
   });
 
+  it("refuses class names that exist only on the object prototype", () => {
+    for (const name of ["toString", "__proto__", "constructor", "hasOwnProperty"]) {
+      for (const run of [() => regexTest("a", `[[:${name}:]]`, false), () => regexReplace("a", `[[:${name}:]]`, "b", "")]) {
+        assert.throws(run, (err: unknown) => err instanceof LiveSqlValidationError && /invalid character class/.test(err.message), name);
+      }
+    }
+  });
+
   it("keeps compiled patterns and their DFAs within one shared memory budget", () => {
     // Each pattern below builds a DFA of about 1,300 large states on this subject. The
     // cache used to keep every one of them after its query was gone (8 MB each).
