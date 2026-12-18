@@ -19,7 +19,10 @@ import {
   type SnapshotProvider,
 } from "../src/index.ts";
 import { LiveSqlValidationError } from "../src/live/pg-ast.ts";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import {
+  cachedRegexBytesForTesting,
   reachableDfaStatesForTesting,
   regexReplace,
   regexTest,
@@ -156,6 +159,34 @@ describe("live SQL regular expressions never backtrack", () => {
     assert.equal(runWithEvalLimits(DEFAULT_LIVE_EVAL_LIMITS, () => regexTest("", bomb, false)), true);
     assert.equal(regexReplace("xy", `x${bomb}y`, "z", ""), "z");
     assert.ok(performance.now() - started < 1_000);
+  });
+
+  it("keeps compiled patterns and their DFAs within one shared memory budget", () => {
+    // Each pattern below builds a DFA of about 1,300 large states on this subject. The
+    // cache used to keep every one of them after its query was gone (8 MB each).
+    const collect = (): void => {
+      const bun = (globalThis as { Bun?: { gc(sync: boolean): void } }).Bun;
+      if (bun) return bun.gc(true);
+      setFlagsFromString("--expose-gc");
+      (runInNewContext("gc") as () => void)();
+    };
+    let seed = 1;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const subject = Array.from({ length: 1401 }, () => (rnd() < 0.5 ? "a" : "b")).join("");
+    collect();
+    const heapBefore = process.memoryUsage().heapUsed;
+    for (let p = 0; p < 16; p++) {
+      const branches: string[] = [];
+      for (let k = 0; branches.join("|").length < 2400; k++) branches.push(`a[ab]{11}z${p}x${k}`);
+      runWithEvalLimits(DEFAULT_LIVE_EVAL_LIMITS, () =>
+        regexTest(subject, `(?:${branches.join("|")})`, false)
+      );
+      const { bytes, max } = cachedRegexBytesForTesting();
+      assert.ok(bytes <= max, `regex cache counts ${bytes} bytes, over ${max}`);
+    }
+    collect();
+    const grewMb = (process.memoryUsage().heapUsed - heapBefore) / 1e6;
+    assert.ok(grewMb < 60, `regex cache kept ${grewMb.toFixed(0)} MB`);
   });
 
   it("checks the size of an expanded replacement before building it", () => {

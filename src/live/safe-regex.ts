@@ -592,6 +592,8 @@ interface Program {
   shortest: boolean;
   /** Lazily built DFA for yes/no matching, see {@link dfaTest}. */
   dfa: DfaCache | null;
+  /** Whether the program is in {@link programCache}, so its bytes count toward the shared budget. */
+  cached: boolean;
 }
 
 class Compiler {
@@ -736,6 +738,41 @@ function emitsNothing(ast: Ast): boolean {
 
 const programCache = new Map<string, Program>();
 const PROGRAM_CACHE_MAX = 256;
+/**
+ * Bytes that cached programs and their DFAs may keep between requests, all patterns
+ * together. Each DFA grows with the subjects it reads, so a count of programs or of
+ * states alone does not bound memory (#70): many distinct patterns would each keep a
+ * large DFA after their queries are gone.
+ */
+const MAX_CACHED_REGEX_BYTES = 32 * 1024 * 1024;
+/** Bytes one DFA may grow to before it starts over (with {@link MAX_DFA_STATES}). */
+const MAX_DFA_BYTES = 4 * 1024 * 1024;
+let cachedRegexBytes = 0;
+
+/** Rough size of a compiled program, as retained in the cache. */
+function programBytes(prog: Program): number {
+  let n = 256 + prog.op.length * 28;
+  for (const cls of prog.classes) n += 64 + cls.ranges.length * 8 + cls.tests.length * 16;
+  return n;
+}
+
+function clearProgramCache(): void {
+  for (const prog of programCache.values()) prog.cached = false;
+  programCache.clear();
+  cachedRegexBytes = 0;
+}
+
+/** Adds `bytes` retained by `prog` to the shared budget, emptying the cache past it. */
+function chargeCachedRegexBytes(prog: Program, bytes: number): void {
+  if (!prog.cached) return;
+  cachedRegexBytes += bytes;
+  if (cachedRegexBytes > MAX_CACHED_REGEX_BYTES) clearProgramCache();
+}
+
+/** Test hook: bytes the regex cache currently counts toward its shared budget. */
+export function cachedRegexBytesForTesting(): { bytes: number; max: number; programs: number } {
+  return { bytes: cachedRegexBytes, max: MAX_CACHED_REGEX_BYTES, programs: programCache.size };
+}
 
 function escapeLiteral(pattern: string): Ast {
   const items: Ast[] = Array.from(pattern, (c) => ({ t: "char", cp: c.codePointAt(0)! }) as Ast);
@@ -768,10 +805,19 @@ function compileProgram(pattern: string, flags: RegexFlags): Program {
     flags,
     shortest: greediness(ast) === false,
     dfa: null,
+    cached: false,
   };
-  if (pattern.length <= 4096) {
-    if (programCache.size >= PROGRAM_CACHE_MAX) programCache.clear();
+  const bytes = programBytes(program);
+  if (pattern.length <= 4096 && bytes <= MAX_CACHED_REGEX_BYTES / 8) {
+    if (
+      programCache.size >= PROGRAM_CACHE_MAX ||
+      cachedRegexBytes + bytes > MAX_CACHED_REGEX_BYTES
+    ) {
+      clearProgramCache();
+    }
     programCache.set(key, program);
+    program.cached = true;
+    cachedRegexBytes += bytes;
   }
   return program;
 }
@@ -989,7 +1035,20 @@ interface DfaCache {
   start: DfaState;
   mark: Int32Array;
   generation: number;
+  /** Rough bytes held by the states and transitions, see {@link MAX_DFA_BYTES}. */
+  bytes: number;
+  /** Bytes of the start state, kept across resets. */
+  startBytes: number;
 }
+
+/** Rough size of one DFA state: its key, program counters and ASCII transition table. */
+function dfaStateBytes(key: string, pcs: number[]): number {
+  // Keys are ASCII, so V8 stores them one byte per character.
+  return 1300 + key.length + pcs.length * 4;
+}
+
+/** Rough size of one non-ASCII transition. */
+const DFA_OTHER_EDGE_BYTES = 48;
 
 const MAX_DFA_STATES = 2_000;
 
@@ -999,14 +1058,20 @@ function newDfaCache(prog: Program): DfaCache {
     start: undefined as unknown as DfaState,
     mark: new Int32Array(prog.op.length).fill(-1),
     generation: 0,
+    bytes: 0,
+    startBytes: 0,
   };
+  chargeCachedRegexBytes(prog, prog.op.length * 4);
   cache.start = internDfaState(prog, cache, [], CTX_EDGE);
+  cache.startBytes = cache.bytes;
   return cache;
 }
 
 // Only the start state and the map retain the graph between calls. Drop
 // those edges instead of allocating fresh transition tables for every state.
-function resetDfaCache(cache: DfaCache): void {
+function resetDfaCache(prog: Program, cache: DfaCache): void {
+  if (prog.cached) cachedRegexBytes -= cache.bytes - cache.startBytes;
+  cache.bytes = cache.startBytes;
   const start = cache.start;
   start.ascii.fill(undefined);
   start.other.clear();
@@ -1041,7 +1106,10 @@ function internDfaState(prog: Program, cache: DfaCache, pcs: number[], before: n
   const key = `${before}:${pcs.join(",")}`;
   let state = cache.states.get(key);
   if (!state) {
-    if (cache.states.size >= MAX_DFA_STATES) resetDfaCache(cache);
+    const bytes = dfaStateBytes(key, pcs);
+    if (cache.states.size >= MAX_DFA_STATES || cache.bytes + bytes > MAX_DFA_BYTES) {
+      resetDfaCache(prog, cache);
+    }
     state = {
       pcs: Int32Array.from(pcs),
       before,
@@ -1050,6 +1118,8 @@ function internDfaState(prog: Program, cache: DfaCache, pcs: number[], before: n
       acceptsAtEnd: undefined,
     };
     cache.states.set(key, state);
+    cache.bytes += bytes;
+    chargeCachedRegexBytes(prog, bytes);
     chargeEvalSteps(prog.op.length);
   }
   return state;
@@ -1151,7 +1221,11 @@ function dfaTest(prog: Program, s: string): boolean {
       next = state.other.get(cp);
       if (next === undefined) {
         next = dfaStep(prog, cache, state, cp);
-        if (state.other.size < 256) state.other.set(cp, next);
+        if (state.other.size < 256) {
+          state.other.set(cp, next);
+          cache.bytes += DFA_OTHER_EDGE_BYTES;
+          chargeCachedRegexBytes(prog, DFA_OTHER_EDGE_BYTES);
+        }
       }
       i += cp > 0xffff ? 2 : 1;
     }
