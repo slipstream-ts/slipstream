@@ -148,10 +148,9 @@ export interface ElectricServerConfig {
   secret?: string;
   /**
    * Built-in observability status dashboard at `/dashboard` (or custom `{ path }`).
-   * Defaults to enabled when `secret` (or `dashboard.secret`) is configured, and disabled
-   * otherwise unless explicitly turned on. Its API needs `dashboard.secret`, else `secret`; with
-   * neither, the API answers 401 to everyone unless `allowUnauthenticated` is set (local
-   * development only).
+   * Enabled by default with a password. Uses `dashboard.secret`, then
+   * `auth.dashboardPassword`, then `secret`. Without a password the API returns
+   * 401 unless `allowUnauthenticated` is set (local development only).
    */
   dashboard?:
     | boolean
@@ -252,6 +251,16 @@ export async function startElectricServer(
     : config.authFile
       ? await loadElectricAuthFile(config.authFile)
       : undefined;
+
+  // Server options alone must neither grant sync access nor change HTTP caching.
+  const hasRequestHooks = resolvedAuth && (
+    resolvedAuth.shape || resolvedAuth.query || resolvedAuth.onRequest ||
+    resolvedAuth.onDelete || resolvedAuth.onDeleteQuery
+  );
+  if (resolvedAuth && !hasRequestHooks && !config.secret &&
+      !config.authorizeRequest && !config.authorizeQuery) {
+    throw new Error("dashboardPassword and onEvent do not authorize sync requests. Configure a server secret or an auth policy.");
+  }
 
   const store =
     config.store ??
@@ -363,6 +372,7 @@ export async function startElectricServer(
     ...liveQueryLimits,
     maxQueryWorkBudget: config.maxQueryWorkBudget,
     chunkBytesThreshold,
+    onEvent: resolvedAuth?.onEvent,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });
   liveQueryManagerForRemovals = liveQueryManager;
@@ -559,7 +569,7 @@ export async function startElectricServer(
           ...resolvedAuth,
           shape: () => false,
         }
-      : resolvedAuth;
+      : hasRequestHooks ? resolvedAuth : undefined;
 
   const coreHandler = createElectricCoreHandler({
     shapeManager,
@@ -616,11 +626,11 @@ export async function startElectricServer(
   let getOpenConnections: (() => number) | undefined;
   const dashboardConfig =
     typeof config.dashboard === "object" ? config.dashboard : undefined;
-  const dashboardSecret = dashboardConfig?.secret || config.secret || undefined;
+  const dashboardSecret = dashboardConfig?.secret || resolvedAuth?.dashboardPassword || config.secret || undefined;
   const dashboardEnabled =
     config.dashboard !== undefined
       ? Boolean(config.dashboard)
-      : Boolean(config.secret);
+      : Boolean(dashboardSecret);
   const dashboard: ElectricDashboard | null = dashboardEnabled
     ? createDashboard({
         liveQueryManager,

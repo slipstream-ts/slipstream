@@ -39,18 +39,70 @@ export function memoryPressure(): Pressure {
   return heap === "normal" ? system : heap;
 }
 
-export function diskPressure(files: readonly string[]): Pressure {
+export function diskSample(files: readonly string[]): { level: Pressure; availableDiskBytes?: number } {
   let level: Pressure = "normal";
+  let availableDiskBytes: number | undefined;
   for (const file of files) {
     try {
       const { blocks, bsize, bavail } = statfsSync(file);
       if (!blocks || !bsize) continue;
-      const current = pressure(bavail * bsize, Math.min(blocks * bsize * 0.05, 512 * MiB));
-      if (current === "critical") return current;
-      if (current === "high") level = current;
+      const free = bavail * bsize;
+      const current = pressure(free, Math.min(blocks * bsize * 0.05, 512 * MiB));
+      if (current === "critical") return { level: current, availableDiskBytes: free };
+      if (level === "normal" || current === "high") {
+        if (current !== level || free < (availableDiskBytes ?? Infinity)) availableDiskBytes = free;
+        level = current;
+      }
     } catch {
       // A failed probe is not evidence that it's safe to discard query state.
     }
   }
-  return level;
+  return { level, availableDiskBytes };
+}
+
+/** A change in resource pressure, including recovery to normal. */
+export interface SlipstreamEvent {
+  type: "memory_pressure" | "disk_pressure";
+  previousLevel: Pressure;
+  level: Pressure;
+  timestamp: string;
+  queryCount: number;
+  rssBytes: number;
+  heapUsedBytes: number;
+  /** Runtime estimate, before adjusting for reclaimable container cache. */
+  availableMemoryBytes?: number;
+  /** Free bytes on the most constrained SQLite filesystem, when known. */
+  availableDiskBytes?: number;
+}
+
+export type EventHook = (event: SlipstreamEvent) => unknown;
+
+// Best effort. Bound outstanding calls even if the application never settles
+// its promises. Never include application errors (e.g. webhook URLs) in logs.
+export function createPressureReporter(hook: EventHook) {
+  let pending = 0;
+  return (
+    type: SlipstreamEvent["type"], previousLevel: Pressure, level: Pressure,
+    queryCount: number, availableDiskBytes?: number
+  ) => {
+    if (previousLevel === level || pending >= 8) return;
+    const { rss, heapUsed } = process.memoryUsage();
+    const event: SlipstreamEvent = {
+      type, previousLevel, level, queryCount,
+      timestamp: new Date().toISOString(),
+      rssBytes: rss, heapUsedBytes: heapUsed,
+      availableMemoryBytes: process.availableMemory?.(),
+      availableDiskBytes,
+    };
+    pending++;
+    setImmediate(async () => {
+      try {
+        await hook(event);
+      } catch {
+        console.warn(`Slipstream onEvent failed for ${type}`);
+      } finally {
+        pending--;
+      }
+    });
+  };
 }

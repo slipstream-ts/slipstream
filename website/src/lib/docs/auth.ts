@@ -129,6 +129,50 @@ export default defineAuth({
         },
         {
           type: "heading",
+          id: "dashboard-and-events",
+          level: 2,
+          text: "Dashboard password and event webhooks",
+        },
+        {
+          type: "paragraph",
+          text: "Add either option to your existing `defineAuth` object. For a server using only `ELECTRIC_SECRET`, this example works as a complete `electric.auth.ts` file. Keep your existing sync authentication in place.",
+        },
+        {
+          type: "code",
+          language: "ts",
+          filename: "electric.auth.ts",
+          code: `import { defineAuth } from "slipstream-ts/server";
+
+export default defineAuth({
+  // Keep your existing authenticate and tables options here.
+  dashboardPassword: process.env.DASHBOARD_PASSWORD,
+  async onEvent(event) {
+    const url = process.env.OPERATIONS_WEBHOOK;
+    if (!url) return;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(event),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) throw new Error("Webhook delivery failed");
+  },
+});`,
+        },
+        {
+          type: "paragraph",
+          text: "`onEvent` runs when `memory_pressure` or `disk_pressure` changes level. Check `event.type`, `event.previousLevel` and `event.level` (`normal`, `high` or `critical`). A return to `normal` signals recovery. Each event includes an ISO timestamp, query count, RSS and heap usage in bytes. The runtime's available memory estimate and available disk bytes for disk events are included when known.",
+        },
+        {
+          type: "paragraph",
+          text: "Use the data for your own metrics, logs or alerts. The server never waits for the returned promise. Keep synchronous work short. Delivery is best effort with no retries. If eight calls are still pending, further notifications are dropped until a call finishes.",
+        },
+        {
+          type: "paragraph",
+          text: "`dashboardPassword` enables the dashboard and replaces the server secret for dashboard login only. Use a nonempty printable ASCII password with no leading or trailing spaces. Omit it to keep the server secret as the default. An explicit `ELECTRIC_DASHBOARD_SECRET` (or `dashboard.secret` in `startServer`) takes precedence. `ELECTRIC_DASHBOARD=off` or `dashboard: false` keeps the dashboard disabled.",
+        },
+        {
+          type: "heading",
           id: "escape-hatches",
           level: 2,
           text: "Escape hatches (onRequest, shape)",

@@ -186,6 +186,36 @@ export default defineAuth({
 });
 ```
 
+#### Dashboard password and event webhooks
+
+Add either option to your existing `defineAuth` object. For a server using only `ELECTRIC_SECRET`, this example works as a complete `electric.auth.ts` file. Keep your existing sync authentication in place.
+
+```ts
+import { defineAuth } from "slipstream-ts/server";
+
+export default defineAuth({
+  // Keep your existing authenticate and tables options here.
+  dashboardPassword: process.env.DASHBOARD_PASSWORD,
+  async onEvent(event) {
+    const url = process.env.OPERATIONS_WEBHOOK;
+    if (!url) return;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(event),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) throw new Error("Webhook delivery failed");
+  },
+});
+```
+
+`onEvent` runs when `memory_pressure` or `disk_pressure` changes level. Check `event.type`, `event.previousLevel` and `event.level` (`normal`, `high` or `critical`). A return to `normal` signals recovery. Each event includes an ISO timestamp, query count, RSS and heap usage in bytes. The runtime's available memory estimate and available disk bytes for disk events are included when known.
+
+Use the data for your own metrics, logs or alerts. The server never waits for the returned promise. Keep synchronous work short. Delivery is best effort with no retries. If eight calls are still pending, further notifications are dropped until a call finishes.
+
+`dashboardPassword` enables the dashboard and replaces the server secret for dashboard login only. Use a nonempty printable ASCII password with no leading or trailing spaces. Omit it to keep the server secret as the default. An explicit `ELECTRIC_DASHBOARD_SECRET` (or `dashboard.secret` in `startServer`) takes precedence. `ELECTRIC_DASHBOARD=off` or `dashboard: false` keeps the dashboard disabled.
+
 ### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
 
 Point `ShapeStream` (or `useShape`) straight at your Slipstream URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
@@ -259,7 +289,7 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `ELECTRIC_DASHBOARD` | on when a secret is set | Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`); any other value stops the server at startup |
-| `ELECTRIC_DASHBOARD_SECRET` | `ELECTRIC_SECRET` | Secret for the dashboard API. Without any secret the API answers `401` to everyone (open only with `ELECTRIC_INSECURE`), so set this to use the dashboard with an auth file |
+| `ELECTRIC_DASHBOARD_SECRET` | `dashboardPassword`, then `ELECTRIC_SECRET` | Overrides the dashboard password. Without any password the API answers `401` unless explicitly opened for local development. |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP/HTTPS listen port |
 | `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
