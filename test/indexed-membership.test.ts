@@ -407,11 +407,12 @@ it("partitions TOAST-capable parents by owner under REPLICA IDENTITY FULL", asyn
   }
 });
 
+// An inherited property such as constructor must never count as a WAL value.
 it("starts the shape over when a parent moves in and its unchanged TOAST value is unknown", async () => {
   // A table that lost REPLICA IDENTITY FULL after the shape was planned: the WAL has no old
   // row, and the parent was never kept. The value cannot be known, so the shape must not
   // go on with a row that has a hole in it.
-  const withNote: RelationInfo = { ...parents, columns: [...parents.columns, noteColumn] };
+  const withNote: RelationInfo = { ...parents, columns: [...parents.columns, { ...noteColumn, name: "constructor" }] };
   const store = new SqliteShapeLogStore(":memory:");
   const errors: string[] = [];
   const manager = new LiveQueryManager({
@@ -428,12 +429,12 @@ it("starts the shape over when a parent moves in and its unchanged TOAST value i
   try {
     const { instance } = await manager.getOrCreateShape({
       schema: "public", table: "children", replica: "default",
-      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND note IS NOT NULL)",
+      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND constructor IS NOT NULL)",
     });
     manager.applyTransaction({
       xid: 11, lsn: 11n, commitTimestampUs: 11n,
       changes: [{ kind: "update", relation: withNote, oldRow: null,
-        newRow: { id: "10", owner: "1" }, keyRow: null, unchangedToastColumns: new Set(["note"]) }],
+        newRow: { id: "10", owner: "1" }, keyRow: null, unchangedToastColumns: new Set(["constructor"]) }],
     });
     assert.equal(manager.getByHandle(instance.handle), undefined);
     assert.equal(errors.length, 1);
@@ -447,7 +448,7 @@ it("starts the shape over when a parent moves in and its unchanged TOAST value i
 it("starts the shape over when a key change moves a parent in with only its old key known", async () => {
   // The same lost identity, but the update also changes the primary key, so the WAL carries
   // the old key and nothing else. The columns the key row lacks must not be read as NULL.
-  const withNote: RelationInfo = { ...parents, columns: [...parents.columns, noteColumn] };
+  const withNote: RelationInfo = { ...parents, columns: [...parents.columns, { ...noteColumn, name: "constructor" }] };
   const store = new SqliteShapeLogStore(":memory:");
   const errors: string[] = [];
   const manager = new LiveQueryManager({
@@ -464,12 +465,12 @@ it("starts the shape over when a key change moves a parent in with only its old 
   try {
     const { instance } = await manager.getOrCreateShape({
       schema: "public", table: "children", replica: "default",
-      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND note IS NULL)",
+      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND constructor IS NULL)",
     });
     manager.applyTransaction({
       xid: 11, lsn: 11n, commitTimestampUs: 11n,
       changes: [{ kind: "update", relation: withNote, oldRow: null, keyRow: { id: "10" },
-        newRow: { id: "11", owner: "1" }, unchangedToastColumns: new Set(["note"]) }],
+        newRow: { id: "11", owner: "1" }, unchangedToastColumns: new Set(["constructor"]) }],
     });
     assert.equal(manager.getByHandle(instance.handle), undefined);
     assert.equal(errors.length, 1);

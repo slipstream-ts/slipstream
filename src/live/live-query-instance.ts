@@ -2184,9 +2184,9 @@ export class LiveQueryInstance {
           if (fence.rowGate && newPassedGate && change.unchangedToastColumns.size > 0) {
             for (const toastCol of change.unchangedToastColumns) {
               const known =
-                change.newRow[toastCol] !== undefined ||
+                getOwn(change.newRow, toastCol) !== undefined ||
                 oldWasStored ||
-                (rawOld != null && rawOld[toastCol] !== undefined);
+                (rawOld != null && getOwn(rawOld, toastCol) !== undefined);
               if (!known) {
                 throw new Error(
                   `Cannot complete the new row of "${tKey}": column "${toastCol}" is an unchanged TOAST value and the old row is not available (REPLICA IDENTITY FULL is required)`
