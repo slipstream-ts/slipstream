@@ -497,6 +497,28 @@ describe("automatic query admission", () => {
     }
   });
 
+  it("moves past a failed compaction to reclaim other idle handles", async () => {
+    const server = await start();
+    const manager = server.liveQueryManager;
+    try {
+      const first = await subscribe(server, sql);
+      const next = await subscribe(server, "SELECT name FROM users");
+      const oldest = manager.getByHandle(first.handle)!;
+      oldest.touch(1);
+      manager.getByHandle(next.handle)!.touch(2);
+      mock.method(oldest, "getLogEntryCount", () => 5000);
+      const compact = mock.method(oldest, "compact", () => {
+        throw new Error("disk full");
+      });
+      for (let i = 0; i < 40; i++) manager["checkPressure"]("high", "critical");
+      assert.equal(compact.mock.callCount(), 1);
+      assert.equal(manager.getByHandle(first.handle), oldest);
+      assert.equal(manager.getByHandle(next.handle), undefined);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("tries compaction first and bounds disk eviction even if space never returns", async () => {
     const server = await start();
     const manager = server.liveQueryManager;

@@ -1085,7 +1085,8 @@ export class LiveQueryManager {
   private memory: Pressure = "normal";
   private createsUntilSample = 0;
   private diskVictims = 0;
-  private compacted = new WeakSet<LiveQueryInstance>();
+  private compactionAttempted = new WeakSet<LiveQueryInstance>();
+  private readonly retryCleanupAt = new WeakMap<LiveQueryInstance, number>();
   private readonly maxPersistedQueriesPerPrincipal: number;
   private readonly queryInUseGraceMs: number;
   private readonly queryLimitLog = new Map<
@@ -3016,7 +3017,7 @@ export class LiveQueryManager {
     this.createsUntilSample = 16;
     if (disk === "normal" && this.disk !== "normal") {
       this.diskVictims = 0;
-      this.compacted = new WeakSet();
+      this.compactionAttempted = new WeakSet();
     }
     this.disk = disk;
     if (disk === "normal" && memory === "normal") return;
@@ -3027,7 +3028,8 @@ export class LiveQueryManager {
     for (const inst of this.byHandle.values()) {
       if (inst.isInvalidated() || !this.isInstanceIdleForEviction(inst, now)) continue;
       if (oldest && inst.getLastAccessedAtMs() >= oldest.getLastAccessedAtMs()) continue;
-      if (disk !== "normal" && !this.compacted.has(inst)) {
+      if ((this.retryCleanupAt.get(inst) ?? 0) > now) continue;
+      if (disk !== "normal" && !this.compactionAttempted.has(inst)) {
         action = "compact";
       } else if (disk === "critical" && this.diskVictims < 8 &&
                  now - inst.getLastAccessedAtMs() >= 3_600_000) {
@@ -3042,8 +3044,8 @@ export class LiveQueryManager {
     if (!oldest) return;
     try {
       if (action === "compact") {
+        this.compactionAttempted.add(oldest);
         if (oldest.getLogEntryCount() > this.autoCompactKeepTail) oldest.compact();
-        this.compacted.add(oldest);
       } else if (action === "evict") {
         // SQLite can reuse pages without shrinking the file. Never chase a
         // low filesystem reading by deleting the entire store.
@@ -3058,6 +3060,8 @@ export class LiveQueryManager {
         this.retireIdleInstance(oldest, false);
       }
     } catch (err) {
+      // A failing SQLite write must not starve every other idle query.
+      this.retryCleanupAt.set(oldest, now + 60_000);
       console.warn("Idle query pressure cleanup failed", err);
     }
   }
