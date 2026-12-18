@@ -116,6 +116,12 @@ describe("char(n) in shape filters, without Postgres", () => {
     // and printed it keeps them.
     assert.equal(holds(`(ARRAY[ch] || vc)::text[] = ARRAY[ch::text, ch::text]`), true);
     assert.equal(holds(`(ARRAY[ch] || vc)::text = '{"a  ","a "}'`), true);
+    // A char(n)[] built by || compares an array literal's elements as char(n) too.
+    assert.equal(holds(`(ARRAY[ch] || ARRAY[ch]) = '{"a ","a "}'`), true);
+    assert.equal(holds(`(ARRAY[ch] || ARRAY[ch]) @> '{"a "}'`), true);
+    assert.equal(holds(`(ARRAY[ch] || ARRAY[ch]) IN ('{"a ","a "}', '{z}')`), true);
+    // An array literal picked by COALESCE next to a bpchar[] prints its elements' spaces.
+    assert.equal(holds(`coalesce(NULL::bpchar[], '{"a  "}')::text = '{"a  "}'`), true);
   });
 
   it("BETWEEN SYMMETRIC is the forward test or the reversed one", () => {
@@ -623,11 +629,19 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape(`ARRAY[ch] IN ('{"a  "}', '{z}')`),
     shape(`coalesce(NULL::bpchar[], '{"a  "}')::text[] = ARRAY[ch::text]`),
     shape(`(ARRAY[ch] || vc)::text[] = ARRAY[ch::text, ch::text]`),
+    shape(`(ARRAY[ch] || ARRAY[ch]) = '{"a  ","a  "}'`),
+    shape(`(ARRAY[ch] || ARRAY[ch]) @> '{"a  "}'`),
+    shape(`(ARRAY[ch] || ARRAY[ch]) IN ('{"a  ","a  "}', '{z}')`),
+    shape(`coalesce(NULL::bpchar[], '{"a  "}')::text = '{"a  "}'`),
     // BETWEEN array literals next to a char(n)[] compares their elements without the padding.
     shape(`chs BETWEEN '{"a  ",zz}' AND '{"a  ",zz}'`),
     shape(`chs BETWEEN SYMMETRIC '{"a  ",zz}' AND '{"a ",zz}'`),
     // A char(n)[] or a row with char(n) fields cast to text prints the padding.
     valueQuery("SELECT id, (chs::text LIKE '%  %')::text AS v FROM {t}"),
+    // ARRAY[chs] is a char(n)[][]: its elements keep their padding in outputs.
+    valueQuery("SELECT id, (ARRAY[chs])[1][1] AS v FROM {t}", true),
+    valueQuery(`SELECT id, (to_json(ARRAY[chs])::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery("SELECT id, (ARRAY[chs]::text LIKE '%  %')::text AS v FROM {t}"),
     valueQuery("SELECT id, (v::text LIKE '%a  %')::text AS v FROM (SELECT id, ROW(ch) AS v FROM {t}) s"),
     // ARRAY[ch] || vc is a char(n)[]: its varchar element loses its padding.
     valueQuery("SELECT id, ((ARRAY[ch] || vc)[2]::text = ch::text)::text AS v FROM {t}"),

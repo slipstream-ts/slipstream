@@ -615,7 +615,13 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
         case ">=":
           return withBpcharCompare(comparisonInfo(commonType(l.type, r.type), l, r), l, r);
         case "||": {
-          if (isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap)) return OTHER;
+          if (isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap)) {
+            // ARRAY[ch] || vc is a char(n)[]: comparisons trim the other side's elements (#309).
+            const elem = arrayElementInfo(node, colMap);
+            if (elem.bpchar) return { type: "other", bpchar: true };
+            if (elem.varchar) return { type: "other", varchar: true };
+            return OTHER;
+          }
           return { type: "text", collation: l.collation ?? r.collation };
         }
         default:

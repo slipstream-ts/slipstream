@@ -1022,6 +1022,8 @@ function paddedArray(
       const padded = paddedArray(a, row, params, colMap, subqueryValues, precompiled);
       if (padded) return padded;
       const v = eval_(a);
+      // An untyped literal or parameter picked as the array ('{"a  "}') keeps its elements' spaces.
+      if (typeof v === "string" && v.trim().startsWith("{")) return parsePgArrayLiteral(v);
       return Array.isArray(v) ? v : undefined;
     };
     if (node.fnName === "COALESCE") {

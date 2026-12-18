@@ -948,7 +948,10 @@ function castBpcharHeld(val: unknown, n: number | undefined): unknown {
 function padBpcharText(text: string, n: number | undefined): string {
   if (n === undefined) return text;
   const chars = Array.from(text);
-  return chars.length > n ? chars.slice(0, n).join("") : text + " ".repeat(n - chars.length);
+  if (chars.length > n) return chars.slice(0, n).join("");
+  // char(10485760) pads every value to 10 MB: charge it like repeat() and lpad().
+  chargeBuiltValue(text.length + (n - chars.length), "a cast to char(n)");
+  return text + " ".repeat(n - chars.length);
 }
 
 function castScalarType(val: unknown, baseType: string): unknown {
@@ -2608,7 +2611,12 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
     // ARRAY[...] takes the type of its first typed element (all string types convert to each
     // other): ARRAY[ch, 'x'] is bpchar[], ARRAY[vc, ch] varchar[], ARRAY['a'] text[].
     for (const e of node.A_ArrayExpr.elements ?? []) {
-      const k = "A_ArrayExpr" in e && e.A_ArrayExpr ? arrayStringKind(e, ctx) : stringKindOf(e, ctx);
+      let k = "A_ArrayExpr" in e && e.A_ArrayExpr ? arrayStringKind(e, ctx) : stringKindOf(e, ctx);
+      // ARRAY[chs] of a char(n)[] column (or any array-valued element) is a char(n)[][].
+      if (k === "other") {
+        const ak = arrayStringKind(e, ctx);
+        if (ak === "bpchar" || ak === "varchar") k = ak;
+      }
       if (k !== "unknown") return k;
     }
     return "other";
