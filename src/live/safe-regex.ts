@@ -185,10 +185,37 @@ interface CharClass {
   tests: CharTest[];
 }
 
+/**
+ * Sorts and merges a class's ranges and drops repeated tests, so one membership check costs
+ * a binary search plus at most one call per distinct test, however long the bracket
+ * expression is (`[[:alpha:][:alpha:]...]` would otherwise scan every repeat per character).
+ */
+function normalizeClass(cls: CharClass): CharClass {
+  const pairs: Array<[number, number]> = [];
+  for (let i = 0; i < cls.ranges.length; i += 2) pairs.push([cls.ranges[i]!, cls.ranges[i + 1]!]);
+  pairs.sort((x, y) => x[0] - y[0]);
+  const ranges: number[] = [];
+  for (const [lo, hi] of pairs) {
+    const last = ranges.length - 1;
+    if (last > 0 && lo <= ranges[last]! + 1) {
+      if (hi > ranges[last]!) ranges[last] = hi;
+    } else {
+      ranges.push(lo, hi);
+    }
+  }
+  return { negated: cls.negated, ranges, tests: [...new Set(cls.tests)] };
+}
+
+/** Membership in a class built by `normalizeClass` (sorted, disjoint ranges). */
 function classHas(cls: CharClass, cp: number): boolean {
   const r = cls.ranges;
-  for (let i = 0; i < r.length; i += 2) {
-    if (cp >= r[i]! && cp <= r[i + 1]!) return true;
+  let lo = 0;
+  let hi = (r.length >> 1) - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cp < r[mid * 2]!) hi = mid - 1;
+    else if (cp > r[mid * 2 + 1]!) lo = mid + 1;
+    else return true;
   }
   for (const t of cls.tests) if (t(cp)) return true;
   return false;
@@ -495,7 +522,7 @@ class Parser {
       if (c === -1) invalid("brackets [] not balanced");
       if (c === 0x5d /* ] */ && !first) {
         this.pos++;
-        return cls;
+        return normalizeClass(cls);
       }
       first = false;
       // [:class:], [.x.], [=x=]
@@ -647,7 +674,7 @@ class Compiler {
           if (variants.length > 1) {
             const ranges: number[] = [];
             for (const v of variants) ranges.push(v, v);
-            this.classes.push({ negated: false, ranges, tests: [] });
+            this.classes.push(normalizeClass({ negated: false, ranges, tests: [] }));
             this.emit(OP_CLASS, this.classes.length - 1);
             return;
           }

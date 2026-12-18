@@ -179,6 +179,24 @@ describe("live SQL regular expressions never backtrack", () => {
     }
   });
 
+  it("checks a character against a long bracket expression in one search, not one scan per item", () => {
+    // 100,000 repeats of [:alpha:] fit in one value, and each new character used to test
+    // every repeat: 400 emoji took seconds without reaching the deadline.
+    const posix = `[${"[:alpha:]".repeat(100_000)}]`;
+    const emoji = Array.from({ length: 400 }, (_, i) => String.fromCodePoint(0x1f300 + i)).join("");
+    const started = performance.now();
+    assert.equal(runWithEvalLimits(DEFAULT_LIVE_EVAL_LIMITS, () => regexTest(emoji, posix, false)), false);
+    assert.ok(performance.now() - started < DEFAULT_LIVE_EVAL_LIMITS.maxEvalMs, `${performance.now() - started} ms`);
+    // Overlapping, unsorted and repeated items keep their meaning once merged.
+    assert.ok(regexTest("d", "^[x-za-cb-e]$", false));
+    assert.ok(regexTest("f", "^[a-cd-fz]$", false));
+    assert.equal(regexTest("g", "^[a-cd-fz]$", false), false);
+    assert.equal(regexTest("y", "^[a-cb-ez]$", false), false);
+    assert.ok(regexTest("Y", "^[a-cb-ey]$", true));
+    assert.equal(regexTest("d", "^[^x-za-cb-e]$", false), false);
+    assert.ok(regexTest("7", "^[[:alpha:][:alpha:]0-9]$", false));
+  });
+
   it("bounds Unicode transitions even when every DFA state already exists", () => {
     const pattern = "^.{200}.{190}$";
     assert.ok(regexTest("a".repeat(390), pattern, false));
