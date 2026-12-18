@@ -3452,10 +3452,9 @@ export class LiveQueryManager {
     if (!shape?.whereFilter || !shape.definition?.params || sql.length > 4096) {
       return parseLiveSelect(sql, schema);
     }
-    await ensurePgParserLoaded();
     const last = this.lastShapeSyntax;
     if (last?.schema === schema && last.parsed.sql === sql) return last.parsed;
-    const parsed = parseLiveSelectSync(sql, schema);
+    const parsed = await parseLiveSelect(sql, schema);
     this.lastShapeSyntax = { schema, parsed };
     return parsed;
   }
