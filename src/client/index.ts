@@ -1,8 +1,7 @@
 /**
- * Browser-Safe Zero-Dependency Client SDK Entrypoint (`slipstream-ts`).
+ * Browser-safe client SDK entry point (`slipstream-ts`).
  *
- * Pure Web-standard `fetch` + `ReadableStream` + `TextDecoder` + `AbortController` —
- * zero `node:*` imports, zero `Buffer`, and zero third-party npm dependencies.
+ * Uses the standard `fetch`, `ReadableStream`, `TextDecoder`, and `AbortController` APIs.
  * Runs in all modern browsers (Vite, Next.js, Astro, Remix), React Native, Cloudflare Workers,
  * Deno, Bun, and Node.js.
  */
