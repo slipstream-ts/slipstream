@@ -26,6 +26,7 @@ import {
   type ShapeLogOffset,
 } from "../offset.ts";
 import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
+import { getOwn, hasOwn, setOwn } from "../own-keys.ts";
 import { formatPgSnapshotWire, isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
   CompactionOptions,
@@ -53,6 +54,13 @@ import {
   type WalChange,
 } from "../types.ts";
 import type { WaitResult } from "../engine/waiters.ts";
+import {
+  chargeEvalSteps,
+  DEFAULT_LIVE_EVAL_LIMITS,
+  runWithEvalLimits,
+  withAmbientLiveEvalLimits,
+  type LiveEvalLimits,
+} from "./eval-limits.ts";
 import { parseLiveSelectSync, type ParsedLiveSelect } from "./pg-ast.ts";
 import {
   compileTableRowGate,
@@ -363,6 +371,7 @@ export function recoverInterruptedSnapshotRewrites(store: ShapeLogStore): void {
       const fallbackCtrl: ControlMessage = {
         headers: {
           control: "snapshot-end",
+          xmin: "0", xmax: "0", xip_list: [],
           database_lsn: String(stagingMeta.snapshotLsn),
         },
         offset: formatOffset(rebaseTx, Math.max(0, lastSnapOpIdx)),
@@ -428,6 +437,8 @@ export class LiveQueryInstance {
   public readonly baseTables: readonly QualifiedTable[];
   public readonly chunkBytesThreshold?: number;
   public readonly maxQueryWorkBudget?: number;
+  /** Time and size limits for each synchronous evaluation slice (#70). */
+  public readonly evalLimits: LiveEvalLimits;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private nextAutoCompactAt = 0;
@@ -484,6 +495,7 @@ export class LiveQueryInstance {
     autoCompactKeepTail?: number;
     maxQueryWorkBudget?: number;
     shapeConfig?: ShapeWireConfig;
+    evalLimits?: LiveEvalLimits;
   }) {
     this.handle = options.handle;
     this.queryKey = options.queryKey;
@@ -512,6 +524,7 @@ export class LiveQueryInstance {
     );
     this.nextAutoCompactAt = this.autoCompactThreshold;
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
+    this.evalLimits = options.evalLimits ?? DEFAULT_LIVE_EVAL_LIMITS;
   }
 
   public isInitialized(): boolean {
@@ -1012,6 +1025,7 @@ export class LiveQueryInstance {
     const snapEndControl: ControlMessage = {
       headers: {
         control: "snapshot-end",
+        ...this.querySnapshotWire(),
         database_lsn: String(this.globalLastSeenLsn),
       },
       offset: snapEndControlOffset,
@@ -1150,7 +1164,7 @@ export class LiveQueryInstance {
           : rawRow;
         return {
           tKey: "shape" in plan
-            ? canonicalValueKey(plan.columns.map((c) => row[c.name]))
+            ? canonicalValueKey(plan.columns.map((c) => getOwn(row, c.name)))
             : plan.computeOutputTupleKey(row),
           row,
         };
@@ -1173,6 +1187,15 @@ export class LiveQueryInstance {
    * materializing entire tables in V8 RAM.
    */
   public beginStreamingInit(
+    tableMetas: ReadonlyMap<string, TableSnapshotMeta>,
+    options?: { isRehydrate?: boolean }
+  ): void {
+    runWithEvalLimits(this.evalLimits, () =>
+      this.beginStreamingInitGuarded(tableMetas, options)
+    );
+  }
+
+  private beginStreamingInitGuarded(
     tableMetas: ReadonlyMap<string, TableSnapshotMeta>,
     options?: { isRehydrate?: boolean }
   ): void {
@@ -1260,6 +1283,16 @@ export class LiveQueryInstance {
    * Peak V8 RAM is strictly `O(rawRows.length)`.
    */
   public ingestSnapshotRowsBatch(
+    tableKey: string,
+    rawRows: readonly RowData[],
+    seenRehydrateStatelessKeys?: Set<string>
+  ): Array<StatelessRehydrateOp> {
+    return runWithEvalLimits(this.evalLimits, () =>
+      this.ingestSnapshotRowsBatchGuarded(tableKey, rawRows, seenRehydrateStatelessKeys)
+    );
+  }
+
+  private ingestSnapshotRowsBatchGuarded(
     tableKey: string,
     rawRows: readonly RowData[],
     seenRehydrateStatelessKeys?: Set<string>
@@ -1380,6 +1413,10 @@ export class LiveQueryInstance {
    * IVM table fences into `SqliteIvmStateStore` for zero-resnapshot restarts.
    */
   public completeStreamingInit(): void {
+    runWithEvalLimits(this.evalLimits, () => this.completeStreamingInitGuarded());
+  }
+
+  private completeStreamingInitGuarded(): void {
     // Queries whose only base tables are shared right tables never got a private batch.
     this.circuit?.seedDeferredUnit();
     const maxSnapLsn = this.streamingMaxSnapLsn;
@@ -1431,6 +1468,7 @@ export class LiveQueryInstance {
         const snapEndControl: ControlMessage = {
           headers: {
             control: "snapshot-end",
+            ...this.querySnapshotWire(),
             database_lsn: String(maxSnapLsn),
           },
           offset: snapEndOffset,
@@ -1529,6 +1567,8 @@ export class LiveQueryInstance {
           offset,
         };
         const rawJson = JSON.stringify(msg);
+        // Serialising and storing the result runs in this same synchronous slice.
+        chargeEvalSteps(32 + (rawJson.length >>> 3));
         entries.push({
           txOffset: 0n,
           opOffset: opIdx,
@@ -1598,6 +1638,7 @@ export class LiveQueryInstance {
         const snapEndControl: ControlMessage = {
           headers: {
             control: "snapshot-end",
+            ...this.querySnapshotWire(),
             database_lsn: String(maxSnapLsn),
           },
           offset: snapEndOffset,
@@ -1640,6 +1681,12 @@ export class LiveQueryInstance {
    * bounded `2,000`-row streaming batches.
    */
   public initializeFromSnapshots(
+    snapshots: ReadonlyMap<string, TableSnapshot>
+  ): void {
+    runWithEvalLimits(this.evalLimits, () => this.initializeFromSnapshotsGuarded(snapshots));
+  }
+
+  private initializeFromSnapshotsGuarded(
     snapshots: ReadonlyMap<string, TableSnapshot>
   ): void {
     const metas = new Map<string, TableSnapshotMeta>();
@@ -1813,7 +1860,7 @@ export class LiveQueryInstance {
     // As in `completeStreamingInit`: when no private batch arrived (only shared tables, or
     // empty private tables) the unit row is still unseeded, and reconciling without it would
     // delete rows such as the one of `count(*)` over no rows.
-    this.circuit?.seedDeferredUnit();
+    runWithEvalLimits(this.evalLimits, () => this.circuit?.seedDeferredUnit());
 
     const maxSnapLsn =
       this.streamingMaxSnapLsn > meta.snapshotLsn
@@ -1984,6 +2031,16 @@ export class LiveQueryInstance {
     externalSharedDeltas?: ExternalSharedDeltaMap
   ): void {
     if (!this.initialized || this.invalidated) return;
+    withAmbientLiveEvalLimits(this.evalLimits, () =>
+      this.applyTransactionScoped(tx, coercedCache, externalSharedDeltas)
+    );
+  }
+
+  private applyTransactionScoped(
+    tx: CommittedTransaction,
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>,
+    externalSharedDeltas?: ExternalSharedDeltaMap
+  ): void {
 
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
@@ -2144,14 +2201,41 @@ export class LiveQueryInstance {
           const rawOld = change.oldRow ?? change.keyRow;
           let resolvedOld: RowData | null = null;
           let oldPassedGate = false;
+          // A partition planned with FULL needs the old tuple even for a move
+          // out. A key alone cannot tell us which owner must retract the row.
+          if (fence.rowGate && fence.relation.replicaIdentity === "f" && !change.oldRow) {
+            throw new Error(`Missing old row for "${tKey}" (REPLICA IDENTITY FULL is required)`);
+          }
+          // The ingestor copies unchanged values from FULL tuples. Prefer
+          // complete WAL images over a potentially pre-partition SQLite row.
+          let needsToast = change.unchangedToastColumns.size > 0;
+          if (needsToast && fence.rowGate && change.oldRow) {
+            needsToast = false;
+            for (const col of change.unchangedToastColumns) {
+              if (getOwn(change.oldRow, col) === undefined || getOwn(change.newRow, col) === undefined) {
+                needsToast = true;
+                break;
+              }
+            }
+          }
+          let oldWasStored = false;
 
-          if (rawOld) {
-            if (change.oldRow && change.unchangedToastColumns.size === 0) {
+          // DEFAULT omits both old tuples on same-key updates. An ungated
+          // table that retains its rows can look up the previous value by PK.
+          if (!rawOld && !fence.rowGate && !fence.elideCompactBaseRows && fence.pkColumns.length) {
+            const old = this.resolveStoredOldRow(fence, change.newRow);
+            if (old.wasStored) {
+              resolvedOld = old.row;
+              oldPassedGate = true;
+            }
+          } else if (rawOld) {
+            if (change.oldRow && !needsToast) {
               resolvedOld = getCoercedOldRow(change, fence.relation, cCache)!;
               oldPassedGate = !fence.rowGate || fence.rowGate(resolvedOld);
             } else {
               const res = this.resolveStoredOldRow(fence, rawOld, cCache);
               resolvedOld = res.row;
+              oldWasStored = res.wasStored;
               oldPassedGate =
                 res.wasStored || !fence.rowGate || fence.rowGate(resolvedOld);
             }
@@ -2159,11 +2243,16 @@ export class LiveQueryInstance {
 
           let effectiveRawNew = change.newRow;
           let coercedNew: RowData;
-          if (change.unchangedToastColumns.size > 0 && resolvedOld) {
+          if (needsToast && resolvedOld) {
             const mergedRawNew: RowData = { ...change.newRow };
             for (const toastCol of change.unchangedToastColumns) {
-              if (mergedRawNew[toastCol] === undefined) {
-                mergedRawNew[toastCol] = resolvedOld[toastCol];
+              if (getOwn(mergedRawNew, toastCol) === undefined) {
+                // Coercion turns absent values into null. Check the raw tuple
+                // before evaluating the predicate, including on a move out.
+                if (fence.rowGate && !oldWasStored && getOwn(rawOld!, toastCol) === undefined) {
+                  throw new Error(`Missing unchanged TOAST value for "${tKey}" (REPLICA IDENTITY FULL is required)`);
+                }
+                setOwn(mergedRawNew, toastCol, getOwn(resolvedOld, toastCol));
               }
             }
             effectiveRawNew = mergedRawNew;
@@ -2374,6 +2463,15 @@ export class LiveQueryInstance {
           setEffectiveRow(oldKey, null);
         }
       } else if (change.kind === "update") {
+        // Only simple SQL projections with a complete before image. Shapes
+        // retain unprojected fields to reconstruct later partial WAL updates.
+        if (!("shape" in plan) && plan.inputColumns && change.oldRow &&
+            !change.unchangedToastColumns.size) {
+          const old = change.oldRow;
+          if (plan.inputColumns.every(c => old[c] !== undefined &&
+              Object.is(old[c], change.newRow[c]) && Object.hasOwn(old, c) &&
+              Object.hasOwn(change.newRow, c))) continue;
+        }
         let oldKey: string | null = null;
         let hasOldKey = false;
         let precomputedNewEvaluated:
@@ -2442,11 +2540,13 @@ export class LiveQueryInstance {
           if (change.unchangedToastColumns.size > 0) {
             const mergedRawNew: RowData = { ...change.newRow };
             for (const toastCol of change.unchangedToastColumns) {
-              if (mergedRawNew[toastCol] === undefined) {
-                if (change.oldRow && change.oldRow[toastCol] !== undefined) {
-                  mergedRawNew[toastCol] = change.oldRow[toastCol];
-                } else if (prevEffective && prevEffective[toastCol] !== undefined) {
-                  mergedRawNew[toastCol] = prevEffective[toastCol];
+              if (getOwn(mergedRawNew, toastCol) === undefined) {
+                const fromOld = change.oldRow ? getOwn(change.oldRow, toastCol) : undefined;
+                const fromPrev = prevEffective ? getOwn(prevEffective, toastCol) : undefined;
+                if (fromOld !== undefined) {
+                  setOwn(mergedRawNew, toastCol, fromOld);
+                } else if (fromPrev !== undefined) {
+                  setOwn(mergedRawNew, toastCol, fromPrev);
                 }
               }
             }
@@ -2591,7 +2691,19 @@ export class LiveQueryInstance {
     if (afterOffset === this.latestOffset) {
       return { rawJsonItems: [], hasMore: false, nextOffset: this.latestOffset, hitChunkBoundary: false };
     }
-    return this.store.readChunkRaw(this.handle, afterOffset, limit);
+    const chunk = this.store.readChunkRaw(this.handle, afterOffset, limit);
+    // Old SQL logs stored only database_lsn. Repair the control on its way
+    // out without rewriting history or claiming any transaction was visible.
+    if (chunk && !this.shapeConfig && chunk.nextOffset === this.snapshotEndOffset) {
+      // A snapshot forces a chunk boundary immediately after the control.
+      const last = chunk.rawJsonItems.at(-1);
+      const control = last && JSON.parse(last);
+      if (control?.headers?.control === "snapshot-end" && control.headers.xmin === undefined) {
+        Object.assign(control.headers, { xmin: "0", xmax: "0", xip_list: [] });
+        return { ...chunk, rawJsonItems: chunk.rawJsonItems.with(-1, JSON.stringify(control)) };
+      }
+    }
+    return chunk;
   }
 
   public readAfter(
@@ -2631,6 +2743,7 @@ export class LiveQueryInstance {
       params: this.params,
       catalog,
       defaultSchema: this.defaultSchema,
+      filterEvaluatedByCaller: this.shapeConfig !== undefined,
     });
     if (!plan || !this.shapeConfig) return plan;
     this.parsedSelect = null;
@@ -2738,13 +2851,13 @@ export class LiveQueryInstance {
     if (fence.pkColumns.length > 0) {
       let k = "PK";
       for (const pk of fence.pkColumns) {
-        k += `|${canonicalValueKey(row[pk])}`;
+        k += `|${canonicalValueKey(getOwn(row, pk))}`;
       }
       return k;
     }
     let k = "FULL";
     for (const col of fence.relation.columns) {
-      k += `|${canonicalValueKey(row[col.name])}`;
+      k += `|${canonicalValueKey(getOwn(row, col.name))}`;
     }
     return k;
   }
@@ -2915,9 +3028,9 @@ export class LiveQueryInstance {
     for (const col of this.columns) {
       const rawType = col.typeName || "text";
       if (rawType.endsWith("[]")) {
-        schema[col.name] = { type: rawType.slice(0, -2) || "text", dims: 1 };
+        setOwn(schema, col.name, { type: rawType.slice(0, -2) || "text", dims: 1 });
       } else {
-        schema[col.name] = { type: rawType };
+        setOwn(schema, col.name, { type: rawType });
       }
     }
     this.schema = schema;
@@ -3158,7 +3271,7 @@ export class LiveQueryInstance {
           const pkCols = getEffectiveKeyColumns(primaryRel);
           const pkOnly: RowData = {};
           for (const col of pkCols) {
-            if (col.name in wireValue) pkOnly[col.name] = wireValue[col.name];
+            if (hasOwn(wireValue, col.name)) setOwn(pkOnly, col.name, wireValue[col.name]);
           }
           wireValue = pkOnly;
         }
@@ -3220,8 +3333,8 @@ export class LiveQueryInstance {
 export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
   const out: RowData = {};
   for (const col of relation.columns) {
-    const val = raw[col.name];
-    out[col.name] = coerceTypedValue(val, col.typeName, col.dimensions ?? 0);
+    const val = getOwn(raw, col.name);
+    setOwn(out, col.name, coerceTypedValue(val, col.typeName, col.dimensions ?? 0));
   }
   return out;
 }

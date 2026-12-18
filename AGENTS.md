@@ -1,10 +1,10 @@
 # AGENTS.md
 
-`electric-ts` is a zero-runtime-dependency TypeScript/Node 24+ (and Bun) re-implementation of ElectricSQL's v1 HTTP Shape Sync Engine (`WattsBros/electric-ts`).
+Slipstream implements ElectricSQL's v1 HTTP Shape Sync Engine in TypeScript for Node 24+ and Bun (`WattsBros/slipstream-ts`).
 
 ## Product Direction & Non-Negotiables
 - **Performance parity** with upstream Elixir ElectricSQL on **as small a machine as possible** (low RAM/CPU footprint, cheap single-node VPS / tiny containers).
-- **Pure Node direct run** — zero external runtime dependencies (`package.json` `dependencies` stays empty), no build step, and no required Docker or reverse-proxy sidecar to run.
+- **Direct execution** — after installing dependencies, run the TypeScript source on Node 24+ or Bun without a separate build step, Docker, or a reverse proxy.
 - **Zero-downtime deploys** — preserve SQLite shape state/handles/offsets across restarts so clients resume cleanly without `409 must-refetch` storms.
 - **Planned surfaces**: built-in dashboard, provider-specific entrypoints, and deployment scripts.
 
@@ -24,7 +24,7 @@ Both Ian and Alec run background agents on this repo.
   - `live_sse=true` must only send `: keep-alive` on idle heartbeat intervals (never eagerly on stream open), and `global_last_seen_lsn` must stay monotonic across multi-op transactions.
   - Any mutation or compaction of stored log entries must invalidate cached `rawJson` in `MemoryShapeLogStore`.
 - **Single-threaded event loop**: `node:sqlite` (`DatabaseSync` in `src/storage/sqlite.ts`) is synchronous. Avoid unbounded full-table scans, unnecessary `JSON.parse`/`JSON.stringify` round-trips, or heavy work on the main thread that stalls WAL ingestion or live SSE/long-poll connections. Heavy Postgres snapshot queries belong in `WorkerSnapshotProvider` (`src/pg/snapshot-worker.ts`).
-- **Per-shape fault isolation**: Shape-level failures during `applyTransaction` must go through `isolateShapeError` (`src/engine/shape-manager.ts`) so one broken shape becomes `409 must-refetch` instead of taking down the WAL replication loop.
+- **Per-shape fault isolation**: Shape- and query-level failures during `applyTransaction` must go through `isolateQueryError` (`src/live/live-query-manager.ts`) so one broken shape becomes `409 must-refetch` instead of taking down the WAL replication loop. That includes the shared join pass, which evaluates client-written conditions and join keys for every changed row of a shared table: a failure there drops that shared join and its queries (`dropFailedSharedJoin`), never the commit (#321). An error that leaves `applyTransaction` makes Postgres resend the same commit for ever.
 - **Postgres wire & replication**: `src/pg/wire.ts` speaks raw Postgres v3 TCP + wire-level `SSLRequest`/`node:tls` upgrade. `PublicationManager` upgrades subscribed tables to `REPLICA IDENTITY FULL` under `LOCK TABLE ... IN SHARE MODE`, always with a short `lock_timeout` (a waiting lock request queues the application's own queries on that table): a timeout rolls back, backs the table off and answers `503 Retry-After` (#103).
 - **Silent test skips**: Live Postgres tests (`test/live-postgres.test.ts` and section 4 of `test/production-hardening.test.ts`) automatically skip when Postgres isn't reachable on `127.0.0.1:5432` — check test output so you know whether live PG actually ran. Note also that `test/stress.test.ts` and `scripts/run-upstream-vitest.ts` default to `:memory:` SQLite, so benchmark disk persistence explicitly when touching `src/storage/sqlite.ts`.
 

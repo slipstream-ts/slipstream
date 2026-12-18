@@ -38,6 +38,7 @@ import type {
 import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
 export { hashLiveRowKeyShort } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -59,6 +60,7 @@ import {
   type EvalContext,
   type TupleValues,
 } from "./sql-evaluator.ts";
+import { checkTemporalConstants } from "./temporal-constants.ts";
 
 export interface RawEqualityCandidate {
   readonly column: string;
@@ -88,6 +90,7 @@ export interface StatelessLinearOutputRow {
 }
 
 export interface StatelessLinearPlan {
+  readonly inputColumns?: readonly string[];
   readonly schema: string;
   readonly table: string;
   readonly tableKey: string;
@@ -152,6 +155,11 @@ export function tryCompileStatelessLinearQuery(options: {
   params: readonly unknown[];
   catalog: TableSchemaCatalog;
   defaultSchema?: string;
+  /**
+   * The caller only asks whether the query is linear and evaluates the filter itself (a plain
+   * `/v1/shape`, whose constants Postgres has already put in canonical form).
+   */
+  filterEvaluatedByCaller?: boolean;
 }): StatelessLinearPlan | null {
   const defaultSchema = options.defaultSchema ?? "public";
   const stmt = options.parsed.stmt;
@@ -376,6 +384,12 @@ export function tryCompileStatelessLinearQuery(options: {
     params: options.params,
   };
   const whereNode = stmt.whereClause;
+  // A date or timestamp constant the evaluator cannot read is refused when the query is
+  // created, and not on the first changed row that is compared with it (#321).
+  if (!options.filterEvaluatedByCaller) {
+    checkTemporalConstants(whereNode, layout, options.params);
+    checkTemporalConstants(innerWhereNode, innerLayout, options.params);
+  }
   const relCols = relation.columns;
   const outputColumns: CompiledColumnMeta[] = expanded.map((e) => ({
     name: e.name,
@@ -385,7 +399,7 @@ export function tryCompileStatelessLinearQuery(options: {
   function baseRowToTuple(row: RowData): TupleValues {
     const tup = new Array<unknown>(relCols.length);
     for (let i = 0; i < relCols.length; i++) {
-      const v = row[relCols[i]!.name];
+      const v = getOwn(row, relCols[i]!.name);
       tup[i] = v === undefined ? null : v;
     }
     return tup;
@@ -395,14 +409,17 @@ export function tryCompileStatelessLinearQuery(options: {
     const parts: string[] = [];
     for (let i = 0; i < pkColumns.length; i++) {
       const col = pkColumns[i]!;
-      if (!(col in row) || row[col] === undefined) return null;
-      if (row[col] === null) return null;
-      parts.push(canonicalValueKey(row[col]));
+      const v = getOwn(row, col);
+      if (v === undefined || v === null) return null;
+      parts.push(canonicalValueKey(v));
     }
     return `live/g/${hashLiveRowKeyShort(parts.join("|"))}`;
   }
 
+  const projection = snapshotProjection(options.parsed);
+  const inputs = projection && [...new Set([...projection.targets, ...projection.filters])];
   return {
+    inputColumns: inputs?.every(name => relCols.some(c => c.name === name)) ? inputs : undefined,
     schema,
     table: relname,
     tableKey,
@@ -433,7 +450,7 @@ export function tryCompileStatelessLinearQuery(options: {
         const isScalarJson =
           item.typeName === "json" || item.typeName === "jsonb";
         outTuple[i] = normalizeOutputValue(rawVal, false, false);
-        outRow[item.name] = normalizeOutputValue(rawVal, isScalarJson, true);
+        setOwn(outRow, item.name, normalizeOutputValue(rawVal, isScalarJson, true));
       }
 
       return {
@@ -451,7 +468,8 @@ export function tryCompileStatelessLinearQuery(options: {
       const outTuple = new Array<unknown>(expanded.length);
       for (let i = 0; i < expanded.length; i++) {
         const name = expanded[i]!.name;
-        outTuple[i] = outputRow[name] === undefined ? null : outputRow[name];
+        const v = getOwn(outputRow, name);
+        outTuple[i] = v === undefined ? null : v;
       }
       return canonicalTupleKey(outTuple);
     },
@@ -778,10 +796,17 @@ export function extractTablePushdownPredicates(options: {
   if (inner && inner.whereClause && rv && !rv.alias?.colnames && !stmt.withClause && !inner.withClause) {
     const tableKey = `${rv.schemaname || defaultSchema}.${rv.relname}`;
     const rel = options.knownRelations?.get(tableKey);
-    // A move into the partition must be reconstructible even when the old
-    // row was never stored. Stay on the general path for TOAST-capable tables.
-    if (rel && occurrenceCounts.get(tableKey) === 1 &&
-        rel.columns.every(c => !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid))) {
+    // FULL supplies unchanged TOAST values on owner moves. A partitioned
+    // root cannot promise this for its leaves. Keep correlated plans on
+    // their existing path so persisted join inputs stay compatible.
+    if (rel && occurrenceCounts.get(tableKey) === 1) {
+      const fixedWidth = rel.columns.every(c =>
+        !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid));
+      const refs = !fixedWidth && rel.replicaIdentity === "f" && rel.relkind !== "p"
+        ? collectColumnRefsInExpr(inner) : [];
+      const localOnly = refs.length > 0 && refs.every(ref =>
+        (!ref.qualifier || ref.qualifier === (rv.alias?.aliasname ?? rv.relname)) &&
+        rel.columns.some(c => c.name === ref.column));
       const conjuncts = splitAndConjuncts(inner.whereClause).filter((conj) => {
         const eq = extractSingleColumnEqualityCandidate(conj, options.params);
         if (!eq || typeof eq.rawValue !== "number" || !Number.isInteger(eq.rawValue) ||
@@ -790,7 +815,9 @@ export function extractTablePushdownPredicates(options: {
         if (refs.length !== 1 || refs[0]!.qualifier) return false;
         return rel.columns.some(c => c.name === eq.column && c.typeOid === 23 && !c.dimensions);
       });
-      if (conjuncts.length) perTableConjuncts.set(tableKey, { binding: rel, conjuncts });
+      if ((fixedWidth || localOnly) && conjuncts.length) {
+        perTableConjuncts.set(tableKey, { binding: rel, conjuncts });
+      }
     }
   }
 
@@ -880,7 +907,7 @@ export function compileTableRowGate(
   return (coercedRow: RowData): boolean => {
     const tuple = new Array<unknown>(relCols.length);
     for (let i = 0; i < relCols.length; i++) {
-      const v = coercedRow[relCols[i]!.name];
+      const v = getOwn(coercedRow, relCols[i]!.name);
       tuple[i] = v === undefined ? null : v;
     }
     for (let i = 0; i < validConjuncts.length; i++) {
@@ -1444,7 +1471,7 @@ function cloneRewritingColumnRefs(curr: unknown): unknown {
   }
   const copy: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) {
-    copy[k] = v && typeof v === "object" ? cloneRewritingColumnRefs(v) : v;
+    setOwn(copy, k, v && typeof v === "object" ? cloneRewritingColumnRefs(v) : v);
   }
   return copy;
 }
