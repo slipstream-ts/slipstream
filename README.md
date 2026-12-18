@@ -198,6 +198,47 @@ export default defineAuth({
 });
 ```
 
+#### Dashboard password and event webhooks
+
+Add either option to your existing `defineAuth` object. For a server using only `ELECTRIC_SECRET`, this example works as a complete `electric.auth.ts` file. Keep your existing sync authentication in place.
+
+```ts
+import { defineAuth } from "slipstream-ts/server";
+
+export default defineAuth({
+  // Keep your existing authenticate and tables options here.
+  dashboardPassword: process.env.DASHBOARD_PASSWORD,
+  async onEvent(event) {
+    const url = process.env.OPERATIONS_WEBHOOK;
+    if (!url) return;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(event),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) throw new Error("Webhook delivery failed");
+  },
+});
+```
+
+The server exports `SlipstreamEvent` from `slipstream-ts/server`. Check `event.type` to narrow the TypeScript type. Every event has an ISO `timestamp`. Payloads omit raw errors, credentials, SQL and row data.
+
+| Event | When it fires | Details |
+| --- | --- | --- |
+| `memory_pressure`, `disk_pressure` | A pressure level changes. | `previousLevel`, `level` (normal, high or critical), `queryCount`, `rssBytes`, `heapUsedBytes` and `memorySource` (cgroup, host, macos, runtime or heap). `availableMemoryBytes` and `availableDiskBytes` come from the admission checks when known. macOS pressure levels have no byte estimate. |
+| `replication_disconnected` | An established replication stream drops. | One alert per outage. Initial startup and intentional shutdown are excluded. |
+| `replication_reconnected` | Replication resumes after an outage. | `downtimeMs`. After a storage failure, recovery waits for a successful commit. |
+| `replication_lag` | Unconfirmed WAL reaches 64 MiB or falls back to 16 MiB. | `level` (high or normal) and `lagBytes`. |
+| `storage_error` | SQLite reports a full disk or an I/O error. | `source` (request, replication or maintenance). Repeated errors within 10 seconds of each other share one alert. |
+| `snapshot_failed` | An initial snapshot fails during loading or WAL replay. | `target` (shape or query) and `reason` (storage, wal_buffer or snapshot). At most one alert per 10 seconds. |
+
+With `onEvent` enabled, the server checks the active replication slot on the schema check connection (every five seconds by default). `lagBytes` measures the gap between the current PostgreSQL WAL position and the slot’s confirmed flush position. Disabling schema checks also disables lag sampling.
+
+Use the data for your own metrics, logs or alerts. The server never waits for the returned promise. Keep synchronous work short. Delivery is best effort with no retries. If eight calls are still pending, further notifications are dropped until a call finishes.
+
+`dashboardPassword` enables the dashboard and replaces the server secret for dashboard login only. Use a nonempty printable ASCII password with no leading or trailing spaces. Omit it to keep the server secret as the default. An explicit `ELECTRIC_DASHBOARD_SECRET` (or `dashboard.secret` in `startServer`) takes precedence. `ELECTRIC_DASHBOARD=off` or `dashboard: false` keeps the dashboard disabled.
+
 ### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
 
 Point `ShapeStream` (or `useShape`) straight at your Slipstream URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
@@ -271,7 +312,7 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `ELECTRIC_DASHBOARD` | on when a secret is set | Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`); any other value stops the server at startup |
-| `ELECTRIC_DASHBOARD_SECRET` | `ELECTRIC_SECRET` | Secret for the dashboard API. Without any secret the API answers `401` to everyone (open only with `ELECTRIC_INSECURE`), so set this to use the dashboard with an auth file |
+| `ELECTRIC_DASHBOARD_SECRET` | `dashboardPassword`, then `ELECTRIC_SECRET` | Overrides the dashboard password. Without any password the API answers `401` unless explicitly opened for local development. |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP/HTTPS listen port |
 | `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |

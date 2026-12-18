@@ -12,8 +12,9 @@
  * - Per-query fault isolation (`isolateQueryError` -> `409 must-refetch`)
  */
 
-import { diskPressure } from "./query-pressure.ts";
-import { memorySample, refreshDarwinPressure, watchMemory, type Pressure } from "./memory-pressure.ts";
+import { createEventReporter, type EventHook } from "../server-events.ts";
+import { memorySample, refreshDarwinPressure, watchMemory, type MemorySample, type Pressure } from "./memory-pressure.ts";
+import { diskSample } from "./query-pressure.ts";
 import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
@@ -194,6 +195,7 @@ export function computeLiveQueryKey(
 }
 
 export interface LiveQueryManagerOptions {
+  onEvent?: EventHook;
   store: ShapeLogStore;
   snapshotProvider: SnapshotProvider;
   publicationManager?: PublicationManager;
@@ -1080,6 +1082,8 @@ export class LiveQueryManager {
   private readonly queuedCreates = new Map<string, Promise<LiveQueryInstance>>();
   private readonly queuedWakes = new Map<string, Promise<void>>();
   private readonly maxPersistedQueries: number;
+  /** @internal Shared by the HTTP and replication paths. */
+  readonly events?: ReturnType<typeof createEventReporter>;
   private readonly diskFiles: string[];
   private stopWatchingMemory?: () => void;
   private pressureTimer?: ReturnType<typeof setInterval>;
@@ -1175,6 +1179,7 @@ export class LiveQueryManager {
 
   constructor(options: LiveQueryManagerOptions) {
     this.store = options.store;
+    if (options.onEvent) this.events = createEventReporter(options.onEvent);
     this.deferPublicationRestore = Boolean(options.deferPublicationRestore);
     if (options.ivmStore) {
       this.ivmStore = options.ivmStore;
@@ -1415,13 +1420,13 @@ export class LiveQueryManager {
     }
     await this.rehydratedPromise;
     if (!this.pressureTimer && !this.closed) {
-      this.disk = diskPressure(this.diskFiles);
-      this.memory = memorySample().level;
+      const sample = diskSample(this.diskFiles);
+      this.updatePressure(memorySample(), sample.level, sample.availableDiskBytes);
       // Embedded users can close the shared SQLite store independently.
       const ref = new WeakRef(this);
       const stop = watchMemory(() => {
         const manager = ref.deref();
-        if (manager && !manager.closed && !manager.ivmStore.isClosed()) manager.refreshMemory();
+        if (manager && !manager.closed && !manager.ivmStore.isClosed()) manager.updatePressure(memorySample(), manager.disk);
       });
       this.stopWatchingMemory = stop;
       const timer = setInterval(() => {
@@ -1433,9 +1438,9 @@ export class LiveQueryManager {
         }
         const probe = refreshDarwinPressure();
         if (probe) void probe.then(() => {
-          if (!manager.closed && !manager.ivmStore.isClosed()) manager.checkPressure();
+          if (!manager.closed && !manager.ivmStore.isClosed()) manager.samplePressure();
         });
-        else manager.checkPressure();
+        else manager.samplePressure();
       }, 1000);
       timer.unref?.();
       this.pressureTimer = timer;
@@ -1666,6 +1671,7 @@ export class LiveQueryManager {
         totalRemoved += stats.removedEntries;
       } catch (err) {
         if (isStorageWriteError(err)) {
+          this.events?.storageError("maintenance");
           // No room to compact. A plain compaction is one store transaction, so the
           // query is as it was. A purge then rewrites the query's log in several
           // commits, and one may have failed part way: rebuild that query.
@@ -3025,22 +3031,32 @@ export class LiveQueryManager {
     }
   }
 
-  private refreshMemory(memory = memorySample().level): void {
-    // After a refusal, wait for a healthy sample before admitting another
-    // burst. A small dip after GC does not mean the working set fits.
-    this.memory = this.memory === "critical" && memory === "high" ? "critical" : memory;
-    this.createsUntilSample = 16;
+  private samplePressure(): void {
+    const disk = diskSample(this.diskFiles);
+    this.checkPressure(memorySample(), disk.level, disk.availableDiskBytes);
   }
 
-  // At most one maintenance operation per tick. Keep scans off the request path.
-  private checkPressure(memory = memorySample().level, disk = diskPressure(this.diskFiles)): void {
-    if (this.closed || this.draining) return;
-    this.refreshMemory(memory);
+  private updatePressure(input: MemorySample | Pressure, disk: Pressure, availableDiskBytes?: number): void {
+    const sample = typeof input === "string" ? undefined : input;
+    let memory = typeof input === "string" ? input : input.level;
+    // After a refusal wait for a healthy sample before admitting another burst.
+    if (this.memory === "critical" && memory === "high") memory = "critical";
+    this.events?.pressure("memory_pressure", this.memory, memory, this.byHandle.size, undefined, sample);
+    this.events?.pressure("disk_pressure", this.disk, disk, this.byHandle.size, availableDiskBytes, sample);
     if (disk === "normal" && this.disk !== "normal") {
       this.diskVictims = 0;
       this.compactionAttempted = new WeakSet();
     }
+    this.memory = memory;
     this.disk = disk;
+    this.createsUntilSample = 16;
+  }
+
+  // At most one maintenance operation per tick. Keep scans off the request path.
+  private checkPressure(input: MemorySample | Pressure, disk: Pressure, availableDiskBytes?: number): void {
+    if (this.closed || this.draining) return;
+    this.updatePressure(input, disk, availableDiskBytes);
+    const memory = this.memory;
     if (disk === "normal" && memory === "normal") return;
 
     const now = Date.now();
@@ -3082,6 +3098,7 @@ export class LiveQueryManager {
       }
     } catch (err) {
       // A failing SQLite write must not starve every other idle query.
+      if (isStorageWriteError(err)) this.events?.storageError("maintenance");
       this.retryCleanupAt.set(oldest, now + 60_000);
       console.warn("Idle query pressure cleanup failed", err);
     }
@@ -3091,7 +3108,7 @@ export class LiveQueryManager {
     const nowMs = Date.now();
     // Timers can lag behind a burst of small snapshots.
     if (this.memory !== "critical" && --this.createsUntilSample <= 0) {
-      this.refreshMemory();
+      this.updatePressure(memorySample(), this.disk);
     }
     if (this.memory === "critical" || this.disk === "critical") {
       const resource = this.memory === "critical" ? "memory" : "disk";
@@ -3529,6 +3546,14 @@ export class LiveQueryManager {
         this.replayBufferedWalOnInstance(inst, walBuf);
         this.throwIfSupersededSince(expectedEpoch);
       } catch (err) {
+        if (this.events && expectedEpoch === this.resetEpoch &&
+            !(err instanceof LiveQuerySnapshotSupersededError)) {
+          this.events.snapshotFailed(
+            shapeConfig ? "shape" : "query",
+            isStorageWriteError(err) ? "storage" :
+              err instanceof SnapshotWalBufferOverflowError ? "wal_buffer" : "snapshot"
+          );
+        }
         this.unregisterInFlightWalBuffer(walBuf);
         this.detachSharedJoinsForHandle(handle);
         this.pushdownsByHandle.delete(handle);

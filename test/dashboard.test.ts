@@ -6,7 +6,7 @@ import path from "node:path";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
 import { parseDashboardSwitch } from "../src/cli.ts";
-import { startElectricServer, type DashboardStats } from "../src/index.ts";
+import { defineAuth, normalizeElectricAuth, startElectricServer, type DashboardStats, type SlipstreamEvent } from "../src/index.ts";
 import type { RelationInfo, SnapshotProvider, TableSnapshot } from "../src/types.ts";
 
 const ITEMS_RELATION: RelationInfo = {
@@ -198,11 +198,142 @@ describe("Built-in /dashboard status page", () => {
     }
   });
 
+
+  it("uses defineAuth's dashboard password separately from the API secret", async () => {
+    const server = await startElectricServer({
+      port: 0, secret: "api-only",
+      auth: defineAuth({ dashboardPassword: "operator-only" }),
+      snapshotProvider: makeFakeSnapshotProvider([]),
+    });
+    try {
+      const request = async (route: string, password: string) => {
+        const res = await fetch(server.url + route, { headers: { authorization: "Bearer " + password } });
+        await res.arrayBuffer();
+        return res.status;
+      };
+      assert.equal(await request("/dashboard/api/stats", "operator-only"), 200);
+      assert.equal(await request("/dashboard/api/stats", "api-only"), 401);
+      for (const route of ["/v1/shape?table=items&offset=-1", "/v1/query?sql=SELECT%20id%20FROM%20items&offset=-1"]) {
+        assert.equal(await request(route, "operator-only"), 401);
+        assert.equal(await request(route, "api-only"), 200);
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("sends pressure transitions and recovery once, independently of hook failures", async () => {
+    const events: Extract<SlipstreamEvent, { type: "memory_pressure" | "disk_pressure" }>[] = [];
+    const server = await startElectricServer({
+      port: 0,
+      auth: defineAuth({
+        tables: { items: { public: true } },
+        dashboardPassword: "private-dashboard",
+        onEvent(event) {
+          if (event.type !== "memory_pressure" && event.type !== "disk_pressure") return;
+          events.push(event);
+          if (events.length === 1) throw new Error("hook threw");
+          if (events.length === 2) return Promise.reject(new Error("hook rejected"));
+        },
+      }),
+      snapshotProvider: makeFakeSnapshotProvider([]),
+    });
+    try {
+      const res = await fetch(server.url + "/dashboard/api/stats", {
+        headers: { authorization: "Bearer private-dashboard" },
+      });
+      assert.equal(res.status, 200);
+      await res.arrayBuffer();
+      const manager = server.liveQueryManager;
+      manager["checkPressure"]({ level: "high", source: "cgroup", availableMemoryBytes: 12345 }, "normal");
+      manager["checkPressure"]("high", "normal");
+      manager["checkPressure"]("critical", "critical");
+      manager["checkPressure"]("high", "critical");
+      manager["checkPressure"]("normal", "normal");
+      assert.equal(events.length, 0);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(events.map(e => [e.type, e.previousLevel, e.level]), [
+        ["memory_pressure", "normal", "high"],
+        ["memory_pressure", "high", "critical"],
+        ["disk_pressure", "normal", "critical"],
+        ["memory_pressure", "critical", "normal"],
+        ["disk_pressure", "critical", "normal"],
+      ]);
+      assert.equal(events[0]!.memorySource, "cgroup");
+      assert.equal(events[0]!.availableMemoryBytes, 12345);
+      assert.ok(events[0]!.rssBytes > 0);
+      assert.equal(events[0]!.queryCount, 0);
+      assert.ok(!JSON.stringify(events).includes("private-dashboard"));
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("bounds pending hooks without waiting for them to settle", async () => {
+    let calls = 0;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const server = await startElectricServer({
+      port: 0, secret: "api-only",
+      auth: defineAuth({ onEvent() { calls++; return blocked; } }),
+      snapshotProvider: makeFakeSnapshotProvider([]),
+    });
+    try {
+      const manager = server.liveQueryManager;
+      for (let i = 0; i < 20; i++) manager["checkPressure"](i % 2 ? "normal" : "high", "normal");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(calls, 8);
+      const res = await fetch(server.url + "/v1/health");
+      await res.text();
+      assert.equal(res.status, 200);
+      release();
+      await blocked;
+      manager["checkPressure"]("high", "normal");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(calls, 9);
+    } finally {
+      release();
+      await server.stop();
+    }
+  });
+
+  it("allows explicitly open development sync while protecting the dashboard", async () => {
+    const server = await startElectricServer({
+      port: 0,
+      allowUnauthenticatedSync: true,
+      dashboard: { allowUnauthenticated: true },
+      auth: defineAuth({ dashboardPassword: "dev-dashboard", onEvent() {} }),
+      snapshotProvider: makeFakeSnapshotProvider([]),
+    });
+    try {
+      const shape = await fetch(server.url + "/v1/shape?table=items&offset=-1");
+      assert.equal(shape.status, 200);
+      await shape.arrayBuffer();
+      const dashboard = server.url + "/dashboard/api/stats";
+      assert.equal((await fetch(dashboard)).status, 401);
+      const res = await fetch(dashboard, { headers: { authorization: "Bearer dev-dashboard" } });
+      assert.equal(res.status, 200);
+      await res.arrayBuffer();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("rejects invalid options and requires independent sync authorization", async () => {
+    assert.throws(() => normalizeElectricAuth({ tables: {}, dashboardPassword: "  " }), /dashboardPassword/);
+    assert.throws(() => normalizeElectricAuth({ onEvent: 1 as never }), /onEvent/);
+    await assert.rejects(startElectricServer({
+      auth: defineAuth({ onEvent: () => {} }),
+      snapshotProvider: makeFakeSnapshotProvider([]),
+    }), /do not authorize sync/);
+  });
+
   it("uses a separate dashboard secret when one is given", async () => {
     const server = await startElectricServer({
       port: 0,
       secret: "shape-secret",
       dashboard: { secret: "dash-only-secret", allowUnauthenticated: true },
+      auth: defineAuth({ dashboardPassword: "from-auth" }),
       snapshotProvider: makeFakeSnapshotProvider([]),
     });
     try {
@@ -212,6 +343,10 @@ describe("Built-in /dashboard status page", () => {
         headers: { authorization: "Bearer shape-secret" },
       });
       assert.equal(shapeSecret.status, 401);
+      const overridden = await fetch(`${server.url}/dashboard/api/stats`, {
+        headers: { authorization: "Bearer from-auth" },
+      });
+      assert.equal(overridden.status, 401);
       const dashSecret = await fetch(`${server.url}/dashboard/api/stats`, {
         headers: { authorization: "Bearer dash-only-secret" },
       });

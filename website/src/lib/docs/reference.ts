@@ -89,8 +89,8 @@ export const REFERENCE_GROUP: DocGroup = {
             ],
             [
               "`ELECTRIC_DASHBOARD_SECRET`",
-              "`ELECTRIC_SECRET`",
-              "Secret for the dashboard API (`/dashboard/api/*`). With an auth file and no `ELECTRIC_SECRET`, set this to use the dashboard: without any secret its API answers `401` to everyone (open only with `ELECTRIC_INSECURE`).",
+              "`dashboardPassword`, then `ELECTRIC_SECRET`",
+              "Overrides the dashboard password. Without a password the API answers `401` unless explicitly opened for local development.",
             ],
             [
               "`ELECTRIC_CORS_ORIGIN`",

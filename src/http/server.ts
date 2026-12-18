@@ -29,6 +29,7 @@ import type { SchemaChangeEvent } from "../pg/ingestor.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
+  readSlotLag,
   describeSlotCheck,
   recreateReplicationSlot,
 } from "../pg/replication-slot.ts";
@@ -148,10 +149,9 @@ export interface ElectricServerConfig {
   secret?: string;
   /**
    * Built-in observability status dashboard at `/dashboard` (or custom `{ path }`).
-   * Defaults to enabled when `secret` (or `dashboard.secret`) is configured, and disabled
-   * otherwise unless explicitly turned on. Its API needs `dashboard.secret`, else `secret`; with
-   * neither, the API answers 401 to everyone unless `allowUnauthenticated` is set (local
-   * development only).
+   * Enabled by default with a password. Uses `dashboard.secret`, then
+   * `auth.dashboardPassword`, then `secret`. Without a password the API returns
+   * 401 unless `allowUnauthenticated` is set (local development only).
    */
   dashboard?:
     | boolean
@@ -177,6 +177,9 @@ export interface ElectricServerConfig {
   /** Most new shapes and live queries waiting for a snapshot slot at once (default 16 per slot). */
   maxQueuedSnapshots?: number;
   auth?: ElectricAuthConfig;
+  /** Permit a settings-only auth file without sync credentials for local development.
+   * Does not bypass configured policies, server secrets or dashboard passwords. */
+  allowUnauthenticatedSync?: boolean;
   authFile?: string;
   corsOrigin?: string | readonly string[];
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
@@ -252,6 +255,16 @@ export async function startElectricServer(
     : config.authFile
       ? await loadElectricAuthFile(config.authFile)
       : undefined;
+
+  // Server options alone must neither grant sync access nor change HTTP caching.
+  const hasRequestHooks = resolvedAuth && (
+    resolvedAuth.shape || resolvedAuth.query || resolvedAuth.onRequest ||
+    resolvedAuth.onDelete || resolvedAuth.onDeleteQuery
+  );
+  if (resolvedAuth && !hasRequestHooks && !config.secret && config.allowUnauthenticatedSync !== true &&
+      !config.authorizeRequest && !config.authorizeQuery) {
+    throw new Error("dashboardPassword and onEvent do not authorize sync requests. Configure a server secret or an auth policy.");
+  }
 
   const store =
     config.store ??
@@ -363,8 +376,10 @@ export async function startElectricServer(
     ...liveQueryLimits,
     maxQueryWorkBudget: config.maxQueryWorkBudget,
     chunkBytesThreshold,
+    onEvent: resolvedAuth?.onEvent,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });
+  const { events } = liveQueryManager;
   liveQueryManagerForRemovals = liveQueryManager;
   const shapeManager = createLiveQueryShapeBackend(liveQueryManager);
 
@@ -466,6 +481,8 @@ export async function startElectricServer(
       }
     : undefined;
 
+  let replicationConnected = !config.databaseUrl;
+  const slotName = config.slotName ?? "electric_ts_slot";
   const schemaWatcher =
     config.databaseUrl && schemaCheckIntervalMs > 0
       ? await startSchemaWatcher({
@@ -473,15 +490,18 @@ export async function startElectricServer(
           pgStreamFactory: config.pgStreamFactory,
           intervalMs: schemaCheckIntervalMs,
           liveQueries: liveQueryManager,
-          checkPublication: verifyPublication
+          checkPublication: verifyPublication || events
             ? async (read) => {
-                await verifyPublication(read);
+                await verifyPublication?.(read);
+                if (events && replicationConnected) {
+                  const bytes = await readSlotLag(read, slotName);
+                  if (bytes !== undefined && replicationConnected) events.lag(bytes);
+                }
               }
             : undefined,
         })
       : undefined;
 
-  let replicationConnected = !config.databaseUrl;
   let initialSlotReady = !config.databaseUrl;
   // `/v1/health` answers 503 while the store cannot write (volume full, I/O error, #130):
   // for 10 s after a write failed, in replication or in a request. Replication retries at
@@ -492,6 +512,10 @@ export async function startElectricServer(
   const STORAGE_FAILURE_HEALTH_MS = 10_000;
   const isStorageFailing = (): boolean =>
     performance.now() - storageFailedAt < STORAGE_FAILURE_HEALTH_MS;
+  const onStorageWriteError = () => {
+    events?.storageError("request");
+    storageFailedAt = performance.now();
+  };
   let healthDraining = false;
   const abortController = new AbortController();
   abortController.signal.addEventListener(
@@ -517,7 +541,7 @@ export async function startElectricServer(
     replicationLoopPromise = runReplicationWithReconnect({
       databaseUrl: config.databaseUrl,
       pgStreamFactory: config.pgStreamFactory,
-      slotName: config.slotName ?? "electric_ts_slot",
+      slotName,
       publicationName,
       createSlotIfMissing,
       store,
@@ -530,15 +554,21 @@ export async function startElectricServer(
             return !repair.missing || repair.recreated;
           }
         : undefined,
-      onConnected: () => {
+      onConnected: (storageFailing) => {
+        // A full store can reopen the stream on every retry. Report recovery
+        // only after the stalled transaction actually persists.
+        if (!storageFailing) events?.reconnected();
         replicationConnected = true;
         initialSlotReady = true;
         resolveInitial();
       },
       onDisconnected: () => {
+        if (replicationConnected && !abortController.signal.aborted) events?.disconnected();
         replicationConnected = false;
       },
       onStorageState: (failing) => {
+        if (failing) events?.storageError("replication");
+        else events?.reconnected();
         storageFailedAt = failing ? performance.now() : -Infinity;
       },
     });
@@ -559,7 +589,7 @@ export async function startElectricServer(
           ...resolvedAuth,
           shape: () => false,
         }
-      : resolvedAuth;
+      : hasRequestHooks ? resolvedAuth : undefined;
 
   const coreHandler = createElectricCoreHandler({
     shapeManager,
@@ -574,9 +604,7 @@ export async function startElectricServer(
     secret: config.secret,
     isHealthy: () => replicationConnected,
     isStorageFailing,
-    onStorageWriteError: () => {
-      storageFailedAt = performance.now();
-    },
+    onStorageWriteError,
     isDraining: () => healthDraining,
     isReady: () => initialSlotReady,
     auth: effectiveShapeAuth,
@@ -587,9 +615,7 @@ export async function startElectricServer(
 
   const queryCore = createLiveQueryCoreHandler({
     liveQueryManager,
-    onStorageWriteError: () => {
-      storageFailedAt = performance.now();
-    },
+    onStorageWriteError,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
@@ -616,11 +642,11 @@ export async function startElectricServer(
   let getOpenConnections: (() => number) | undefined;
   const dashboardConfig =
     typeof config.dashboard === "object" ? config.dashboard : undefined;
-  const dashboardSecret = dashboardConfig?.secret || config.secret || undefined;
+  const dashboardSecret = dashboardConfig?.secret || resolvedAuth?.dashboardPassword || config.secret || undefined;
   const dashboardEnabled =
     config.dashboard !== undefined
       ? Boolean(config.dashboard)
-      : Boolean(config.secret);
+      : Boolean(dashboardSecret);
   const dashboard: ElectricDashboard | null = dashboardEnabled
     ? createDashboard({
         liveQueryManager,
@@ -631,7 +657,7 @@ export async function startElectricServer(
         sqlitePath: config.store ? config.sqlitePath : (config.sqlitePath ?? ":memory:"),
         databaseUrl: config.databaseUrl,
         pgStreamFactory: config.pgStreamFactory,
-        slotName: config.slotName ?? "electric_ts_slot",
+        slotName,
         publicationName,
         isReplicationConnected: () => replicationConnected,
         getOpenConnections: () => (getOpenConnections ? getOpenConnections() : 0),
@@ -2301,7 +2327,7 @@ async function runReplicationWithReconnect(opts: {
   store: ShapeLogStore;
   liveQueryManager: LiveQueryManager;
   signal: AbortSignal;
-  onConnected: () => void;
+  onConnected: (storageFailing: boolean) => void;
   onDisconnected: () => void;
   control?: ReplicationControl;
   /**
@@ -2368,7 +2394,7 @@ async function runReplicationWithReconnect(opts: {
           // The backoff is not reset here: a stream that fails right after it starts (a
           // change Postgres cannot decode, or storage full) would otherwise be retried 5 times a second.
           if (!storageFailing) connectedAt = Date.now();
-          opts.onConnected();
+          opts.onConnected(storageFailing);
         },
         onRelation: async (rel) => {
           if (relationGuard) {
@@ -2402,9 +2428,15 @@ async function runReplicationWithReconnect(opts: {
         // Never advance past the stored position while replay verification is still pending.
         onIdlePosition: (lsn) => {
           if (verifier && !verifier.isVerified) return;
-          opts.store.setLastAppliedLsn(lsn);
+          try {
+            opts.store.setLastAppliedLsn(lsn);
+          } catch (err) {
+            if (isStorageWriteError(err)) opts.liveQueryManager.events?.storageError("replication");
+            throw err;
+          }
         },
       });
+      if (!opts.signal.aborted) opts.onDisconnected();
     } catch (err) {
       opts.onDisconnected();
       if (opts.signal.aborted) break;

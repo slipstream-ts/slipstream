@@ -129,6 +129,66 @@ export default defineAuth({
         },
         {
           type: "heading",
+          id: "dashboard-and-events",
+          level: 2,
+          text: "Dashboard password and event webhooks",
+        },
+        {
+          type: "paragraph",
+          text: "Add either option to your existing `defineAuth` object. For a server using only `ELECTRIC_SECRET`, this example works as a complete `electric.auth.ts` file. Keep your existing sync authentication in place.",
+        },
+        {
+          type: "code",
+          language: "ts",
+          filename: "electric.auth.ts",
+          code: `import { defineAuth } from "slipstream-ts/server";
+
+export default defineAuth({
+  // Keep your existing authenticate and tables options here.
+  dashboardPassword: process.env.DASHBOARD_PASSWORD,
+  async onEvent(event) {
+    const url = process.env.OPERATIONS_WEBHOOK;
+    if (!url) return;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(event),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) throw new Error("Webhook delivery failed");
+  },
+});`,
+        },
+        {
+          type: "paragraph",
+          text: "The server exports `SlipstreamEvent` from `slipstream-ts/server`. Check `event.type` to narrow the TypeScript type. Every event has an ISO `timestamp`. Payloads omit raw errors, credentials, SQL and row data.",
+        },
+        {
+          type: "table",
+          headers: ["Event", "When it fires", "Details"],
+          rows: [
+            ["`memory_pressure`, `disk_pressure`", "A pressure level changes.", "`previousLevel`, `level` (normal, high or critical), `queryCount`, `rssBytes`, `heapUsedBytes` and `memorySource` (cgroup, host, macos, runtime or heap). `availableMemoryBytes` and `availableDiskBytes` come from the admission checks when known. macOS pressure levels have no byte estimate."],
+            ["`replication_disconnected`", "An established replication stream drops.", "One alert per outage. Initial startup and intentional shutdown are excluded."],
+            ["`replication_reconnected`", "Replication resumes after an outage.", "`downtimeMs`. After a storage failure, recovery waits for a successful commit."],
+            ["`replication_lag`", "Unconfirmed WAL reaches 64 MiB or falls back to 16 MiB.", "`level` (high or normal) and `lagBytes`."],
+            ["`storage_error`", "SQLite reports a full disk or an I/O error.", "`source` (request, replication or maintenance). Repeated errors within 10 seconds of each other share one alert."],
+            ["`snapshot_failed`", "An initial snapshot fails during loading or WAL replay.", "`target` (shape or query) and `reason` (storage, wal_buffer or snapshot). At most one alert per 10 seconds."],
+          ],
+        },
+        {
+          type: "paragraph",
+          text: "With `onEvent` enabled, the server checks the active replication slot on the schema check connection (every five seconds by default). `lagBytes` measures the gap between the current PostgreSQL WAL position and the slot’s confirmed flush position. Disabling schema checks also disables lag sampling.",
+        },
+        {
+          type: "paragraph",
+          text: "Use the data for your own metrics, logs or alerts. The server never waits for the returned promise. Keep synchronous work short. Delivery is best effort with no retries. If eight calls are still pending, further notifications are dropped until a call finishes.",
+        },
+        {
+          type: "paragraph",
+          text: "`dashboardPassword` enables the dashboard and replaces the server secret for dashboard login only. Use a nonempty printable ASCII password with no leading or trailing spaces. Omit it to keep the server secret as the default. An explicit `ELECTRIC_DASHBOARD_SECRET` (or `dashboard.secret` in `startServer`) takes precedence. `ELECTRIC_DASHBOARD=off` or `dashboard: false` keeps the dashboard disabled.",
+        },
+        {
+          type: "heading",
           id: "escape-hatches",
           level: 2,
           text: "Escape hatches (onRequest, shape)",

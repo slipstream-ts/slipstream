@@ -130,7 +130,16 @@ export type ElectricAuthFn = (
   ctx: ElectricAuthContext
 ) => ElectricAuthResult | Promise<ElectricAuthResult>;
 
-export interface ElectricAuthConfigObject {
+export type { SlipstreamEvent } from "../server-events.ts";
+
+interface ServerHooks {
+  /** Optional dashboard-only password. Defaults to the server secret. */
+  dashboardPassword?: string;
+  /** Best-effort server notifications, independent of request authorization. */
+  onEvent?: import("../server-events.ts").EventHook;
+}
+
+export interface ElectricAuthConfigObject extends ServerHooks {
   /** Optional raw HTTP middleware invoked before `/v1/health` or `/v1/shape` routing */
   onRequest?: (
     request: Request
@@ -280,7 +289,7 @@ export type InferAuthUser<TAuthReturn> = Exclude<
   Response | false | null | undefined | void
 >;
 
-export interface ElectricPolicyAuthConfigWithAuth<TAuthReturn> {
+export interface ElectricPolicyAuthConfigWithAuth<TAuthReturn> extends ServerHooks {
   /**
    * Verify the incoming request once and return a user/session context.
    * Returning `null`, `undefined`, or `false` rejects non-public tables with `401 Unauthorized`.
@@ -301,7 +310,7 @@ export interface ElectricPolicyAuthConfigWithAuth<TAuthReturn> {
   onDeleteQuery?: ElectricAuthConfigObject["onDeleteQuery"];
 }
 
-export interface ElectricPolicyAuthConfigWithoutAuth {
+export interface ElectricPolicyAuthConfigWithoutAuth extends ServerHooks {
   authenticate?: undefined;
   /**
    * Fail-closed allowlist of accessible tables (`"todos"` -> `"public"."todos"`, or `"schema.table"`).
@@ -317,7 +326,7 @@ export interface ElectricPolicyAuthConfigWithoutAuth {
   onDeleteQuery?: ElectricAuthConfigObject["onDeleteQuery"];
 }
 
-export interface ElectricPolicyAuthConfig<TUser = unknown> {
+export interface ElectricPolicyAuthConfig<TUser = unknown> extends ServerHooks {
   authenticate?: (
     request: Request,
     ctx: ElectricAuthContext
@@ -341,7 +350,7 @@ export type ElectricAuthConfig =
   | ElectricAuthConfigObject
   | ElectricPolicyAuthConfig<any>;
 
-export interface NormalizedElectricAuth {
+export interface NormalizedElectricAuth extends ServerHooks {
   onRequest?: ElectricAuthConfigObject["onRequest"];
   shape?: ElectricAuthFn;
   onDelete?: ElectricAuthConfigObject["onDelete"];
@@ -380,6 +389,8 @@ const ALLOWED_POLICY_TOP_KEYS: ReadonlySet<string> = new Set([
   "onDelete",
   "query",
   "onDeleteQuery",
+  "dashboardPassword",
+  "onEvent",
 ]);
 
 const ALLOWED_HOOK_TOP_KEYS: ReadonlySet<string> = new Set([
@@ -388,6 +399,8 @@ const ALLOWED_HOOK_TOP_KEYS: ReadonlySet<string> = new Set([
   "onDelete",
   "query",
   "onDeleteQuery",
+  "dashboardPassword",
+  "onEvent",
 ]);
 
 const ALLOWED_TABLE_POLICY_KEYS: ReadonlySet<string> = new Set([
@@ -2197,6 +2210,18 @@ export function normalizeElectricAuth(
     return { shape: config };
   }
   if (isPlainObject(config)) {
+    const { dashboardPassword, onEvent } = config as ServerHooks;
+    if (dashboardPassword !== undefined &&
+        (typeof dashboardPassword !== "string" || !dashboardPassword ||
+         dashboardPassword.trim() !== dashboardPassword || /[^ -~]/.test(dashboardPassword))) {
+      throw new Error("dashboardPassword must be a non-empty printable ASCII string without surrounding spaces");
+    }
+    if (onEvent !== undefined && typeof onEvent !== "function") {
+      throw new Error("onEvent must be a function");
+    }
+    const hooks: ServerHooks = {};
+    if (dashboardPassword !== undefined) hooks.dashboardPassword = dashboardPassword;
+    if (onEvent) hooks.onEvent = onEvent;
     if ("tables" in config && "shape" in config) {
       throw new Error(
         "Invalid Electric auth configuration: specify either declarative `tables` policies or a low-level `shape` hook, not both."
@@ -2211,9 +2236,10 @@ export function normalizeElectricAuth(
           );
         }
       }
-      return compileTablePoliciesAuth(
-        config as unknown as ElectricPolicyAuthConfig<unknown>
-      );
+      return {
+        ...compileTablePoliciesAuth(config as unknown as ElectricPolicyAuthConfig<unknown>),
+        ...hooks,
+      };
     }
 
     for (const key of Object.keys(config)) {
@@ -2225,6 +2251,7 @@ export function normalizeElectricAuth(
     }
     const hookConfig = config as ElectricAuthConfigObject;
     if (
+      dashboardPassword !== undefined || onEvent !== undefined ||
       typeof hookConfig.shape === "function" ||
       typeof hookConfig.onRequest === "function" ||
       typeof hookConfig.onDelete === "function" ||
@@ -2232,6 +2259,7 @@ export function normalizeElectricAuth(
       typeof hookConfig.onDeleteQuery === "function"
     ) {
       return {
+        ...hooks,
         onRequest: hookConfig.onRequest,
         shape: hookConfig.shape,
         onDelete: hookConfig.onDelete,
@@ -2499,6 +2527,8 @@ export async function loadElectricAuthFile(
     return normalizeElectricAuth({
       authenticate: mod.authenticate as ElectricPolicyAuthConfig["authenticate"],
       tables: mod.tables as ElectricPolicyAuthConfig["tables"],
+      dashboardPassword: mod.dashboardPassword as string | undefined,
+      onEvent: mod.onEvent as ServerHooks["onEvent"],
       onRequest: mod.onRequest as ElectricAuthConfigObject["onRequest"],
       onDelete: mod.onDelete as ElectricAuthConfigObject["onDelete"],
       query: mod.query as ElectricAuthConfigObject["query"],
@@ -2508,6 +2538,7 @@ export async function loadElectricAuthFile(
 
   if (
     typeof mod.shape === "function" ||
+    mod.dashboardPassword !== undefined || mod.onEvent !== undefined ||
     typeof mod.onRequest === "function" ||
     typeof mod.onDelete === "function" ||
     typeof mod.query === "function" ||
@@ -2515,6 +2546,8 @@ export async function loadElectricAuthFile(
   ) {
     return normalizeElectricAuth({
       shape: mod.shape as ElectricAuthFn | undefined,
+      dashboardPassword: mod.dashboardPassword as string | undefined,
+      onEvent: mod.onEvent as ServerHooks["onEvent"],
       onRequest: mod.onRequest as ElectricAuthConfigObject["onRequest"],
       onDelete: mod.onDelete as ElectricAuthConfigObject["onDelete"],
       query: mod.query as ElectricAuthConfigObject["query"],
