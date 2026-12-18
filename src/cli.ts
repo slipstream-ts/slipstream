@@ -359,6 +359,14 @@ async function main(): Promise<void> {
 }
 
 const runMain = () => {
+  // A log collector can disconnect while the server is running. Only the CLI
+  // owns these streams. Embedded servers leave the application's handlers alone.
+  const onLogError = (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE") throw error;
+  };
+  process.stdout.on("error", onLogError);
+  process.stderr.on("error", onLogError);
+
   main().catch((err) => {
     console.error(
       JSON.stringify({
