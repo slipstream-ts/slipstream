@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Minimal Next.js + shadcn/ui real-time Todos app synced with electric-ts",
   "engines": {
-    "node": ">=24.0.0"
+    "node": "24.x"
   },
   "scripts": {
     "postinstall": "prisma generate",
