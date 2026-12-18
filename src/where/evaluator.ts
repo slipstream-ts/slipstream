@@ -1784,7 +1784,13 @@ function evalExpr(
         });
       } else if (ast.fnName === "NULLIF") {
         const elem = nodeInfo(ast, colMap).arrayElem;
-        if (elem !== undefined) args = args.map((v) => asArrayOf(v, elem));
+        // Parse an array literal first, then trim: nullif(chs, '{"a  "}') compares as char(n)[].
+        if (elem !== undefined) {
+          args = args.map((v) => {
+            const arr = asArrayOf(v, elem);
+            return bpcharArgs ? trimBpcharValue(arr) : arr;
+          });
+        }
       }
       switch (ast.fnName) {
         case "GREATEST": {

@@ -122,6 +122,15 @@ describe("char(n) in shape filters, without Postgres", () => {
     assert.equal(holds(`(ARRAY[ch] || ARRAY[ch]) IN ('{"a ","a "}', '{z}')`), true);
     // An array literal picked by COALESCE next to a bpchar[] prints its elements' spaces.
     assert.equal(holds(`coalesce(NULL::bpchar[], '{"a  "}')::text = '{"a  "}'`), true);
+    assert.equal(holds(`greatest(NULL::bpchar[], '{"a  "}')::text = '{"a  "}'`), true);
+    // NULLIF parses an array literal before trimming its elements.
+    const crel: RelationInfo = {
+      ...rel,
+      columns: [...rel.columns, { name: "chs", typeOid: 1014, typeName: "bpchar", typeMod: 7, isKey: false, dimensions: 1 }],
+    };
+    const cholds = (where: string): boolean => compileWhereClause(where).evaluate({ ...row, chs: '{"a  "}' }, crel);
+    assert.equal(cholds(`nullif(chs, '{"a  "}') IS NULL`), true);
+    assert.equal(cholds(`nullif(chs, '{"a"}') IS NULL`), true);
   });
 
   it("BETWEEN SYMMETRIC is the forward test or the reversed one", () => {
@@ -633,6 +642,9 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape(`(ARRAY[ch] || ARRAY[ch]) @> '{"a  "}'`),
     shape(`(ARRAY[ch] || ARRAY[ch]) IN ('{"a  ","a  "}', '{z}')`),
     shape(`coalesce(NULL::bpchar[], '{"a  "}')::text = '{"a  "}'`),
+    shape(`greatest(NULL::bpchar[], '{"a  "}')::text = '{"a  "}'`),
+    shape(`nullif(chs, '{"a  "}') IS NULL`),
+    shape(`nullif(chs, '{"a"}') IS NULL`),
     // BETWEEN array literals next to a char(n)[] compares their elements without the padding.
     shape(`chs BETWEEN '{"a  ",zz}' AND '{"a  ",zz}'`),
     shape(`chs BETWEEN SYMMETRIC '{"a  ",zz}' AND '{"a ",zz}'`),
