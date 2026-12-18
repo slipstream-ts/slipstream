@@ -1859,8 +1859,12 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     // GREATEST / LEAST return the padded text of the argument they pick.
     const v = evalSqlExpr(node, tuple, ctx);
     if (v === null || v === undefined) return v;
+    const parseArrays = arrayStringKind(node, ctx) === "bpchar";
     for (const arg of node.MinMaxExpr.args ?? []) {
-      if (sqlCompareTriBool("=", trimBpcharValue(evalSqlExpr(arg, tuple, ctx)), v) === true) {
+      // An untyped array literal picked as char(n)[] is parsed before it is trimmed and matched.
+      const held = evalSqlExpr(arg, tuple, ctx);
+      const a = parseArrays && typeof held === "string" ? pgArrayParser(held) : held;
+      if (sqlCompareTriBool("=", trimBpcharValue(a), v) === true) {
         return evalPaddedText(arg, tuple, ctx);
       }
     }
