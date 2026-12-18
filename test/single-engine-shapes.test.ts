@@ -974,3 +974,36 @@ it("routes ordered changes to both sides of tenant moves and falls back for inco
     store.close();
   }
 });
+
+it("routes tenant changes without reading unrelated payloads for absent subscribers", async () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new LiveQueryManager({
+    store,
+    snapshotProvider: createMockSnapshotProvider({ "public.items": { relation: itemsRel, rows: [] } }),
+  });
+  try {
+    const { instance } = await manager.getOrCreateQuery({
+      sql: "SELECT id, title FROM items WHERE org_id = 10",
+      params: [],
+    });
+    let reads = 0;
+    const foreign = {
+      id: "1", org_id: "20", project_id: "1", status: "open",
+      get title() { reads++; return "other"; },
+    };
+    const local = { id: "2", org_id: "10", project_id: "1", status: "open", title: "local" };
+    manager.applyTransaction({
+      xid: 101, lsn: 101n, commitTimestampUs: 1n,
+      changes: [
+        { kind: "insert", relation: itemsRel, newRow: foreign },
+        { kind: "insert", relation: itemsRel, newRow: local },
+        { kind: "delete", relation: itemsRel, oldRow: foreign, keyRow: null },
+      ],
+    });
+    assert.equal(reads, 0);
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 2, title: "local" }]);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});

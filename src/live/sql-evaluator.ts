@@ -1002,7 +1002,13 @@ function castScalarType(val: unknown, baseType: string): unknown {
     case "jsonb": {
       if (val === JSON_NULL) return JSON_NULL;
       if (typeof val === "string") {
-        const parsed: unknown = JSON.parse(val);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(val);
+        } catch {
+          // As Postgres (22P02): the value, not the server, is at fault (#313).
+          throw new LiveSqlValidationError(`invalid input syntax for type ${baseType}`);
+        }
         return parsed === null ? JSON_NULL : parsed;
       }
       return val;
@@ -1690,7 +1696,16 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       }
       const jlText = typeof l === "string" ? l : JSON.stringify(l);
       const jrText = typeof r === "string" ? r : JSON.stringify(r);
-      return pgJsonbContains(jlText, jrText) === true;
+      try {
+        return pgJsonbContains(jlText, jrText) === true;
+      } catch (err) {
+        // A value that is not jsonb (a range, for one: `ir @> 3`). Containment is modelled
+        // for jsonb and arrays only, so the query cannot be answered: 400, not 500 (#313).
+        throw new LiveSqlValidationError(
+          `${err instanceof Error ? err.message : String(err)} ` +
+            "(operator @> in a live query compares jsonb or arrays only)"
+        );
+      }
     }
     case "<@": {
       return evalBinaryOperator("@>", r, l);

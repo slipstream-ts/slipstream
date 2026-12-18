@@ -257,7 +257,7 @@ export default defineAuth({
           code: `DATABASE_URL="postgres://user:pass@host/db?sslmode=require" \\
 ELECTRIC_SECRET="$(openssl rand -hex 32)" \\
 ELECTRIC_AUTH="false" \\
-npx slipstream-ts@alpha`,
+npx slipstream-ts`,
         },
         {
           type: "heading",

@@ -87,6 +87,7 @@ import {
   type TupleValues,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
+import { checkTemporalConstants } from "./temporal-constants.ts";
 import {
   createBoundedInMemoryJoinOperator,
   createSqliteAlgebraicGroupByOperator,
@@ -1248,6 +1249,10 @@ function compileSelectFrom(
       ),
     };
   }
+
+  // A date or timestamp constant the evaluator cannot read is refused now, and not on the
+  // first changed row that is compared with it (#321).
+  checkTemporalConstants(stmt.whereClause, current.layout, env.params);
 
   // 6. Resolve `GROUP BY` & Aggregates (`SELECT`, `HAVING`, `ORDER BY`)
   const targetList = stmt.targetList ?? [];
@@ -2932,6 +2937,7 @@ function compileLateralJoin(
   const mergedLayout = new RowLayout(mergedSlots, {
     parent: env.domain.outerLayout,
   });
+  checkTemporalConstants(quals, mergedLayout, env.params);
 
   if (joinType === "JOIN_INNER" || !quals) {
     const ivmMode = joinType === "JOIN_LEFT" ? "left" : "inner";
@@ -3176,6 +3182,7 @@ function combineStreamsWithJoin(
     parent: env.domain.outerLayout,
     mergedUsingColumns: mergedUsingMap,
   });
+  checkTemporalConstants(quals, mergedLayout, env.params);
 
   function buildMergedTuple(
     lTup: TupleValues | null,
