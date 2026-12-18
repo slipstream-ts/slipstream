@@ -223,13 +223,14 @@ describe("Built-in /dashboard status page", () => {
   });
 
   it("sends pressure transitions and recovery once, independently of hook failures", async () => {
-    const events: SlipstreamEvent[] = [];
+    const events: Extract<SlipstreamEvent, { type: "memory_pressure" | "disk_pressure" }>[] = [];
     const server = await startElectricServer({
       port: 0,
       auth: defineAuth({
         tables: { items: { public: true } },
         dashboardPassword: "private-dashboard",
         onEvent(event) {
+          if (event.type !== "memory_pressure" && event.type !== "disk_pressure") return;
           events.push(event);
           if (events.length === 1) throw new Error("hook threw");
           if (events.length === 2) return Promise.reject(new Error("hook rejected"));

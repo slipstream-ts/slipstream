@@ -715,6 +715,7 @@ describe("live: the storage fills up while replicating", { skip: !pgAvailable },
   let store: SqliteShapeLogStore;
   let server: RunningElectricServer;
   let nextId = 1;
+  const events: import("../src/server-events.ts").SlipstreamEvent[] = [];
   const logs: string[] = [];
   const consoleError = console.error;
 
@@ -769,6 +770,8 @@ describe("live: the storage fills up while replicating", { skip: !pgAvailable },
       databaseUrl: LIVE_PG_URL,
       slotName,
       publicationName: pubName,
+      allowUnauthenticatedSync: true,
+      auth: { onEvent: (event) => events.push(event) },
       store,
     });
   });
@@ -855,6 +858,9 @@ describe("live: the storage fills up while replicating", { skip: !pgAvailable },
       return shape.rows === 2050 ? shape : undefined;
     });
     assert.equal(caughtUp.rows, 2050);
+    assert.deepEqual(events.filter(e => e.type === "storage_error").map(e => e.source), ["replication"]);
+    assert.deepEqual(events.filter(e => e.type.startsWith("replication_") && e.type !== "replication_lag")
+      .map(e => e.type), ["replication_disconnected", "replication_reconnected"]);
     const filtered = await fetch(`${server.url}/v1/shape?table=${table}&where=${encodeURIComponent("id > 10")}&offset=-1`);
     assert.equal(filtered.status, 200, await filtered.text());
   });

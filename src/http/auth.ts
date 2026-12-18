@@ -130,13 +130,13 @@ export type ElectricAuthFn = (
   ctx: ElectricAuthContext
 ) => ElectricAuthResult | Promise<ElectricAuthResult>;
 
-export type { SlipstreamEvent } from "../live/query-pressure.ts";
+export type { SlipstreamEvent } from "../server-events.ts";
 
 interface ServerHooks {
   /** Optional dashboard-only password. Defaults to the server secret. */
   dashboardPassword?: string;
-  /** Best-effort notifications, independent of request authorization. */
-  onEvent?: import("../live/query-pressure.ts").EventHook;
+  /** Best-effort server notifications, independent of request authorization. */
+  onEvent?: import("../server-events.ts").EventHook;
 }
 
 export interface ElectricAuthConfigObject extends ServerHooks {

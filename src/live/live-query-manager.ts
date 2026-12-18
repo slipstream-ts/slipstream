@@ -12,7 +12,8 @@
  * - Per-query fault isolation (`isolateQueryError` -> `409 must-refetch`)
  */
 
-import { createPressureReporter, diskSample, memoryPressure, type EventHook, type Pressure } from "./query-pressure.ts";
+import { createEventReporter, type EventHook } from "../server-events.ts";
+import { diskSample, memoryPressure, type Pressure } from "./query-pressure.ts";
 import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
@@ -1080,7 +1081,8 @@ export class LiveQueryManager {
   private readonly queuedCreates = new Map<string, Promise<LiveQueryInstance>>();
   private readonly queuedWakes = new Map<string, Promise<void>>();
   private readonly maxPersistedQueries: number;
-  private readonly reportPressure?: ReturnType<typeof createPressureReporter>;
+  /** @internal Shared by the HTTP and replication paths. */
+  readonly events?: ReturnType<typeof createEventReporter>;
   private readonly diskFiles: string[];
   private pressureTimer?: ReturnType<typeof setInterval>;
   private disk: Pressure = "normal";
@@ -1175,7 +1177,7 @@ export class LiveQueryManager {
 
   constructor(options: LiveQueryManagerOptions) {
     this.store = options.store;
-    if (options.onEvent) this.reportPressure = createPressureReporter(options.onEvent);
+    if (options.onEvent) this.events = createEventReporter(options.onEvent);
     this.deferPublicationRestore = Boolean(options.deferPublicationRestore);
     if (options.ivmStore) {
       this.ivmStore = options.ivmStore;
@@ -1656,6 +1658,7 @@ export class LiveQueryManager {
         totalRemoved += stats.removedEntries;
       } catch (err) {
         if (isStorageWriteError(err)) {
+          this.events?.storageError("maintenance");
           // No room to compact. A plain compaction is one store transaction, so the
           // query is as it was. A purge then rewrites the query's log in several
           // commits, and one may have failed part way: rebuild that query.
@@ -3018,8 +3021,8 @@ export class LiveQueryManager {
   private updatePressure(memory: Pressure, disk: Pressure, availableDiskBytes?: number): void {
     // After a refusal wait for a healthy sample before admitting another burst.
     if (this.memory === "critical" && memory === "high") memory = "critical";
-    this.reportPressure?.("memory_pressure", this.memory, memory, this.byHandle.size);
-    this.reportPressure?.("disk_pressure", this.disk, disk, this.byHandle.size, availableDiskBytes);
+    this.events?.pressure("memory_pressure", this.memory, memory, this.byHandle.size);
+    this.events?.pressure("disk_pressure", this.disk, disk, this.byHandle.size, availableDiskBytes);
     if (disk === "normal" && this.disk !== "normal") {
       this.diskVictims = 0;
       this.compactionAttempted = new WeakSet();
@@ -3074,6 +3077,7 @@ export class LiveQueryManager {
       }
     } catch (err) {
       // A failing SQLite write must not starve every other idle query.
+      if (isStorageWriteError(err)) this.events?.storageError("maintenance");
       this.retryCleanupAt.set(oldest, now + 60_000);
       console.warn("Idle query pressure cleanup failed", err);
     }
@@ -3521,6 +3525,14 @@ export class LiveQueryManager {
         this.replayBufferedWalOnInstance(inst, walBuf);
         this.throwIfSupersededSince(expectedEpoch);
       } catch (err) {
+        if (this.events && expectedEpoch === this.resetEpoch &&
+            !(err instanceof LiveQuerySnapshotSupersededError)) {
+          this.events.snapshotFailed(
+            shapeConfig ? "shape" : "query",
+            isStorageWriteError(err) ? "storage" :
+              err instanceof SnapshotWalBufferOverflowError ? "wal_buffer" : "snapshot"
+          );
+        }
         this.unregisterInFlightWalBuffer(walBuf);
         this.detachSharedJoinsForHandle(handle);
         this.pushdownsByHandle.delete(handle);

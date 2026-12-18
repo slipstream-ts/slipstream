@@ -29,6 +29,7 @@ import type { SchemaChangeEvent } from "../pg/ingestor.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
+  readSlotLag,
   describeSlotCheck,
   recreateReplicationSlot,
 } from "../pg/replication-slot.ts";
@@ -378,6 +379,7 @@ export async function startElectricServer(
     onEvent: resolvedAuth?.onEvent,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });
+  const { events } = liveQueryManager;
   liveQueryManagerForRemovals = liveQueryManager;
   const shapeManager = createLiveQueryShapeBackend(liveQueryManager);
 
@@ -479,6 +481,8 @@ export async function startElectricServer(
       }
     : undefined;
 
+  let replicationConnected = !config.databaseUrl;
+  const slotName = config.slotName ?? "electric_ts_slot";
   const schemaWatcher =
     config.databaseUrl && schemaCheckIntervalMs > 0
       ? await startSchemaWatcher({
@@ -486,15 +490,18 @@ export async function startElectricServer(
           pgStreamFactory: config.pgStreamFactory,
           intervalMs: schemaCheckIntervalMs,
           liveQueries: liveQueryManager,
-          checkPublication: verifyPublication
+          checkPublication: verifyPublication || events
             ? async (read) => {
-                await verifyPublication(read);
+                await verifyPublication?.(read);
+                if (events && replicationConnected) {
+                  const bytes = await readSlotLag(read, slotName);
+                  if (bytes !== undefined && replicationConnected) events.lag(bytes);
+                }
               }
             : undefined,
         })
       : undefined;
 
-  let replicationConnected = !config.databaseUrl;
   let initialSlotReady = !config.databaseUrl;
   // `/v1/health` answers 503 while the store cannot write (volume full, I/O error, #130):
   // for 10 s after a write failed, in replication or in a request. Replication retries at
@@ -505,6 +512,10 @@ export async function startElectricServer(
   const STORAGE_FAILURE_HEALTH_MS = 10_000;
   const isStorageFailing = (): boolean =>
     performance.now() - storageFailedAt < STORAGE_FAILURE_HEALTH_MS;
+  const onStorageWriteError = () => {
+    events?.storageError("request");
+    storageFailedAt = performance.now();
+  };
   let healthDraining = false;
   const abortController = new AbortController();
   abortController.signal.addEventListener(
@@ -530,7 +541,7 @@ export async function startElectricServer(
     replicationLoopPromise = runReplicationWithReconnect({
       databaseUrl: config.databaseUrl,
       pgStreamFactory: config.pgStreamFactory,
-      slotName: config.slotName ?? "electric_ts_slot",
+      slotName,
       publicationName,
       createSlotIfMissing,
       store,
@@ -543,15 +554,21 @@ export async function startElectricServer(
             return !repair.missing || repair.recreated;
           }
         : undefined,
-      onConnected: () => {
+      onConnected: (storageFailing) => {
+        // A full store can reopen the stream on every retry. Report recovery
+        // only after the stalled transaction actually persists.
+        if (!storageFailing) events?.reconnected();
         replicationConnected = true;
         initialSlotReady = true;
         resolveInitial();
       },
       onDisconnected: () => {
+        if (replicationConnected && !abortController.signal.aborted) events?.disconnected();
         replicationConnected = false;
       },
       onStorageState: (failing) => {
+        if (failing) events?.storageError("replication");
+        else events?.reconnected();
         storageFailedAt = failing ? performance.now() : -Infinity;
       },
     });
@@ -587,9 +604,7 @@ export async function startElectricServer(
     secret: config.secret,
     isHealthy: () => replicationConnected,
     isStorageFailing,
-    onStorageWriteError: () => {
-      storageFailedAt = performance.now();
-    },
+    onStorageWriteError,
     isDraining: () => healthDraining,
     isReady: () => initialSlotReady,
     auth: effectiveShapeAuth,
@@ -600,9 +615,7 @@ export async function startElectricServer(
 
   const queryCore = createLiveQueryCoreHandler({
     liveQueryManager,
-    onStorageWriteError: () => {
-      storageFailedAt = performance.now();
-    },
+    onStorageWriteError,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
@@ -644,7 +657,7 @@ export async function startElectricServer(
         sqlitePath: config.store ? config.sqlitePath : (config.sqlitePath ?? ":memory:"),
         databaseUrl: config.databaseUrl,
         pgStreamFactory: config.pgStreamFactory,
-        slotName: config.slotName ?? "electric_ts_slot",
+        slotName,
         publicationName,
         isReplicationConnected: () => replicationConnected,
         getOpenConnections: () => (getOpenConnections ? getOpenConnections() : 0),
@@ -2314,7 +2327,7 @@ async function runReplicationWithReconnect(opts: {
   store: ShapeLogStore;
   liveQueryManager: LiveQueryManager;
   signal: AbortSignal;
-  onConnected: () => void;
+  onConnected: (storageFailing: boolean) => void;
   onDisconnected: () => void;
   control?: ReplicationControl;
   /**
@@ -2381,7 +2394,7 @@ async function runReplicationWithReconnect(opts: {
           // The backoff is not reset here: a stream that fails right after it starts (a
           // change Postgres cannot decode, or storage full) would otherwise be retried 5 times a second.
           if (!storageFailing) connectedAt = Date.now();
-          opts.onConnected();
+          opts.onConnected(storageFailing);
         },
         onRelation: async (rel) => {
           if (relationGuard) {
@@ -2415,9 +2428,15 @@ async function runReplicationWithReconnect(opts: {
         // Never advance past the stored position while replay verification is still pending.
         onIdlePosition: (lsn) => {
           if (verifier && !verifier.isVerified) return;
-          opts.store.setLastAppliedLsn(lsn);
+          try {
+            opts.store.setLastAppliedLsn(lsn);
+          } catch (err) {
+            if (isStorageWriteError(err)) opts.liveQueryManager.events?.storageError("replication");
+            throw err;
+          }
         },
       });
+      if (!opts.signal.aborted) opts.onDisconnected();
     } catch (err) {
       opts.onDisconnected();
       if (opts.signal.aborted) break;

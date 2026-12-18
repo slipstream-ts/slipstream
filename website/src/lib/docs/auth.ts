@@ -161,7 +161,23 @@ export default defineAuth({
         },
         {
           type: "paragraph",
-          text: "`onEvent` runs when `memory_pressure` or `disk_pressure` changes level. Check `event.type`, `event.previousLevel` and `event.level` (`normal`, `high` or `critical`). A return to `normal` signals recovery. Each event includes an ISO timestamp, query count, RSS and heap usage in bytes. The runtime's available memory estimate and available disk bytes for disk events are included when known.",
+          text: "The server exports `SlipstreamEvent` from `slipstream-ts/server`. Check `event.type` to narrow the TypeScript type. Every event has an ISO `timestamp`. Payloads omit raw errors, credentials, SQL and row data.",
+        },
+        {
+          type: "table",
+          headers: ["Event", "When it fires", "Details"],
+          rows: [
+            ["`memory_pressure`, `disk_pressure`", "A pressure level changes.", "`previousLevel`, `level` (normal, high or critical), `queryCount`, `rssBytes`, `heapUsedBytes` and available memory or disk bytes when known."],
+            ["`replication_disconnected`", "An established replication stream drops.", "One alert per outage. Initial startup and intentional shutdown are excluded."],
+            ["`replication_reconnected`", "Replication resumes after an outage.", "`downtimeMs`. After a storage failure, recovery waits for a successful commit."],
+            ["`replication_lag`", "Unconfirmed WAL reaches 64 MiB or falls back to 16 MiB.", "`level` (high or normal) and `lagBytes`."],
+            ["`storage_error`", "SQLite reports a full disk or an I/O error.", "`source` (request, replication or maintenance). Repeated errors within 10 seconds of each other share one alert."],
+            ["`snapshot_failed`", "An initial snapshot fails during loading or WAL replay.", "`target` (shape or query) and `reason` (storage, wal_buffer or snapshot). At most one alert per 10 seconds."],
+          ],
+        },
+        {
+          type: "paragraph",
+          text: "With `onEvent` enabled, the server checks the active replication slot on the schema check connection (every five seconds by default). `lagBytes` measures the gap between the current PostgreSQL WAL position and the slot’s confirmed flush position. Disabling schema checks also disables lag sampling.",
         },
         {
           type: "paragraph",
