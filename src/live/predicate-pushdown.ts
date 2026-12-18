@@ -60,6 +60,7 @@ import {
   type EvalContext,
   type TupleValues,
 } from "./sql-evaluator.ts";
+import { checkTemporalConstants } from "./temporal-constants.ts";
 
 export interface RawEqualityCandidate {
   readonly column: string;
@@ -154,6 +155,11 @@ export function tryCompileStatelessLinearQuery(options: {
   params: readonly unknown[];
   catalog: TableSchemaCatalog;
   defaultSchema?: string;
+  /**
+   * The caller only asks whether the query is linear and evaluates the filter itself (a plain
+   * `/v1/shape`, whose constants Postgres has already put in canonical form).
+   */
+  filterEvaluatedByCaller?: boolean;
 }): StatelessLinearPlan | null {
   const defaultSchema = options.defaultSchema ?? "public";
   const stmt = options.parsed.stmt;
@@ -378,6 +384,12 @@ export function tryCompileStatelessLinearQuery(options: {
     params: options.params,
   };
   const whereNode = stmt.whereClause;
+  // A date or timestamp constant the evaluator cannot read is refused when the query is
+  // created, and not on the first changed row that is compared with it (#321).
+  if (!options.filterEvaluatedByCaller) {
+    checkTemporalConstants(whereNode, layout, options.params);
+    checkTemporalConstants(innerWhereNode, innerLayout, options.params);
+  }
   const relCols = relation.columns;
   const outputColumns: CompiledColumnMeta[] = expanded.map((e) => ({
     name: e.name,
@@ -784,10 +796,17 @@ export function extractTablePushdownPredicates(options: {
   if (inner && inner.whereClause && rv && !rv.alias?.colnames && !stmt.withClause && !inner.withClause) {
     const tableKey = `${rv.schemaname || defaultSchema}.${rv.relname}`;
     const rel = options.knownRelations?.get(tableKey);
-    // A move into the partition must be reconstructible even when the old
-    // row was never stored. Stay on the general path for TOAST-capable tables.
-    if (rel && occurrenceCounts.get(tableKey) === 1 &&
-        rel.columns.every(c => !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid))) {
+    // FULL supplies unchanged TOAST values on owner moves. A partitioned
+    // root cannot promise this for its leaves. Keep correlated plans on
+    // their existing path so persisted join inputs stay compatible.
+    if (rel && occurrenceCounts.get(tableKey) === 1) {
+      const fixedWidth = rel.columns.every(c =>
+        !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid));
+      const refs = !fixedWidth && rel.replicaIdentity === "f" && rel.relkind !== "p"
+        ? collectColumnRefsInExpr(inner) : [];
+      const localOnly = refs.length > 0 && refs.every(ref =>
+        (!ref.qualifier || ref.qualifier === (rv.alias?.aliasname ?? rv.relname)) &&
+        rel.columns.some(c => c.name === ref.column));
       const conjuncts = splitAndConjuncts(inner.whereClause).filter((conj) => {
         const eq = extractSingleColumnEqualityCandidate(conj, options.params);
         if (!eq || typeof eq.rawValue !== "number" || !Number.isInteger(eq.rawValue) ||
@@ -796,7 +815,9 @@ export function extractTablePushdownPredicates(options: {
         if (refs.length !== 1 || refs[0]!.qualifier) return false;
         return rel.columns.some(c => c.name === eq.column && c.typeOid === 23 && !c.dimensions);
       });
-      if (conjuncts.length) perTableConjuncts.set(tableKey, { binding: rel, conjuncts });
+      if ((fixedWidth || localOnly) && conjuncts.length) {
+        perTableConjuncts.set(tableKey, { binding: rel, conjuncts });
+      }
     }
   }
 

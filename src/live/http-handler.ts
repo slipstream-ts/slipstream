@@ -14,12 +14,14 @@ import {
   applyCorsToPlan,
   initialChangesOnlyPlan,
   isTransientDatabaseError,
+  requestFaultSqlState,
   jsonPlan,
+  snapshotPlan,
   MAX_REQUEST_BODY_BYTES,
   mergeHeaderToken,
   type SyncResponsePlan,
   applyCorsToResponse,
-  checkSecretAuth,
+  secretAuthSource,
   invalidPlainObjectReason,
   mustRefetchPlan,
   retryableUnavailablePlan,
@@ -123,8 +125,8 @@ export interface ElectricLiveQueryAuthTransform {
    */
   principalId?: string;
   /**
-   * Override `Cache-Control` visibility (defaults to `"private"` when `authorizeQuery` is active
-   * to prevent cross-user CDN caching, or `"public"` when `"public"` is specified).
+   * Responses default to private. A request that authenticates the server secret
+   * only through a bearer header stays private even when this is set to "public".
    */
   cache?: "private" | "public";
   /** Extra HTTP headers to attach to the `/v1/query` response */
@@ -925,11 +927,13 @@ export function createLiveQueryCoreHandler(
       return retryableUnavailablePlan("Sync service is starting replication, retry shortly", sendCacheHeaders);
     }
 
-    const hasValidSecret = checkSecretAuth(
+    const secretSource = secretAuthSource(
       url,
       request.getHeader("authorization"),
       options.secret
     );
+    const hasValidSecret = secretSource !== null;
+    const secretOnlyInHeader = secretSource === "header";
 
     // When no query auth hook can handle this method, enforce `options.secret` if set
     const canDelegateToAuth =
@@ -994,6 +998,16 @@ export function createLiveQueryCoreHandler(
           sendCacheHeaders
         );
       }
+    }
+
+    // Electric puts subset predicates in the URL (GET) or a separate body
+    // (POST). A normal SQL log page is not a filtered snapshot response.
+    const subsetBody = postBody && url.searchParams.has("offset") &&
+      !("sql" in postBody || "query" in postBody || "name" in postBody) &&
+      ("where" in postBody || "where_expr" in postBody || "order_by" in postBody ||
+       "order_by_expr" in postBody || "limit" in postBody || typeof postBody.offset === "number");
+    if (subsetBody || Array.from(url.searchParams.keys()).some(k => k.startsWith("subset__"))) {
+      return jsonResponse({ message: "Subset snapshots require /v1/shape" }, 400, false);
     }
 
     let sql = (
@@ -1123,7 +1137,7 @@ export function createLiveQueryCoreHandler(
         } else if (authRes.andWhere !== undefined) {
           principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
         }
-        if (authRes.cache === "public") {
+        if (authRes.cache === "public" && !secretOnlyInHeader) {
           forcePrivateCache = false;
         }
         extraAuthHeaders = authRes.headers;
@@ -1182,15 +1196,11 @@ export function createLiveQueryCoreHandler(
           principalId: quotaPrincipalId,
         });
         return attachExtraHeaders(
-          jsonResponse(
-            {
-              handle: instance.handle,
-              offset: instance.getLatestOffset(),
-              columns: instance.getColumns(),
-              rows: instance.getCurrentOrderedRows(),
-            },
-            200,
-            false
+          snapshotPlan(
+            { ...baseCorsHeaders(), "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+            { handle: instance.handle, offset: instance.getLatestOffset(), columns: instance.getColumns() },
+            "rows",
+            instance.getCurrentOrderedRows()
           ),
           extraAuthHeaders,
           forcePrivateCache
@@ -1341,7 +1351,6 @@ export function createLiveQueryCoreHandler(
       includeEtagOnLongPoll: false,
       exposeEtagInCors: true,
       includeOffsetInSseUpToDate: false,
-      bumpSseOpOffsetLsn: false,
       sseContentType: "text/event-stream; charset=utf-8",
       sseAccelBufferingNo: true,
     });
@@ -1562,6 +1571,14 @@ function mapQueryErrorToResponse(
     return jsonResponse({ message }, 400, sendCacheHeaders);
   }
   const message = err instanceof Error ? err.message : String(err);
+  // A value Postgres cannot read (an empty uuid, a date that does not exist, a cast of a
+  // row that holds something else), an invalid pattern, a statement past a limit: the
+  // request's or the data's fault (#313). 400 is final for clients; a 500 made the packaged
+  // client retry for good, each time at the cost of a round of Postgres queries.
+  const sqlState = requestFaultSqlState(err);
+  if (sqlState) {
+    return jsonResponse({ message, code: sqlState }, 400, sendCacheHeaders);
+  }
   if (/does not exist/i.test(message)) {
     return jsonResponse({ message }, 400, sendCacheHeaders);
   }

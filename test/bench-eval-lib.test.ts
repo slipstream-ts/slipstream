@@ -44,6 +44,15 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
     assert.ok(res.taskLatency.max >= 100, `expected max latency >= 100ms, got ${res.taskLatency.max}`);
   });
 
+  it("keeps progress latency separate from the full-run reservoir", () => {
+    const lt = new LatencyTracker(2, 3);
+    for (const ms of [1000, 900, 800, 700, 1, 2, 3]) lt.record(ms);
+    assert.equal(lt.recentPercentile(99), 3);
+    assert.equal(lt.recentPercentile(50), 2);
+    assert.equal(lt.summarize().max, 1000);
+    assert.equal(lt.summarize().samples, 7);
+  });
+
   it("computes exact latency percentiles, linear slopes, and SLO saturation failures", () => {
     const lt = new LatencyTracker(1000);
     for (let i = 1; i <= 100; i++) lt.record(i);

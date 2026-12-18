@@ -368,6 +368,7 @@ export function recoverInterruptedSnapshotRewrites(store: ShapeLogStore): void {
       const fallbackCtrl: ControlMessage = {
         headers: {
           control: "snapshot-end",
+          xmin: "0", xmax: "0", xip_list: [],
           database_lsn: String(stagingMeta.snapshotLsn),
         },
         offset: formatOffset(rebaseTx, Math.max(0, lastSnapOpIdx)),
@@ -1033,6 +1034,7 @@ export class LiveQueryInstance {
     const snapEndControl: ControlMessage = {
       headers: {
         control: "snapshot-end",
+        ...this.querySnapshotWire(),
         database_lsn: String(this.globalLastSeenLsn),
       },
       offset: snapEndControlOffset,
@@ -1445,6 +1447,7 @@ export class LiveQueryInstance {
         const snapEndControl: ControlMessage = {
           headers: {
             control: "snapshot-end",
+            ...this.querySnapshotWire(),
             database_lsn: String(maxSnapLsn),
           },
           offset: snapEndOffset,
@@ -1625,6 +1628,7 @@ export class LiveQueryInstance {
         const snapEndControl: ControlMessage = {
           headers: {
             control: "snapshot-end",
+            ...this.querySnapshotWire(),
             database_lsn: String(maxSnapLsn),
           },
           offset: snapEndOffset,
@@ -2167,14 +2171,41 @@ export class LiveQueryInstance {
           const rawOld = change.oldRow ?? change.keyRow;
           let resolvedOld: RowData | null = null;
           let oldPassedGate = false;
+          // A partition planned with FULL needs the old tuple even for a move
+          // out. A key alone cannot tell us which owner must retract the row.
+          if (fence.rowGate && fence.relation.replicaIdentity === "f" && !change.oldRow) {
+            throw new Error(`Missing old row for "${tKey}" (REPLICA IDENTITY FULL is required)`);
+          }
+          // The ingestor copies unchanged values from FULL tuples. Prefer
+          // complete WAL images over a potentially pre-partition SQLite row.
+          let needsToast = change.unchangedToastColumns.size > 0;
+          if (needsToast && fence.rowGate && change.oldRow) {
+            needsToast = false;
+            for (const col of change.unchangedToastColumns) {
+              if (getOwn(change.oldRow, col) === undefined || getOwn(change.newRow, col) === undefined) {
+                needsToast = true;
+                break;
+              }
+            }
+          }
+          let oldWasStored = false;
 
-          if (rawOld) {
-            if (change.oldRow && change.unchangedToastColumns.size === 0) {
+          // DEFAULT omits both old tuples on same-key updates. An ungated
+          // table that retains its rows can look up the previous value by PK.
+          if (!rawOld && !fence.rowGate && !fence.elideCompactBaseRows && fence.pkColumns.length) {
+            const old = this.resolveStoredOldRow(fence, change.newRow);
+            if (old.wasStored) {
+              resolvedOld = old.row;
+              oldPassedGate = true;
+            }
+          } else if (rawOld) {
+            if (change.oldRow && !needsToast) {
               resolvedOld = getCoercedOldRow(change, fence.relation, cCache)!;
               oldPassedGate = !fence.rowGate || fence.rowGate(resolvedOld);
             } else {
               const res = this.resolveStoredOldRow(fence, rawOld, cCache);
               resolvedOld = res.row;
+              oldWasStored = res.wasStored;
               oldPassedGate =
                 res.wasStored || !fence.rowGate || fence.rowGate(resolvedOld);
             }
@@ -2182,7 +2213,7 @@ export class LiveQueryInstance {
 
           let effectiveRawNew = change.newRow;
           let coercedNew: RowData;
-          if (change.unchangedToastColumns.size > 0 && resolvedOld) {
+          if (needsToast && resolvedOld) {
             // The ingestor already fills unchanged TOAST values with Postgres's text from the
             // old row (full replica identity). A value still missing comes from the engine's
             // old row: keep it as the engine value (coercing it again would read a json string
@@ -2192,6 +2223,11 @@ export class LiveQueryInstance {
             const engineFilled: string[] = [];
             for (const toastCol of change.unchangedToastColumns) {
               if (getOwn(mergedRawNew, toastCol) === undefined) {
+                // Coercion turns absent values into null. Check the raw tuple
+                // before evaluating the predicate, including on a move out.
+                if (fence.rowGate && !oldWasStored && getOwn(rawOld!, toastCol) === undefined) {
+                  throw new Error(`Missing unchanged TOAST value for "${tKey}" (REPLICA IDENTITY FULL is required)`);
+                }
                 setOwn(mergedRawNew, toastCol, getOwn(resolvedOld, toastCol));
                 engineFilled.push(toastCol);
               }
@@ -2645,7 +2681,19 @@ export class LiveQueryInstance {
     if (afterOffset === this.latestOffset) {
       return { rawJsonItems: [], hasMore: false, nextOffset: this.latestOffset, hitChunkBoundary: false };
     }
-    return this.store.readChunkRaw(this.handle, afterOffset, limit);
+    const chunk = this.store.readChunkRaw(this.handle, afterOffset, limit);
+    // Old SQL logs stored only database_lsn. Repair the control on its way
+    // out without rewriting history or claiming any transaction was visible.
+    if (chunk && !this.shapeConfig && chunk.nextOffset === this.snapshotEndOffset) {
+      // A snapshot forces a chunk boundary immediately after the control.
+      const last = chunk.rawJsonItems.at(-1);
+      const control = last && JSON.parse(last);
+      if (control?.headers?.control === "snapshot-end" && control.headers.xmin === undefined) {
+        Object.assign(control.headers, { xmin: "0", xmax: "0", xip_list: [] });
+        return { ...chunk, rawJsonItems: chunk.rawJsonItems.with(-1, JSON.stringify(control)) };
+      }
+    }
+    return chunk;
   }
 
   public readAfter(
@@ -2685,6 +2733,7 @@ export class LiveQueryInstance {
       params: this.params,
       catalog,
       defaultSchema: this.defaultSchema,
+      filterEvaluatedByCaller: this.shapeConfig !== undefined,
     });
     if (!plan || !this.shapeConfig) return plan;
     this.parsedSelect = null;

@@ -1000,7 +1000,13 @@ function castScalarType(val: unknown, baseType: string): unknown {
     case "jsonb": {
       if (val === JSON_NULL) return JSON_NULL;
       if (typeof val === "string") {
-        const parsed: unknown = JSON.parse(val);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(val);
+        } catch {
+          // As Postgres (22P02): the value, not the server, is at fault (#313).
+          throw new LiveSqlValidationError(`invalid input syntax for type ${baseType}`);
+        }
         return parsed === null ? JSON_NULL : parsed;
       }
       return val;
@@ -1587,13 +1593,13 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       return !matchSqlLike(operandText(l), operandText(r), true);
 
     case "~":
-      return new RegExp(String(r)).test(String(l));
+      return userRegExp(String(r)).test(String(l));
     case "!~":
-      return !new RegExp(String(r)).test(String(l));
+      return !userRegExp(String(r)).test(String(l));
     case "~*":
-      return new RegExp(String(r), "i").test(String(l));
+      return userRegExp(String(r), "i").test(String(l));
     case "!~*":
-      return !new RegExp(String(r), "i").test(String(l));
+      return !userRegExp(String(r), "i").test(String(l));
 
     // JSON / JSONB extraction & containment operators
     case "->": {
@@ -1674,7 +1680,16 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       }
       const jlText = typeof l === "string" ? l : JSON.stringify(l);
       const jrText = typeof r === "string" ? r : JSON.stringify(r);
-      return pgJsonbContains(jlText, jrText) === true;
+      try {
+        return pgJsonbContains(jlText, jrText) === true;
+      } catch (err) {
+        // A value that is not jsonb (a range, for one: `ir @> 3`). Containment is modelled
+        // for jsonb and arrays only, so the query cannot be answered: 400, not 500 (#313).
+        throw new LiveSqlValidationError(
+          `${err instanceof Error ? err.message : String(err)} ` +
+            "(operator @> in a live query compares jsonb or arrays only)"
+        );
+      }
     }
     case "<@": {
       return evalBinaryOperator("@>", r, l);
@@ -1806,6 +1821,22 @@ function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
       return nl >> nr;
     default:
       return Number.NaN;
+  }
+}
+
+/**
+ * A pattern from the query or from a row. An invalid one is the query's or the data's
+ * fault, as in Postgres (2201B), so it is a 400 and not a 500 (#313).
+ */
+function userRegExp(pattern: string, flags?: string): RegExp {
+  try {
+    return new RegExp(pattern, flags);
+  } catch (err) {
+    const reason = (err instanceof Error ? err.message : String(err)).replace(
+      /^Invalid regular expression: /,
+      ""
+    );
+    throw new LiveSqlValidationError(`invalid regular expression: ${reason}`);
   }
 }
 
@@ -1996,7 +2027,7 @@ function evalScalarFuncCall(
       if (flagsRaw.includes("g")) jsFlags += "g";
       if (flagsRaw.includes("i")) jsFlags += "i";
       if (flagsRaw.includes("m") || flagsRaw.includes("n")) jsFlags += "m";
-      return s.replace(new RegExp(pat, jsFlags), rep);
+      return s.replace(userRegExp(pat, jsFlags), rep);
     }
 
     // Math functions

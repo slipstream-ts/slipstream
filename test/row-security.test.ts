@@ -31,6 +31,16 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const CHECK_MS = 100;
 
 describe("row-level security refusals", () => {
+  it("refuses a connection when the single-statement fallback cannot set row_security", async () => {
+    const client = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    client.query = async (sql) => {
+      if (sql.includes(";")) throw new Error("one statement at a time");
+      if (sql === "SET row_security = off") throw new Error("row_security refused");
+      return [];
+    };
+    await assert.rejects(client.applyDisplaySettings(), /row_security refused/);
+  });
+
   it("rewords Postgres's refusal, also after it crossed the snapshot worker as text", () => {
     const pgErr = new PostgresQueryError({
       C: "42501",

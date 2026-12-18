@@ -524,11 +524,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         WHERE handle = ?
           AND operation IN ('insert', 'update', 'delete')
           AND (tx_sort, op_offset, seq) <= (?, ?, ?)
+          AND (? OR row_key IN (SELECT value FROM json_each(?)))
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
+      // Read encoded byte lengths without loading overflow pages for wide JSON.
       scanLogSizesForChunks: this.db.prepare(`
         SELECT tx_sort, op_offset, offset_str,
-          length(CAST(message_json AS BLOB)) AS bytes
+          octet_length(message_json) AS bytes
         FROM shape_log
         WHERE handle = ?
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
@@ -1473,6 +1475,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     // Singleton inserts already have their final form, as do singleton
     // deletes unless this compaction explicitly purges tombstones.
     const pendingCounts = new Map<string, number>();
+    let keyChars = 0;
     for (const r of this.stmts.selectCompactCandidateKeys.iterate(
       handle,
       boundTx,
@@ -1481,6 +1484,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       purgeTombstones ? 1 : 0
     ) as Iterable<{ row_key: string; cnt: number }>) {
       pendingCounts.set(r.row_key, Number(r.cnt));
+      keyChars += r.row_key.length + 3;
     }
 
     // With no entries to fold the log and its chunk boundaries are unchanged.
@@ -1496,8 +1500,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const compacted = new Map<number, { operation: StoredEntryOperation; json: string }>();
     if (pendingCounts.size > 0) {
       const open = new Map<string, ChangeMessage>();
+      // For sparse changes let SQLite skip unrelated JSON before it crosses
+      // into JS. Bound the key list and keep dense folds on the plain scan.
+      const sparse = pendingCounts.size * 8 < compactCount && keyChars <= 64 * 1024;
       for (const r of this.stmts.scanHeadForCompact.iterate(
-        handle, boundTx, boundOp, boundSeq
+        handle, boundTx, boundOp, boundSeq,
+        sparse ? 0 : 1, sparse ? JSON.stringify([...pendingCounts.keys()]) : null
       ) as Iterable<{
         seq: number;
         row_key: string;
