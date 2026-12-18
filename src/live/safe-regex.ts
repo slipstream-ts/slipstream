@@ -1232,7 +1232,8 @@ function dfaTest(prog: Program, s: string): boolean {
       next = state.other.get(cp);
       if (next === undefined) {
         next = dfaStep(prog, cache, state, cp);
-        if (state.other.size < 256) {
+        // A new edge can reuse an existing state without going through its size check.
+        if (state.other.size < 256 && cache.bytes + DFA_OTHER_EDGE_BYTES <= MAX_DFA_BYTES) {
           state.other.set(cp, next);
           cache.bytes += DFA_OTHER_EDGE_BYTES;
           chargeCachedRegexBytes(prog, DFA_OTHER_EDGE_BYTES);

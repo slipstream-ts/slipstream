@@ -179,6 +179,17 @@ describe("live SQL regular expressions never backtrack", () => {
     }
   });
 
+  it("bounds Unicode transitions even when every DFA state already exists", () => {
+    const pattern = "^.{200}.{190}$";
+    assert.ok(regexTest("a".repeat(390), pattern, false));
+    const before = cachedRegexBytesForTesting().bytes;
+    for (let i = 0; i < 256; i++) {
+      assert.ok(regexTest(String.fromCodePoint(0x4e00 + i).repeat(390), pattern, false));
+    }
+    assert.ok(cachedRegexBytesForTesting().bytes - before <= 4 * 1024 * 1024);
+    assert.equal(regexTest("字".repeat(389), pattern, false), false);
+  });
+
   it("keeps compiled patterns and their DFAs within one shared memory budget", () => {
     // Each pattern below builds a DFA of about 1,300 large states on this subject. The
     // cache used to keep every one of them after its query was gone (8 MB each).
@@ -414,6 +425,15 @@ describe("one /v1/query request cannot take the server down", () => {
     const res = await query("select replace('abc', '', 'x') as a, replace('', '', 'y') as b");
     assert.equal(res.status, 200, res.body);
     assert.ok(res.body.includes('"a":"abc"') && res.body.includes('"b":""'), res.body);
+  });
+
+  it("pads by code point and charges the actual string length", async () => {
+    const res = await query("select lpad('x', 4, '🙂a') as l, rpad('🙂', 4, 'ab') as r, lpad('🙂x', 1) as t");
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"l":"🙂a🙂x"') && res.body.includes('"r":"🙂aba"') && res.body.includes('"t":"🙂"'), res.body);
+    const over = await query("select length(rpad('', 524289, '🙂')) as n");
+    assert.equal(over.status, 400, over.body);
+    assert.match(over.body, /ELECTRIC_LIVE_MAX_VALUE_BYTES/);
   });
 
   it("charges lpad and rpad for what they return when the fill is empty", async () => {

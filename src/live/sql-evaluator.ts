@@ -2015,39 +2015,24 @@ function evalScalarFuncCall(
       chargeBuiltValue(unit.length * times, "repeat()");
       return unit.repeat(times);
     }
-    case "lpad": {
-      const len = Math.max(0, Math.floor(Number(args[1])) || 0);
-      const str = String(args[0]);
-      const fill = args.length >= 3 ? String(args[2]) : " ";
-      // An empty fill never extends the string, so only the input's size is at stake.
-      chargeBuiltValue(fill === "" ? Math.min(len, str.length) : len, "lpad()");
-      const chars = [...str];
-      const fillChars = [...fill];
-      if (chars.length >= len) return chars.slice(0, len).join("");
-      if (fillChars.length === 0) return chars.join("");
-      const needed = len - chars.length;
-      const prefix: string[] = [];
-      for (let i = 0; i < needed; i++) {
-        prefix.push(fillChars[i % fillChars.length]!);
-      }
-      return prefix.join("") + chars.join("");
-    }
+    case "lpad":
     case "rpad": {
       const len = Math.max(0, Math.floor(Number(args[1])) || 0);
       const str = String(args[0]);
       const fill = args.length >= 3 ? String(args[2]) : " ";
-      // An empty fill never extends the string, so only the input's size is at stake.
-      chargeBuiltValue(fill === "" ? Math.min(len, str.length) : len, "rpad()");
-      const chars = [...str];
-      const fillChars = [...fill];
-      if (chars.length >= len) return chars.slice(0, len).join("");
-      if (fillChars.length === 0) return chars.join("");
-      const needed = len - chars.length;
-      const suffix: string[] = [];
-      for (let i = 0; i < needed; i++) {
-        suffix.push(fillChars[i % fillChars.length]!);
+      // PostgreSQL counts code points. Budget the UTF-16 units before repeating.
+      const input = textPrefix(str, len);
+      const needed = len - input.count;
+      if (!needed || !fill) {
+        chargeBuiltValue(input.end, `${fnName}()`);
+        return str.slice(0, input.end);
       }
-      return chars.join("") + suffix.join("");
+      const prefix = textPrefix(fill, needed);
+      const copies = Math.floor(needed / prefix.count);
+      const tail = textPrefix(fill, needed % prefix.count).end;
+      chargeBuiltValue(str.length + copies * prefix.end + tail, `${fnName}()`);
+      const pad = fill.slice(0, prefix.end).repeat(copies) + fill.slice(0, tail);
+      return fnName === "lpad" ? pad + str : str + pad;
     }
     case "regexp_replace": {
       // PostgreSQL semantics: `\1`..`\9` and `\&` in the replacement, flags g i c n m s p w q.
@@ -2178,6 +2163,16 @@ function evalScalarFuncCall(
         `Unsupported scalar SQL function "${fnName}()"`
       );
   }
+}
+
+function textPrefix(s: string, limit: number): { count: number; end: number } {
+  let count = 0, end = 0;
+  for (const ch of s) {
+    if (count === limit) break;
+    count++;
+    end += ch.length;
+  }
+  return { count, end };
 }
 
 function totalLength(parts: readonly string[]): number {

@@ -47,7 +47,7 @@ let wasmLoadPromise: Promise<void> | null = null;
  */
 export const MAX_LIVE_SQL_BYTES = (() => {
   const raw = Number(process.env.ELECTRIC_LIVE_MAX_SQL_BYTES?.trim() || NaN);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 256 * 1024;
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : 256 * 1024;
 })();
 /** Most parse-tree nodes in one statement. */
 const MAX_LIVE_SQL_NODES = 100_000;

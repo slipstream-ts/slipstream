@@ -44,7 +44,8 @@ function readLimit(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
   if (!raw) return fallback;
   const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  // Only an explicit zero should disable a limit.
+  return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
 }
 
 /** Defaults, read once from the environment when the module loads. */
@@ -107,7 +108,6 @@ export function runWithEvalLimits<T>(limits: LiveEvalLimits, fn: () => T): T {
  * value cannot stall the event loop on the WAL path either.
  */
 export function runInEvalSlice<T>(fn: () => T): T {
-  if (active) return fn();
   return runWithEvalLimits(ambientLimits, fn);
 }
 

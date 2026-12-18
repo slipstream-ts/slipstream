@@ -279,10 +279,14 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | Most shapes and `/v1/query` live queries kept at once (`0` = no limit). See [live query limits](docs/deploy-tuning.md#live-query-limits) |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `ELECTRIC_SECRET` or `ELECTRIC_INSECURE` callers |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
-| `ELECTRIC_LIVE_MAX_EVAL_MS` | `500` | Longest one `/v1/query` evaluation step may hold the event loop before the request is refused with a 400 (`0` disables) |
-| `ELECTRIC_LIVE_MAX_VALUE_BYTES` | `1048576` | Largest text, array or JSON value a live SQL expression may build (`repeat`, `lpad`, `\|\|`, `string_agg`, ...) |
-| `ELECTRIC_LIVE_MAX_BUILT_BYTES` | `67108864` | Most bytes of values one live SQL evaluation step may build in total |
-| `ELECTRIC_LIVE_MAX_SQL_BYTES` | `262144` | Longest live SQL statement accepted |
+| `ELECTRIC_LIVE_MAX_EVAL_MS` | `500` | Time budget in milliseconds for one synchronous evaluation step. The evaluator checks periodically and returns 400 when over budget (`0` disables) |
+| `ELECTRIC_LIVE_MAX_VALUE_BYTES` | `1048576` | Estimated size limit for one value built by a live SQL expression (`repeat`, `lpad`, `\|\|`, `string_agg`, ...) |
+| `ELECTRIC_LIVE_MAX_BUILT_BYTES` | `67108864` | Total estimated size of values built during one live SQL evaluation step |
+| `ELECTRIC_LIVE_MAX_SQL_BYTES` | `262144` | Maximum SQL statement length in UTF-8 bytes |
+
+The evaluation limits use whole numbers. Set either value limit to `0` to disable it. Value sizes are estimates based on JavaScript string lengths and collection contents. They do not cap process memory.
+
+Live SQL regex operators and `regexp_replace` use a non-backtracking matcher. Patterns with backreferences or lookaround return HTTP 400. Capture references in replacement text are supported.
 
 Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
 
