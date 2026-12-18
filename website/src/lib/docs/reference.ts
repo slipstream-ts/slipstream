@@ -11,7 +11,7 @@ export const REFERENCE_GROUP: DocGroup = {
       title: "CLI Flags & Environment Variables",
       shortTitle: "CLI & Env Vars",
       description:
-        "Complete reference for electric-ts CLI flags and environment variables.",
+        "Complete reference for Slipstream CLI flags and environment variables.",
       blocks: [
         {
           type: "heading",
@@ -23,7 +23,7 @@ export const REFERENCE_GROUP: DocGroup = {
           type: "code",
           language: "bash",
           filename: "terminal",
-          code: `electric-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]`,
+          code: `slipstream-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]`,
         },
         {
           type: "table",
@@ -56,7 +56,7 @@ export const REFERENCE_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "`electric-ts` automatically loads a `.env` file in the current working directory via `process.loadEnvFile()` if present.",
+          text: "Slipstream automatically loads a `.env` file in the current working directory via `process.loadEnvFile()` if present.",
         },
         {
           type: "table",
@@ -81,6 +81,16 @@ export const REFERENCE_GROUP: DocGroup = {
               "`ELECTRIC_INSECURE`",
               "`false`",
               "Set `true` or `1` to disable authentication for local development.",
+            ],
+            [
+              "`ELECTRIC_DASHBOARD`",
+              "on when a secret is set",
+              "Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`). Any other value stops the server at startup.",
+            ],
+            [
+              "`ELECTRIC_DASHBOARD_SECRET`",
+              "`dashboardPassword`, then `ELECTRIC_SECRET`",
+              "Overrides the dashboard password. Without a password the API answers `401` unless explicitly opened for local development.",
             ],
             [
               "`ELECTRIC_CORS_ORIGIN`",
@@ -162,7 +172,7 @@ export const REFERENCE_GROUP: DocGroup = {
       title: "HTTP API",
       shortTitle: "HTTP API",
       description:
-        "Endpoints, query parameters, response headers, and status codes served by electric-ts.",
+        "Endpoints, query parameters, response headers, and status codes served by Slipstream.",
       blocks: [
         {
           type: "heading",
@@ -172,7 +182,7 @@ export const REFERENCE_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "Streams the initial snapshot and incremental live diffs for an arbitrary SQL `SELECT` query (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXISTS`). Wire-compatible with Electric's ShapeLog HTTP protocol so TanStack DB (`@tanstack/electric-db-collection`) and `electric-ts/client` work directly.",
+          text: "Streams the initial snapshot and incremental live diffs for an arbitrary SQL `SELECT` query (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXISTS`). Wire-compatible with Electric's ShapeLog HTTP protocol so TanStack DB (`@tanstack/electric-db-collection`) and `slipstream-ts` work directly.",
         },
         {
           type: "table",
@@ -209,6 +219,10 @@ export const REFERENCE_GROUP: DocGroup = {
               "Set `live=true` for long-polling or `live=true&live_sse=true` for Server-Sent Events.",
             ],
           ],
+        },
+        {
+          type: "paragraph",
+          text: "Older clients, named queries and servers with an authorization hook receive absolute positions in `headers.op_position`. The updated client automatically requests `sort_keys=1`. For direct SQL without a query authorization hook, each ordered row then carries `headers.sort_key`, a string that orders the way the query does. To show the result in order, sort rows by `sort_key` with plain string comparison (code units, not locale-aware), then by message `key`. Every `insert` carries one; an `update` carries one too, and a row moves when its `sort_key` changes. A row that is added, moved or removed is one message, however many rows the result has. `LiveQueryStream`, `LiveQuery` and `useLiveQuery` in `slipstream-ts` do this for you.",
         },
         {
           type: "heading",
@@ -354,23 +368,23 @@ export const REFERENCE_GROUP: DocGroup = {
       title: "Programmatic API",
       shortTitle: "Programmatic API",
       description:
-        "Embed electric-ts directly in a custom Node.js 24+ or Bun server using startElectricServer and defineAuth.",
+        "Embed Slipstream directly in a custom Node.js 24+ or Bun server using startServer and defineAuth.",
       blocks: [
         {
           type: "paragraph",
-          text: "Instead of running the CLI, you can import `startElectricServer` and `defineAuth` directly from `electric-ts` to embed the sync engine inside your own Node 24+ or Bun process.",
+          text: "Instead of running the CLI, you can import `startServer` and `defineAuth` directly from `slipstream-ts/server` to embed the sync engine inside your own Node 24+ or Bun process.",
         },
         {
           type: "heading",
           id: "start-electric-server",
           level: 2,
-          text: "startElectricServer(config)",
+          text: "startServer(config)",
         },
         {
           type: "code",
           language: "ts",
           filename: "server.ts",
-          code: `import { startElectricServer, defineAuth } from "electric-ts";
+          code: `import { startServer, defineAuth } from "slipstream-ts/server";
 
 const auth = defineAuth({
   async authenticate(request) {
@@ -385,7 +399,7 @@ const auth = defineAuth({
   },
 });
 
-const server = await startElectricServer({
+const server = await startServer({
   port: 3000,
   hostname: "0.0.0.0",
   http2: true,

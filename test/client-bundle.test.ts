@@ -1,5 +1,5 @@
 /**
- * Browser-Safe `electric-ts/client` & `electric-ts/react` Verification Suite:
+ * Browser-Safe `slipstream-ts` & `slipstream-ts/react` Verification Suite:
  * 1. Transitive import graph audit ensuring zero `node:*`, `Buffer`, `process`, or server-only npm imports
  * 2. `LiveQuery` / `LiveQueryStream` reactive store (`electric-schema` parsing, `POST`, async auth, `ORDER BY`)
  * 3. `useLiveQuery` & `useShape` React 18/19 hooks (`useSyncExternalStore`, `enabled`, param switching, StrictMode remount)
@@ -186,17 +186,23 @@ function createTestHookRenderer<Props, Result>(
   };
 }
 
-describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", () => {
+describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () => {
   it("contains zero `node:*`, `Buffer`, `process`, or server-only npm imports in the entire transitive client module graph", () => {
     const pkgJson = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")
     ) as {
-      exports?: Record<string, string>;
+      exports?: Record<string, unknown>;
       peerDependenciesMeta?: Record<string, { optional?: boolean }>;
     };
 
-    assert.equal(pkgJson.exports?.["./client"], "./src/client/index.ts");
-    assert.equal(pkgJson.exports?.["./react"], "./src/client/react.ts");
+    for (const [key, entry] of Object.entries({
+      ".": "client/index", "./react": "client/react", "./server": "index",
+    })) {
+      assert.deepEqual(pkgJson.exports?.[key], {
+        types: `./dist/${entry}.d.ts`,
+        default: `./dist/${entry}.js`,
+      });
+    }
     assert.equal(pkgJson.peerDependenciesMeta?.react?.optional, true);
 
     const entryFiles = [
@@ -577,6 +583,27 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       assert.equal(shapeSnap.data.length, 1);
       assert.equal(shapeSnap.rows[0]?.label, "Ten-A");
       assert.equal(typeof shapeSnap.lastSyncedAt, "number");
+      assert.equal(shapeSnap.rows, shapeSnap.data);
+      const first = shapeSnap.rows[0];
+      server.shapeManager.applyTransaction({
+        xid: 26,
+        lsn: 26n,
+        commitTimestampUs: 3000n,
+        changes: [{
+          kind: "insert",
+          relation: itemsRel,
+          newRow: { id: 4, org_id: 10, label: "Ten-B", cents: "800" },
+        }],
+      });
+      const next = await shapeRenderer.waitFor((s) => s.rows.length === 2);
+      // First map access after a later update must still reflect the old snapshot.
+      assert.deepEqual([...shapeSnap.value.values()], [first]);
+      assert.equal(shapeSnap.value, shapeSnap.value);
+      next.rows.reverse();
+      assert.equal(next.value.get('"public"."items"/"1"'), first);
+      assert.equal(next.value.get('"public"."items"/"4"')?.label, "Ten-B");
+      shapeSnap.value.clear();
+      assert.equal(next.value.size, 2);
       shapeRenderer.unmount();
       cleanupShape = null;
     } finally {

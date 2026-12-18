@@ -1,6 +1,6 @@
 /**
  * Web-standard HTTP, Long-Polling (`live=true`), and Server-Sent Events (`live_sse=true`)
- * Handler for `/v1/query`, integrated directly with `electric-ts`'s built-in auth
+ * Handler for `/v1/query`, integrated directly with `Slipstream`'s built-in auth
  * architecture (`defineAuth` / `electric.auth.ts` `query` hook + `ELECTRIC_SECRET`).
  *
  * Wire-compatible with ElectricSQL's ShapeLog HTTP protocol (`offset=-1`, `0_0`,
@@ -12,12 +12,16 @@
 import { createHash } from "node:crypto";
 import {
   applyCorsToPlan,
+  initialChangesOnlyPlan,
+  isTransientDatabaseError,
+  requestFaultSqlState,
   jsonPlan,
+  snapshotPlan,
   MAX_REQUEST_BODY_BYTES,
   mergeHeaderToken,
   type SyncResponsePlan,
   applyCorsToResponse,
-  checkSecretAuth,
+  secretAuthSource,
   invalidPlainObjectReason,
   mustRefetchPlan,
   retryableUnavailablePlan,
@@ -27,23 +31,23 @@ import {
 } from "../http/sync-protocol.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { ElectricAuthConfigObject } from "../http/auth.ts";
-import {
-  baseCorsHeaders,
-  buildShapeResponseHeaders,
-  computeNextLiveCursor,
-  parseCorsOrigins,
-  SHAPE_HANDLE_HEADER,
-} from "../http/headers.ts";
-import { isTransientDatabaseError, webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
+import { baseCorsHeaders, parseCorsOrigins } from "../http/headers.ts";
+import { webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
 import { isValidShapeOffset } from "../offset.ts";
+import { getOwn } from "../own-keys.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
+import {
+  isInsufficientPrivilegeError,
+  rowSecurityRefusalMessage,
+} from "../pg/row-security.ts";
 import {
   LiveQueryManager,
   LiveQueryQuotaExceededError,
   SnapshotWalBufferOverflowError,
 } from "./live-query-manager.ts";
 import {
+  assertLiveSqlLength,
   ensurePgParserLoaded,
   extractStringList,
   LiveSqlSyntaxError,
@@ -122,8 +126,8 @@ export interface ElectricLiveQueryAuthTransform {
    */
   principalId?: string;
   /**
-   * Override `Cache-Control` visibility (defaults to `"private"` when `authorizeQuery` is active
-   * to prevent cross-user CDN caching, or `"public"` when `"public"` is specified).
+   * Responses default to private. A request that authenticates the server secret
+   * only through a bearer header stays private even when this is set to "public".
    */
   cache?: "private" | "public";
   /** Extra HTTP headers to attach to the `/v1/query` response */
@@ -183,14 +187,12 @@ const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
  * hook's `principalId` (always `principal:...`) cannot produce.
  */
 const SHARED_SECRET_PRINCIPAL_ID = "secret:shared";
-const textEncoder = new TextEncoder();
 
 function jsonStringifyBigIntSafe(value: unknown): string {
   return JSON.stringify(value, (_k, v) =>
     typeof v === "bigint" ? `${v.toString()}n` : v
   );
 }
-let monotonicEtagNonce = 1;
 
 const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
   "sql",
@@ -725,9 +727,11 @@ export function applyLiveQueryAuthTransform(
       const tKey = `${schema}.${table}`;
       if (resolvedByTableKey.has(tKey)) continue;
 
+      // Own members only: a table named `constructor`, `toString` or `__proto__` must not
+      // find Object.prototype's members and pass as an unfiltered policy (issue 306).
       const tp =
-        policiesRecord[tKey] ??
-        (schema === defaultSchema ? policiesRecord[table] : undefined);
+        getOwn(policiesRecord, tKey) ??
+        (schema === defaultSchema ? getOwn(policiesRecord, table) : undefined);
       if (!tp) {
         throw new LiveSqlValidationError(
           `Table "${tKey}" is not permitted by tablePolicies`
@@ -924,11 +928,13 @@ export function createLiveQueryCoreHandler(
       return retryableUnavailablePlan("Sync service is starting replication, retry shortly", sendCacheHeaders);
     }
 
-    const hasValidSecret = checkSecretAuth(
+    const secretSource = secretAuthSource(
       url,
       request.getHeader("authorization"),
       options.secret
     );
+    const hasValidSecret = secretSource !== null;
+    const secretOnlyInHeader = secretSource === "header";
 
     // When no query auth hook can handle this method, enforce `options.secret` if set
     const canDelegateToAuth =
@@ -995,6 +1001,16 @@ export function createLiveQueryCoreHandler(
       }
     }
 
+    // Electric puts subset predicates in the URL (GET) or a separate body
+    // (POST). A normal SQL log page is not a filtered snapshot response.
+    const subsetBody = postBody && url.searchParams.has("offset") &&
+      !("sql" in postBody || "query" in postBody || "name" in postBody) &&
+      ("where" in postBody || "where_expr" in postBody || "order_by" in postBody ||
+       "order_by_expr" in postBody || "limit" in postBody || typeof postBody.offset === "number");
+    if (subsetBody || Array.from(url.searchParams.keys()).some(k => k.startsWith("subset__"))) {
+      return jsonResponse({ message: "Subset snapshots require /v1/shape" }, 400, false);
+    }
+
     let sql = (
       (typeof postBody?.sql === "string" ? postBody.sql : undefined) ??
       (typeof postBody?.query === "string" ? postBody.query : undefined) ??
@@ -1002,6 +1018,16 @@ export function createLiveQueryCoreHandler(
       url.searchParams.get("query") ??
       ""
     ).trim();
+    // Refuse an oversized statement before anything scans or parses it (#70).
+    try {
+      assertLiveSqlLength(sql);
+    } catch (err) {
+      return jsonResponse(
+        { message: (err as Error).message },
+        400,
+        sendCacheHeaders
+      );
+    }
 
     const queryName =
       (typeof postBody?.name === "string" ? postBody.name : undefined) ??
@@ -1122,7 +1148,7 @@ export function createLiveQueryCoreHandler(
         } else if (authRes.andWhere !== undefined) {
           principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
         }
-        if (authRes.cache === "public") {
+        if (authRes.cache === "public" && !secretOnlyInHeader) {
           forcePrivateCache = false;
         }
         extraAuthHeaders = authRes.headers;
@@ -1167,25 +1193,25 @@ export function createLiveQueryCoreHandler(
       url.searchParams.get("offset");
 
     const effectiveSendCache = !forcePrivateCache && sendCacheHeaders;
+    // A sort key encodes the ORDER BY values. A named or rewritten query may
+    // sort by data the caller is never allowed to see, even with a new client.
+    const sortKeys = !queryName && !options.authorizeQuery && url.searchParams.get("sort_keys") === "1";
 
     // Convenience direct snapshot mode (`?format=rows`) returning `{ handle, offset, columns, rows }`
     if (format === "rows") {
       try {
         const { instance } = await liveQueryManager.getOrCreateQuery({
+          sortKeys,
           sql,
           params,
           principalId: quotaPrincipalId,
         });
         return attachExtraHeaders(
-          jsonResponse(
-            {
-              handle: instance.handle,
-              offset: instance.getLatestOffset(),
-              columns: instance.getColumns(),
-              rows: instance.getCurrentOrderedRows(),
-            },
-            200,
-            false
+          snapshotPlan(
+            { ...baseCorsHeaders(), "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+            { handle: instance.handle, offset: instance.getLatestOffset(), columns: instance.getColumns() },
+            "rows",
+            instance.getCurrentOrderedRows()
           ),
           extraAuthHeaders,
           forcePrivateCache
@@ -1208,6 +1234,11 @@ export function createLiveQueryCoreHandler(
         400,
         effectiveSendCache
       );
+    }
+
+    const log = postBody?.log ?? url.searchParams.get("log") ?? "full";
+    if (log !== "full" && log !== "changes_only") {
+      return jsonResponse({ message: "log must be full or changes_only" }, 400, effectiveSendCache);
     }
 
     const isLive =
@@ -1242,6 +1273,7 @@ export function createLiveQueryCoreHandler(
     let handleStale: boolean;
     try {
       const resolved = await liveQueryManager.getOrCreateQuery({
+        sortKeys,
         sql,
         params,
         handle: requestedHandle,
@@ -1259,6 +1291,18 @@ export function createLiveQueryCoreHandler(
         extraAuthHeaders,
         forcePrivateCache
       );
+    }
+
+    if (rawOffset === "-1" && log === "changes_only") {
+      return attachExtraHeaders(initialChangesOnlyPlan({
+        handle: instance.handle,
+        offset: instance.getSnapshotEndOffset(),
+        schemaJson: instance.getSchemaJson(),
+        snapshot: instance.querySnapshotWire(),
+        method: request.method,
+        sendCacheHeaders: effectiveSendCache,
+        ifNoneMatch: request.getHeader("if-none-match"),
+      }), extraAuthHeaders, forcePrivateCache);
     }
 
     const prevCursor = url.searchParams.get("cursor");
@@ -1286,6 +1330,7 @@ export function createLiveQueryCoreHandler(
         instance.isOffsetBelowPurgedWatermark(offset),
       recreateOnInvalidation: async () => {
         const fresh = await liveQueryManager.getOrCreateQuery({
+          sortKeys,
           sql,
           params,
           principalId: quotaPrincipalId,
@@ -1317,7 +1362,6 @@ export function createLiveQueryCoreHandler(
       includeEtagOnLongPoll: false,
       exposeEtagInCors: true,
       includeOffsetInSseUpToDate: false,
-      bumpSseOpOffsetLsn: false,
       sseContentType: "text/event-stream; charset=utf-8",
       sseAccelBufferingNo: true,
     });
@@ -1524,7 +1568,28 @@ function mapQueryErrorToResponse(
       sendCacheHeaders
     );
   }
+  // A table the server cannot follow as Postgres is configured (not in the operator's
+  // publication, replica identity not FULL, dropped meanwhile): the operator has to change
+  // something, and a 5xx would make clients retry forever (#121). A lock timeout is "not
+  // now", not a configuration problem, so it is answered 503 above.
+  if (err instanceof DbConfigurationError && err.type !== "table_lock_timeout") {
+    return jsonResponse({ message: err.message }, 400, sendCacheHeaders);
+  }
+  // The role may not read a table or column the query touches, or row-level security
+  // applies to it (#114): what was asked for is not available, which is no server fault.
+  if (isInsufficientPrivilegeError(err)) {
+    const message = rowSecurityRefusalMessage(err) ?? (err as Error).message;
+    return jsonResponse({ message }, 400, sendCacheHeaders);
+  }
   const message = err instanceof Error ? err.message : String(err);
+  // A value Postgres cannot read (an empty uuid, a date that does not exist, a cast of a
+  // row that holds something else), an invalid pattern, a statement past a limit: the
+  // request's or the data's fault (#313). 400 is final for clients; a 500 made the packaged
+  // client retry for good, each time at the cost of a round of Postgres queries.
+  const sqlState = requestFaultSqlState(err);
+  if (sqlState) {
+    return jsonResponse({ message, code: sqlState }, 400, sendCacheHeaders);
+  }
   if (/does not exist/i.test(message)) {
     return jsonResponse({ message }, 400, sendCacheHeaders);
   }

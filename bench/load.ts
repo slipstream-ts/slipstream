@@ -35,7 +35,7 @@ import {
   type SloThresholds,
   type TransportMode,
 } from "./eval-lib.ts";
-import { REPO_ROOT, envFingerprint, percentile, type EnvFingerprint } from "./lib.ts";
+import { REPO_ROOT, envFingerprint, type EnvFingerprint } from "./lib.ts";
 import { closePg, pgQuery, pgUrl, pgVersion, spawnServer, type BenchServer } from "./pg-support.ts";
 
 export interface LoadOptions {
@@ -63,6 +63,8 @@ export interface LoadTimelinePoint {
   t: number;
   rssMb: number;
   anonRssMb: number;
+  activeSse: number;
+  slotActive: boolean;
   walLagMb: number;
   retainedWalMb: number;
   delivered: number;
@@ -155,7 +157,7 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
   const pgv = await pgVersion();
   if (!pgv) throw new Error("load test needs Postgres (DATABASE_URL / npm run test:setup)");
 
-  const syncLat = new LatencyTracker();
+  const syncLat = new LatencyTracker(undefined, 5000);
   const e2eLat = new LatencyTracker();
   const followers: BenchFollower[] = [];
   const timeline: LoadTimelinePoint[] = [];
@@ -343,6 +345,8 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
             t: Date.now() - t0,
             rssMb: rssKb / 1024,
             anonRssMb: anonRssKb / 1024,
+            activeSse: followers.reduce((n, f) => n + Number(f.sseConnected), 0),
+            slotActive: wal.active,
             walLagMb: wal.walLagMb,
             retainedWalMb: wal.retainedWalMb,
             delivered,
@@ -350,7 +354,7 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
           };
           timeline.push(pt);
           if (timeline.length % 10 === 0) {
-            const recentP99 = percentile(syncLat.recent(5000), 99);
+            const recentP99 = syncLat.recentPercentile(99);
             const walStr = Number.isFinite(pt.walLagMb) ? ` walLag=${pt.walLagMb.toFixed(1)}MB` : "";
             const rssStr = Number.isFinite(pt.rssMb) ? ` rss=${pt.rssMb.toFixed(0)}MB` : "";
             log(
