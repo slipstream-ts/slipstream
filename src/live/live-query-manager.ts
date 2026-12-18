@@ -33,7 +33,7 @@ import {
   prepareShapeWhereFilter,
   type ShapeWireConfig,
 } from "./shape-adapter.ts";
-import { ShapeValidationError } from "../engine/key.ts";
+import { ShapeValidationError, notSyncableMessage } from "../engine/key.ts";
 import { findShapeSubqueryProblems } from "./shape-subquery-checks.ts";
 import { restoreWhereConstants } from "../where/constants.ts";
 import {
@@ -1849,6 +1849,10 @@ export class LiveQueryManager {
       if (!relation) {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
+      // Postgres refuses to publish these tables, and its refusal would surface later as an
+      // error from the publication; say why up front instead (#112).
+      const notSyncable = notSyncableMessage(relation);
+      if (notSyncable) throw new ShapeValidationError("table", notSyncable);
       if (def.where && whereFilter) {
         const prepared = await prepareShapeWhereFilter(whereFilter, relation, this.snapshotProvider);
         whereFilter = prepared.filter;
@@ -3468,6 +3472,8 @@ export class LiveQueryManager {
           validated.relation.schema === qt.schema && validated.relation.table === qt.table
           ? validated.relation
           : await this.readRelation(qt.schema, qt.table, "publish");
+        const notSyncable = rel && notSyncableMessage(rel);
+        if (notSyncable) throw new LiveSqlValidationError(notSyncable);
         if (rel) {
           this.recordKnownRelation(rel);
           preRels.push({ oid: rel.oid, schema: rel.schema, table: rel.table });

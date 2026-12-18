@@ -1906,7 +1906,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     table: string
   ): Promise<RelationInfo | null> {
     const relSql = `
-      SELECT c.oid, c.relreplident, c.relkind
+      SELECT c.oid, c.relreplident, c.relkind, c.relpersistence
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = ${quoteLiteral(schema)}
@@ -1918,6 +1918,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     if (!relRow) return null;
 
     const oid = Number(relRow.oid ?? "0");
+    const notSyncable = notSyncableReason(oid, relRow.relpersistence);
     const replChar = relRow.relreplident ?? "d";
     const replicaIdentity =
       replChar === "d" || replChar === "n" || replChar === "f" || replChar === "i"
@@ -2107,6 +2108,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       children,
       columns,
       ...(defaultCollation ? { defaultCollation } : {}),
+      ...(notSyncable ? { notSyncable } : {}),
       catalogVersion: RELATION_CATALOG_VERSION,
     };
   }
@@ -2230,4 +2232,20 @@ export function collationFromCatalog(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Why Postgres would refuse to publish this table, if it would (`is_publishable_class`):
+ * its changes never reach logical replication, so no shape or live query can follow it.
+ * Objects created by initdb (system catalogs, information_schema) have OIDs below
+ * FirstNormalObjectId (16384).
+ */
+export function notSyncableReason(
+  oid: number,
+  relpersistence: string | null | undefined
+): RelationInfo["notSyncable"] {
+  if (oid > 0 && oid < 16384) return "system";
+  if (relpersistence === "u") return "unlogged";
+  if (relpersistence === "t") return "temporary";
+  return undefined;
 }

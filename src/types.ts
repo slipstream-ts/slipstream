@@ -172,6 +172,11 @@ export interface RelationInfo {
   /** The database's default collation (used for text literals compared to each other). */
   defaultCollation?: PgCollationInfo;
   /**
+   * Set when Postgres cannot publish this table (`is_publishable_class`), so its changes
+   * never reach logical replication: a system catalog, an unlogged or a temporary table.
+   */
+  notSyncable?: "system" | "unlogged" | "temporary";
+  /**
    * Version of the catalog introspection that produced this metadata. Shapes persist their
    * relation, so this tells a restored shape whether fields added later (2: `enumLabels`)
    * would be present if they applied.
