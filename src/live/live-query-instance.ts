@@ -818,7 +818,11 @@ export class LiveQueryInstance {
     return this.lastAccessedAtMs;
   }
 
+  /** Restored handles get a short reconnect window until their first request. */
+  public awaitingReconnect = false;
+
   public touch(nowMs = Date.now()): void {
+    this.awaitingReconnect = false;
     this.lastAccessedAtMs = nowMs;
   }
 
@@ -1973,10 +1977,11 @@ export class LiveQueryInstance {
     ) {
       return false;
     }
+    // Keep the live plan intact if SQLite cannot write under disk pressure.
+    this.ivmStore.deleteQueryAll(this.handle);
     this.circuit = null;
     this.positions = undefined;
     this.statelessPlan = null;
-    this.ivmStore.deleteQueryAll(this.handle);
     this.hibernated = true;
     this.dirtyWhileHibernated = false;
     return true;

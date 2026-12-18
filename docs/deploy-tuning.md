@@ -167,7 +167,7 @@ the numbers.
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | `1` | Each snapshot worker is a separate V8 isolate (tens of MB). Idle workers stop after 30 s either way. `0` runs snapshot queries on the main thread and saves the most memory, but a large initial snapshot then stalls WAL apply and live requests while it streams, so keep it for the tightest boxes. |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | `8`–`16` | SQLite page cache. Shape reads are mostly sequential, so a small cache costs little. |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | leave, or `0` | Mapped file pages show up in RSS but the kernel can drop them. Set `0` if your platform counts page cache against the memory limit and kills the process. |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | lower, for example `1000`, if the default does not fit | Bounds how many shapes and live queries are kept and loaded at startup; see [Live query limits](#live-query-limits). |
+| `ELECTRIC_LIVE_MAX_QUERIES` | automatic | leave unset | Optionally bounds how many shapes and live queries are kept and loaded at startup; see [Live query limits](#live-query-limits). |
 | `MALLOC_ARENA_MAX` | glibc default | `2` | Fewer malloc arenas for SQLite and worker threads; about 50 MB less RSS in the profile. |
 | `NODE_OPTIONS` | – | `--max-old-space-size=160` on 256 MB, `--max-old-space-size=256` on 512 MB | Makes V8 collect garbage before the container limit is hit instead of growing the heap. |
 
@@ -200,16 +200,36 @@ It creates and drops a `memprof_items` table and its own replication slot
 ## Live query limits
 
 Each distinct `/v1/shape` or `/v1/query` subscription (table/filter/columns or SQL plus parameters,
-after auth rewrites) is kept in memory and in SQLite so that clients can follow it. Two limits
-bound how many are kept:
+after auth rewrites) is kept in memory and in SQLite so that clients can follow it. No global count limit is required.
+The server checks resources once a second and checks memory every 16 new queries during bursts.
+Existing subscriptions and wakes can continue when new requests get `503 Retry-After: 1`.
+After a memory refusal, admission resumes when memory returns to the normal range.
+Disk refusals end once free space rises above the critical threshold.
+
+- Below 35% available memory (reserve capped at 512 MiB), or above 70% V8 heap use,
+  the server hibernates idle queries in least-recently-used order. A wake can require
+  a new snapshot. Bun uses available memory with a process RSS check on macOS. Linux containers with a matching
+  cgroup v2 limit get credit for inactive file cache.
+- Below 5% free disk (reserve capped at 512 MiB), the server tries ordinary log
+  compaction on idle handles. At half that reserve it can remove up to eight handles
+  idle for at least an hour per pressure episode. SQLite can reuse pages even when
+  the file stays the same size. Cleanup does at most one operation per second.
+- At 25% available memory (capped at 384 MiB), 80% V8 heap use or half the disk reserve, the server refuses new subscriptions.
+  This cannot bound an individual snapshot or writes to existing queries. If memory
+  is critical during restore, startup retries and then fails to avoid serving stale
+  results or deleting handles based on a transient reading. Restored handles get up
+  to 10 seconds to reconnect before the usual count-based eviction rules apply.
+  The first request restores the full grace period.
+
+The following count limits apply independently.
 
 | Variable | Default | Applies to |
 | :--- | :--- | :--- |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | All shapes and live queries on the server. |
+| `ELECTRIC_LIVE_MAX_QUERIES` | automatic | Optional cap across all shapes and live queries on the server. |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | The queries of one caller identity: the `principalId` your auth hook returns, or a fingerprint of its policies, cookie or `Authorization` header. Callers of the shared `ELECTRIC_SECRET` are one identity that speaks for all of your users, and so is everyone on an `ELECTRIC_INSECURE` server, so only the total applies to them. |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | How long after a client's last request its shape or query still counts as in use. |
 
-`0` turns a limit off. When a new shape or query would go over a limit, the server deletes the least
+`0` turns a count limit off. Resource checks stay enabled. When a new shape or query would go over a limit, the server deletes the least
 recently used query that is not in use. A query is in use while a long-poll or SSE stream is open
 on it and for `ELECTRIC_LIVE_QUERY_GRACE_MS` after its last request, so a client that follows a
 query keeps it between two long-polls. A client that comes back to a deleted query gets

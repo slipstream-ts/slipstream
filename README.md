@@ -276,7 +276,7 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
 | `ELECTRIC_LIVE_IDLE_MS` | off | Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot. |
 | `ELECTRIC_LIVE_EXPIRE_MS` | off | Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap. |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | Most shapes and `/v1/query` live queries kept at once (`0` = no limit). See [live query limits](docs/deploy-tuning.md#live-query-limits) |
+| `ELECTRIC_LIVE_MAX_QUERIES` | automatic | Memory and disk pressure govern new subscriptions. Set a positive value for an additional count cap. See [live query limits](docs/deploy-tuning.md#live-query-limits) |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `ELECTRIC_SECRET` or `ELECTRIC_INSECURE` callers |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
 | `ELECTRIC_LIVE_MAX_EVAL_MS` | `500` | Time budget in milliseconds for one synchronous evaluation step. The evaluator checks periodically and returns 400 when over budget (`0` disables) |

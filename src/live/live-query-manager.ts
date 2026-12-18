@@ -12,6 +12,7 @@
  * - Per-query fault isolation (`isolateQueryError` -> `409 must-refetch`)
  */
 
+import { diskPressure, memoryPressure, type Pressure } from "./query-pressure.ts";
 import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
@@ -260,7 +261,7 @@ export interface LiveQueryManagerOptions {
   /**
    * Hard global cap on total persisted live query handles in memory and SQLite (`byHandle` + `ShapeLogStore` + `SqliteIvmStateStore`).
    * When full, the least recently used query that is not in use (see `queryInUseGraceMs`) is deleted to make room;
-   * if every query is in use, the new one is refused with HTTP 503 (default: `4096`; `0` disables).
+   * if every query is in use, the new one is refused with HTTP 503 (default: automatic pressure checks; `0` disables the count cap).
    */
   maxPersistedQueries?: number;
   /**
@@ -323,7 +324,6 @@ const DEFAULT_MAX_CONCURRENT_SNAPSHOTS = 64;
 const DEFAULT_SNAPSHOT_QUEUE_WAIT_MS = 10_000;
 const DEFAULT_QUEUED_SNAPSHOTS_PER_SLOT = 16;
 const INFLIGHT_WAL_REPLAY_PAGE_SIZE = 128;
-const DEFAULT_MAX_PERSISTED_QUERIES = 4096;
 const DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL = 512;
 const DEFAULT_QUERY_IN_USE_GRACE_MS = 60_000;
 /** At most one log line per kind of limit event in this window. */
@@ -1079,6 +1079,13 @@ export class LiveQueryManager {
   private readonly queuedCreates = new Map<string, Promise<LiveQueryInstance>>();
   private readonly queuedWakes = new Map<string, Promise<void>>();
   private readonly maxPersistedQueries: number;
+  private readonly diskFiles: string[];
+  private pressureTimer?: ReturnType<typeof setInterval>;
+  private disk: Pressure = "normal";
+  private memory: Pressure = "normal";
+  private createsUntilSample = 0;
+  private diskVictims = 0;
+  private compacted = new WeakSet<LiveQueryInstance>();
   private readonly maxPersistedQueriesPerPrincipal: number;
   private readonly queryInUseGraceMs: number;
   private readonly queryLimitLog = new Map<
@@ -1186,6 +1193,9 @@ export class LiveQueryManager {
         this.ownsIvmStore = true;
       }
     }
+    const logFile = (options.store as { filename?: string }).filename;
+    this.diskFiles = [...new Set([logFile, this.ivmStore.filename])]
+      .filter((f): f is string => !!f && f !== ":memory:");
     this.ivmRollsBackWithStore = this.ivmStore.sharesTransactionsWith(
       (
         options.store as unknown as {
@@ -1222,8 +1232,7 @@ export class LiveQueryManager {
       options.maxQueuedSnapshots ??
         this.maxConcurrentSnapshots * DEFAULT_QUEUED_SNAPSHOTS_PER_SLOT
     );
-    this.maxPersistedQueries =
-      options.maxPersistedQueries ?? DEFAULT_MAX_PERSISTED_QUERIES;
+    this.maxPersistedQueries = options.maxPersistedQueries ?? 0;
     this.maxPersistedQueriesPerPrincipal =
       options.maxPersistedQueriesPerPrincipal ??
       DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL;
@@ -1376,6 +1385,7 @@ export class LiveQueryManager {
 
   public close(): void {
     this.closed = true;
+    clearInterval(this.pressureTimer);
     this.rejectSnapshotSlotWaiters();
     if (this.idleSweepTimer) {
       clearInterval(this.idleSweepTimer);
@@ -1400,6 +1410,18 @@ export class LiveQueryManager {
       });
     }
     await this.rehydratedPromise;
+    if (!this.pressureTimer && !this.closed) {
+      this.disk = diskPressure(this.diskFiles);
+      // Embedded users can close the shared SQLite store independently.
+      const ref = new WeakRef(this);
+      const timer = setInterval(() => {
+        const manager = ref.deref();
+        if (!manager || manager.ivmStore.isClosed()) clearInterval(timer);
+        else manager.checkPressure();
+      }, 1000);
+      timer.unref?.();
+      this.pressureTimer = timer;
+    }
   }
 
   /**
@@ -1558,9 +1580,10 @@ export class LiveQueryManager {
       return false;
     }
     if (!evict) return !inst.isHibernated() && this.hibernateInstanceInternal(inst);
+    // If SQLite is full, keep routing WAL to any handle still on disk.
+    this.store.deleteShape(inst.handle);
     this.unregisterInstance(inst);
     inst.invalidate();
-    this.store.deleteShape(inst.handle);
     return true;
   }
 
@@ -2895,8 +2918,11 @@ export class LiveQueryManager {
     inst: LiveQueryInstance,
     nowMs: number
   ): boolean {
-    if (this.inflightWakes.has(inst.handle)) return false;
-    if (nowMs - inst.getLastAccessedAtMs() < this.queryInUseGraceMs) {
+    if (this.inflightWakes.has(inst.handle) || this.queuedWakes.has(inst.handle)) return false;
+    const grace = inst.awaitingReconnect
+      ? Math.min(10_000, this.queryInUseGraceMs)
+      : this.queryInUseGraceMs;
+    if (nowMs - inst.getLastAccessedAtMs() < grace) {
       return false;
     }
     const maybeConsumers = (
@@ -2981,8 +3007,76 @@ export class LiveQueryManager {
     }
   }
 
+  // At most one maintenance operation per tick. Keep scans off the request path.
+  private checkPressure(memory = memoryPressure(), disk = diskPressure(this.diskFiles)): void {
+    if (this.closed || this.draining) return;
+    // After a refusal, wait for a healthy sample before admitting another
+    // burst. A small dip after GC does not mean the working set fits.
+    this.memory = this.memory === "critical" && memory === "high" ? "critical" : memory;
+    this.createsUntilSample = 16;
+    if (disk === "normal" && this.disk !== "normal") {
+      this.diskVictims = 0;
+      this.compacted = new WeakSet();
+    }
+    this.disk = disk;
+    if (disk === "normal" && memory === "normal") return;
+
+    const now = Date.now();
+    let oldest: LiveQueryInstance | undefined;
+    let action: "hibernate" | "compact" | "evict" | undefined;
+    for (const inst of this.byHandle.values()) {
+      if (inst.isInvalidated() || !this.isInstanceIdleForEviction(inst, now)) continue;
+      if (oldest && inst.getLastAccessedAtMs() >= oldest.getLastAccessedAtMs()) continue;
+      if (disk !== "normal" && !this.compacted.has(inst)) {
+        action = "compact";
+      } else if (disk === "critical" && this.diskVictims < 8 &&
+                 now - inst.getLastAccessedAtMs() >= 3_600_000) {
+        action = "evict";
+      } else if (memory !== "normal" && !inst.isHibernated()) {
+        action = "hibernate";
+      } else {
+        continue;
+      }
+      oldest = inst;
+    }
+    if (!oldest) return;
+    try {
+      if (action === "compact") {
+        if (oldest.getLogEntryCount() > this.autoCompactKeepTail) oldest.compact();
+        this.compacted.add(oldest);
+      } else if (action === "evict") {
+        // SQLite can reuse pages without shrinking the file. Never chase a
+        // low filesystem reading by deleting the entire store.
+        if (this.retireIdleInstance(oldest, true)) {
+          this.diskVictims++;
+          this.logQueryLimitEvent("evicted", {
+            limit: "disk",
+            idleForMs: now - oldest.getLastAccessedAtMs(),
+          });
+        }
+      } else {
+        this.retireIdleInstance(oldest, false);
+      }
+    } catch (err) {
+      console.warn("Idle query pressure cleanup failed", err);
+    }
+  }
+
   private enforcePersistentQueryQuotasBeforeCreate(principalId?: string): void {
     const nowMs = Date.now();
+    // Timers can lag behind a burst of small snapshots.
+    if (this.memory !== "critical" && --this.createsUntilSample <= 0) {
+      this.memory = memoryPressure();
+      this.createsUntilSample = 16;
+    }
+    if (this.memory === "critical" || this.disk === "critical") {
+      const resource = this.memory === "critical" ? "memory" : "disk";
+      this.logQueryLimitEvent("refused", {
+        limit: resource,
+        msg: `Low ${resource} headroom, refused a new query with 503`,
+      });
+      throw new LiveQueryQuotaExceededError(`Low ${resource} headroom. Retry later.`);
+    }
     // 1. Per-principal persistent-query quota (`maxPersistedQueriesPerPrincipal`)
     if (principalId && this.maxPersistedQueriesPerPrincipal > 0) {
       const inflightForPrincipal =
@@ -4904,6 +4998,7 @@ export class LiveQueryManager {
         });
 
         if (inst.rehydrateFromShapeMeta(meta)) {
+          inst.awaitingReconnect = true;
           this.registerInstance(inst);
           const instLsn = inst.getGlobalLastSeenLsn();
           if (instLsn > this.globalLastSeenLsn) {
@@ -4998,7 +5093,13 @@ export class LiveQueryManager {
 
     await ensurePgParserLoaded();
 
+    let restoreCount = 0;
     for (const handle of liveHandles) {
+      // Never advance the WAL cursor with only part of the store registered.
+      // Fail before the per-query catch so a transient shortage deletes nothing.
+      if (restoreCount++ % 16 === 0 && memoryPressure() === "critical") {
+        throw new Error("Insufficient memory to restore live queries safely");
+      }
       const meta = this.store.getShapeMeta(handle);
       if (!meta) continue;
       const isLiveSql = meta.definition.table === "__live_sql__";
@@ -5149,6 +5250,7 @@ export class LiveQueryManager {
             inst.rehydrateFromPersistedIvmState(persistedIvm) &&
             this.tryRestoreSharedJoinsFromDisk(inst, pushdowns)
           ) {
+            inst.awaitingReconnect = true;
             this.registerInstance(inst);
             const instLsn = inst.getGlobalLastSeenLsn();
             if (instLsn > this.globalLastSeenLsn) {
@@ -5209,6 +5311,7 @@ export class LiveQueryManager {
             this.unregisterInFlightWalBuffer(walBuf);
           }
           this.replayBufferedWalOnInstance(inst, walBuf);
+          inst.awaitingReconnect = true;
           this.registerInstance(inst);
           const instLsn = inst.getGlobalLastSeenLsn();
           if (instLsn > this.globalLastSeenLsn) {
