@@ -2874,7 +2874,7 @@ export class LiveQueryManager {
     if (handed) this.snapshotSlotsHanded--;
 
     const wakePromise = (async () => {
-      const parsed = await parseLiveSelect(inst.sql, inst.defaultSchema);
+      const parsed = await this.parseSubscription(inst.sql, inst.defaultSchema, inst.shapeConfig);
       const pushdowns =
         this.pushdownsByHandle.get(inst.handle) ??
         extractTablePushdownPredicates({
@@ -3447,6 +3447,22 @@ export class LiveQueryManager {
     }
   }
 
+  // A run of tenant shapes typically differs only in its bound values.
+  // Keep one small syntax tree per manager. All binding, catalog checks,
+  // pushdowns and execution state are still created for each subscription.
+  private lastShapeSyntax?: { schema: string; parsed: ParsedLiveSelect };
+
+  private async parseSubscription(sql: string, schema: string, shape?: ShapeWireConfig) {
+    if (!shape?.whereFilter || !shape.definition?.params || sql.length > 4096) {
+      return parseLiveSelect(sql, schema);
+    }
+    const last = this.lastShapeSyntax;
+    if (last?.schema === schema && last.parsed.sql === sql) return last.parsed;
+    const parsed = await parseLiveSelect(sql, schema);
+    this.lastShapeSyntax = { schema, parsed };
+    return parsed;
+  }
+
   private async createInstanceInternal(
     queryKey: string,
     sql: string,
@@ -3456,7 +3472,7 @@ export class LiveQueryManager {
     defaultSchema?: string
   ): Promise<LiveQueryInstance> {
     const effectiveSchema = defaultSchema ?? this.defaultSchema;
-    const parsed = await parseLiveSelect(sql, effectiveSchema);
+    const parsed = await this.parseSubscription(sql, effectiveSchema, shapeConfig);
     const handle = `${LIVE_HANDLE_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`;
 
     // Pre-fetch relation metadata when `getRelationInfo` is available so:
@@ -5220,7 +5236,7 @@ export class LiveQueryManager {
             definition: meta.definition,
           };
         }
-        const parsed = await parseLiveSelect(sql, schema);
+        const parsed = await this.parseSubscription(sql, schema, shapeConfig);
 
         // Fast Path: Zero-Resnapshot Instant Restart from persisted `SqliteIvmStateStore`!
         // Not for a query that was still loading when the process stopped: commits held
