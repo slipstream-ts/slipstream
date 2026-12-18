@@ -211,7 +211,99 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "Initial Postgres snapshot queries stream in bounded batches (2,000 rows by default) with cooperative yielding and worker threads (`WorkerSnapshotProvider`) so heavy first-time loads never stall live WAL updates or SSE heartbeats. Older duplicate row operations in `shapes.sqlite` are compacted automatically so disk usage stays bounded.",
+          text: "Initial Postgres snapshot queries stream in bounded batches (2,000 rows by default) with cooperative yielding and worker threads (`WorkerSnapshotProvider`) so heavy first-time loads never stall live WAL updates or SSE heartbeats. Slipstream also compacts older duplicate row operations in `shapes.sqlite` to make space for new changes. See [Memory & Disk Pressure](/docs/memory-disk-pressure).",
+        },
+      ],
+    },
+    {
+      slug: "memory-disk-pressure",
+      groupId: "design-philosophy",
+      title: "Memory & Disk Pressure",
+      shortTitle: "Memory & Disk Pressure",
+      description:
+        "How Slipstream keeps existing subscriptions syncing when a small server runs low on memory or disk space.",
+      blocks: [
+        {
+          type: "paragraph",
+          text: "A thousand clients watching the same list can share one subscription. A handful of distinct live joins can each need their own state. That makes subscription count a poor guide to how much work a server can take on. By default, Slipstream checks the resources available to the running process. You can deploy without choosing a global query limit.",
+        },
+        {
+          type: "heading",
+          id: "client-behavior",
+          level: 2,
+          text: "What clients experience",
+        },
+        {
+          type: "paragraph",
+          text: "Imagine a team watching a live orders dashboard when a burst of new reports fills memory. The dashboard can keep receiving updates. Another user opening the same subscription can reuse it. A report that needs a new subscription may have to wait.",
+        },
+        {
+          type: "table",
+          headers: ["Server state", "What Slipstream does"],
+          rows: [
+            ["High memory pressure", "Hibernate idle subscriptions, least recently used first. Keep their handles and offsets. Waking one can require a fresh snapshot."],
+            ["Low disk space", "Compact idle logs so SQLite can reuse pages. If disk space stays critical, remove up to eight handles idle for at least an hour per episode. Returning clients must refetch those subscriptions."],
+            ["Critical memory or disk pressure", "Return `503` with `Retry-After: 1` for new subscriptions. Existing subscriptions and wakes can continue."],
+            ["Recovery", "Resume admitting new subscriptions once memory returns to normal and disk space clears the critical threshold. No restart required."],
+          ],
+        },
+        {
+          type: "heading",
+          id: "resource-checks",
+          level: 2,
+          text: "How Slipstream measures pressure",
+        },
+        {
+          type: "paragraph",
+          text: "On Linux, Slipstream checks available system memory and the limits and usage of the container and its visible parent groups. It uses the strongest pressure signal and estimates how much clean file cache the kernel can reclaim. On macOS, it reads the system pressure level. Node also checks V8 heap usage.",
+        },
+        {
+          type: "paragraph",
+          text: "Slipstream checks once a second and rechecks memory every 16 new subscriptions during bursts. Linux memory notifications can trigger an earlier check. Cleanup runs at most once per second.",
+        },
+        {
+          type: "list",
+          items: [
+            "**Memory.** On a 512 MiB Linux container, high pressure starts at about 179 MiB available and critical pressure at 128 MiB. Those reserves scale with memory (35% and 25%), capped at 512 MiB and 384 MiB. V8 heap usage can also trigger high pressure at 70% and critical pressure at 80%.",
+            "**Disk.** Compaction starts when free space falls to 5% of the volume, capped at 512 MiB. Half that reserve is critical. SQLite can reuse freed pages even if the database file stays the same size.",
+          ],
+        },
+        {
+          type: "heading",
+          id: "verified-deployments",
+          level: 2,
+          text: "Where we tested it",
+        },
+        {
+          type: "paragraph",
+          text: "We ran the Node 24 memory sampler on three cloud services, allocated memory in 16 MiB steps, then released it. These are the first readings we observed at each level, rounded to the nearest MiB.",
+        },
+        {
+          type: "table",
+          headers: ["Service and size", "High", "Critical", "Recovered"],
+          rows: [
+            ["Railway · 0.5 GB", "156 MiB", "109 MiB", "381 MiB"],
+            ["Render · 512 MiB", "173 MiB", "125 MiB", "478 MiB"],
+            ["Fly.io · 512 MiB", "145 MiB", "115 MiB", "352 MiB"],
+          ],
+        },
+        {
+          type: "paragraph",
+          text: "On Render, the host reported about 31 GiB of RAM. Slipstream picked up the 512 MiB service limit. On Railway, it distinguished the 500 MB hard limit from the lower threshold where Linux starts throttling.",
+        },
+        {
+          type: "paragraph",
+          text: "On Fly.io, the 512 MiB Machine exposed about 461 MiB of usable RAM to Linux. There was no separate container memory cap. Slipstream used the memory available inside the VM, so the critical threshold was about 115 MiB.",
+        },
+        {
+          type: "paragraph",
+          text: "In a 256 MiB Docker container we tested the server end to end. Under pressure, new subscriptions received `503` while existing reads returned `200`. After release, new subscriptions returned `200` again. A separate 50,000-request run reopened all 8,159 retained subscriptions after a restart.",
+        },
+        {
+          type: "callout",
+          variant: "note",
+          title: "Leave room for work already in progress",
+          text: "These checks control when new subscriptions start. A large snapshot, a sudden burst of writes, or a memory limit hidden by the host can still exhaust the process’s resources.",
         },
       ],
     },

@@ -1073,3 +1073,47 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
     }
   });
 });
+
+it("skips stored-row reads only when every input to a direct projection is unchanged", async () => {
+  const row = { id: 1, org_id: 10, title: "a", views: 0 };
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new LiveQueryManager({
+    store, snapshotProvider: {
+      async queryTableSnapshot() { return { relation: postsRel, lsn: 1n, rows: [row] }; },
+    },
+  });
+  try {
+    const { instance } = await manager.getOrCreateQuery({
+      sql: "SELECT id, title AS label FROM posts WHERE org_id > 5",
+    });
+    let reads = 0;
+    const read = store.getRowState.bind(store);
+    store.getRowState = (handle, key) => { reads++; return read(handle, key); };
+    const update = (oldRow: RowData | null, newRow: RowData, toast: string[] = []) => ({
+      kind: "update" as const, relation: postsRel, oldRow, newRow,
+      keyRow: null, unchangedToastColumns: new Set(toast),
+    });
+    const edited = { ...row, views: 1 };
+    manager.applyTransaction({ xid: 2, lsn: 2n, commitTimestampUs: 1n, changes: [update(row, edited)] });
+    assert.equal(reads, 0);
+    const renamed = { ...edited, title: "b" };
+    const again = { ...renamed, views: 2 };
+    manager.applyTransaction({ xid: 3, lsn: 3n, commitTimestampUs: 1n,
+      changes: [update(edited, renamed), update(renamed, again)] });
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, label: "b" }]);
+    const moved = { ...again, id: 2 };
+    manager.applyTransaction({ xid: 4, lsn: 4n, commitTimestampUs: 1n, changes: [update(again, moved)] });
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 2, label: "b" }]);
+    reads = 0;
+    manager.applyTransaction({ xid: 5, lsn: 5n, commitTimestampUs: 1n,
+      changes: [update(moved, { id: 2, org_id: 10, views: 3 }, ["title"])] });
+    assert.ok(reads > 0);
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 2, label: "b" }]);
+    manager.applyTransaction({ xid: 6, lsn: 6n, commitTimestampUs: 1n,
+      changes: [update(moved, { ...moved, org_id: 1 })] });
+    assert.deepEqual(instance.getCurrentOrderedRows(), []);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});

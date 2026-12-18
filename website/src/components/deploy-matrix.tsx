@@ -69,7 +69,7 @@ export function DeployMatrix() {
           </div>
 
           <div className="mt-10 border-t border-white/20 pt-4 font-mono text-[11px] text-white/75">
-            NODE.JS 24+ &amp; BUN · ZERO RUNTIME DEPENDENCIES
+            NODE.JS 24+ &amp; BUN · SINGLE PROCESS
           </div>
         </div>
       </div>

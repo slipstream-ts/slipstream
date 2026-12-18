@@ -50,7 +50,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts`,
     meta: "node 24+",
     note: "Run locally in one command against any Postgres with wal_level=logical.",
     code: `DATABASE_URL="postgres://localhost:5432/app" \\
-  HOST=127.0.0.1 ELECTRIC_INSECURE=true npx slipstream-ts@alpha`,
+  HOST=127.0.0.1 ELECTRIC_INSECURE=true npx slipstream-ts`,
   },
 ] as const;
 

@@ -193,7 +193,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO electric_sync;`,
           filename: "terminal",
           code: `DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \\
 HOST=127.0.0.1 ELECTRIC_INSECURE="true" \\
-npx slipstream-ts@alpha`,
+npx slipstream-ts`,
         },
         {
           type: "callout",
