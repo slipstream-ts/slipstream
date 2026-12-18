@@ -54,6 +54,9 @@ it("captures the WAL insert bound alongside worker snapshot visibility", { skip:
     assert.equal(snap.rows.length, 1);
     assert.ok(snap.pgSnapshot?.walInsertLsn);
     assert.ok(snap.pgSnapshot.walInsertLsn >= snap.lsn);
+    const horizon = await provider.getRestoreHorizon();
+    assert.ok(horizon.lsn >= snap.pgSnapshot.walInsertLsn);
+    assert.ok(horizon.xid >= snap.pgSnapshot.xmax);
   } finally {
     await provider.close();
   }

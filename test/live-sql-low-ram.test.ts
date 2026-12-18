@@ -1120,40 +1120,61 @@ it("keeps a persisted shape current past the XID half-range without replaying sn
   }
 });
 
-it("reconciles legacy PostgreSQL fences once and keeps the handle on upgrade", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-fence-"));
-  let snapshots = 0;
-  const start = () => startElectricServer({
-    listenHttp: false, sqlitePath: path.join(dir, "state.db"), liveQueryRehydrateMode: "persisted",
-    snapshotProvider: {
-      async queryTableSnapshot() {
-        snapshots++;
-        return {
-          relation: postsRel, rows: [], lsn: 10n,
-          pgSnapshot: { xmin: 100n, xmax: 100n, xipList: [], walInsertLsn: 12n },
-        };
+for (const distance of [0x7fffffffn, 0x80000000n]) {
+  it(`upgrades legacy fences once and keeps handles at XID distance ${distance}`, async () => {
+    let probes = 0;
+    const retry = distance === 0x7fffffffn;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-fence-"));
+    let snapshots = 0;
+    const start = () => startElectricServer({
+      listenHttp: false, sqlitePath: path.join(dir, "state.db"), liveQueryRehydrateMode: "persisted",
+      snapshotProvider: {
+        async getRestoreHorizon() {
+          probes++;
+          if (retry && probes === 1) throw new Error("temporary outage");
+          return { lsn: 20n, xid: 100n + distance };
+        },
+        async queryTableSnapshot() {
+          snapshots++;
+          return {
+            relation: postsRel, rows: [], lsn: 10n,
+            pgSnapshot: { xmin: 100n, xmax: 100n, xipList: [], walInsertLsn: 12n },
+          };
+        },
       },
-    },
-  });
-  let server = await start();
-  try {
-    const { handle } = await server.shapeManager.getOrCreateShape({
-      schema: "public", table: "posts", replica: "default",
     });
-    const db = (server.store as SqliteShapeLogStore).getSharedSqliteHandle().db;
-    db.exec(`UPDATE ivm_query_state SET fences_json =
-      json_remove(fences_json, '$[0].walInsertLsn', '$.fences[0].walInsertLsn')`);
-    for (let i = 0; i < 2; i++) {
+    let server = await start();
+    try {
+      const handles = [];
+      for (const org of ["1", "2"]) {
+        const shape = await server.shapeManager.getOrCreateShape({
+          schema: "public", table: "posts", replica: "default",
+          where: "org_id = $1", params: { "1": org },
+        });
+        handles.push(shape.handle);
+      }
+      const db = (server.store as SqliteShapeLogStore).getSharedSqliteHandle().db;
+      db.exec(`UPDATE ivm_query_state SET fences_json =
+        json_remove(fences_json, '$[0].walInsertLsn', '$.fences[0].walInsertLsn')`);
+      for (let i = 0; i < 2; i++) {
+        await server.stop();
+        server = await start();
+        for (const handle of handles) assert.ok(server.shapeManager.getShapeByHandle(handle));
+        assert.equal(probes, retry ? 2 : 1);
+        assert.equal(snapshots, distance < 0x80000000n ? 2 : 4);
+      }
+      // A new commit must still reach only the matching tenant after another restart.
+      await server.shapeManager.applyTransaction({
+        xid: 0x80000000 + 101, lsn: 30n, commitTimestampUs: 0n,
+        changes: [{ kind: "insert", relation: postsRel, newRow: { id: "1", title: "post", org_id: "1", views: "0" } }],
+      });
+      assert.deepEqual(handles.map(h => server.store.getAllRowStates(h).size), [1, 0]);
+    } finally {
       await server.stop();
-      server = await start();
-      assert.ok(server.shapeManager.getShapeByHandle(handle));
-      assert.equal(snapshots, 2);
+      fs.rmSync(dir, { recursive: true, force: true });
     }
-  } finally {
-    await server.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
+  });
+}
 
 it("skips stored-row reads only when every input to a direct projection is unchanged", async () => {
   const row = { id: 1, org_id: 10, title: "a", views: 0 };

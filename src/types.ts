@@ -375,6 +375,8 @@ export type PgCanonicalizeResult =
   | { ok: false; error: string };
 
 export interface SnapshotProvider {
+  /** One upgrade probe for persisted snapshots that predate WAL insert bounds. */
+  getRestoreHorizon?(): Promise<{ lsn: bigint; xid: bigint }>;
   queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot>;
   queryTableSnapshotStream?(
     def: ShapeDefinition,

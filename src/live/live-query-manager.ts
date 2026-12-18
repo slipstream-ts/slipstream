@@ -118,6 +118,8 @@ import {
   type DeltaBucket,
 } from "./sqlite-ivm-store.ts";
 
+class RestoreHorizonError extends Error {}
+
 export class SnapshotWalBufferOverflowError extends Error {
   public readonly statusCode = 503;
   constructor(message: string) {
@@ -4490,10 +4492,37 @@ export class LiveQueryManager {
     }));
   }
 
-  private tryRestoreSharedJoinsFromDisk(
+  private restoreHorizon?: { lsn: bigint; xid: bigint };
+
+  private async readRestorableState(handle: string) {
+    const state = this.ivmStore.getQueryState(handle);
+    if (!state?.needsWalBound) return state;
+    if (!this.snapshotProvider.getRestoreHorizon) return null;
+
+    // A later upper bound works too, provided the old snapshot can still
+    // classify every commit up to it without ambiguity in the 32-bit XID.
+    try {
+      this.restoreHorizon ??= await this.snapshotProvider.getRestoreHorizon();
+      const { lsn, xid } = this.restoreHorizon;
+      for (const fence of state.fences) {
+        const snap = fence.pgSnapshot;
+        if (!snap || snap.walInsertLsn !== undefined) continue;
+        if (lsn < fence.snapshotLsn || xid < snap.xmax || xid - snap.xmin >= 0x80000000n) {
+          return null;
+        }
+        snap.walInsertLsn = lsn;
+      }
+      this.ivmStore.saveQueryState(state);
+      return state;
+    } catch (cause) {
+      throw new RestoreHorizonError("Could not upgrade persisted WAL bounds", { cause });
+    }
+  }
+
+  private async tryRestoreSharedJoinsFromDisk(
     inst: LiveQueryInstance,
     pushdowns: ReadonlyMap<string, TablePushdownPredicate>
-  ): boolean {
+  ): Promise<boolean> {
     const sharedDescs = inst.getSharedRightTables();
     if (sharedDescs.size === 0) return true;
 
@@ -4504,7 +4533,7 @@ export class LiveQueryManager {
         restoredEntries.push(existing);
         continue;
       }
-      const persisted = this.ivmStore.getQueryState(desc.sharedHandle);
+      const persisted = await this.readRestorableState(desc.sharedHandle);
       if (!persisted || persisted.fences.length === 0) {
         return false;
       }
@@ -5245,7 +5274,7 @@ export class LiveQueryManager {
         const persistedIvm =
           this.rehydrateMode === "persisted" &&
           !this.store.isShapeRebuilding?.(handle)
-            ? this.ivmStore.getQueryState(handle)
+            ? await this.readRestorableState(handle)
             : null;
 
         // Shapes saved before issue 162 was fixed may have subquery conditions the circuit
@@ -5320,7 +5349,7 @@ export class LiveQueryManager {
           const inst = createInstance();
           if (
             inst.rehydrateFromPersistedIvmState(persistedIvm) &&
-            this.tryRestoreSharedJoinsFromDisk(inst, pushdowns)
+            await this.tryRestoreSharedJoinsFromDisk(inst, pushdowns)
           ) {
             inst.awaitingReconnect = true;
             this.registerInstance(inst);
@@ -5410,6 +5439,8 @@ export class LiveQueryManager {
           walBuf.dispose();
         }
       } catch (err) {
+        // A failed upgrade probe is retryable. Never discard the stored shape.
+        if (err instanceof RestoreHorizonError) throw err;
         this.pendingPublicationRels.delete(handle);
         this.pushdownsByHandle.delete(handle);
         this.ivmStore.deleteQueryAll(handle);

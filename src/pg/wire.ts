@@ -1840,6 +1840,19 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     });
   }
 
+  async getRestoreHorizon(): Promise<{ lsn: bigint; xid: bigint }> {
+    return this.withClient(async (client) => {
+      // Allocate a fresh xid8 *after* reading the insert position. Every
+      // commit through that position must have an earlier transaction ID.
+      const result = await client.query(`
+        WITH position AS MATERIALIZED (SELECT pg_current_wal_insert_lsn() AS lsn)
+        SELECT lsn, pg_current_xact_id()::text AS xid FROM position
+      `);
+      const row = result[0]!.rows[0]!;
+      return { lsn: parseLsn(row.lsn!), xid: BigInt(row.xid!) };
+    });
+  }
+
   async getRelationInfo(
     schema: string,
     table: string

@@ -719,6 +719,7 @@ export interface PersistedTableFenceMeta {
 }
 
 export interface PersistedLiveQueryIvmMeta {
+  readonly needsWalBound?: boolean;
   readonly handle: string;
   readonly queryKey: string;
   readonly executionMode: "stateless" | "dbsp";
@@ -1368,9 +1369,6 @@ export class SqliteIvmStateStore {
         ? parsedJson.planSignature
         : undefined;
 
-    // Old persisted snapshots only recorded the WAL write position. It
-    // cannot prove visibility, so use normal snapshot reconciliation once.
-    if (rawFences.some(f => f.pgSnapshot && f.walInsertLsn === undefined)) return null;
     const fences: PersistedTableFenceMeta[] = rawFences.map((f) => ({
       tableKey: f.tableKey,
       relation: f.relation,
@@ -1386,6 +1384,7 @@ export class SqliteIvmStateStore {
     }));
 
     return {
+      needsWalBound: rawFences.some(f => f.pgSnapshot && f.walInsertLsn === undefined),
       handle: row.handle,
       queryKey: row.query_key,
       executionMode: row.execution_mode,
