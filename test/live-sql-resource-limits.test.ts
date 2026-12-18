@@ -197,6 +197,47 @@ describe("live SQL regular expressions never backtrack", () => {
     assert.ok(regexTest("7", "^[[:alpha:][:alpha:]0-9]$", false));
   });
 
+  it("folds case in bracket expressions the way PostgreSQL does, not in the subject", () => {
+    // [subject, pattern, s ~* pattern] from PostgreSQL 16 (UTF8). Each pattern character
+    // brings its own lower and upper case; the subject is compared as written.
+    const cases: Array<[string, string, boolean]> = [
+      ["ς", "[σ]", false],
+      ["ς", "σ", false],
+      ["σ", "[ς]", false],
+      ["σ", "ς", false],
+      ["Σ", "[ς]", true],
+      ["ς", "[Σ]", false],
+      ["ς", "[^σ]", true],
+      ["K", "[k]", true],
+      ["k", "[K]", true],
+      ["ſ", "[s]", false],
+      ["s", "[ſ]", false],
+      ["ſ", "s", false],
+      ["a", "[[:upper:]]", true],
+      ["A", "[[:lower:]]", true],
+      ["1", "[[:upper:]]", false],
+      ["a", "[^[:upper:]]", false],
+      ["Σ", "[α-ω]", true],
+      ["ς", "[α-ω]", true],
+      ["Σ", "[ς-ς]", true],
+      ["k", "[J-L]", true],
+      ["ǅ", "ǆ", false],
+      ["ǅ", "Ǆ", false],
+      ["ǆ", "ǅ", true],
+      ["Ǆ", "ǅ", true],
+    ];
+    for (const [s, p, ci] of cases) assert.equal(regexTest(s, p, true), ci, `${s} ~* '${p}'`);
+    assert.equal(regexReplace("ςσΣ", "[σ]", "x", "gi"), "ςxx");
+    assert.equal(regexReplace("ςσΣ", "ς", "x", "gi"), "xσx");
+    assert.equal(regexReplace("ſsS", "[s]", "x", "gi"), "ſxx");
+    // Folding a class that spans all of Unicode is charged like any other work.
+    const wide = Array.from({ length: 40_000 }, (_, i) => `[\\x00-\\U0010FFFF]${"x".repeat(i % 3)}`).join("|");
+    assert.throws(
+      () => runWithEvalLimits(DEFAULT_LIVE_EVAL_LIMITS, () => regexTest("x", wide, true)),
+      (err: unknown) => err instanceof LiveQueryLimitError,
+    );
+  });
+
   it("bounds Unicode transitions even when every DFA state already exists", () => {
     const pattern = "^.{200}.{190}$";
     assert.ok(regexTest("a".repeat(390), pattern, false));

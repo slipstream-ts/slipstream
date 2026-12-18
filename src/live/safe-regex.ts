@@ -206,6 +206,56 @@ function normalizeClass(cls: CharClass): CharClass {
   return { negated: cls.negated, ranges, tests: [...new Set(cls.tests)] };
 }
 
+let casedCodePoints: number[] | undefined;
+
+/**
+ * Every code point whose simple lower- or upper-case form is another single code point,
+ * ascending. Unicode has no cased letters above U+1FFFF. Built once, on the first
+ * case-insensitive bracket expression.
+ */
+function casedCodePointList(): number[] {
+  if (!casedCodePoints) {
+    casedCodePoints = [];
+    for (let cp = 0; cp <= 0x1ffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      if (computeCaseVariants(cp).length > 1) casedCodePoints.push(cp);
+    }
+  }
+  return casedCodePoints;
+}
+
+/**
+ * A bracket expression under `~*`, as PostgreSQL builds it: each member brings its own
+ * lower- and upper-case forms (`[σ]` also matches `Σ` but not `ς`, while `[ς]` matches
+ * `Σ`), and `[:upper:]` or `[:lower:]` mean `[:alpha:]`. The subject character is then
+ * compared as it is. One difference is kept on purpose: PostgreSQL leaves a title-case
+ * letter such as `ǅ` out of its own set (`'ǅ' ~* 'ǅ'` is false there); here it matches itself.
+ */
+function foldClass(cls: CharClass): CharClass {
+  const cased = casedCodePointList();
+  const ranges = cls.ranges.slice();
+  for (let i = 0; i < cls.ranges.length; i += 2) {
+    const lo = cls.ranges[i]!;
+    const hi = cls.ranges[i + 1]!;
+    // First cased code point >= lo.
+    let a = 0;
+    let b = cased.length;
+    while (a < b) {
+      const mid = (a + b) >> 1;
+      if (cased[mid]! < lo) a = mid + 1;
+      else b = mid;
+    }
+    let j = a;
+    for (; j < cased.length && cased[j]! <= hi; j++) {
+      for (const v of caseVariants(cased[j]!)) ranges.push(v, v);
+    }
+    // Up to a few thousand per range, and a pattern can hold many classes.
+    chargeEvalSteps(j - a + 1);
+  }
+  const tests = cls.tests.map((t) => (t === POSIX_CLASSES.upper || t === POSIX_CLASSES.lower ? POSIX_CLASSES.alpha! : t));
+  return normalizeClass({ negated: cls.negated, ranges, tests });
+}
+
 /** Membership in a class built by `normalizeClass` (sorted, disjoint ranges). */
 function classHas(cls: CharClass, cp: number): boolean {
   const r = cls.ranges;
@@ -642,6 +692,8 @@ class Compiler {
 
   private readonly flags: RegexFlags;
   private visits = 0;
+  /** A class repeated by `{n}` is compiled n times but folded once. */
+  private readonly foldedClasses = new Map<CharClass, CharClass>();
 
   constructor(flags: RegexFlags) {
     this.flags = flags;
@@ -656,6 +708,15 @@ class Compiler {
     this.b.push(b);
     chargeEvalSteps(1);
     return this.op.length - 1;
+  }
+
+  private folded(cls: CharClass): CharClass {
+    let out = this.foldedClasses.get(cls);
+    if (!out) {
+      out = foldClass(cls);
+      this.foldedClasses.set(cls, out);
+    }
+    return out;
   }
 
   compile(ast: Ast): void {
@@ -686,7 +747,7 @@ class Compiler {
         this.emit(OP_ANY);
         return;
       case "class":
-        this.classes.push(ast.cls);
+        this.classes.push(this.flags.caseInsensitive ? this.folded(ast.cls) : ast.cls);
         this.emit(OP_CLASS, this.classes.length - 1);
         return;
       case "assert":
@@ -889,15 +950,9 @@ function matchesChar(prog: Program, pc: number, cp: number): boolean {
     case OP_CLASS: {
       const cls = prog.classes[prog.a[pc]!]!;
       if (cls.negated && prog.flags.dotExcludesNewline && cp === 0x0a) return false;
-      let hit = classHas(cls, cp);
-      if (!hit && prog.flags.caseInsensitive) {
-        for (const v of caseVariants(cp)) {
-          if (v !== cp && classHas(cls, v)) {
-            hit = true;
-            break;
-          }
-        }
-      }
+      // Case-insensitive classes were folded when compiled (`foldClass`): the subject
+      // character is compared as it is, as PostgreSQL does.
+      const hit = classHas(cls, cp);
       return cls.negated ? !hit : hit;
     }
     default:
