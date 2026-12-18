@@ -210,8 +210,8 @@ let casedCodePoints: number[] | undefined;
 
 /**
  * Every code point whose simple lower- or upper-case form is another single code point,
- * ascending. Unicode has no cased letters above U+1FFFF. Built once, on the first
- * case-insensitive bracket expression.
+ * ascending. Unicode has no cased letters above U+1FFFF. Built once for wide
+ * case-insensitive ranges.
  */
 function casedCodePointList(): number[] {
   if (!casedCodePoints) {
@@ -232,11 +232,20 @@ function casedCodePointList(): number[] {
  * letter such as `ǅ` out of its own set (`'ǅ' ~* 'ǅ'` is false there); here it matches itself.
  */
 function foldClass(cls: CharClass): CharClass {
-  const cased = casedCodePointList();
   const ranges = cls.ranges.slice();
+  function addVariants(cp: number) {
+    for (const v of caseVariants(cp)) if (v !== cp) ranges.push(v, v);
+  }
   for (let i = 0; i < cls.ranges.length; i += 2) {
     const lo = cls.ranges[i]!;
     const hi = cls.ranges[i + 1]!;
+    // Common ranges like [a-z] need no Unicode-wide lookup table.
+    if (hi - lo < 128) {
+      for (let cp = lo; cp <= hi; cp++) addVariants(cp);
+      chargeEvalSteps(hi - lo + 1);
+      continue;
+    }
+    const cased = casedCodePointList();
     // First cased code point >= lo.
     let a = 0;
     let b = cased.length;
@@ -246,9 +255,7 @@ function foldClass(cls: CharClass): CharClass {
       else b = mid;
     }
     let j = a;
-    for (; j < cased.length && cased[j]! <= hi; j++) {
-      for (const v of caseVariants(cased[j]!)) ranges.push(v, v);
-    }
+    for (; j < cased.length && cased[j]! <= hi; j++) addVariants(cased[j]!);
     // Up to a few thousand per range, and a pattern can hold many classes.
     chargeEvalSteps(j - a + 1);
   }
@@ -692,8 +699,7 @@ class Compiler {
 
   private readonly flags: RegexFlags;
   private visits = 0;
-  /** A class repeated by `{n}` is compiled n times but folded once. */
-  private readonly foldedClasses = new Map<CharClass, CharClass>();
+  private readonly classIds = new Map<CharClass, number>();
 
   constructor(flags: RegexFlags) {
     this.flags = flags;
@@ -708,15 +714,6 @@ class Compiler {
     this.b.push(b);
     chargeEvalSteps(1);
     return this.op.length - 1;
-  }
-
-  private folded(cls: CharClass): CharClass {
-    let out = this.foldedClasses.get(cls);
-    if (!out) {
-      out = foldClass(cls);
-      this.foldedClasses.set(cls, out);
-    }
-    return out;
   }
 
   compile(ast: Ast): void {
@@ -746,10 +743,17 @@ class Compiler {
       case "any":
         this.emit(OP_ANY);
         return;
-      case "class":
-        this.classes.push(this.flags.caseInsensitive ? this.folded(ast.cls) : ast.cls);
-        this.emit(OP_CLASS, this.classes.length - 1);
+      case "class": {
+        // A repeated class needs one table entry and one cache charge.
+        let id = this.classIds.get(ast.cls);
+        if (id === undefined) {
+          id = this.classes.length;
+          this.classes.push(this.flags.caseInsensitive ? foldClass(ast.cls) : ast.cls);
+          this.classIds.set(ast.cls, id);
+        }
+        this.emit(OP_CLASS, id);
         return;
+      }
       case "assert":
         this.emit(OP_ASSERT, ast.kind);
         return;
