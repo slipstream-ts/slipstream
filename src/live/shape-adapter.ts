@@ -23,7 +23,6 @@ import type { ShapeLogOffset } from "../offset.ts";
 import { JSON_NULL } from "../pg/oids.ts";
 import { getOwn, hasOwn, setOwn } from "../own-keys.ts";
 import { buildOrderedParamList } from "../pg/wire.ts";
-import { normalizeOutputValue } from "./row-output.ts";
 import type {
   CompactionOptions,
   ReadLogResult,
@@ -288,92 +287,6 @@ export function computeElectricShapeRowKey(
   wireRow: RowData
 ): string {
   return buildRowKey(relation, wireRow);
-}
-
-/** A table without a primary key: a shape row is identified by all of its column values. */
-export function isKeylessRelation(relation: RelationInfo): boolean {
-  return !relation.columns.some((c) => c.isKey);
-}
-
-function sortedJsonMembersDeep(val: unknown): unknown {
-  if (Array.isArray(val)) return val.map(sortedJsonMembersDeep);
-  if (
-    val === null ||
-    typeof val !== "object" ||
-    Object.getPrototypeOf(val) !== Object.prototype
-  ) {
-    return val;
-  }
-  const rec = val as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const k of Object.keys(rec).sort()) {
-    // An own `__proto__` member is data: define it, never assign it.
-    Object.defineProperty(out, k, {
-      value: sortedJsonMembersDeep(rec[k]),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return out;
-}
-
-const isScalarJsonColumn = (col: RelationColumn): boolean =>
-  (col.typeName === "json" || col.typeName === "jsonb") &&
-  (col.dimensions ?? 0) === 0;
-
-/**
- * A row of engine values (`coerceBaseRow`) in the form the circuit outputs its rows
- * (`normalizeOutputValue(..., forWire)`): json scalars as JSON text, int8 as a number or
- * text, JSON null as `"null"`. Keys of keyless rows are printed from this form.
- */
-export function circuitOutputFormOfRow(
-  relation: RelationInfo,
-  engineRow: RowData
-): RowData {
-  const out: RowData = {};
-  for (const col of relation.columns) {
-    const v = getOwn(engineRow, col.name);
-    setOwn(
-      out,
-      col.name,
-      v === undefined ? null : normalizeOutputValue(v, isScalarJsonColumn(col), true)
-    );
-  }
-  return out;
-}
-
-/**
- * Row key of a row of a table without a primary key, from a row in the form the circuit
- * outputs (`circuitOutputFormOfRow` for engine values from `coerceBaseRow`).
- *
- * The key must be the same for the insert of a row and for its delete, but Postgres's text
- * is not available on every path (a delete coming out of the circuit, a move-out) and the
- * engine's own printing differed between paths (`19.90` vs `19.9`, json members in written
- * vs stored order). So the key is printed from the circuit's value on every path, with json
- * members sorted, and the values sent stay Postgres's text (issue 318). Two rows the engine
- * holds as equal (numeric `1.5` and `1.50`) are copies of one row and share a key.
- */
-export function keylessShapeRowKey(
-  relation: RelationInfo,
-  circuitRow: RowData
-): string {
-  const canon: RowData = {};
-  for (const col of relation.columns) {
-    const v = getOwn(circuitRow, col.name);
-    setOwn(
-      canon,
-      col.name,
-      formatElectricWireValue(
-        col.typeName === "json" || col.typeName === "jsonb"
-          ? sortedJsonMembersDeep(v)
-          : v,
-        col,
-        true
-      )
-    );
-  }
-  return buildRowKey(relation, canon);
 }
 
 /**

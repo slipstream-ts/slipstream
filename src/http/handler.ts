@@ -39,13 +39,13 @@ export {
   yieldRawJsonArraySlices,
 };
 import {
+  buildRowKey,
   computeShapeKey,
   getEffectiveKeyColumns,
   parseColumnsParameter,
   parseTableIdentifier,
   ShapeValidationError,
 } from "../engine/key.ts";
-import { shapeRowKeyFromPgRow } from "../live/live-query-instance.ts";
 import type { LiveQueryManager } from "../live/live-query-manager.ts";
 import {
   createLiveQueryShapeBackend,
@@ -981,7 +981,7 @@ async function serveSubsetSnapshotPlan(
       shape.currentRelation.table,
     ];
     const data = result.rows.map((fullRow) => ({
-      key: shapeRowKeyFromPgRow(shape.currentRelation, fullRow),
+      key: buildRowKey(shape.currentRelation, fullRow),
       value: shape.projectExternalRow(fullRow),
       headers: {
         operation: "insert" as const,

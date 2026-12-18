@@ -4,15 +4,9 @@
  * from the engine's number (`19.9`), so the delete named a row nobody held and the row
  * stayed in every client for good. Values were also sent in the engine's form (`real`,
  * `float8`, json, arrays) instead of Postgres's text, unlike on a table with a key.
- *
- * The key is now the key of the row as Postgres printed it on every path (the key any
- * release prints from the row the shape stores, so a deploy can be taken back), and the
- * values sent are Postgres's text. A delete knows only engine values: the shape keeps the
- * text and the wire key under a canonical key printed from the engine values.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -20,15 +14,7 @@ import {
   startElectricServer,
   type RunningElectricServer,
 } from "../src/http/server.ts";
-import {
-  circuitOutputFormOfRow,
-  computeElectricShapeRowKey,
-  keylessShapeRowKey,
-} from "../src/live/shape-adapter.ts";
-import {
-  coerceBaseRow,
-  shapeRowKeyFromPgRow,
-} from "../src/live/live-query-instance.ts";
+import { computeElectricShapeRowKey } from "../src/live/shape-adapter.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import type { RelationColumn, RelationInfo } from "../src/types.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -57,42 +43,6 @@ const rel: RelationInfo = {
     col("a", "int4", 1),
   ],
 };
-
-describe("issue 318: keys of rows of a table without a primary key", () => {
-  it("finds the row from Postgres's text and from the engine value read back", () => {
-    const pg = { n: "1", c: "19.90", r: "0.1", j: '{"b": 2,  "a": {"d": 1, "c": 2}}', a: "{{1,2},{3,4}}" };
-    const canonicalOfText = (row: Record<string, unknown>) =>
-      keylessShapeRowKey(rel, circuitOutputFormOfRow(rel, coerceBaseRow(row, rel)));
-    const engine = circuitOutputFormOfRow(rel, coerceBaseRow(pg, rel));
-    // The ivm store keeps json members sorted; a change carries them in written order.
-    const stored = { ...engine, j: { a: { c: 2, d: 1 }, b: 2 } };
-    const key = canonicalOfText(pg);
-    assert.equal(keylessShapeRowKey(rel, engine), key);
-    assert.equal(keylessShapeRowKey(rel, stored), key);
-    // The circuit outputs a json string as JSON text and JSON null as "null".
-    assert.equal(keylessShapeRowKey(rel, { ...engine, j: '"s"' }), canonicalOfText({ ...pg, j: '"s"' }));
-    assert.equal(keylessShapeRowKey(rel, { ...engine, j: "null" }), canonicalOfText({ ...pg, j: "null" }));
-    assert.notEqual(canonicalOfText({ ...pg, c: "19.91" }), key);
-    assert.notEqual(canonicalOfText({ ...pg, j: '"x"' }), canonicalOfText({ ...pg, j: "null" }));
-    assert.notEqual(canonicalOfText({ ...pg, j: '"null"' }), canonicalOfText({ ...pg, j: "null" }));
-    // An own __proto__ member is data.
-    const protoKeys = ['{}', '{"__proto__": 1}', '{"__proto__": 2}'].map((j) => canonicalOfText({ ...pg, j }));
-    assert.equal(new Set(protoKeys).size, 3);
-  });
-
-  it("names a keyless row on the wire by Postgres's text", () => {
-    const pg = { n: "1", c: "19.90", r: "0.1", j: '{"b": 2}', a: "{1}" };
-    assert.match(shapeRowKeyFromPgRow(rel, pg), /"19\.90"/);
-  });
-
-  it("leaves keys of keyed tables as Postgres's text", () => {
-    const keyed: RelationInfo = {
-      ...rel,
-      columns: rel.columns.map((c) => (c.name === "c" ? { ...c, isKey: true, pkIndex: 0 } : c)),
-    };
-    assert.equal(shapeRowKeyFromPgRow(keyed, { c: "19.90" }), '"public"."prices"/"19.90"');
-  });
-});
 
 const pgAvailable = await probeLivePostgres();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -371,7 +321,7 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
     }
   });
 
-  it("forgets the key of a row that left the shape once the table no longer has it", async () => {
+  it("does not resurrect a row deleted while outside a subquery shape", async () => {
     const t = `${table}_gone`;
     const ids = `${table}_goneids`;
     await admin.query(`CREATE TABLE "${t}" (n int, c numeric(10,2))`);
@@ -391,20 +341,9 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
       await settle(follower, []);
       await admin.query(`DELETE FROM "${t}"`);
       await settle(plain, []);
-      // The server holds its storage exclusively: look once it has stopped.
-      await server.stop();
-      const db = new DatabaseSync(path.join(dir, "shapes.db"), { readOnly: true });
-      try {
-        const held = db
-          .prepare(`SELECT count(*) AS n FROM ivm_base_rows WHERE handle = ? AND table_key = '__shape_wire_key__'`)
-          .get(follower.handle) as { n: number };
-        assert.equal(held.n, 0, "the key of a row no copy of which is left is kept");
-      } finally {
-        db.close();
-        server = await start();
-      }
-      await follower.catchUp();
-      assert.deepEqual(follower.view(), []);
+      await admin.query(`INSERT INTO "${ids}" VALUES (1)`);
+      await admin.query(`INSERT INTO "${t}" VALUES (1, 5.60)`);
+      await settle(follower, [JSON.stringify([["c", "5.60"], ["n", "1"]])]);
     } finally {
       await admin.query(`DROP TABLE IF EXISTS "${t}", "${ids}"`);
     }
@@ -422,6 +361,64 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
     assert.equal(data.length, 1);
     assert.ok(plain.rows.has(data[0]!.key!), `subset key ${data[0]!.key} is not a log key`);
     assert.deepEqual(data[0]!.value, plain.rows.get(data[0]!.key!));
+  });
+
+  it("uses the original decimal scale for deletes and scale-only updates", async () => {
+    const t = table + "_scale";
+    await admin.query(`CREATE TABLE "${t}" (n numeric)`);
+    try {
+      await admin.query(`INSERT INTO "${t}" VALUES (19.90)`);
+      const f = new Follower(base, `table=${t}`);
+      const row = (n: string) => JSON.stringify([["n", n]]);
+      const where = encodeURIComponent(`n IN (SELECT n FROM "${t}")`);
+      const self = new Follower(base, `table=${t}&where=${where}`);
+      await settle(self, [row("19.90")]);
+      await settle(f, [row("19.90")]);
+      await admin.query(`DELETE FROM "${t}"`);
+      await settle(f, []);
+      await admin.query(`INSERT INTO "${t}" VALUES (1.50)`);
+      await settle(f, [row("1.50")]);
+      await admin.query(`UPDATE "${t}" SET n = 1.500`);
+      await settle(f, [row("1.500")]);
+      await settle(self, [row("1.500")]);
+      await admin.query(`INSERT INTO "${t}" VALUES (1.50), (1.500)`);
+      await settle(f, [row("1.50"), row("1.500")]);
+      await admin.query(`DELETE FROM "${t}" WHERE n::text = '1.500'`);
+      await settle(f, [row("1.50")]);
+      await admin.query(`DELETE FROM "${t}"`);
+      await settle(f, []);
+      await admin.query(`INSERT INTO "${t}" VALUES (2.00)`);
+      await settle(f, [row("2.00")]);
+    } finally {
+      await admin.query(`DROP TABLE "${t}"`);
+    }
+  });
+
+  it("retains one key until the last identical copy leaves", async () => {
+    const t = table + "_same";
+    await admin.query(`CREATE TABLE "${t}" (id int, j json)`);
+    try {
+      await admin.query(`INSERT INTO "${t}" VALUES (1, '{"a": 1}'), (1, '{"a": 1}')`);
+      const plain = new Follower(base, `table=${t}`);
+      const where = encodeURIComponent(`id IN (SELECT id FROM "${t}" WHERE id = 1)`);
+      const self = new Follower(base, `table=${t}&where=${where}`);
+      const both = async (values: string[]) => {
+        const rows = values.map(j => JSON.stringify([["id", "1"], ["j", j]])).sort();
+        await settle(plain, rows);
+        await settle(self, rows);
+      };
+      await both(['{"a": 1}']);
+      await admin.query(`UPDATE "${t}" SET j = '{"a":1}' WHERE ctid = (SELECT min(ctid) FROM "${t}")`);
+      await both(['{"a": 1}', '{"a":1}']);
+      await admin.query(`DELETE FROM "${t}" WHERE j::text = '{"a": 1}'`);
+      await both(['{"a":1}']);
+      await admin.query(`UPDATE "${t}" SET j = '{"__proto__":1}'`);
+      await both(['{"__proto__":1}']);
+      await admin.query(`DELETE FROM "${t}"`);
+      await both([]);
+    } finally {
+      await admin.query(`DROP TABLE "${t}"`);
+    }
   });
 
   it("keeps working after a restart", async () => {
