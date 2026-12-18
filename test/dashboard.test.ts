@@ -294,6 +294,28 @@ describe("Built-in /dashboard status page", () => {
     }
   });
 
+  it("allows explicitly open development sync while protecting the dashboard", async () => {
+    const server = await startElectricServer({
+      port: 0,
+      allowUnauthenticatedSync: true,
+      dashboard: { allowUnauthenticated: true },
+      auth: defineAuth({ dashboardPassword: "dev-dashboard", onEvent() {} }),
+      snapshotProvider: makeFakeSnapshotProvider([]),
+    });
+    try {
+      const shape = await fetch(server.url + "/v1/shape?table=items&offset=-1");
+      assert.equal(shape.status, 200);
+      await shape.arrayBuffer();
+      const dashboard = server.url + "/dashboard/api/stats";
+      assert.equal((await fetch(dashboard)).status, 401);
+      const res = await fetch(dashboard, { headers: { authorization: "Bearer dev-dashboard" } });
+      assert.equal(res.status, 200);
+      await res.arrayBuffer();
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("rejects invalid options and requires independent sync authorization", async () => {
     assert.throws(() => normalizeElectricAuth({ tables: {}, dashboardPassword: "  " }), /dashboardPassword/);
     assert.throws(() => normalizeElectricAuth({ onEvent: 1 as never }), /onEvent/);

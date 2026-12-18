@@ -280,6 +280,7 @@ async function main(): Promise<void> {
     secret,
     dashboard,
     auth: loadedAuth,
+    allowUnauthenticatedSync: insecure,
     corsOrigin: process.env.ELECTRIC_CORS_ORIGIN,
     slotName,
     publicationName,

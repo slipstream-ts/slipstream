@@ -176,6 +176,9 @@ export interface ElectricServerConfig {
   /** Most new shapes and live queries waiting for a snapshot slot at once (default 16 per slot). */
   maxQueuedSnapshots?: number;
   auth?: ElectricAuthConfig;
+  /** Permit a settings-only auth file without sync credentials for local development.
+   * Does not bypass configured policies, server secrets or dashboard passwords. */
+  allowUnauthenticatedSync?: boolean;
   authFile?: string;
   corsOrigin?: string | readonly string[];
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
@@ -257,7 +260,7 @@ export async function startElectricServer(
     resolvedAuth.shape || resolvedAuth.query || resolvedAuth.onRequest ||
     resolvedAuth.onDelete || resolvedAuth.onDeleteQuery
   );
-  if (resolvedAuth && !hasRequestHooks && !config.secret &&
+  if (resolvedAuth && !hasRequestHooks && !config.secret && config.allowUnauthenticatedSync !== true &&
       !config.authorizeRequest && !config.authorizeQuery) {
     throw new Error("dashboardPassword and onEvent do not authorize sync requests. Configure a server secret or an auth policy.");
   }
