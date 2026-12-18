@@ -2190,14 +2190,41 @@ export class LiveQueryInstance {
           const rawOld = change.oldRow ?? change.keyRow;
           let resolvedOld: RowData | null = null;
           let oldPassedGate = false;
+          // A partition planned with FULL needs the old tuple even for a move
+          // out. A key alone cannot tell us which owner must retract the row.
+          if (fence.rowGate && fence.relation.replicaIdentity === "f" && !change.oldRow) {
+            throw new Error(`Missing old row for "${tKey}" (REPLICA IDENTITY FULL is required)`);
+          }
+          // The ingestor copies unchanged values from FULL tuples. Prefer
+          // complete WAL images over a potentially pre-partition SQLite row.
+          let needsToast = change.unchangedToastColumns.size > 0;
+          if (needsToast && fence.rowGate && change.oldRow) {
+            needsToast = false;
+            for (const col of change.unchangedToastColumns) {
+              if (getOwn(change.oldRow, col) === undefined || getOwn(change.newRow, col) === undefined) {
+                needsToast = true;
+                break;
+              }
+            }
+          }
+          let oldWasStored = false;
 
-          if (rawOld) {
-            if (change.oldRow && change.unchangedToastColumns.size === 0) {
+          // DEFAULT omits both old tuples on same-key updates. An ungated
+          // table that retains its rows can look up the previous value by PK.
+          if (!rawOld && !fence.rowGate && !fence.elideCompactBaseRows && fence.pkColumns.length) {
+            const old = this.resolveStoredOldRow(fence, change.newRow);
+            if (old.wasStored) {
+              resolvedOld = old.row;
+              oldPassedGate = true;
+            }
+          } else if (rawOld) {
+            if (change.oldRow && !needsToast) {
               resolvedOld = getCoercedOldRow(change, fence.relation, cCache)!;
               oldPassedGate = !fence.rowGate || fence.rowGate(resolvedOld);
             } else {
               const res = this.resolveStoredOldRow(fence, rawOld, cCache);
               resolvedOld = res.row;
+              oldWasStored = res.wasStored;
               oldPassedGate =
                 res.wasStored || !fence.rowGate || fence.rowGate(resolvedOld);
             }
@@ -2205,10 +2232,15 @@ export class LiveQueryInstance {
 
           let effectiveRawNew = change.newRow;
           let coercedNew: RowData;
-          if (change.unchangedToastColumns.size > 0 && resolvedOld) {
+          if (needsToast && resolvedOld) {
             const mergedRawNew: RowData = { ...change.newRow };
             for (const toastCol of change.unchangedToastColumns) {
               if (getOwn(mergedRawNew, toastCol) === undefined) {
+                // Coercion turns absent values into null. Check the raw tuple
+                // before evaluating the predicate, including on a move out.
+                if (fence.rowGate && !oldWasStored && getOwn(rawOld!, toastCol) === undefined) {
+                  throw new Error(`Missing unchanged TOAST value for "${tKey}" (REPLICA IDENTITY FULL is required)`);
+                }
                 setOwn(mergedRawNew, toastCol, getOwn(resolvedOld, toastCol));
               }
             }

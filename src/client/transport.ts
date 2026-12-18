@@ -224,6 +224,49 @@ export class FetchBackoffError extends Error {
   }
 }
 
+/**
+ * The server kept telling the client that its shape was replaced (409 or `must-refetch`), or a cache kept
+ * answering with a handle the client already knows is expired, without the client ever getting a
+ * confirmed answer for the new shape. Usually a cache in front of the server ignores the query string
+ * or keeps serving old first pages. Fatal by default; an `onError` handler can return `{ retry: true }`.
+ */
+export class ShapeResetLoopError extends Error {
+  public readonly resets: number;
+  public readonly lastUrl: string | undefined;
+
+  constructor(prefix: string, resets: number, lastUrl: string | undefined) {
+    const lastRequest = lastUrl ? describeResetRequest(lastUrl) : undefined;
+    super(
+      `${prefix}: the shape was replaced ${resets} times in a row without the client receiving the new ` +
+        `shape; a cache in front of the server is probably answering with an expired shape` +
+        (lastRequest ? ` (last request: ${lastRequest})` : "")
+    );
+    this.name = "ShapeResetLoopError";
+    this.resets = resets;
+    this.lastUrl = lastRequest;
+  }
+}
+
+/** Path and position parameters only: the full address can carry `secret` or user parameters. */
+function describeResetRequest(rawUrl: string): string {
+  try {
+    const url = new URL(rawUrl, "http://client.invalid");
+    const kept = new URLSearchParams();
+    for (const name of ["offset", "handle", EXPIRED_HANDLE_QUERY_PARAM]) {
+      const value = url.searchParams.get(name);
+      if (value !== null) kept.set(name, value);
+    }
+    return `${url.pathname}?${kept.toString()}`;
+  } catch {
+    return "";
+  }
+}
+
+/** Resets in a row (409, `must-refetch`, stale cached answer) before the client gives up. */
+export const MAX_RESETS_WITHOUT_PROGRESS = 8;
+const RESET_BACKOFF_BASE_MS = 100;
+const RESET_BACKOFF_MAX_MS = 5_000;
+
 export class LiveRequestWatchdogTimeoutError extends Error {
   constructor(timeoutMs: number) {
     super(`Electric live request timed out after ${timeoutMs}ms of silence`);
@@ -1061,9 +1104,12 @@ export function applyExpiredHandleAndCacheBuster(
     forceCacheBuster?: boolean;
   }
 ): void {
+  // Sent whenever a first-page request follows an expired handle, also when the client already knows
+  // the new handle from a 409: request builders leave `handle` out at offset -1, so without this the
+  // request would have the exact address of a first visit and a cache could answer it with the old
+  // shape's first page (issue 302).
   if (
     options.expiredHandle &&
-    !options.handle &&
     (options.offset === "-1" || options.offset === "now")
   ) {
     url.searchParams.set(EXPIRED_HANDLE_QUERY_PARAM, options.expiredHandle);
@@ -1144,6 +1190,7 @@ export class ElectricSyncEngine {
   private activeWatchdog: LiveRequestWatchdog | null = null;
   private resumeGateResolve: (() => void) | null = null;
   private loopRunning = false;
+  private resetsWithoutProgress = 0;
   private readonly disposeVisibility: () => void;
   private readonly onExternalAbort = () => this.close();
 
@@ -1307,6 +1354,30 @@ export class ElectricSyncEngine {
     this.upToDate = false;
   }
 
+  /**
+   * Counts a reset (409, `must-refetch`, stale cached answer) that came before any confirmed answer for
+   * the current shape. The first one continues at once (the normal path after a shape is replaced);
+   * later ones wait with a growing delay, and past MAX_RESETS_WITHOUT_PROGRESS the client reports
+   * ShapeResetLoopError instead of asking again.
+   */
+  private async noteResetWithoutProgress(lastUrl: string): Promise<void> {
+    this.resetsWithoutProgress++;
+    if (this.resetsWithoutProgress > MAX_RESETS_WITHOUT_PROGRESS) {
+      const resets = this.resetsWithoutProgress;
+      this.resetsWithoutProgress = 0;
+      throw new ShapeResetLoopError(this.cfg.errorPrefix, resets, lastUrl);
+    }
+    if (this.resetsWithoutProgress < 2) return;
+    const attemptBackoffMs = Math.min(
+      RESET_BACKOFF_BASE_MS * 2 ** (this.resetsWithoutProgress - 2),
+      RESET_BACKOFF_MAX_MS
+    );
+    await abortableSleep(
+      computeRetryDelayMs({ attemptBackoffMs }),
+      this.lifecycleAbort.signal
+    );
+  }
+
   private async waitWhileHeldOrPaused(): Promise<void> {
     while (this.isHeldOrPaused() && !this.closed) {
       await new Promise<void>((resolve) => {
@@ -1352,11 +1423,12 @@ export class ElectricSyncEngine {
         );
         if (watchdog.isAborted()) continue;
 
-        const expiredHandle =
-          !this.currentHandle &&
-          (this.currentOffset === "-1" || this.currentOffset === "now")
-            ? expiredHandlesCache.get(cacheKey)
-            : undefined;
+        const isInitialRequest =
+          this.currentOffset === "-1" || this.currentOffset === "now";
+        // Looked up also when a 409 already named the new handle (issue 302).
+        const expiredHandle = isInitialRequest
+          ? expiredHandlesCache.get(cacheKey)
+          : undefined;
         const useCacheBuster = forceOneShotCacheBuster;
         forceOneShotCacheBuster = false;
 
@@ -1395,6 +1467,7 @@ export class ElectricSyncEngine {
           );
           forceLongPollUntilUpToDate = false;
           backoffMs = 100;
+          await this.noteResetWithoutProgress(reqUrl);
           continue;
         }
 
@@ -1419,13 +1492,12 @@ export class ElectricSyncEngine {
           );
         }
 
-        if (
-          !this.currentHandle &&
-          expiredHandle &&
-          respHandle === expiredHandle
-        ) {
+        // The answer names the handle this request said was expired: a cache answered with the old
+        // shape. Ask again with a cache buster (issue 302).
+        if (expiredHandle && respHandle === expiredHandle) {
           void res.body?.cancel().catch(() => {});
           forceOneShotCacheBuster = true;
+          await this.noteResetWithoutProgress(reqUrl);
           continue;
         }
 
@@ -1444,6 +1516,7 @@ export class ElectricSyncEngine {
           if (proposedSchema) this.currentSchema = proposedSchema;
 
           let receivedBatch = false;
+          let sawMustRefetchInStream = false;
           const sseRes = await consumeSseStreamAtomic({
             body: res.body,
             watchdog,
@@ -1457,9 +1530,11 @@ export class ElectricSyncEngine {
                 watchdog.isAborted()
               );
               forceLongPollUntilUpToDate = false;
+              sawMustRefetchInStream = true;
             },
             onUpToDateBatch: async (rawBatch, committedOffset) => {
               receivedBatch = true;
+              this.resetsWithoutProgress = 0;
               const deserialized = this.deserializeMessages(
                 rawBatch,
                 this.currentSchema
@@ -1486,6 +1561,9 @@ export class ElectricSyncEngine {
             Date.now() - startedAt < 1_000;
           if (sseRes.hadUnflushedMessages || closedEarly) {
             forceLongPollUntilUpToDate = true;
+          }
+          if (sawMustRefetchInStream) {
+            await this.noteResetWithoutProgress(reqUrl);
           }
           continue;
         }
@@ -1533,9 +1611,13 @@ export class ElectricSyncEngine {
             watchdog.isAborted()
           );
           forceLongPollUntilUpToDate = false;
+          await this.noteResetWithoutProgress(reqUrl);
           continue;
         }
 
+        // A successful answer to a request that named its handle confirms the shape on the server. A
+        // first page does not: a cache may hold one of a shape that was replaced since.
+        if (!isInitialRequest) this.resetsWithoutProgress = 0;
         this.setError(null);
         backoffMs = 100;
         if (respHandle) this.currentHandle = respHandle;
@@ -1611,7 +1693,7 @@ export class ElectricSyncEngine {
             ? (directive.retry ?? true)
             : err instanceof FetchBackoffError
               ? isRetryableHttpStatus(err.status)
-              : true;
+              : !(err instanceof ShapeResetLoopError);
 
         if (!shouldRetry) {
           this.stoppedOnFatalError = true;

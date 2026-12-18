@@ -34,6 +34,8 @@ export {
   DEFAULT_LIVE_REQUEST_TIMEOUT_MS,
   EXPIRED_HANDLE_QUERY_PARAM,
   LiveRequestWatchdogTimeoutError,
+  MAX_RESETS_WITHOUT_PROGRESS,
+  ShapeResetLoopError,
   advanceOffsetMonotonic,
   clearShapeCaches,
   computeRetryDelayMs,

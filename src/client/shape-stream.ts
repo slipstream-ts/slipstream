@@ -269,7 +269,9 @@ export class ShapeStream {
     url.searchParams.set("offset", args.offset);
     applyExpiredHandleAndCacheBuster(url, args);
 
-    if (args.handle && args.offset !== "-1" && args.offset !== "now") {
+    // Also at offset -1 once a 409 named the new handle: the address then differs from a first
+    // visit even for a cache that leaves `expired_handle` out of its key (issue 302).
+    if (args.handle && args.offset !== "now") {
       url.searchParams.set("handle", args.handle);
     }
     if (args.isLive) {
