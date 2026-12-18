@@ -71,6 +71,7 @@ import {
 } from "./predicate-pushdown.ts";
 import {
   compileLiveSql,
+  SHAPE_TEXT,
   type CompiledColumnMeta,
   type CompiledLiveSqlCircuit,
   type ExternalSharedDeltaMap,
@@ -95,6 +96,7 @@ import { WaiterRegistry } from "../engine/waiters.ts";
 import {
   computeElectricShapeRowKey,
   computeReplicaUpdatePayload,
+  formatElectricWireValue,
   formatRowForElectricWire,
   projectWireRow,
   type ShapeWireConfig,
@@ -197,7 +199,9 @@ interface TableFence {
   readonly rowGate: CompiledRowGate | null;
   /**
    * When `true` (single-table DBSP query over a `REPLICA IDENTITY FULL` table), compact rows
-   * with no TOAST-eligible varlena values skip `ivm_base_rows` disk storage completely!
+   * with no TOAST-eligible varlena values skip `ivm_base_rows` disk storage completely.
+   * Keyless shapes also skip it because old tuples arrive in full and there is no PK
+   * for a fallback lookup. Multi-table shapes still need rows for retractions.
    */
   readonly elideCompactBaseRows: boolean;
 }
@@ -628,10 +632,35 @@ export class LiveQueryInstance {
       : [this.defaultSchema, "__live_sql__"];
   }
 
+  private isKeylessShapeTable(rel: RelationInfo): boolean {
+    return this.shapeConfig?.schema === rel.schema && this.shapeConfig.table === rel.table &&
+      !rel.columns.some(c => c.isKey);
+  }
+
+  private circuitRelation(rel: RelationInfo): RelationInfo {
+    if (!this.isKeylessShapeTable(rel)) return rel;
+    const text = {
+      name: SHAPE_TEXT, typeName: "text", dimensions: 1, typeOid: 1009,
+      typeMod: -1, isKey: false, pkIndex: -1, notNull: true,
+    };
+    return { ...rel, columns: [...rel.columns, text] };
+  }
+
+  private circuitRow(fence: TableFence, row: RowData, raw: RowData): RowData {
+    const rel = fence.relation;
+    if (fence.pkColumns.length || !this.isKeylessShapeTable(rel)) return row;
+    // The coerced row may be shared by other subscriptions on this WAL change.
+    const text = rel.columns.map(col => {
+      const v = getOwn(raw, col.name);
+      return v === null || typeof v === "string" ? v : formatElectricWireValue(getOwn(row, col.name), col);
+    });
+    return { ...row, [SHAPE_TEXT]: text };
+  }
+
   private hasPrimaryExactNumericColumns(rel: RelationInfo): boolean {
     return rel.columns.some(
       (c) => c.typeName === "numeric" && (c.dimensions ?? 0) === 0
-    );
+    ) && !this.isKeylessShapeTable(rel);
   }
 
   private recordPrimaryRawWireRow(
@@ -648,7 +677,7 @@ export class LiveQueryInstance {
     }
     if (!this.hasPrimaryExactNumericColumns(rel)) return;
     // Key by the coerced tentative wire key so lookup succeeds even when a `numeric`
-    // column is part of the PK or on a PK-less table.
+    // column is part of the PK.
     const lookupKey = computeElectricShapeRowKey(
       rel,
       formatRowForElectricWire(coercedRow, rel)
@@ -1396,9 +1425,10 @@ export class LiveQueryInstance {
       for (const rawRow of rawRows) {
         const coerced = coerceBaseRow(rawRow, fence.relation);
         if (fence.rowGate && !fence.rowGate(coerced)) continue;
-        this.putOrAddBaseRow(fence, coerced, 1);
+        const input = this.circuitRow(fence, coerced, rawRow);
+        this.putOrAddBaseRow(fence, input, 1);
         this.recordPrimaryRawWireRow(fence.relation, coerced, rawRow);
-        gatedBatch.push([coerced, 1]);
+        gatedBatch.push([input, 1]);
       }
       if (gatedBatch.length > 0) {
         circuit.pushTableDeltas(new Map([[tableKey, gatedBatch]]));
@@ -2173,9 +2203,10 @@ export class LiveQueryInstance {
         if (change.kind === "insert") {
           const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
           if (fence.rowGate && !fence.rowGate(coercedNew)) continue;
-          this.putOrAddBaseRow(fence, coercedNew, 1);
+          const input = this.circuitRow(fence, coercedNew, change.newRow);
+          this.putOrAddBaseRow(fence, input, 1);
           this.recordPrimaryRawWireRow(fence.relation, coercedNew, change.newRow);
-          getOrCreateDeltaList(deltasByTable, tKey).push([coercedNew, 1]);
+          getOrCreateDeltaList(deltasByTable, tKey).push([input, 1]);
         } else if (change.kind === "delete") {
           const rawOld = change.oldRow ?? change.keyRow;
           if (!rawOld) continue;
@@ -2188,9 +2219,10 @@ export class LiveQueryInstance {
           if (!wasStored && fence.rowGate && !fence.rowGate(resolvedOld)) {
             continue;
           }
-          this.removeOrSubtractBaseRow(fence, resolvedOld);
+          const input = this.circuitRow(fence, resolvedOld, rawOld);
+          this.removeOrSubtractBaseRow(fence, input);
           this.deletePrimaryRawWireRow(fence.relation, resolvedOld);
-          getOrCreateDeltaList(deltasByTable, tKey).push([resolvedOld, -1]);
+          getOrCreateDeltaList(deltasByTable, tKey).push([input, -1]);
         } else if (change.kind === "update") {
           const rawOld = change.oldRow ?? change.keyRow;
           let resolvedOld: RowData | null = null;
@@ -2246,7 +2278,9 @@ export class LiveQueryInstance {
                 if (fence.rowGate && !oldWasStored && getOwn(rawOld!, toastCol) === undefined) {
                   throw new Error(`Missing unchanged TOAST value for "${tKey}" (REPLICA IDENTITY FULL is required)`);
                 }
-                setOwn(mergedRawNew, toastCol, getOwn(resolvedOld, toastCol));
+                // Preserve the original spelling when FULL supplies the old tuple.
+                const original = rawOld && getOwn(rawOld, toastCol);
+                setOwn(mergedRawNew, toastCol, original ?? getOwn(resolvedOld, toastCol));
               }
             }
             effectiveRawNew = mergedRawNew;
@@ -2319,10 +2353,12 @@ export class LiveQueryInstance {
             list.push([coercedNew, 1]);
           } else {
             if (oldPassedGate && resolvedOld) {
+              resolvedOld = this.circuitRow(fence, resolvedOld, rawOld ?? resolvedOld);
               this.removeOrSubtractBaseRow(fence, resolvedOld);
               list.push([resolvedOld, -1]);
             }
             if (newPassedGate) {
+              coercedNew = this.circuitRow(fence, coercedNew, effectiveRawNew);
               this.putOrAddBaseRow(fence, coercedNew, 1);
               list.push([coercedNew, 1]);
             }
@@ -2776,7 +2812,7 @@ export class LiveQueryInstance {
       if (!meta) {
         throw new Error(`Missing initial snapshot metadata for table "${tKey}"`);
       }
-      relMap.set(tKey, meta.relation);
+      relMap.set(tKey, this.circuitRelation(meta.relation));
       const pkColumns = meta.relation.columns
         .filter((c) => c.isKey)
         .map((c) => c.name);
@@ -2834,11 +2870,22 @@ export class LiveQueryInstance {
    * of keeping that state.
    */
   private persistedPlanSignature(planSignature: string): string {
-    if (!this.shapeConfig || this.baseTables.length !== 1) return planSignature;
-    const parsed = this.ensureParsedSelect();
-    return parsed.physicalRangeVars.length > 1
-      ? `${planSignature};shape-self-subquery-snapshot:2`
-      : planSignature;
+    if (!this.shapeConfig) return planSignature;
+    let signature = planSignature;
+    if (
+      this.baseTables.length === 1 &&
+      this.ensureParsedSelect().physicalRangeVars.length > 1
+    ) {
+      signature += ";shape-self-subquery-snapshot:2";
+    }
+    // Before issue 318 was fixed, a shape on a table without a primary key stored rows under
+    // keys printed from Postgres's text, while deletes named them by the engine's print.
+    // The suffix makes a restart rebuild such a shape and send the corrections.
+    const primary = this.getPrimaryRelation();
+    if (primary && this.isKeylessShapeTable(primary)) {
+      signature += ";shape-keyless-keys:5";
+    }
+    return signature;
   }
 
   private computeBaseRowIdentity(fence: TableFence, row: RowData): string {
@@ -2849,6 +2896,7 @@ export class LiveQueryInstance {
       }
       return k;
     }
+    if (row[SHAPE_TEXT]) return canonicalValueKey(row[SHAPE_TEXT]);
     let k = "FULL";
     for (const col of fence.relation.columns) {
       k += `|${canonicalValueKey(getOwn(row, col.name))}`;
@@ -2930,7 +2978,7 @@ export class LiveQueryInstance {
   ): void {
     if (
       fence.elideCompactBaseRows &&
-      !rowMayContainToastedValues(coercedRow)
+      (coercedRow[SHAPE_TEXT] || !rowMayContainToastedValues(coercedRow))
     ) {
       return;
     }
@@ -2954,7 +3002,7 @@ export class LiveQueryInstance {
   ): void {
     if (
       fence.elideCompactBaseRows &&
-      !rowMayContainToastedValues(coercedRow)
+      (coercedRow[SHAPE_TEXT] || !rowMayContainToastedValues(coercedRow))
     ) {
       return;
     }
