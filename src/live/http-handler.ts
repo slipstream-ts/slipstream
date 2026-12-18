@@ -1000,6 +1000,16 @@ export function createLiveQueryCoreHandler(
       }
     }
 
+    // Electric puts subset predicates in the URL (GET) or a separate body
+    // (POST). A normal SQL log page is not a filtered snapshot response.
+    const subsetBody = postBody && url.searchParams.has("offset") &&
+      !("sql" in postBody || "query" in postBody || "name" in postBody) &&
+      ("where" in postBody || "where_expr" in postBody || "order_by" in postBody ||
+       "order_by_expr" in postBody || "limit" in postBody || typeof postBody.offset === "number");
+    if (subsetBody || Array.from(url.searchParams.keys()).some(k => k.startsWith("subset__"))) {
+      return jsonResponse({ message: "Subset snapshots require /v1/shape" }, 400, false);
+    }
+
     let sql = (
       (typeof postBody?.sql === "string" ? postBody.sql : undefined) ??
       (typeof postBody?.query === "string" ? postBody.query : undefined) ??
@@ -1341,7 +1351,6 @@ export function createLiveQueryCoreHandler(
       includeEtagOnLongPoll: false,
       exposeEtagInCors: true,
       includeOffsetInSseUpToDate: false,
-      bumpSseOpOffsetLsn: false,
       sseContentType: "text/event-stream; charset=utf-8",
       sseAccelBufferingNo: true,
     });
