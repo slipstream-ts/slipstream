@@ -167,7 +167,7 @@ export default defineAuth({
           type: "table",
           headers: ["Event", "When it fires", "Details"],
           rows: [
-            ["`memory_pressure`, `disk_pressure`", "A pressure level changes.", "`previousLevel`, `level` (normal, high or critical), `queryCount`, `rssBytes`, `heapUsedBytes` and available memory or disk bytes when known."],
+            ["`memory_pressure`, `disk_pressure`", "A pressure level changes.", "`previousLevel`, `level` (normal, high or critical), `queryCount`, `rssBytes`, `heapUsedBytes` and `memorySource` (cgroup, host, macos, runtime or heap). `availableMemoryBytes` and `availableDiskBytes` come from the admission checks when known. macOS pressure levels have no byte estimate."],
             ["`replication_disconnected`", "An established replication stream drops.", "One alert per outage. Initial startup and intentional shutdown are excluded."],
             ["`replication_reconnected`", "Replication resumes after an outage.", "`downtimeMs`. After a storage failure, recovery waits for a successful commit."],
             ["`replication_lag`", "Unconfirmed WAL reaches 64 MiB or falls back to 16 MiB.", "`level` (high or normal) and `lagBytes`."],

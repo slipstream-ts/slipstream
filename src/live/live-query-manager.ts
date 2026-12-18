@@ -13,7 +13,8 @@
  */
 
 import { createEventReporter, type EventHook } from "../server-events.ts";
-import { diskSample, memoryPressure, type Pressure } from "./query-pressure.ts";
+import { memorySample, refreshDarwinPressure, watchMemory, type MemorySample, type Pressure } from "./memory-pressure.ts";
+import { diskSample } from "./query-pressure.ts";
 import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
@@ -1084,6 +1085,7 @@ export class LiveQueryManager {
   /** @internal Shared by the HTTP and replication paths. */
   readonly events?: ReturnType<typeof createEventReporter>;
   private readonly diskFiles: string[];
+  private stopWatchingMemory?: () => void;
   private pressureTimer?: ReturnType<typeof setInterval>;
   private disk: Pressure = "normal";
   private memory: Pressure = "normal";
@@ -1392,6 +1394,7 @@ export class LiveQueryManager {
   public close(): void {
     this.closed = true;
     clearInterval(this.pressureTimer);
+    this.stopWatchingMemory?.();
     this.rejectSnapshotSlotWaiters();
     if (this.idleSweepTimer) {
       clearInterval(this.idleSweepTimer);
@@ -1418,16 +1421,26 @@ export class LiveQueryManager {
     await this.rehydratedPromise;
     if (!this.pressureTimer && !this.closed) {
       const sample = diskSample(this.diskFiles);
-      this.updatePressure(memoryPressure(), sample.level, sample.availableDiskBytes);
+      this.updatePressure(memorySample(), sample.level, sample.availableDiskBytes);
       // Embedded users can close the shared SQLite store independently.
       const ref = new WeakRef(this);
+      const stop = watchMemory(() => {
+        const manager = ref.deref();
+        if (manager && !manager.closed && !manager.ivmStore.isClosed()) manager.updatePressure(memorySample(), manager.disk);
+      });
+      this.stopWatchingMemory = stop;
       const timer = setInterval(() => {
         const manager = ref.deref();
-        if (!manager || manager.ivmStore.isClosed()) clearInterval(timer);
-        else {
-          const sample = diskSample(manager.diskFiles);
-          manager.checkPressure(memoryPressure(), sample.level, sample.availableDiskBytes);
+        if (!manager || manager.ivmStore.isClosed()) {
+          stop();
+          clearInterval(timer);
+          return;
         }
+        const probe = refreshDarwinPressure();
+        if (probe) void probe.then(() => {
+          if (!manager.closed && !manager.ivmStore.isClosed()) manager.samplePressure();
+        });
+        else manager.samplePressure();
       }, 1000);
       timer.unref?.();
       this.pressureTimer = timer;
@@ -3018,11 +3031,18 @@ export class LiveQueryManager {
     }
   }
 
-  private updatePressure(memory: Pressure, disk: Pressure, availableDiskBytes?: number): void {
+  private samplePressure(): void {
+    const disk = diskSample(this.diskFiles);
+    this.checkPressure(memorySample(), disk.level, disk.availableDiskBytes);
+  }
+
+  private updatePressure(input: MemorySample | Pressure, disk: Pressure, availableDiskBytes?: number): void {
+    const sample = typeof input === "string" ? undefined : input;
+    let memory = typeof input === "string" ? input : input.level;
     // After a refusal wait for a healthy sample before admitting another burst.
     if (this.memory === "critical" && memory === "high") memory = "critical";
-    this.events?.pressure("memory_pressure", this.memory, memory, this.byHandle.size);
-    this.events?.pressure("disk_pressure", this.disk, disk, this.byHandle.size, availableDiskBytes);
+    this.events?.pressure("memory_pressure", this.memory, memory, this.byHandle.size, undefined, sample);
+    this.events?.pressure("disk_pressure", this.disk, disk, this.byHandle.size, availableDiskBytes, sample);
     if (disk === "normal" && this.disk !== "normal") {
       this.diskVictims = 0;
       this.compactionAttempted = new WeakSet();
@@ -3033,9 +3053,10 @@ export class LiveQueryManager {
   }
 
   // At most one maintenance operation per tick. Keep scans off the request path.
-  private checkPressure(memory: Pressure, disk: Pressure, availableDiskBytes?: number): void {
+  private checkPressure(input: MemorySample | Pressure, disk: Pressure, availableDiskBytes?: number): void {
     if (this.closed || this.draining) return;
-    this.updatePressure(memory, disk, availableDiskBytes);
+    this.updatePressure(input, disk, availableDiskBytes);
+    const memory = this.memory;
     if (disk === "normal" && memory === "normal") return;
 
     const now = Date.now();
@@ -3087,7 +3108,7 @@ export class LiveQueryManager {
     const nowMs = Date.now();
     // Timers can lag behind a burst of small snapshots.
     if (this.memory !== "critical" && --this.createsUntilSample <= 0) {
-      this.updatePressure(memoryPressure(), this.disk);
+      this.updatePressure(memorySample(), this.disk);
     }
     if (this.memory === "critical" || this.disk === "critical") {
       const resource = this.memory === "critical" ? "memory" : "disk";
@@ -5100,6 +5121,7 @@ export class LiveQueryManager {
   }
 
   private async rehydratePersistedQueries(): Promise<void> {
+    await refreshDarwinPressure();
     recoverInterruptedSnapshotRewrites(this.store);
     const handles = this.store.listHandles();
     let liveHandles = handles.filter((h) => !this.byHandle.has(h));
@@ -5125,7 +5147,7 @@ export class LiveQueryManager {
     for (const handle of liveHandles) {
       // Never advance the WAL cursor with only part of the store registered.
       // Fail before the per-query catch so a transient shortage deletes nothing.
-      if (restoreCount++ % 16 === 0 && memoryPressure() === "critical") {
+      if (restoreCount++ % 16 === 0 && memorySample().level === "critical") {
         throw new Error("Insufficient memory to restore live queries safely");
       }
       const meta = this.store.getShapeMeta(handle);

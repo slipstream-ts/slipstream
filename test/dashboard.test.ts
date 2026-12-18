@@ -245,7 +245,7 @@ describe("Built-in /dashboard status page", () => {
       assert.equal(res.status, 200);
       await res.arrayBuffer();
       const manager = server.liveQueryManager;
-      manager["checkPressure"]("high", "normal");
+      manager["checkPressure"]({ level: "high", source: "cgroup", availableMemoryBytes: 12345 }, "normal");
       manager["checkPressure"]("high", "normal");
       manager["checkPressure"]("critical", "critical");
       manager["checkPressure"]("high", "critical");
@@ -259,6 +259,8 @@ describe("Built-in /dashboard status page", () => {
         ["memory_pressure", "critical", "normal"],
         ["disk_pressure", "critical", "normal"],
       ]);
+      assert.equal(events[0]!.memorySource, "cgroup");
+      assert.equal(events[0]!.availableMemoryBytes, 12345);
       assert.ok(events[0]!.rssBytes > 0);
       assert.equal(events[0]!.queryCount, 0);
       assert.ok(!JSON.stringify(events).includes("private-dashboard"));

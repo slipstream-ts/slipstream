@@ -1,4 +1,4 @@
-import type { Pressure } from "./live/query-pressure.ts";
+import type { MemorySample, Pressure } from "./live/memory-pressure.ts";
 
 type PressureDetails = {
   previousLevel: Pressure;
@@ -6,7 +6,8 @@ type PressureDetails = {
   queryCount: number;
   rssBytes: number;
   heapUsedBytes: number;
-  /** Runtime estimate before adjusting for reclaimable container cache. */
+  memorySource?: MemorySample["source"];
+  /** System headroom from the admission sample, when available. */
   availableMemoryBytes?: number;
   availableDiskBytes?: number;
 };
@@ -56,14 +57,15 @@ export function createEventReporter(hook: EventHook) {
       previousLevel: Pressure,
       level: Pressure,
       queryCount: number,
-      availableDiskBytes?: number
+      availableDiskBytes?: number,
+      sample?: MemorySample
     ) {
       if (previousLevel === level) return;
       const { rss, heapUsed } = process.memoryUsage();
       emit({
         type, previousLevel, level, queryCount, availableDiskBytes,
         rssBytes: rss, heapUsedBytes: heapUsed,
-        availableMemoryBytes: process.availableMemory?.(),
+        memorySource: sample?.source, availableMemoryBytes: sample?.availableMemoryBytes,
       });
     },
     disconnected() {
