@@ -401,13 +401,36 @@ const CONNECTION_ERROR_MESSAGE = new RegExp(
 const TRANSIENT_CONNECTION_MESSAGE =
   /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
 
+/** The SQLSTATE of a Postgres error, also after crossing the snapshot worker as a plain `Error`. */
+function sqlStateOf(err: Error): string | undefined {
+  return err instanceof PostgresQueryError
+    ? err.code
+    : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
+}
+
+/**
+ * SQLSTATE classes that mean the statement, or a value it reads, cannot be answered as
+ * written, so sending it again fails the same way (#313):
+ * `22` data exception (a value Postgres cannot read for the type: an empty uuid, a date that
+ * does not exist, an enum label that is not declared, an invalid regular expression 2201B,
+ * a cast of a row's text that holds something else), `21` cardinality (a scalar subquery
+ * that returns two rows), `42` syntax error or access rule violation, `54` program limit
+ * exceeded, `0A` feature not supported. They are the request's or the data's fault, never
+ * the server's: answered with 400, which clients take as final, as `/v1/shape` does.
+ */
+const REQUEST_FAULT_SQLSTATE = /^(?:0A|21|22|42|54)[0-9A-Z]{3}$/;
+
+/** The SQLSTATE when `err` is a Postgres error that the request or its data caused, else undefined. */
+export function requestFaultSqlState(err: unknown): string | undefined {
+  if (!(err instanceof Error)) return undefined;
+  const sqlState = sqlStateOf(err);
+  return sqlState && REQUEST_FAULT_SQLSTATE.test(sqlState) ? sqlState : undefined;
+}
+
 export function isTransientDatabaseError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err instanceof PostgresConnectionError) return true;
-  const sqlState =
-    err instanceof PostgresQueryError
-      ? err.code
-      : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
+  const sqlState = sqlStateOf(err);
   // The wire wrapper can mistake the five-letter socket errno EPIPE for a SQLSTATE.
   if (sqlState) return sqlState === "EPIPE" || TRANSIENT_SQLSTATE.test(sqlState);
   if (CONNECTION_ERROR_MESSAGE.test(err.message)) return true;
