@@ -123,7 +123,7 @@ export interface ElectricServerConfig {
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
   maxActiveQueries?: number;
-  /** Total live queries kept (default `ELECTRIC_LIVE_MAX_QUERIES`, else 4096; `0` = no limit). */
+  /** Total live queries kept (default `ELECTRIC_LIVE_MAX_QUERIES`, else automatic; `0` = no count cap). */
   maxPersistedQueries?: number;
   /** Live queries kept per caller identity (default `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY`, else 512; `0` = no limit). */
   maxPersistedQueriesPerPrincipal?: number;

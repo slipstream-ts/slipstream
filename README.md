@@ -47,6 +47,18 @@ Five runs per version against [the previous implementation](https://github.com/W
 
 The requested rows must still fit in memory. A single row can exceed the batch target. The direct `/v1/query?format=rows` endpoint streams large JSON responses after materializing the result. Callers using `response.json()` still buffer that whole document.
 
+## Automatic memory and disk management
+
+A filtered list and a live join can have very different memory costs. Slipstream checks the memory and disk space available to the server, so you can start without choosing a global subscription limit.
+
+- **Memory gets tight.** Slipstream hibernates idle subscriptions, least recently used first. Their handles survive, though waking one can require a new snapshot.
+- **Disk space runs low.** Slipstream compacts idle logs first. If space stays critical, it can remove up to eight handles idle for at least an hour per pressure episode.
+- **Either resource becomes critical.** Existing subscriptions can keep syncing. Requests that would create a new subscription get `503 Retry-After: 1`. Admission resumes automatically as resources recover.
+
+We verified memory detection and recovery on **Railway (0.5 GB)**, **Render (512 MiB)**, and **Fly.io (512 MiB Machine)**. In **Docker (256 MiB)**, we also verified that new subscriptions received a 503 while existing reads returned 200, then new subscriptions succeeded after recovery.
+
+A single large snapshot or a sudden spike can still exhaust memory. See [Memory & Disk Pressure](https://slipstream-ts.com/docs/memory-disk-pressure) for the test results and [deployment tuning](docs/deploy-tuning.md#live-query-limits) for thresholds and optional limits.
+
 ## Local Quick Start
 
 Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because the server uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
@@ -276,7 +288,7 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
 | `ELECTRIC_LIVE_IDLE_MS` | off | Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot. |
 | `ELECTRIC_LIVE_EXPIRE_MS` | off | Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap. |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | Most shapes and `/v1/query` live queries kept at once (`0` = no limit). See [live query limits](docs/deploy-tuning.md#live-query-limits) |
+| `ELECTRIC_LIVE_MAX_QUERIES` | automatic | Memory and disk pressure govern new subscriptions. Set a positive value for an additional count cap. See [live query limits](docs/deploy-tuning.md#live-query-limits) |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `ELECTRIC_SECRET` or `ELECTRIC_INSECURE` callers |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
 | `ELECTRIC_LIVE_MAX_EVAL_MS` | `500` | Time budget in milliseconds for one synchronous evaluation step. The evaluator checks periodically and returns 400 when over budget (`0` disables) |
