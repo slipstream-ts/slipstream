@@ -623,6 +623,12 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape(`ARRAY[ch] IN ('{"a  "}', '{z}')`),
     shape(`coalesce(NULL::bpchar[], '{"a  "}')::text[] = ARRAY[ch::text]`),
     shape(`(ARRAY[ch] || vc)::text[] = ARRAY[ch::text, ch::text]`),
+    // BETWEEN array literals next to a char(n)[] compares their elements without the padding.
+    shape(`chs BETWEEN '{"a  ",zz}' AND '{"a  ",zz}'`),
+    shape(`chs BETWEEN SYMMETRIC '{"a  ",zz}' AND '{"a ",zz}'`),
+    // A char(n)[] or a row with char(n) fields cast to text prints the padding.
+    valueQuery("SELECT id, (chs::text LIKE '%  %')::text AS v FROM {t}"),
+    valueQuery("SELECT id, (v::text LIKE '%a  %')::text AS v FROM (SELECT id, ROW(ch) AS v FROM {t}) s"),
     // ARRAY[ch] || vc is a char(n)[]: its varchar element loses its padding.
     valueQuery("SELECT id, ((ARRAY[ch] || vc)[2]::text = ch::text)::text AS v FROM {t}"),
     // UNION ALL of rows with other field types keeps each branch's fields as compared.

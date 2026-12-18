@@ -1548,10 +1548,15 @@ function evalExpr(
       const rawLow = evalExpr(ast.low, row, params, colMap, subqueryValues, precompiled);
       const rawHigh = evalExpr(ast.high, row, params, colMap, subqueryValues, precompiled);
       // Each half has its own value: only a half that compares as bpchar trims it.
-      const vLow = asArrayOf(bpLow ? trimBpcharValue(rawV) : rawV, btwElem);
-      const vHigh = asArrayOf(bpHigh ? trimBpcharValue(rawV) : rawV, btwElem);
-      const low = asArrayOf(bpLow ? trimBpcharValue(rawLow) : rawLow, btwElem);
-      const high = asArrayOf(bpHigh ? trimBpcharValue(rawHigh) : rawHigh, btwElem);
+      // An array literal is parsed first, so its elements (not the whole literal) are trimmed.
+      const half = (bp: boolean, v: unknown) => {
+        const parsed = asArrayOf(v, btwElem);
+        return bp ? trimBpcharValue(parsed) : parsed;
+      };
+      const vLow = half(bpLow, rawV);
+      const vHigh = half(bpHigh, rawV);
+      const low = half(bpLow, rawLow);
+      const high = half(bpHigh, rawHigh);
 
       // Each bound is compared in its own domain, as Postgres resolves `x >= low` and
       // `x <= high` separately. (a, b) BETWEEN (1, 2) AND (3, 4) is two row comparisons.

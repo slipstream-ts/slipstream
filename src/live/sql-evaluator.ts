@@ -14,6 +14,7 @@ import type {
   RowExpr,
   SortBy,
   SubLink,
+  TypeCast,
   TypeName,
   WindowDef,
 } from "libpg-query";
@@ -1179,7 +1180,12 @@ export function evalSqlExpr(
   }
 
   if ("TypeCast" in node && node.TypeCast) {
-    const inner = evalSqlExpr(node.TypeCast.arg, tuple, ctx);
+    const arg = node.TypeCast.arg;
+    // A char(n)[] (or a row with char(n) fields) cast to text is printed as Postgres prints
+    // it, its elements keeping their padding (`chs::text` is '{"a  "}') (#309).
+    const inner = castPrintsPadding(node.TypeCast, ctx)
+      ? evalPaddedText(arg, tuple, ctx)
+      : evalSqlExpr(arg, tuple, ctx);
     return castSqlValue(inner, node.TypeCast.typeName);
   }
 
@@ -1916,6 +1922,19 @@ function readResolvedColumn(
   const shape = res.kind === "local" || res.kind === "outer" ? res.padShape : undefined;
   if (typeof shape === "object") return applyPadShape(shape, v);
   return v;
+}
+
+/**
+ * Whether a cast prints its array or row argument as text, so that the elements (or fields)
+ * of char(n) type keep their padding: a scalar text/varchar/name target of a char(n)[] or of
+ * a row with char(n) fields.
+ */
+function castPrintsPadding(tc: TypeCast, ctx: EvalContext): boolean {
+  const tn = tc.typeName;
+  if (!tc.arg || (tn?.arrayBounds?.length ?? 0) > 0) return false;
+  const target = extractQualifiedNameLast(tn?.names ?? [])?.toLowerCase();
+  if (target !== "text" && target !== "varchar" && target !== "name") return false;
+  return arrayStringKind(tc.arg, ctx) === "bpchar" || typeof padShapeOf(tc.arg, ctx) === "object";
 }
 
 /** `v` without the char(n) padding `shape` says it holds. */
