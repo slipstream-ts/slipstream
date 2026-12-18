@@ -47,6 +47,18 @@ Five runs per version against [the previous implementation](https://github.com/W
 
 The requested rows must still fit in memory. A single row can exceed the batch target. The direct `/v1/query?format=rows` endpoint streams large JSON responses after materializing the result. Callers using `response.json()` still buffer that whole document.
 
+## Automatic memory and disk management
+
+A filtered list and a live join can have very different memory costs. Slipstream checks the memory and disk space available to the server, so you can start without choosing a global subscription limit.
+
+- **Memory gets tight.** Slipstream hibernates idle subscriptions, least recently used first. Their handles survive, though waking one can require a new snapshot.
+- **Disk space runs low.** Slipstream compacts idle logs first. If space stays critical, it can remove up to eight handles idle for at least an hour per pressure episode.
+- **Either resource becomes critical.** Existing subscriptions can keep syncing. Requests that would create a new subscription get `503 Retry-After: 1`. Admission resumes automatically as resources recover.
+
+We verified memory detection and recovery on **Railway (0.5 GB)** and **Render (512 MiB)**. In **Docker (256 MiB)**, we also verified that new subscriptions received a 503 while existing reads returned 200, then new subscriptions succeeded after recovery.
+
+A single large snapshot or a sudden spike can still exhaust memory. See [Memory & Disk Pressure](https://slipstream-ts.com/docs/memory-disk-pressure) for the test results and [deployment tuning](docs/deploy-tuning.md#live-query-limits) for thresholds and optional limits.
+
 ## Local Quick Start
 
 Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because the server uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
