@@ -16,7 +16,7 @@ export const CLIENTS_GROUP: DocGroup = {
       blocks: [
         {
           type: "paragraph",
-          text: "Point **TanStack DB** (`@tanstack/react-db` + `@tanstack/electric-db-collection`) at `/v1/query` to stream arbitrary live SQL (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`) directly into reactive client collections. `electric-ts` maintains your query incrementally on the server and pushes minimal diffs over HTTP/2.",
+          text: "Point **TanStack DB** (`@tanstack/react-db` + `@tanstack/electric-db-collection`) at `/v1/query` to stream arbitrary live SQL (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`) directly into reactive client collections. Slipstream maintains your query incrementally on the server and pushes minimal diffs over HTTP/2.",
         },
         {
           type: "heading",
@@ -185,14 +185,14 @@ export function Todos() {
             "**`JOIN`s**: `INNER JOIN` and `LEFT JOIN` with incremental equijoin maintenance.",
             "**`GROUP BY` & aggregates**: O(1) algebraic `COUNT`, `SUM`, `AVG` and O(log U) B-tree `MIN` / `MAX`.",
             "**`WHERE`, `EXISTS`, `IN`**: pushed down to base-table scans with automatic RLS injection from `electric.auth.ts`.",
-            "**`ORDER BY` & `LIMIT`**: maintained incrementally as rows enter or leave the top-N window.",
+            "**`ORDER BY` & `LIMIT`**: maintained incrementally as rows enter or leave the top-N window. Ordered rows carry `headers.sort_key` or `headers.op_position` depending on the client and authorization mode, and `slipstream-ts` keeps `rows` in order with it (see the [HTTP API](/docs/http-api#live-query-endpoint)).",
           ],
         },
         {
           type: "callout",
           variant: "note",
           title: "Need a lightweight hook without TanStack DB?",
-          text: "Use `useLiveQuery` from `electric-ts/react` for a read-only query. The built-in React hooks and `electric-ts/client` streams fetch a JSON snapshot, then use Server-Sent Events (SSE) by default for both queries and shapes. Set `liveSse: false` for long polling. TanStack DB uses its own Electric client and transport defaults.",
+          text: "Use `useLiveQuery` from `slipstream-ts/react` for a read-only query. The built-in React hooks and `slipstream-ts` streams fetch a JSON snapshot, then use Server-Sent Events (SSE) by default for both queries and shapes. Set `liveSse: false` for long polling. TanStack DB uses its own Electric client and transport defaults.",
         },
       ],
     },
@@ -393,7 +393,7 @@ export function TodosView() {
         },
         {
           type: "paragraph",
-          text: "`electric-ts` passes 100% (699/699) of the upstream `@electric-sql/client` v1 test suite. Existing apps using `@electric-sql/client` (`ShapeStream`, `Shape`) or `@electric-sql/react` (`useShape`) only need to swap the `url` to point at `electric-ts`.",
+          text: "Slipstream passes 100% (699/699) of the upstream `@electric-sql/client` v1 test suite. Existing apps using `@electric-sql/client` (`ShapeStream`, `Shape`) or `@electric-sql/react` (`useShape`) only need to swap the `url` to point at Slipstream.",
         },
       ],
     },

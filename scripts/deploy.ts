@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Idempotent Always-On Single-Replica Deployer for `electric-ts`:
+ * Idempotent Always-On Single-Replica Deployer for Slipstream:
  *   npm run deploy
  *   npm run deploy:railway
  *   npm run deploy:fly
@@ -140,7 +140,7 @@ async function promptForDbRegion(
     ? DB_REGIONS.find((r) => r.id === detected.dbRegion) ?? null
     : null;
 
-  console.log("\n🌎 Database Location (colocate electric-ts near Postgres for lowest WAL latency)\n");
+  console.log("\n🌎 Database Location (colocate Slipstream near Postgres for lowest WAL latency)\n");
   if (detected?.provider && detectedOption) {
     console.log(
       `  🔎 Detected ${detected.provider} in ${detected.rawRegion} -> ${detectedOption.label}\n`
@@ -261,7 +261,7 @@ async function main(): Promise<void> {
   try {
     let target = cli.target;
     if (!target) {
-      console.log("\n⚡ electric-ts — Always-On Deployer\n");
+      console.log("\n⚡ Slipstream — Always-On Deployer\n");
       console.log("  1) railway  — Native Node 24 + /data volume (~$2-$3/mo usage)");
       console.log("  2) fly      — 512MB Fly Machine + 3GB NVMe (~$4.14/mo)");
       console.log("  3) render   — Render Starter + 3GB disk (~$7.75/mo)");

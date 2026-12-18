@@ -134,7 +134,10 @@ export async function spawnServer(
     } catch {
       // not listening yet
     }
-    if (Date.now() > deadline) throw new Error(`electric-ts did not become healthy:\n${output}`);
+    if (Date.now() > deadline) {
+      proc.kill("SIGKILL");
+      throw new Error(`electric-ts did not become healthy:\n${output}`);
+    }
     await new Promise((r) => setTimeout(r, 50));
   }
   const terminate = async (signal: NodeJS.Signals = "SIGTERM") => {

@@ -50,8 +50,10 @@ import type {
   SubLink,
   WindowDef,
 } from "libpg-query";
-import { JSON_NULL } from "../pg/oids.ts";
+import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
+import { chargeEvalSteps } from "./eval-limits.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -79,13 +81,13 @@ import {
   RowLayout,
   sqlCompareTotalOrder,
   SqlRowTuple,
-  SqlTimestamp,
   type ColumnSlot,
   type EvalContext,
   type SublinkRuntimeValue,
   type TupleValues,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
+import { checkTemporalConstants } from "./temporal-constants.ts";
 import {
   createBoundedInMemoryJoinOperator,
   createSqliteAlgebraicGroupByOperator,
@@ -101,6 +103,7 @@ import {
   type JoinMode,
   type SqliteIvmStateStore,
 } from "./sqlite-ivm-store.ts";
+import { encodeRowSortKey, type SortKeyColumn } from "./sort-key.ts";
 import type { TablePushdownPredicate } from "./predicate-pushdown.ts";
 
 function unwrapSelectStmt(node: Node | undefined): SelectStmt | undefined {
@@ -167,6 +170,21 @@ export interface IncrementalChangeOp {
   readonly key: string;
   readonly value: RowData;
   readonly oldValue?: RowData;
+  /** The row's place in a top-level `ORDER BY` (`headers.sort_key`); on inserts and updates of ordered circuits. */
+  readonly sortKey?: string;
+}
+
+/** One row of the current result, as `getKeyedOutput` returns it. */
+export interface KeyedOutputRow {
+  readonly row: RowData;
+  /** Present when the circuit has a top-level `ORDER BY`. */
+  readonly sortKey?: string;
+  /**
+   * The row's tuple entered the result in the step whose incremental diff was refused
+   * (`tryConsumeIncrementalOps` returned `null`), so its sort key may differ from the one
+   * that was sent for this key before, even when its visible columns are the same.
+   */
+  readonly entered?: boolean;
 }
 
 /** Running work-budget totals of a compiled circuit. */
@@ -199,12 +217,19 @@ export interface CompiledLiveSqlCircuit {
   ): void;
   /** Returns the current materialized SQL result rows (in `ORDER BY` order if specified, with bag duplicates preserved). */
   getOrderedRows(): RowData[];
-  /** Returns the current keyed row state map (`ChangeMessage.key -> RowData`) for diffing into `ShapeLogStore`. */
-  getKeyedRowMap(): Map<string, RowData>;
+  /**
+   * The current keyed rows (`ChangeMessage.key -> row`) in result order, for diffing into
+   * `ShapeLogStore`, each with its sort key when the circuit has a top-level `ORDER BY`.
+   * Reads and sorts the whole result: for the first snapshot and for the full diff after
+   * `tryConsumeIncrementalOps` returned `null`, not for every change.
+   */
+  getKeyedOutput(): Map<string, KeyedOutputRow>;
   /**
    * Computes `O(|Δout|)` incremental `insert`/`update`/`delete` operations for the latest
    * `pushTableDeltas` batch via point lookups (`getPrevRow`) without scanning all output rows.
-   * Returns `null` when top-level `ORDER BY` rank recalculation or a semantic-key collision requires full diffing.
+   * With a top-level `ORDER BY` every insert and update carries the row's `sortKey`, and a
+   * row whose sort key changed is an update even when its visible columns did not (#304).
+   * Returns `null` when a semantic-key collision requires full diffing.
    */
   tryConsumeIncrementalOps(
     getPrevRow: (key: string) => RowData | undefined
@@ -240,16 +265,6 @@ class TupleInterner<T> {
   }
 }
 
-function canonicalTupleKey(tuple: TupleValues): string {
-  let out = "[";
-  for (let i = 0; i < tuple.length; i++) {
-    if (i > 0) out += ",";
-    out += canonicalValueKey(tuple[i]);
-  }
-  out += "]";
-  return out;
-}
-
 /** Stream keyed by `corrKey` (`"0"` at root scope, or canonical correlation tuple key inside correlated scopes). */
 type ScopedStream = IStreamBuilder<KeyValue<string, TupleValues>>;
 
@@ -270,8 +285,17 @@ interface CompiledRelation {
   readonly outputColumns: readonly CompiledColumnMeta[];
   /** Optional indices inside `tuple` that uniquely identify a semantic group/PK row (when multiplicity is 1). */
   readonly semanticKeyIndices?: readonly number[];
-  /** Optional comparator over projected `TupleValues` when top-level `ORDER BY` is active. */
+  /**
+   * Optional comparator over projected `TupleValues` when top-level `ORDER BY` is active.
+   * It marks the relation as ordered; the output itself is ordered by `outputSortKey`.
+   */
   readonly outputComparator?: (a: TupleValues, b: TupleValues) => number;
+  /**
+   * Set together with `outputComparator`: a string that orders output tuples, sent to
+   * clients as `headers.sort_key` (#304) and used for the order of the output. For values
+   * of one type it orders the way the comparator does.
+   */
+  readonly outputSortKey?: (tuple: TupleValues) => string;
   /** Present when this relation is an unaliased-column root scan of a single physical base table. */
   readonly directBaseTable?: {
     readonly tableKey: string;
@@ -570,8 +594,11 @@ interface CompilerEnv extends OperatorBackend {
   readonly physicalTableOccurrences: ReadonlyMap<string, number>;
   readonly sharedRightTables: Map<string, SharedRightTableDescriptor>;
   readonly chargeWork: (units: number) => void;
-  nextNullSalt: () => number;
 }
+
+// PostgreSQL identifiers cannot contain NUL. Keyless shapes carry their
+// original text alongside typed values through SELECT * and subquery moves.
+export const SHAPE_TEXT = "\0shape-text";
 
 export function compileLiveSqlCircuit(options: {
   sql: string;
@@ -592,6 +619,7 @@ export function compileLiveSqlCircuit(options: {
   let totalMaterializedStateUnits = 0;
 
   const chargeWork = (units: number): void => {
+    if (units > 0) chargeEvalSteps(units);
     if (units <= 0 || maxWorkBudget <= 0) return;
     stepWorkUnits += units;
     if (stepWorkUnits > maxWorkBudget) {
@@ -635,7 +663,6 @@ export function compileLiveSqlCircuit(options: {
   }
 
   const unitInput = graph.newInput<KeyValue<string, TupleValues>>();
-  let saltCounter = 0;
 
   const rootDomain: DomainContext = {
     stream: unitInput,
@@ -678,10 +705,15 @@ export function compileLiveSqlCircuit(options: {
     physicalTableOccurrences,
     sharedRightTables,
     chargeWork,
-    nextNullSalt: () => ++saltCounter,
   };
 
   const compiled = compileSelectStmt(parsed.stmt, env, true);
+
+  // A keyless shape always selects the entire primary row. Predicates and
+  // joins need typed values, but its output identity is the exact Postgres
+  // text. Consolidate on that text only, including changes like 1.50 → 1.500.
+  const keylessShape = compiled.outputColumns.at(-1)?.name === SHAPE_TEXT;
+  const columns = keylessShape ? compiled.outputColumns.slice(0, -1) : compiled.outputColumns;
 
   // Maintain live consolidated multiset of output tuples (in SQLite when `ivmState` is active, else in-memory Map)
   const activeCounts = new Map<
@@ -697,8 +729,11 @@ export function compileLiveSqlCircuit(options: {
     output((ms) => {
       const inner = ms.getInner();
       chargeWork(inner.length);
-      for (const [[_corrKey, tuple], delta] of inner) {
+      for (const [[_corrKey, values], delta] of inner) {
         if (delta === 0) continue;
+        const tuple = keylessShape ? values[columns.length] as TupleValues : values;
+        // Each output tuple is also written to the IVM store, in this same slice.
+        chargeEvalSteps(16);
         const tKey = canonicalTupleKey(tuple);
         let prevMult: number;
         let nextMult: number;
@@ -774,21 +809,103 @@ export function compileLiveSqlCircuit(options: {
   }
   lastTickTouched.clear();
 
-  const colNames = compiled.outputColumns.map((c) => c.name);
-  const colIsScalarJson = compiled.outputColumns.map(
-    (c) => c.typeName === "json" || c.typeName === "jsonb"
+  const colNames = columns.map((c) => c.name);
+  const colIsScalarJson = columns.map(
+    (c) => !keylessShape && (c.typeName === "json" || c.typeName === "jsonb")
   );
   const semanticIndices = compiled.semanticKeyIndices;
   const outComparator = compiled.outputComparator;
+  const outSortKey = outComparator ? compiled.outputSortKey : undefined;
+  if (outComparator && !outSortKey) {
+    throw new Error("ordered live query compiled without a sort key encoder");
+  }
+  /**
+   * Tuples that entered the result in the step whose incremental diff was refused. Only
+   * for ordered circuits, and only until the full diff that follows reads it.
+   */
+  let enteredInRefusedStep: Set<string> | null = null;
+
+  /** Ends `tryConsumeIncrementalOps` with "do a full diff". */
+  function refuseIncremental(): null {
+    if (outSortKey) {
+      const entered = new Set<string>();
+      for (const [tKey, info] of lastTickTouched) {
+        if (info.endMult > 0 && info.endMult > Math.max(0, info.startMult)) {
+          entered.add(tKey);
+        }
+      }
+      enteredInRefusedStep = entered;
+    }
+    lastTickTouched.clear();
+    return null;
+  }
+
+  // Identical copies share one shape key. Emit only the first insert and last
+  // delete, while retaining full multiplicity in the circuit.
+  function visibleCount(count: number): number {
+    return keylessShape ? Number(count > 0) : Math.max(0, count);
+  }
+
+  function buildKeyedOutput(): Map<string, KeyedOutputRow> {
+    const sorted = getSortedEntries();
+    const mapOut = new Map<string, KeyedOutputRow>();
+    const entered = enteredInRefusedStep;
+    enteredInRefusedStep = null;
+
+    // Check if semantic keys are unique across current active rows (e.g. GROUP BY or single-table PK)
+    let useSemanticKeys =
+      Boolean(semanticIndices && semanticIndices.length > 0) &&
+      sorted.every((e) => e.count === 1);
+    if (useSemanticKeys && semanticIndices) {
+      const seenSem = new Set<string>();
+      for (const e of sorted) {
+        const sk = semanticIndices
+          .map((idx) => canonicalValueKey(e.tuple[idx]))
+          .join("|");
+        if (seenSem.has(sk)) {
+          useSemanticKeys = false;
+          break;
+        }
+        seenSem.add(sk);
+      }
+    }
+
+    for (const entry of sorted) {
+      const rowObj = tupleToRowObject(entry.tuple);
+      const sortKey = entry.sortKey;
+      const isEntered = entered?.has(entry.tKey) ? true : undefined;
+      if (useSemanticKeys && semanticIndices) {
+        const sk = semanticIndices
+          .map((idx) => canonicalValueKey(entry.tuple[idx]))
+          .join("|");
+        mapOut.set(`live/g/${hashLiveRowKeyShort(sk)}`, {
+          row: rowObj,
+          sortKey,
+          entered: isEntered,
+        });
+      } else {
+        const baseHash = hashLiveRowKeyShort(entry.tKey);
+        for (let c = 0, n = visibleCount(entry.count); c < n; c++) {
+          mapOut.set(`live/r/${baseHash}#${c}`, {
+            row: c === 0 ? rowObj : { ...rowObj },
+            sortKey,
+            entered: isEntered,
+          });
+        }
+      }
+    }
+    return mapOut;
+  }
 
   function tupleToRowObject(tuple: TupleValues, forWire = true): RowData {
     const obj: RowData = {};
     for (let i = 0; i < colNames.length; i++) {
       const v = tuple[i];
-      obj[colNames[i]!] =
-        v === undefined
-          ? null
-          : normalizeOutputJsonValue(v, colIsScalarJson[i]!, forWire);
+      setOwn(
+        obj,
+        colNames[i]!,
+        v === undefined ? null : normalizeOutputValue(v, colIsScalarJson[i]!, forWire)
+      );
     }
     return obj;
   }
@@ -797,8 +914,15 @@ export function compileLiveSqlCircuit(options: {
     tKey: string;
     tuple: TupleValues;
     count: number;
+    /** Only for an ordered circuit. */
+    sortKey?: string;
   }> {
-    let list: Array<{ tKey: string; tuple: TupleValues; count: number }>;
+    let list: Array<{
+      tKey: string;
+      tuple: TupleValues;
+      count: number;
+      sortKey?: string;
+    }>;
     if (ivmState) {
       list = ivmState.store.getPositiveOutputs(ivmState.handle);
     } else {
@@ -809,12 +933,26 @@ export function compileLiveSqlCircuit(options: {
         }
       }
     }
-    if (outComparator) {
-      list.sort((a, b) => {
-        const cmp = outComparator(a.tuple, b.tuple);
-        if (cmp !== 0) return cmp;
-        return a.tKey < b.tKey ? -1 : a.tKey > b.tKey ? 1 : 0;
-      });
+    if (outSortKey) {
+      // By the sort key that clients get, not by `outputComparator`: `format=rows`, the
+      // first snapshot and a client that orders by `headers.sort_key` then always agree,
+      // and so does the choice of rows under `LIMIT`, which uses the same bytes. For
+      // values of one type the two orders are the same. For an expression whose values
+      // mix types (`payload->'v'` over JSON numbers and strings) the comparator is not a
+      // total order (2 < '10' as numbers, '10' < '1a' and '1a' < '2' as text), so the
+      // result of sorting with it depends on the order the rows come in.
+      for (const entry of list) entry.sortKey = outSortKey(entry.tuple);
+      list.sort((a, b) =>
+        a.sortKey! < b.sortKey!
+          ? -1
+          : a.sortKey! > b.sortKey!
+            ? 1
+            : a.tKey < b.tKey
+              ? -1
+              : a.tKey > b.tKey
+                ? 1
+                : 0
+      );
     } else {
       list.sort((a, b) => (a.tKey < b.tKey ? -1 : a.tKey > b.tKey ? 1 : 0));
     }
@@ -824,9 +962,12 @@ export function compileLiveSqlCircuit(options: {
   return {
     sql: parsed.sql,
     graph,
-    columns: compiled.outputColumns,
+    columns,
     hasOrderBy: Boolean(outComparator),
-    planSignature: `v5:${planRecorder.tokens.join(";")}`,
+    // The suffix marks stored logs whose ordered rows carry `sort_key` and not the
+    // `op_position` of before #304: state saved without it is rebuilt at restart, and
+    // that sends every kept row its sort key.
+    planSignature: `v5:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
@@ -834,6 +975,7 @@ export function compileLiveSqlCircuit(options: {
     pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
       stepWorkUnits = 0;
       lastTickTouched.clear();
+      enteredInRefusedStep = null;
       const prevMaterializedOutputRows = totalMaterializedOutputRows;
       const prevMaterializedStateUnits = totalMaterializedStateUnits;
       const exec = () => {
@@ -848,7 +990,7 @@ export function compileLiveSqlCircuit(options: {
             if (mult === 0) continue;
             const tuple = new Array<unknown>(cols.length);
             for (let i = 0; i < cols.length; i++) {
-              const v = row[cols[i]!.name];
+              const v = getOwn(row, cols[i]!.name);
               tuple[i] = v === undefined ? null : v;
             }
             msItems.push([tuple, mult]);
@@ -910,18 +1052,14 @@ export function compileLiveSqlCircuit(options: {
       if (lastTickTouched.size === 0) {
         return [];
       }
-      if (outComparator) {
-        lastTickTouched.clear();
-        return null;
-      }
 
       if (!semanticIndices || semanticIndices.length === 0) {
         const ops: IncrementalChangeOp[] = [];
         for (const [tKey, info] of lastTickTouched) {
-          const oldC = Math.max(0, info.startMult);
-          const newC = Math.max(0, info.endMult);
+          const oldC = visibleCount(info.startMult);
+          const newC = visibleCount(info.endMult);
           if (oldC === newC) continue;
-          const baseHash = hashShort(tKey);
+          const baseHash = hashLiveRowKeyShort(tKey);
           if (newC < oldC) {
             const fallbackRow = tupleToRowObject(info.tuple);
             for (let c = newC; c < oldC; c++) {
@@ -933,12 +1071,16 @@ export function compileLiveSqlCircuit(options: {
               });
             }
           } else {
+            // The key is a hash of the whole tuple, sort values included, so a key never
+            // changes its sort key: inserts are the only messages that need one.
             const rowObj = tupleToRowObject(info.tuple);
+            const sortKey = outSortKey ? outSortKey(info.tuple) : undefined;
             for (let c = oldC; c < newC; c++) {
               ops.push({
                 operation: "insert",
                 key: `live/r/${baseHash}#${c}`,
                 value: c === oldC ? rowObj : { ...rowObj },
+                ...(sortKey !== undefined ? { sortKey } : {}),
               });
             }
           }
@@ -957,14 +1099,13 @@ export function compileLiveSqlCircuit(options: {
         const oldC = Math.max(0, info.startMult);
         const newC = Math.max(0, info.endMult);
         if (oldC > 1 || newC > 1) {
-          lastTickTouched.clear();
-          return null;
+          return refuseIncremental();
         }
         if (oldC === newC) continue;
         const sk = semanticIndices
           .map((idx) => canonicalValueKey(info.tuple[idx]))
           .join("|");
-        const semRowKey = `live/g/${hashShort(sk)}`;
+        const semRowKey = `live/g/${hashLiveRowKeyShort(sk)}`;
         let group = bySemKey.get(semRowKey);
         if (!group) {
           group = { removed: [], added: [] };
@@ -980,15 +1121,13 @@ export function compileLiveSqlCircuit(options: {
       const ops: IncrementalChangeOp[] = [];
       for (const [semRowKey, group] of bySemKey) {
         if (group.removed.length > 1 || group.added.length > 1) {
-          lastTickTouched.clear();
-          return null;
+          return refuseIncremental();
         }
         if (group.removed.length === 1 && group.added.length === 0) {
           const prev = getPrevRow(semRowKey);
           if (!prev) {
             // Previously collided under `live/r/...` -> let full diff reconcile
-            lastTickTouched.clear();
-            return null;
+            return refuseIncremental();
           }
           ops.push({
             operation: "delete",
@@ -998,29 +1137,36 @@ export function compileLiveSqlCircuit(options: {
         } else if (group.removed.length === 1 && group.added.length === 1) {
           const prev = getPrevRow(semRowKey);
           if (!prev) {
-            lastTickTouched.clear();
-            return null;
+            return refuseIncremental();
           }
           const nextObj = tupleToRowObject(group.added[0]!);
-          if (!shallowEqualRows(prev, nextObj)) {
+          const sortKey = outSortKey ? outSortKey(group.added[0]!) : undefined;
+          // An `ORDER BY` expression need not be a selected column: the row can move
+          // while every visible column stays the same.
+          const moved =
+            outSortKey !== undefined &&
+            sortKey !== outSortKey(group.removed[0]!);
+          if (moved || !shallowEqualRows(prev, nextObj)) {
             ops.push({
               operation: "update",
               key: semRowKey,
               value: nextObj,
               oldValue: prev,
+              ...(sortKey !== undefined ? { sortKey } : {}),
             });
           }
         } else if (group.removed.length === 0 && group.added.length === 1) {
           const existing = getPrevRow(semRowKey);
           if (existing !== undefined) {
             // Another active row already owns `semRowKey` -> collision!
-            lastTickTouched.clear();
-            return null;
+            return refuseIncremental();
           }
+          const sortKey = outSortKey ? outSortKey(group.added[0]!) : undefined;
           ops.push({
             operation: "insert",
             key: semRowKey,
             value: tupleToRowObject(group.added[0]!),
+            ...(sortKey !== undefined ? { sortKey } : {}),
           });
         }
       }
@@ -1041,104 +1187,10 @@ export function compileLiveSqlCircuit(options: {
       return rows;
     },
 
-    getKeyedRowMap() {
-      const sorted = getSortedEntries();
-      const mapOut = new Map<string, RowData>();
-
-      // Check if semantic keys are unique across current active rows (e.g. GROUP BY or single-table PK)
-      let useSemanticKeys =
-        Boolean(semanticIndices && semanticIndices.length > 0) &&
-        sorted.every((e) => e.count === 1);
-      if (useSemanticKeys && semanticIndices) {
-        const seenSem = new Set<string>();
-        for (const e of sorted) {
-          const sk = semanticIndices
-            .map((idx) => canonicalValueKey(e.tuple[idx]))
-            .join("|");
-          if (seenSem.has(sk)) {
-            useSemanticKeys = false;
-            break;
-          }
-          seenSem.add(sk);
-        }
-      }
-
-      for (const entry of sorted) {
-        const rowObj = tupleToRowObject(entry.tuple);
-        if (useSemanticKeys && semanticIndices) {
-          const sk = semanticIndices
-            .map((idx) => canonicalValueKey(entry.tuple[idx]))
-            .join("|");
-          mapOut.set(`live/g/${hashShort(sk)}`, rowObj);
-        } else {
-          const baseHash = hashShort(entry.tKey);
-          for (let c = 0; c < entry.count; c++) {
-            mapOut.set(
-              `live/r/${baseHash}#${c}`,
-              c === 0 ? rowObj : { ...rowObj }
-            );
-          }
-        }
-      }
-      return mapOut;
+    getKeyedOutput() {
+      return buildKeyedOutput();
     },
   };
-}
-
-function normalizeOutputJsonValue(
-  val: unknown,
-  isScalarJsonCol = false,
-  forWire = false
-): unknown {
-  if (val === null || val === undefined) return null;
-  if (val === JSON_NULL) {
-    return forWire && isScalarJsonCol ? "null" : null;
-  }
-  if (val instanceof SqlTimestamp) {
-    return forWire && isScalarJsonCol ? JSON.stringify(val.raw) : val.raw;
-  }
-  if (forWire && isScalarJsonCol && typeof val === "string") {
-    return JSON.stringify(val);
-  }
-  if (val instanceof SqlRowTuple) {
-    return val.elements.map((el) => normalizeOutputJsonValue(el, false, false));
-  }
-  if (typeof val === "bigint") {
-    const asNum = Number(val);
-    return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
-  }
-  if (Array.isArray(val)) {
-    return val.map((el) => normalizeOutputJsonValue(el, false, false));
-  }
-  if (typeof val === "object" && !(val instanceof Date)) {
-    const rec = val as Record<string, unknown>;
-    let mutated = false;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rec)) {
-      const norm = normalizeOutputJsonValue(v, false, false);
-      if (norm !== v) mutated = true;
-      out[k] = norm;
-    }
-    return mutated ? out : val;
-  }
-  return val;
-}
-
-function hashShort(s: string): string {
-  // Fast deterministic 64-bit FNV-1a hex for stable row keys without crypto allocation overhead per row
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    h1 ^= c;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= c + (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return (
-    (h1 >>> 0).toString(16).padStart(8, "0") +
-    (h2 >>> 0).toString(16).padStart(8, "0")
-  );
 }
 
 // ============================================================================
@@ -1171,8 +1223,21 @@ function compileSelectStmt(
   }
 
   // 4. Compile `FROM` clause
-  let current = compileFromClause(stmt.fromClause, env);
+  return compileSelectFrom(
+    stmt, compileFromClause(stmt.fromClause, env), env, isRootQuery ? "root" : "nested"
+  );
+}
 
+function compileSelectFrom(
+  stmt: SelectStmt,
+  current: CompiledRelation,
+  env: CompilerEnv,
+  mode: "root" | "nested" | "correlatedJoin"
+): CompiledRelation {
+  const isRootQuery = mode === "root";
+  // The indexed correlated join historically uses first-seen DISTINCT ON
+  // ties without ORDER BY and exposes no key or inferred type metadata.
+  const correlatedJoin = mode === "correlatedJoin";
   // 5. Compile `WHERE` clause (lowering any `SubLink`s inside `whereClause` first!)
   const indexed = isRootQuery && stmt.whereClause
     ? tryIndexedMembership(current, stmt.whereClause, env)
@@ -1201,6 +1266,10 @@ function compileSelectStmt(
       ),
     };
   }
+
+  // A date or timestamp constant the evaluator cannot read is refused now, and not on the
+  // first changed row that is compared with it (#321).
+  checkTemporalConstants(stmt.whereClause, current.layout, env.params);
 
   // 6. Resolve `GROUP BY` & Aggregates (`SELECT`, `HAVING`, `ORDER BY`)
   const targetList = stmt.targetList ?? [];
@@ -1244,10 +1313,6 @@ function compileSelectStmt(
   ]);
   const hasGroupBy = groupNodes.length > 0;
   const hasAggregates = aggCalls.length > 0;
-
-  if (!hasGroupBy && stmt.havingClause && !hasAggregates) {
-    // PostgreSQL allows `HAVING` without `GROUP BY` or aggregates — treats the table as one group if non-empty
-  }
 
   let precomputedAggMap = new Map<string, number>();
   let semanticKeyIndices: number[] | undefined;
@@ -1323,16 +1388,6 @@ function compileSelectStmt(
   // temporarily when `DISTINCT ON` or `ORDER BY` references unprojected `FROM` columns!
   const preWidth = current.layout.width;
   const projCount = expandedTargets.length;
-  const combinedSlots: ColumnSlot[] = current.layout.slots.map((s) => ({
-    ...s,
-  }));
-  for (let i = 0; i < projCount; i++) {
-    combinedSlots.push({
-      tableAlias: "__select__",
-      name: expandedTargets[i]!.name,
-      index: preWidth + i,
-    });
-  }
   const combinedLayout = buildProjectionAwareLayout(
     current.layout,
     expandedTargets.map((t, i) => ({ name: t.name, index: preWidth + i }))
@@ -1340,7 +1395,7 @@ function compileSelectStmt(
 
   // Track whether group keys map 1:1 to projected output column indices
   let projectedSemanticIndices: number[] | undefined;
-  if (semanticKeyIndices && semanticKeyIndices.length > 0) {
+  if (!correlatedJoin && semanticKeyIndices && semanticKeyIndices.length > 0) {
     const mapped: number[] = [];
     let allMapped = true;
     for (const gSlot of semanticKeyIndices) {
@@ -1452,7 +1507,7 @@ function compileSelectStmt(
           if (candidates.length === 0) return [];
           if (sortCmp && candidates.length > 1) {
             candidates.sort((a, b) => sortCmp(a[1], b[1]));
-          } else if (candidates.length > 1) {
+          } else if (!correlatedJoin && candidates.length > 1) {
             candidates.sort((a, b) => {
               const ka = canonicalTupleKey(a[1]);
               const kb = canonicalTupleKey(b[1]);
@@ -1567,6 +1622,17 @@ function compileSelectStmt(
     );
 
     const specsCopy = hiddenSortSpecs;
+    const sortKeyColumns: SortKeyColumn[] = specsCopy.map((sp) => ({
+      dir: sp.dir,
+      nulls: sp.nulls,
+    }));
+    const sortKeyValues = new Array<unknown>(specsCopy.length);
+    const rootProjectedSortKey = (tuple: TupleValues): string => {
+      for (let i = 0; i < specsCopy.length; i++) {
+        sortKeyValues[i] = tuple[specsCopy[i]!.slotOffset];
+      }
+      return encodeRowSortKey(sortKeyValues, sortKeyColumns);
+    };
     rootProjectedComparator = (a, b) => {
       for (const sp of specsCopy) {
         const cmp = sqlCompareTotalOrder(
@@ -1606,6 +1672,7 @@ function compileSelectStmt(
       })),
       semanticKeyIndices: projectedSemanticIndices,
       outputComparator: rootProjectedComparator,
+      outputSortKey: rootProjectedSortKey,
     };
   }
 
@@ -1639,7 +1706,7 @@ function compileSelectStmt(
     tableAlias: "",
     name: t.name,
     index: idx,
-    typeName: inferProjectedColumnType(t, current.layout),
+    ...(correlatedJoin ? {} : { typeName: inferProjectedColumnType(t, current.layout) }),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1661,7 +1728,7 @@ function compileSelectStmt(
       name: t.name,
       typeName: outSlots[idx]!.typeName ?? "text",
     })),
-    semanticKeyIndices: projectedSemanticIndices,
+    ...(correlatedJoin ? {} : { semanticKeyIndices: projectedSemanticIndices }),
   };
 }
 
@@ -1962,7 +2029,6 @@ function evaluateOneRecursiveStep(
     uncorrelated: workingRel,
   });
 
-  let salt = 0;
   const miniEnv: CompilerEnv = {
     ...createInMemoryOperatorBackend(parentEnv.chargeWork),
     graph: miniGraph,
@@ -1980,7 +2046,6 @@ function evaluateOneRecursiveStep(
     physicalTableOccurrences: parentEnv.physicalTableOccurrences,
     sharedRightTables: new Map(),
     chargeWork: parentEnv.chargeWork,
-    nextNullSalt: () => ++salt,
   };
 
   const compiledStep = compileSelectStmt(recursiveStmt, miniEnv, true);
@@ -2197,11 +2262,44 @@ function compileSetOperation(
     }
 
     if (isRootQuery && sortCmp) {
-      resultRel = { ...resultRel, outputComparator: sortCmp };
+      resultRel = {
+        ...resultRel,
+        outputComparator: sortCmp,
+        outputSortKey: buildTupleSortKeyEncoder(resolvedSort, ctx),
+      };
     }
   }
 
   return resultRel;
+}
+
+/** The `headers.sort_key` counterpart of `buildTupleSortComparator`: same expressions, same order. */
+function buildTupleSortKeyEncoder(
+  sortClause: readonly Node[],
+  ctx: EvalContext
+): (tuple: TupleValues) => string {
+  const exprs: Node[] = [];
+  const columns: SortKeyColumn[] = [];
+  for (const n of sortClause) {
+    if (!("SortBy" in n) || !n.SortBy || !n.SortBy.node) continue;
+    exprs.push(n.SortBy.node);
+    columns.push({
+      dir: n.SortBy.sortby_dir === "SORTBY_DESC" ? "desc" : "asc",
+      nulls:
+        n.SortBy.sortby_nulls === "SORTBY_NULLS_FIRST"
+          ? "first"
+          : n.SortBy.sortby_nulls === "SORTBY_NULLS_LAST"
+            ? "last"
+            : undefined,
+    });
+  }
+  const values = new Array<unknown>(exprs.length);
+  return (tuple) => {
+    for (let i = 0; i < exprs.length; i++) {
+      values[i] = evalSqlExpr(exprs[i]!, tuple, ctx);
+    }
+    return encodeRowSortKey(values, columns);
+  };
 }
 
 function compileValuesStmt(
@@ -2312,7 +2410,11 @@ function compileValuesStmt(
     }
 
     if (isRootQuery && sortCmp) {
-      resultRel = { ...resultRel, outputComparator: sortCmp };
+      resultRel = {
+        ...resultRel,
+        outputComparator: sortCmp,
+        outputSortKey: buildTupleSortKeyEncoder(resolvedSort, ctx),
+      };
     }
   }
 
@@ -2852,6 +2954,7 @@ function compileLateralJoin(
   const mergedLayout = new RowLayout(mergedSlots, {
     parent: env.domain.outerLayout,
   });
+  checkTemporalConstants(quals, mergedLayout, env.params);
 
   if (joinType === "JOIN_INNER" || !quals) {
     const ivmMode = joinType === "JOIN_LEFT" ? "left" : "inner";
@@ -3096,6 +3199,7 @@ function combineStreamsWithJoin(
     parent: env.domain.outerLayout,
     mergedUsingColumns: mergedUsingMap,
   });
+  checkTemporalConstants(quals, mergedLayout, env.params);
 
   function buildMergedTuple(
     lTup: TupleValues | null,
@@ -3333,7 +3437,7 @@ function combineStreamsWithJoin(
           mapCoercedRowToJoinItem(coercedRow: RowData) {
             const tuple = new Array<unknown>(rightCols.length);
             for (let i = 0; i < rightCols.length; i++) {
-              const v = coercedRow[rightCols[i]!.name];
+              const v = getOwn(coercedRow, rightCols[i]!.name);
               tuple[i] = v === undefined ? null : v;
             }
             for (const f of rightPreFilters) {
@@ -3712,7 +3816,7 @@ function normalizeLocalAstForSharedSig(
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(rec).sort()) {
     if (key === "location") continue;
-    out[key] = normalizeLocalAstForSharedSig(rec[key], layout);
+    setOwn(out, key, normalizeLocalAstForSharedSig(rec[key], layout));
   }
   return out;
 }
@@ -3779,7 +3883,7 @@ function collectColumnRefsInSingleLevelExpr(
 // ============================================================================
 
 /**
- * A positive IN used as the entire WHERE only needs matches. Index by the
+ * A positive IN at the top level of WHERE or AND only needs matches. Index by the
  * compared value instead of joining every outer row to one changing set.
  * In expression contexts (including NOT and OR), NULL must stay distinct
  * from false, so leave those to the general sublink evaluator.
@@ -3789,12 +3893,29 @@ function tryIndexedMembership(
   where: Node,
   env: CompilerEnv
 ): ScopedStream | null {
+  if ("BoolExpr" in where && where.BoolExpr?.boolop === "AND_EXPR") {
+    // Only one conjunct may depend on a subquery. Keep the other predicates
+    // on the original outer layout, even when snapshot pushdown is unavailable.
+    const terms = flattenAndConjuncts(where);
+    const subqueries = terms.filter(containsSubLink);
+    if (subqueries.length !== 1 || !("SubLink" in subqueries[0]!)) return null;
+    const residual = buildAndNode(terms.filter(term => term !== subqueries[0]));
+    if (!residual) return null;
+    const matches = tryIndexedMembership(left, subqueries[0]!, env);
+    if (!matches) return null;
+    const ctx: EvalContext = {
+      layout: left.layout,
+      params: env.params,
+      outerSlotMap: left.outerSlotMap,
+    };
+    return matches.pipe(filter(([, tuple]) => evalSqlPredicate(residual, tuple, ctx)));
+  }
   if (!("SubLink" in where) || !where.SubLink || !left.directBaseTable ||
       !env.ivmBinding?.enableSharedRightJoin || env.ctes.size ||
       env.physicalTableOccurrences.get(left.directBaseTable.tableKey) !== 1) return null;
-  // Shared indexes skip per-shape capture of exact numeric wire values.
+  // Shared indexes omit per-shape numeric and keyless row text.
   const outer = left.directBaseTable.relation;
-  if (outer.columns.some(c => c.typeName === "numeric") ||
+  if (outer.columns.some(c => c.typeName === "numeric" || c.name === SHAPE_TEXT) ||
       outer.schema.includes(".") || outer.table.includes(".")) return null;
 
   // Older handles keep using their persisted set summary until the next
@@ -3847,37 +3968,6 @@ function containsSubLink(node: unknown): boolean {
   const rec = node as Record<string, unknown>;
   if ("SubLink" in rec && rec.SubLink) return true;
   return Object.values(rec).some(containsSubLink);
-}
-
-function collectTopLevelSubLinks(exprs: readonly Node[]): SubLink[] {
-  const out: SubLink[] = [];
-  const seen = new Set<object>();
-
-  function walk(n: unknown): void {
-    if (!n || typeof n !== "object") return;
-    if (Array.isArray(n)) {
-      for (const item of n) walk(item);
-      return;
-    }
-    const rec = n as Record<string, unknown>;
-    if ("SubLink" in rec && rec.SubLink) {
-      const slNode = rec as unknown as Node;
-      if (!seen.has(slNode)) {
-        seen.add(slNode);
-        // Recurse into `testexpr` first in case LHS of `IN` itself contains a scalar SubLink!
-        const sl = rec.SubLink as SubLink;
-        if (sl.testexpr) walk(sl.testexpr);
-        out.push(sl);
-      }
-      return;
-    }
-    for (const v of Object.values(rec)) {
-      if (v && typeof v === "object") walk(v);
-    }
-  }
-
-  for (const e of exprs) walk(e);
-  return out;
 }
 
 /**
@@ -4188,8 +4278,6 @@ function compileCorrelatedSelectOptimized(
             })
           );
 
-          // Substitute a synthetic CTE for the pre-joined FROM+equijoin and compile the rest of `stmt`!
-          const synthCteName = `__fast_corr_${env.nextNullSalt()}`;
           const fastRel: CompiledRelation = {
             stream: fastFromStream,
             layout: candLayout,
@@ -4199,30 +4287,11 @@ function compileCorrelatedSelectOptimized(
               typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
             })),
           };
-          const rewrittenCtes = new Map(env.ctes);
-          rewrittenCtes.set(synthCteName, {
-            name: synthCteName,
-            stmt,
-            uncorrelated: fastRel,
-          });
-          // Note: keep `fastRel` directly by passing a specialized `SelectStmt` referencing `synthCteName`!
-          const rewrittenStmt: SelectStmt = {
-            ...stmt,
-            fromClause: [
-              {
-                RangeVar: {
-                  relname: synthCteName,
-                  alias: { aliasname: aliasName },
-                },
-              } as Node,
-            ],
-            whereClause: buildAndNode(remainingConjuncts) ?? undefined,
-          };
-          // Ensure `compileRangeVar` uses `fastRel` even when `corrKeys.length > 0`:
-          return compileSelectStmtWithPrebuiltFrom(
-            rewrittenStmt,
-            fastRel,
-            env
+          return compileSelectFrom(
+            { ...stmt, whereClause: buildAndNode(remainingConjuncts) ?? undefined },
+            reAliasRelation(fastRel, aliasName),
+            env,
+            "correlatedJoin"
           );
         }
       }
@@ -4230,338 +4299,6 @@ function compileCorrelatedSelectOptimized(
   }
 
   return compileSelectStmt(stmt, env, false);
-}
-
-function compileSelectStmtWithPrebuiltFrom(
-  stmt: SelectStmt,
-  prebuiltFrom: CompiledRelation,
-  env: CompilerEnv
-): CompiledRelation {
-  const synthName = `__prebuilt_from_${env.nextNullSalt()}`;
-  const nextCtes = new Map(env.ctes);
-  nextCtes.set(synthName, {
-    name: synthName,
-    stmt,
-    uncorrelated: prebuiltFrom,
-  });
-  // Wrap `compileSelectStmt` by temporarily routing `synthName` directly to `prebuiltFrom`
-  const origAlias =
-    stmt.fromClause?.[0] &&
-    "RangeVar" in stmt.fromClause[0] &&
-    stmt.fromClause[0].RangeVar?.alias?.aliasname
-      ? stmt.fromClause[0].RangeVar.alias.aliasname
-      : synthName;
-
-  // Directly inline the post-FROM pipeline by calling `compileSelectStmt` with `corrKeys: []` on `RangeVar` lookup,
-  // while keeping `env.domain` intact for aggregates & nested sublinks!
-  let current = reAliasRelation(prebuiltFrom, origAlias);
-
-  if (stmt.whereClause) {
-    const withWhereSublinks = attachExpressionSublinks(
-      current,
-      [stmt.whereClause],
-      env
-    );
-    const whereCtx: EvalContext = {
-      layout: withWhereSublinks.rel.layout,
-      params: env.params,
-      outerSlotMap: withWhereSublinks.rel.outerSlotMap,
-      sublinkSlotMap: withWhereSublinks.sublinkSlotMap,
-    };
-    const whereNode = stmt.whereClause;
-    current = {
-      ...withWhereSublinks.rel,
-      stream: withWhereSublinks.rel.stream.pipe(
-        filter(([_ck, tup]) => evalSqlPredicate(whereNode, tup, whereCtx))
-      ),
-    };
-  }
-
-  // Delegate remaining clauses (`GROUP BY`, `HAVING`, `WINDOW`, `SELECT`, `DISTINCT`, `ORDER BY`, `LIMIT`)
-  // by feeding `current` as a zero-overhead prefiltered CTE!
-  const passthroughStmt: SelectStmt = {
-    ...stmt,
-    fromClause: undefined,
-    whereClause: undefined,
-  };
-  return finishPostWhereSelectPipeline(passthroughStmt, current, env, false);
-}
-
-function finishPostWhereSelectPipeline(
-  stmt: SelectStmt,
-  postWhereRel: CompiledRelation,
-  env: CompilerEnv,
-  isRootQuery: boolean
-): CompiledRelation {
-  // Reuse `compileSelectStmt` cleanly by exposing `postWhereRel` via a special hook
-  let current = postWhereRel;
-  const targetList = stmt.targetList ?? [];
-  const resTargets = targetList.map((n) => {
-    if (!("ResTarget" in n) || !n.ResTarget) {
-      throw new LiveSqlValidationError("Malformed SELECT target list item");
-    }
-    return n.ResTarget;
-  });
-
-  const expandedTargets: Array<{
-    name: string;
-    expr: Node;
-    fromStarSlotIndex?: number;
-  }> = [];
-  for (const rt of resTargets) {
-    const starInfo = inspectStarTarget(rt.val);
-    if (starInfo) {
-      const cols = current.layout.expandStar(starInfo.qualifier);
-      for (const c of cols) {
-        expandedTargets.push({
-          name: c.name,
-          expr: makeLocalSlotRefNode(c.tableAlias, c.name),
-          fromStarSlotIndex: c.index,
-        });
-      }
-    } else {
-      expandedTargets.push({
-        name: inferTargetColumnName(rt),
-        expr: rt.val!,
-      });
-    }
-  }
-
-  const groupNodes = stmt.groupClause ?? [];
-  const aggCalls = collectTopLevelAggregates([
-    ...expandedTargets.map((t) => t.expr),
-    ...(stmt.havingClause ? [stmt.havingClause] : []),
-    ...(stmt.sortClause ?? []),
-  ]);
-  const hasGroupBy = groupNodes.length > 0;
-  const hasAggregates = aggCalls.length > 0;
-
-  let precomputedAggMap = new Map<string, number>();
-  if (hasGroupBy || hasAggregates || stmt.havingClause) {
-    const grouped = compileGroupByAndAggregates(
-      current,
-      groupNodes,
-      aggCalls,
-      expandedTargets,
-      stmt.havingClause,
-      env
-    );
-    current = grouped.rel;
-    precomputedAggMap = grouped.aggKeyToSlot;
-  }
-
-  const windowCalls = collectTopLevelWindowCalls([
-    ...expandedTargets.map((t) => t.expr),
-    ...(stmt.sortClause ?? []),
-  ]);
-  let precomputedWindowMap = new Map<string, number>();
-  if (windowCalls.length > 0) {
-    const windowed = compileWindowFunctions(
-      current,
-      windowCalls,
-      stmt.windowClause ?? [],
-      precomputedAggMap,
-      env
-    );
-    current = windowed.rel;
-    precomputedWindowMap = windowed.winKeyToSlot;
-  }
-
-  const postFilterExprs: Node[] = [
-    ...expandedTargets.map((t) => t.expr),
-    ...(stmt.distinctClause ?? []),
-    ...(stmt.sortClause ?? []),
-  ];
-  const withSelectSublinks = attachExpressionSublinks(
-    current,
-    postFilterExprs,
-    env
-  );
-  current = withSelectSublinks.rel;
-
-  const combinedPrecomputedSlots = new Map<object, number>(
-    withSelectSublinks.sublinkSlotMap
-  );
-  if (precomputedAggMap.size > 0 || precomputedWindowMap.size > 0) {
-    bindAstKeysToNodeRefs(
-      postFilterExprs,
-      precomputedAggMap,
-      precomputedWindowMap,
-      combinedPrecomputedSlots
-    );
-  }
-
-  const evalCtxForProjection: EvalContext = {
-    layout: current.layout,
-    params: env.params,
-    outerSlotMap: current.outerSlotMap,
-    sublinkSlotMap: combinedPrecomputedSlots,
-  };
-
-  const preWidth = current.layout.width;
-  const projCount = expandedTargets.length;
-  const combinedLayout = buildProjectionAwareLayout(
-    current.layout,
-    expandedTargets.map((t, i) => ({ name: t.name, index: preWidth + i }))
-  );
-
-  let extendedStream: ScopedStream = current.stream.pipe(
-    map(([corrKey, tuple]) => {
-      const next = new Array<unknown>(preWidth + projCount);
-      for (let i = 0; i < preWidth; i++) next[i] = tuple[i];
-      for (let i = 0; i < projCount; i++) {
-        const target = expandedTargets[i]!;
-        next[preWidth + i] =
-          target.fromStarSlotIndex !== undefined
-            ? (tuple[target.fromStarSlotIndex] ?? null)
-            : evalSqlExpr(target.expr, tuple, evalCtxForProjection);
-      }
-      return [corrKey, next] as KeyValue<string, TupleValues>;
-    })
-  );
-
-  const combinedCtx: EvalContext = {
-    layout: combinedLayout,
-    params: env.params,
-    outerSlotMap: current.outerSlotMap,
-    sublinkSlotMap: combinedPrecomputedSlots,
-  };
-
-  const resolvedSortNodes = resolveSortClauseOrdinals(
-    stmt.sortClause ?? [],
-    preWidth,
-    projCount,
-    expandedTargets
-  );
-
-  const hasDistinct = Boolean(
-    stmt.distinctClause && stmt.distinctClause.length > 0
-  );
-  const isPlainDistinct =
-    hasDistinct &&
-    stmt.distinctClause!.length === 1 &&
-    Object.keys(stmt.distinctClause![0]!).length === 0;
-
-  if (hasDistinct && !isPlainDistinct) {
-    const distinctExprs = resolveOrdinalExprList(
-      stmt.distinctClause!,
-      preWidth,
-      projCount,
-      expandedTargets
-    );
-    const sortCmp =
-      resolvedSortNodes.length > 0
-        ? buildTupleSortComparator(resolvedSortNodes, combinedCtx)
-        : null;
-    const interner = new TupleInterner<KeyValue<string, TupleValues>>();
-    extendedStream = extendedStream.pipe(
-      map(([corrKey, tuple]) => {
-        const dKeyParts = distinctExprs.map((e) =>
-          canonicalValueKey(evalSqlExpr(e, tuple, combinedCtx))
-        );
-        return [
-          `${corrKey}|${dKeyParts.join("|")}`,
-          [corrKey, tuple] as KeyValue<string, TupleValues>,
-        ] as KeyValue<string, KeyValue<string, TupleValues>>;
-      }),
-      env.opReduce((entries) => {
-        const candidates: Array<KeyValue<string, TupleValues>> = [];
-        for (const [pair, mult] of entries) {
-          if (mult > 0) candidates.push(pair);
-        }
-        if (candidates.length === 0) return [];
-        if (sortCmp && candidates.length > 1) {
-          candidates.sort((a, b) => sortCmp(a[1], b[1]));
-        }
-        const winner = candidates[0]!;
-        const mark = interner.beginPass();
-        const interned = interner.intern(
-          `${winner[0]}|${canonicalTupleKey(winner[1])}`,
-          winner,
-          mark
-        );
-        interner.sweep(mark);
-        return [[interned, 1]];
-      }),
-      map(([_gk, winner]) => winner)
-    );
-  } else if (isPlainDistinct) {
-    extendedStream = extendedStream.pipe(
-      env.opDistinct(([corrKey, tuple]) => {
-        const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
-        return `${corrKey}|${canonicalTupleKey(projectedSlice)}`;
-      }),
-      map(([_h, tuple]) => {
-        const corrKey = extractCorrKeyFromTuple(
-          tuple,
-          current.outerSlotMap,
-          env.domain.corrKeys
-        );
-        return [corrKey, tuple] as KeyValue<string, TupleValues>;
-      })
-    );
-  }
-
-  if (stmt.limitCount || stmt.limitOffset) {
-    extendedStream = extendedStream.pipe(
-      env.opTopK(
-        resolvedSortNodes,
-        stmt.limitCount,
-        stmt.limitOffset,
-        combinedCtx
-      )
-    );
-  }
-
-  const corrEntries = [...current.outerSlotMap.entries()];
-  const keepCorr = !isRootQuery && corrEntries.length > 0;
-  const finalWidth = projCount + (keepCorr ? corrEntries.length : 0);
-  const nextOuterSlotMap = new Map<string, number>();
-  if (keepCorr) {
-    for (let c = 0; c < corrEntries.length; c++) {
-      nextOuterSlotMap.set(corrEntries[c]![0], projCount + c);
-    }
-  }
-
-  const projectedStream: ScopedStream = extendedStream.pipe(
-    map(([corrKey, tuple]) => {
-      const out = new Array<unknown>(finalWidth);
-      for (let i = 0; i < projCount; i++) out[i] = tuple[preWidth + i];
-      if (keepCorr) {
-        for (let c = 0; c < corrEntries.length; c++) {
-          out[projCount + c] = tuple[corrEntries[c]![1]];
-        }
-      }
-      return [corrKey, out] as KeyValue<string, TupleValues>;
-    })
-  );
-
-  const outSlots: ColumnSlot[] = expandedTargets.map((t, idx) => ({
-    tableAlias: "",
-    name: t.name,
-    index: idx,
-  }));
-  if (keepCorr) {
-    for (let c = 0; c < corrEntries.length; c++) {
-      outSlots.push({
-        tableAlias: "",
-        name: `__corr_${c}`,
-        index: projCount + c,
-        hiddenFromStar: true,
-        internal: true,
-      });
-    }
-  }
-
-  return {
-    stream: projectedStream,
-    layout: new RowLayout(outSlots, { parent: env.domain.outerLayout }),
-    outerSlotMap: nextOuterSlotMap,
-    outputColumns: expandedTargets.map((t) => ({
-      name: t.name,
-      typeName: "text",
-    })),
-  };
 }
 
 function matchSimpleInnerOuterEquality(

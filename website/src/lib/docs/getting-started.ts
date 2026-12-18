@@ -11,7 +11,7 @@ export const GETTING_STARTED_GROUP: DocGroup = {
       title: "Quickstart",
       shortTitle: "Quickstart",
       description:
-        "What you need to run electric-ts and the steps to go from local Postgres to live synced data in production.",
+        "What you need to run Slipstream and the steps to go from local Postgres to live synced data in production.",
       blocks: [
         {
           type: "heading",
@@ -50,7 +50,7 @@ export const GETTING_STARTED_GROUP: DocGroup = {
               options: [
                 {
                   title: "Deployment",
-                  description: "Run npx electric-ts deploy or start locally",
+                  description: "Run npm run deploy or start locally",
                   href: "/docs/deployment",
                 },
               ],
@@ -175,7 +175,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO electric_sync;`,
       title: "Deployment",
       shortTitle: "Deployment",
       description:
-        "Run electric-ts locally or deploy as an always-on single replica with persistent disk on Railway, Fly.io, Render, or a Linux VPS.",
+        "Run Slipstream locally or deploy as an always-on single replica with persistent disk on Railway, Fly.io, Render, or a Linux VPS.",
       blocks: [
         {
           type: "heading",
@@ -185,15 +185,15 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO electric_sync;`,
         },
         {
           type: "paragraph",
-          text: "Start `electric-ts` locally in one command against any Postgres database with `wal_level = logical`:",
+          text: "Start Slipstream locally in one command against any Postgres database with `wal_level = logical`:",
         },
         {
           type: "code",
           language: "bash",
           filename: "terminal",
           code: `DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \\
-ELECTRIC_INSECURE="true" \\
-npx electric-ts`,
+HOST=127.0.0.1 ELECTRIC_INSECURE="true" \\
+npx slipstream-ts`,
         },
         {
           type: "callout",
@@ -281,13 +281,13 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railw
         },
         {
           type: "paragraph",
-          text: "Install Node.js 24+ and run `electric-ts` as a `systemd` unit using the included `deploy/electric-ts.service`:",
+          text: "Install Node.js 24+ and run Slipstream as a `systemd` unit using the included `deploy/electric-ts.service`:",
         },
         {
           type: "code",
           language: "bash",
           filename: "terminal",
-          code: `sudo git clone https://github.com/WattsBros/electric-ts.git /opt/electric-ts
+          code: `sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/electric-ts
 sudo mkdir -p /var/lib/electric-ts
 sudo tee /etc/electric-ts.env >/dev/null <<EOF
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require"
@@ -318,7 +318,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts`,
         },
         {
           type: "paragraph",
-          text: "`electric-ts` runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), multiplexing hundreds of shape streams onto a single TCP connection. However, **browsers only enable HTTP/2 over `https://`**.",
+          text: "Slipstream runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), multiplexing hundreds of shape streams onto a single TCP connection. However, **browsers only enable HTTP/2 over `https://`**.",
         },
         {
           type: "heading",
@@ -328,7 +328,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts`,
         },
         {
           type: "paragraph",
-          text: "If your browser connects directly to `electric-ts` (for example with `electric.auth.ts` in-process auth), generate a locally trusted certificate once with [mkcert](https://github.com/FiloSottile/mkcert) and start `electric-ts` with `--https` or `ELECTRIC_HTTPS=true`:",
+          text: "If your browser connects directly to Slipstream (for example with `electric.auth.ts` in-process auth), generate a locally trusted certificate once with [mkcert](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` or `ELECTRIC_HTTPS=true`:",
         },
         {
           type: "code",
@@ -344,7 +344,7 @@ npm start`,
         },
         {
           type: "paragraph",
-          text: "You can also pass explicit certificate paths via `--tls-cert` / `--tls-key` or `ELECTRIC_TLS_CERT` / `ELECTRIC_TLS_KEY`. When TLS is enabled, `electric-ts` negotiates ALPN `h2` automatically with `http/1.1` fallback.",
+          text: "You can also pass explicit certificate paths via `--tls-cert` / `--tls-key` or `ELECTRIC_TLS_CERT` / `ELECTRIC_TLS_KEY`. When TLS is enabled, Slipstream negotiates ALPN `h2` automatically with `http/1.1` fallback.",
         },
         {
           type: "heading",
@@ -380,7 +380,7 @@ npm start`,
           type: "code",
           language: "text",
           filename: "prompt",
-          code: `Set up Caddy in front of our local dev server so the browser connects over HTTPS + HTTP/2 (avoiding the browser 6-connection HTTP/1.1 limit for live electric-ts streams):
+          code: `Set up Caddy in front of our local dev server so the browser connects over HTTPS + HTTP/2 (avoiding the browser 6-connection HTTP/1.1 limit for live Slipstream streams):
 1. Check if \`caddy\` is installed (if not, tell me how to install it, e.g. \`brew install caddy\`).
 2. Add a local \`Caddyfile\` (or dev script) that proxies \`https://localhost:3001\` -> our dev server port (e.g. \`http://localhost:3000\`), preserving WebSockets for HMR and flushing SSE/streaming responses immediately (\`flush_interval -1\`).
 3. Add a \`dev:h2\` npm script that starts both the dev server and Caddy together, and update any local callback/origin URLs (auth, CORS, env) if needed to allow \`https://localhost:3001\`.`,

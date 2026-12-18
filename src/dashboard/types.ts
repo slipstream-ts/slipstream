@@ -16,9 +16,11 @@ export interface DashboardShapeRow {
   where: string | null;
   columns: string[] | null;
   status: "active" | "hibernated" | "invalidated" | "unloaded";
+  /** Materialized rows; may lag behind the log (see `countsAsOfMs`). Null until first counted. */
   rowCount: number | null;
   logEntries: number | null;
   chunkCount: number | null;
+  /** When `rowCount`/`chunkCount` were last counted. Counting is throttled to protect the event loop. */
   countsAsOfMs: number | null;
   latestOffset: string;
   createdAtMs: number;
