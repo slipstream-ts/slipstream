@@ -436,8 +436,18 @@ class Parser {
         return 0x09;
       case "v":
         return 0x0b;
-      case "0":
-        return 0x00;
+      case "0": {
+        // `\0` starts an octal escape of up to three digits, the zero included (`\012` is a
+        // newline, `\0411` is "!1"), as in PostgreSQL's lexer.
+        let n = 0;
+        for (let digits = 1; digits < 3; digits++) {
+          const d = this.peek();
+          if (d < 0x30 || d > 0x37) break;
+          n = n * 8 + (d - 0x30);
+          this.pos++;
+        }
+        return n;
+      }
       case "c": {
         const x = this.cps[this.pos++];
         if (x === undefined) invalid("invalid escape \\ sequence");

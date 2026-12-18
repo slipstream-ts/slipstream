@@ -161,6 +161,16 @@ describe("live SQL regular expressions never backtrack", () => {
     assert.ok(performance.now() - started < 1_000);
   });
 
+  it("reads \\0 as the start of an octal escape, like PostgreSQL", () => {
+    // Answers from PostgreSQL 16.
+    assert.equal(regexReplace("a\nb", "\\012", "X", "g"), "aXb");
+    assert.equal(regexReplace("a!b", "\\041", "X", ""), "aXb");
+    assert.equal(regexReplace("a!b", "\\0411", "X", ""), "a!b");
+    assert.equal(regexReplace("a!1b", "\\0411", "X", ""), "aXb");
+    assert.equal(regexReplace("a8", "\\08", "X", ""), "a8");
+    assert.equal(regexTest("a", "\\08", false), false);
+  });
+
   it("refuses class names that exist only on the object prototype", () => {
     for (const name of ["toString", "__proto__", "constructor", "hasOwnProperty"]) {
       for (const run of [() => regexTest("a", `[[:${name}:]]`, false), () => regexReplace("a", `[[:${name}:]]`, "b", "")]) {
