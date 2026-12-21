@@ -20,6 +20,7 @@ import {
   JSON_BATCH_HEADER,
 } from "../http/headers.ts";
 import { compareNumericOffsets, parseConcreteOffset } from "../offset.ts";
+import { LargeBatch } from "./json-arrays.ts";
 import { MessageParser, type ScalarParserFn } from "../pg/oids.ts";
 import {
   isChangeMessage,
@@ -783,6 +784,9 @@ export function isSnapshotMetadata(
     Array.isArray(meta.xip_list) && meta.xip_list.every(xid => typeof xid === "string");
 }
 
+const LARGE_LINE_CHARS = 512 * 1024;
+const DECODE_BLOCK_CHARS = 64 * 1024;
+
 // Decode only marked responses. Network reads may split any UTF-8 sequence.
 // Parse complete groups as they arrive, but publish only after the closing
 // delimiter and EOF so a truncated page never commits a partial transaction.
@@ -790,19 +794,52 @@ export async function readJsonBatches<T>(
   body: ReadableStream<Uint8Array>,
   parse: (rows: T[]) => T[],
   signal: AbortSignal,
-  watchdog?: LiveRequestWatchdog
+  watchdog?: LiveRequestWatchdog,
+  schema?: ShapeSchema
 ): Promise<{ metadata?: SnapshotMetadata; data: T[] }> {
   let batchCount = 0;
   let opened = false;
   const data: T[] = [];
   let metadata: SnapshotMetadata | undefined;
   const parts: string[] = [];
+  let size = 0;
+  let large: LargeBatch | undefined;
+  function startBatch(line: string) {
+    if (!line || (batchCount && !line.startsWith(","))) throw new Error("Invalid JSON batch");
+    return batchCount ? line.slice(1) : line;
+  }
+
+  // Server groups target 256K characters. Inspect the schema only when a
+  // single oversized row pushes a line well beyond that target.
+  let canStream: boolean | undefined;
+  function add(text: string) {
+    if (!text) return;
+    parts.push(text);
+    size += text.length;
+    if (!opened || !schema || size < (large ? DECODE_BLOCK_CHARS : LARGE_LINE_CHARS)) return;
+    canStream ??= Object.values(schema).some(c => c?.type === "jsonb" && !c.dims);
+    if (!canStream) return;
+
+    // Coalesce small reads. If fetch returns a huge string, slice it before
+    // decoding so the outer JSON unescape also operates on bounded blocks.
+    let block = parts.join("");
+    if (!large) {
+      large = new LargeBatch(schema);
+      block = startBatch(block);
+    }
+    for (let i = 0; i < block.length; i += DECODE_BLOCK_CHARS) {
+      large.push(block.slice(i, i + DECODE_BLOCK_CHARS));
+    }
+    parts.length = 0;
+    size = 0;
+  }
   await consumeText(body, signal, watchdog, text => {
     const lines = text.split("\n");
     for (let i = 0; i < lines.length - 1; i++) {
-      parts.push(lines[i]!);
+      add(lines[i]!);
       const line = parts.join("");
       parts.length = 0;
+      size = 0;
       if (!opened) {
         opened = true;
         if (line === "[") continue;
@@ -814,17 +851,16 @@ export async function readJsonBatches<T>(
         metadata = head.metadata;
         continue;
       }
-      if (!line || (batchCount && !line.startsWith(","))) {
-        throw new Error("Invalid JSON batch");
-      }
-      const rows = JSON.parse("[" + (batchCount ? line.slice(1) : line) + "]");
+      large?.push(line);
+      const rows = large ? large.finish() : JSON.parse("[" + startBatch(line) + "]");
+      large = undefined;
       if (!rows.length) throw new Error("Empty JSON batch");
       batchCount++;
       for (const row of parse(rows)) data.push(row);
     }
-    parts.push(lines[lines.length - 1]!);
+    add(lines[lines.length - 1]!);
   });
-  if (!batchCount || parts.join("") !== (metadata ? "]}" : "]")) {
+  if (large || !batchCount || parts.join("") !== (metadata ? "]}" : "]")) {
     throw new Error("Incomplete JSON page");
   }
   return { metadata, data };
@@ -1572,7 +1608,7 @@ export class ElectricSyncEngine {
         if (res.headers.get(JSON_BATCH_HEADER) === "lines-v1" && res.body) {
           const page = await readJsonBatches<ShapeLogMessage>(
             res.body, rows => this.deserializeMessages(rows, proposedSchema),
-            watchdog.signal, watchdog
+            watchdog.signal, watchdog, this.messageParser.usesDefaultJsonbParser ? proposedSchema : undefined
           );
           if (page.metadata) throw new FetchBackoffError("Expected a JSON array", res.status);
           messages = page.data;
