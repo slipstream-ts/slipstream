@@ -81,6 +81,11 @@ export const CHUNK_BYTES_RULE: NumberRule = {
   describe: "a whole number of bytes of at least 1",
 };
 
+/** Zero historically selects the default shutdown grace period. */
+export function readShutdownTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  return Math.max(1_000, readEnvNumber("ELECTRIC_SHUTDOWN_TIMEOUT_MS", {}, env) || 20_000);
+}
+
 const SLOT_NAME = /^[a-z0-9_]+$/;
 
 function byteLength(s: string): number {
@@ -99,38 +104,43 @@ function cutIdentifier(name: string): string {
   return out;
 }
 
-/**
- * Throws when Postgres would refuse the slot name or cut it. `setting` is the setting the
- * name came from, so the error names what the operator has to change.
- */
-export function checkSlotName(slotName: string, setting = "slotName"): string {
-  if (!SLOT_NAME.test(slotName)) {
-    throw new StartupSettingError(
-      `${setting} gives the replication slot name "${slotName}", which Postgres refuses: ` +
-        "slot names may only contain lower-case letters, digits and underscores"
-    );
-  }
-  if (byteLength(slotName) > PG_MAX_IDENTIFIER_BYTES) {
-    throw new StartupSettingError(
-      `${setting} gives the replication slot name "${slotName}" (${byteLength(slotName)} bytes); ` +
-        `Postgres cuts names to ${PG_MAX_IDENTIFIER_BYTES} bytes, so two deployments could end up sharing one slot`
-    );
-  }
-  return slotName;
+// JSON keeps quotes, spaces and multibyte publication names unambiguous.
+// Never silently switch a running installation to another slot.
+function recoveryHint(names: Record<string, string>): string {
+  return "Check these names against the existing PostgreSQL objects before using them: " +
+    JSON.stringify(names);
 }
 
-/** Throws when the publication name is empty, holds a NUL or would be cut by Postgres. */
+function checkLength(name: string, setting: string): string {
+  const bytes = byteLength(name);
+  if (bytes > PG_MAX_IDENTIFIER_BYTES) {
+    throw new StartupSettingError(
+      `${setting} is ${bytes} bytes. Postgres cuts names to ${PG_MAX_IDENTIFIER_BYTES} bytes. ` +
+      recoveryHint({ [setting]: cutIdentifier(name) })
+    );
+  }
+  return name;
+}
+
+function checkSlotCharacters(name: string, setting: string): void {
+  if (!SLOT_NAME.test(name)) {
+    throw new StartupSettingError(
+      `${setting} gives the replication slot name ${JSON.stringify(name)}. ` +
+      "Slot names may only contain lower-case letters, digits and underscores"
+    );
+  }
+}
+
+export function checkSlotName(slotName: string, setting = "slotName"): string {
+  checkSlotCharacters(slotName, setting);
+  return checkLength(slotName, setting);
+}
+
 export function checkPublicationName(publicationName: string, setting = "publicationName"): string {
   if (publicationName.length === 0 || publicationName.includes("\0")) {
     throw new StartupSettingError(`${setting} gives an empty publication name or one with a NUL character`);
   }
-  if (byteLength(publicationName) > PG_MAX_IDENTIFIER_BYTES) {
-    throw new StartupSettingError(
-      `${setting} gives the publication name "${publicationName}" (${byteLength(publicationName)} bytes); ` +
-        `Postgres cuts names to ${PG_MAX_IDENTIFIER_BYTES} bytes, so two deployments could end up sharing one publication`
-    );
-  }
-  return publicationName;
+  return checkLength(publicationName, setting);
 }
 
 /**
@@ -147,33 +157,30 @@ export function resolveReplicationNames(env: NodeJS.ProcessEnv = process.env): {
   const explicitSlot = env.ELECTRIC_REPLICATION_SLOT;
   const explicitPublication = env.ELECTRIC_PUBLICATION_NAME;
 
-  // The longest derived prefix determines how much space is left for the id.
+  const slotName = explicitSlot ?? DEFAULT_SLOT_PREFIX + streamId;
+  const publicationName = explicitPublication ?? DEFAULT_PUBLICATION_PREFIX + streamId;
+
+  if (explicitPublication === undefined && streamId.includes("\0")) {
+    throw new StartupSettingError("ELECTRIC_REPLICATION_STREAM_ID contains a NUL");
+  }
+  // Check characters before suggesting any shortened name.
+  if (explicitSlot === undefined) checkSlotCharacters(slotName, "ELECTRIC_REPLICATION_STREAM_ID");
+  else checkSlotName(slotName, "ELECTRIC_REPLICATION_SLOT");
+  if (explicitPublication !== undefined) checkPublicationName(publicationName, "ELECTRIC_PUBLICATION_NAME");
+
   const prefixBytes = Math.max(
     explicitSlot === undefined ? DEFAULT_SLOT_PREFIX.length : 0,
     explicitPublication === undefined ? DEFAULT_PUBLICATION_PREFIX.length : 0
   );
   const maxBytes = PG_MAX_IDENTIFIER_BYTES - prefixBytes;
   if (prefixBytes && byteLength(streamId) > maxBytes) {
-    const keep = [];
-    if (explicitSlot === undefined) {
-      keep.push(`ELECTRIC_REPLICATION_SLOT=${cutIdentifier(DEFAULT_SLOT_PREFIX + streamId)}`);
-    }
-    if (explicitPublication === undefined) {
-      keep.push(`ELECTRIC_PUBLICATION_NAME='${cutIdentifier(DEFAULT_PUBLICATION_PREFIX + streamId)}'`);
-    }
+    const keep: Record<string, string> = {};
+    if (explicitSlot === undefined) keep.ELECTRIC_REPLICATION_SLOT = cutIdentifier(slotName);
+    if (explicitPublication === undefined) keep.ELECTRIC_PUBLICATION_NAME = cutIdentifier(publicationName);
     throw new StartupSettingError(
-      `ELECTRIC_REPLICATION_STREAM_ID "${streamId}" may be at most ${maxBytes} bytes. ` +
-      `Postgres cuts names to ${PG_MAX_IDENTIFIER_BYTES} bytes. Use a shorter id or keep the existing names with ${keep.join(" ")}`
+      `ELECTRIC_REPLICATION_STREAM_ID ${JSON.stringify(streamId)} may be at most ${maxBytes} bytes. ` +
+      recoveryHint(keep)
     );
   }
-
-  const slotName = checkSlotName(
-    explicitSlot ?? `${DEFAULT_SLOT_PREFIX}${streamId}`,
-    explicitSlot === undefined ? "ELECTRIC_REPLICATION_STREAM_ID" : "ELECTRIC_REPLICATION_SLOT"
-  );
-  const publicationName = checkPublicationName(
-    explicitPublication ?? `${DEFAULT_PUBLICATION_PREFIX}${streamId}`,
-    explicitPublication === undefined ? "ELECTRIC_REPLICATION_STREAM_ID" : "ELECTRIC_PUBLICATION_NAME"
-  );
   return { streamId, slotName, publicationName };
 }

@@ -263,9 +263,7 @@ export async function startElectricServer(
     config.schemaCheckIntervalMs ??
     readEnvNumber("ELECTRIC_SCHEMA_CHECK_INTERVAL_MS") ??
     (config.pgStreamFactory ? 0 : 5_000);
-  const sqliteCacheMb = readEnvNumber("ELECTRIC_SQLITE_CACHE_MB");
-  const sqliteMmapMb = readEnvNumber("ELECTRIC_SQLITE_MMAP_MB");
-  const envWorkerPoolSize = readEnvNumber("ELECTRIC_SNAPSHOT_WORKERS");
+  const workerPoolSize = config.snapshotWorkerPoolSize ?? readEnvNumber("ELECTRIC_SNAPSHOT_WORKERS");
 
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
@@ -284,7 +282,7 @@ export async function startElectricServer(
   // array-backed snapshot providers from advancing to the next batch.
   if (snapshotBatchSize !== undefined &&
       (!Number.isInteger(snapshotBatchSize) || snapshotBatchSize < 1 || snapshotBatchSize > 0x7fffffff)) {
-    throw new Error("snapshotBatchSize (ELECTRIC_SNAPSHOT_BATCH_SIZE) must be an integer from 1 to 2147483647");
+    throw new StartupSettingError("snapshotBatchSize (ELECTRIC_SNAPSHOT_BATCH_SIZE) must be an integer from 1 to 2147483647");
   }
   const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
     ? normalizeElectricAuth(config.auth)
@@ -306,13 +304,11 @@ export async function startElectricServer(
     config.store ??
     new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
       lockTimeoutMs: config.sqliteLockTimeoutMs,
-      cacheSizeMb: sqliteCacheMb,
-      mmapSizeMb: sqliteMmapMb,
+      cacheSizeMb: readEnvNumber("ELECTRIC_SQLITE_CACHE_MB"),
+      mmapSizeMb: readEnvNumber("ELECTRIC_SQLITE_MMAP_MB"),
     });
   // ELECTRIC_SNAPSHOT_WORKERS=0 runs snapshots on the main thread, which saves a
   // V8 isolate per worker on small machines.
-  const workerPoolSize =
-    config.snapshotWorkerPoolSize ?? envWorkerPoolSize;
   const useWorkerPool =
     config.useSnapshotWorkerPool ??
     (Boolean(config.databaseUrl && !config.pgStreamFactory) &&

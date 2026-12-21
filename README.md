@@ -319,8 +319,10 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_TLS_CERT` | *(unset)* | Explicit path to TLS certificate PEM file (enables HTTPS + HTTP/2) |
 | `ELECTRIC_TLS_KEY` | *(unset)* | Explicit path to TLS private key PEM file |
 | `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
-| `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
-| `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
+| `ELECTRIC_SHUTDOWN_TIMEOUT_MS` | `20000` | Grace period before forced exit. Zero keeps the default. Positive values below 1000 use 1000 ms. |
+| `ELECTRIC_REPLICATION_STREAM_ID` | `default` | Suffix for derived replication names. Use lowercase letters, digits and underscores. Both default prefixes fit up to 39 bytes. |
+| `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name, up to 63 lowercase letters, digits or underscores |
+| `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name, up to 63 bytes |
 | `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream, and row-level security that starts to apply to the server's role. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
 | `ELECTRIC_SNAPSHOT_BATCH_SIZE` | `2000` | Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips. |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
@@ -336,6 +338,8 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_LIVE_MAX_VALUE_BYTES` | `1048576` | Estimated size limit for one value built by a live SQL expression (`repeat`, `lpad`, `\|\|`, `string_agg`, ...) |
 | `ELECTRIC_LIVE_MAX_BUILT_BYTES` | `67108864` | Total estimated size of values built during one live SQL evaluation step |
 | `ELECTRIC_LIVE_MAX_SQL_BYTES` | `262144` | Maximum SQL statement length in UTF-8 bytes |
+
+**Upgrading an existing deployment.** Startup now rejects replication names longer than 63 bytes. If Postgres previously shortened a name, compare the suggested values in the startup error with the existing slot and publication in Postgres. Set `ELECTRIC_REPLICATION_SLOT` and `ELECTRIC_PUBLICATION_NAME` to the verified names so the server resumes on the same slot.
 
 The evaluation limits use whole numbers. Set either value limit to `0` to disable it. Value sizes are estimates based on JavaScript string lengths and collection contents. They do not cap process memory.
 

@@ -19,6 +19,7 @@ import {
   StartupSettingError,
   readEnvNumber,
   resolveReplicationNames,
+  readShutdownTimeoutMs,
 } from "./settings.ts";
 
 function isWritableDir(dir: string): boolean {
@@ -223,7 +224,7 @@ async function main(): Promise<void> {
   }
 
   const { slotName, publicationName } = resolveReplicationNames();
-  const shutdownTimeoutMs = Math.max(1_000, readEnvNumber("ELECTRIC_SHUTDOWN_TIMEOUT_MS") ?? 20_000);
+  const shutdownTimeoutMs = readShutdownTimeoutMs();
   const preDrainDelayMs = readEnvNumber("ELECTRIC_PRE_DRAIN_DELAY_MS");
   const sqliteLockTimeoutMs = readEnvNumber("ELECTRIC_SQLITE_LOCK_TIMEOUT_MS");
   const publicationLockTimeoutMs = readEnvNumber("ELECTRIC_PUBLICATION_LOCK_TIMEOUT_MS");

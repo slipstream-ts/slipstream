@@ -2,9 +2,10 @@
  * Settings the server cannot work with stop startup with an error that names them (issue #145):
  * names Postgres would cut at 63 bytes or refuse, and numbers that are not numbers.
  */
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -14,7 +15,9 @@ import {
   checkSlotName,
   readEnvNumber,
   resolveReplicationNames,
+  readShutdownTimeoutMs,
 } from "../src/settings.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import { startElectricServer } from "../src/http/server.ts";
 
 describe("replication names", () => {
@@ -40,24 +43,28 @@ describe("replication names", () => {
     );
   });
 
-  it("says which names keep an existing deployment's slot and publication as Postgres cut them", () => {
-    const id = "prod_customer_portal_sync_eu_west_1_srv_a"; // 41 characters
-    let message = "";
+  function suggestedNames(env: NodeJS.ProcessEnv) {
     try {
-      resolveReplicationNames({ ELECTRIC_REPLICATION_STREAM_ID: id });
+      resolveReplicationNames(env);
     } catch (err) {
-      message = (err as Error).message;
+      const hint = (err as Error).message.split("before using them: ")[1];
+      assert.ok(hint);
+      return resolveReplicationNames({ ...env, ...JSON.parse(hint) });
     }
-    const slot = /ELECTRIC_REPLICATION_SLOT=(\S+)/.exec(message)?.[1];
-    const publication = /ELECTRIC_PUBLICATION_NAME='([^']+)'/.exec(message)?.[1];
-    assert.equal(slot, `electric_ts_slot_${id}`); // 58 bytes: not cut
-    assert.equal(publication, `electric_ts_publication_${id}`.slice(0, 63));
-    const kept = resolveReplicationNames({
-      ELECTRIC_REPLICATION_STREAM_ID: id,
-      ELECTRIC_REPLICATION_SLOT: slot,
-      ELECTRIC_PUBLICATION_NAME: publication,
-    });
-    assert.deepEqual([kept.slotName, kept.publicationName], [slot, publication]);
+    assert.fail("expected an overlength error");
+  }
+
+  it("round-trips the existing names even with quotes and multibyte characters", () => {
+    const id = "a".repeat(41);
+    const names = suggestedNames({ ELECTRIC_REPLICATION_STREAM_ID: id });
+    assert.equal(names.slotName, "electric_ts_slot_" + id);
+    assert.equal(names.publicationName, "electric_ts_publication_" + id.slice(0, 39));
+    const quoted = "a'b" + "é".repeat(40);
+    const derived = suggestedNames({ ELECTRIC_REPLICATION_STREAM_ID: quoted, ELECTRIC_REPLICATION_SLOT: "prod" });
+    assert.equal(derived.publicationName, "electric_ts_publication_a'b" + "é".repeat(18));
+    assert.equal(derived.slotName, "prod");
+    assert.equal(suggestedNames({ ELECTRIC_PUBLICATION_NAME: quoted }).publicationName, quoted.slice(0, 33));
+    assert.equal(suggestedNames({ ELECTRIC_REPLICATION_SLOT: "s".repeat(64) }).slotName, "s".repeat(63));
   });
 
   it("allows a longer stream id when the publication is named directly", () => {
@@ -78,7 +85,7 @@ describe("replication names", () => {
     assert.deepEqual([names.slotName, names.publicationName], ["s", "p"]);
   });
 
-  for (const id of ["prod-eu", "Prod", "my app", "v1.2"]) {
+  for (const id of ["prod-eu", "prod-" + "a".repeat(45), "Prod", "my app", "v1.2"]) {
     it(`refuses the stream id ${JSON.stringify(id)}, which Postgres refuses in a slot name`, () => {
       assert.throws(
         () => resolveReplicationNames({ ELECTRIC_REPLICATION_STREAM_ID: id }),
@@ -112,6 +119,14 @@ describe("replication names", () => {
 });
 
 describe("number settings", () => {
+  it("keeps zero as the default shutdown grace period and clamps positive sub-second values", () => {
+    for (const value of [undefined, "", "0", "0.0"]) {
+      assert.equal(readShutdownTimeoutMs({ ELECTRIC_SHUTDOWN_TIMEOUT_MS: value }), 20_000);
+    }
+    assert.equal(readShutdownTimeoutMs({ ELECTRIC_SHUTDOWN_TIMEOUT_MS: "200" }), 1_000);
+    assert.equal(readShutdownTimeoutMs({ ELECTRIC_SHUTDOWN_TIMEOUT_MS: "3200" }), 3_200);
+  });
+
   const read = (value: string, rule = CACHE_SECONDS_RULE) => readEnvNumber("X", rule, { X: value });
 
   it("reads whole seconds for the cache ages", () => {
@@ -146,6 +161,26 @@ describe("startElectricServer checks its settings before opening anything", () =
   // No store: each call must throw before one would be created.
   const base = { databaseUrl: "postgres://nobody@127.0.0.1:1/none" };
 
+  it("ignores environment defaults overridden by the application", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const keys = ["ELECTRIC_SQLITE_CACHE_MB", "ELECTRIC_SQLITE_MMAP_MB", "ELECTRIC_SNAPSHOT_WORKERS"];
+    const previous = { ...process.env };
+    try {
+      for (const key of keys) process.env[key] = "unused";
+      const server = await startElectricServer({
+        store, snapshotWorkerPoolSize: 0, listenHttp: false,
+        snapshotProvider: { async queryTableSnapshot() { throw new Error("unexpected snapshot"); } },
+      });
+      await server.stop();
+    } finally {
+      for (const key of keys) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+      store.close();
+    }
+  });
+
   it("refuses config values a client or Postgres cannot use", async () => {
     await assert.rejects(startElectricServer({ ...base, cacheMaxAge: Number.NaN }), /cacheMaxAge/);
     await assert.rejects(startElectricServer({ ...base, cacheStaleAge: -1 }), /cacheStaleAge/);
@@ -156,6 +191,8 @@ describe("startElectricServer checks its settings before opening anything", () =
 });
 
 describe("the CLI stops with status 1 and a line naming the setting", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "startup-settings-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
   const cli = path.resolve(import.meta.dirname, "../src/cli.ts");
   const run = (env: Record<string, string>) =>
     spawnSync(process.execPath, [cli], {
@@ -164,7 +201,7 @@ describe("the CLI stops with status 1 and a line naming the setting", () => {
         // Nothing listens here: a server that got past the checks would fail differently.
         DATABASE_URL: "postgres://nobody:x@127.0.0.1:1/none",
         ELECTRIC_INSECURE: "true",
-        ELECTRIC_STORAGE_DIR: path.join(tmpdir(), "electric-startup-settings-test"),
+        ELECTRIC_STORAGE_DIR: dir,
         ...env,
       },
       encoding: "utf8",
@@ -174,6 +211,7 @@ describe("the CLI stops with status 1 and a line naming the setting", () => {
   for (const [name, value] of [
     ["ELECTRIC_SCHEMA_CHECK_INTERVAL_MS", "abc"],
     ["ELECTRIC_SNAPSHOT_BATCH_SIZE", "1.5"],
+    ["ELECTRIC_SNAPSHOT_BATCH_SIZE", "0"],
     ["ELECTRIC_CACHE_MAX_AGE", "abc"],
     ["ELECTRIC_CACHE_STALE_AGE", "-5"],
     ["ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD", "0"],
