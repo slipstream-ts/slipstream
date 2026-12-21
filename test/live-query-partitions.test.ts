@@ -235,12 +235,17 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
   it("follows updates and deletes in a partition attached empty", { timeout: 60_000 }, async () => {
     const sql = `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`;
     const stream = await follow(sql);
+    const oldHandle = stream.handle;
     await admin.query(`
       CREATE TABLE ${t("events_br")} (id int, region text, val text, PRIMARY KEY (id, region));
       ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_br")} FOR VALUES IN ('br');
     `);
-    // Let the schema check see it while it is still empty (it keeps the query then).
-    await new Promise((r) => setTimeout(r, 6000));
+    // Wait for the schema watcher to force a new registration before writing.
+    const deadline = Date.now() + 15000;
+    while ((!stream.handle || stream.handle === oldHandle) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(stream.handle && stream.handle !== oldHandle, "empty attach must refresh the query");
     await admin.query(`INSERT INTO ${t("events_br")} VALUES (100, 'br', 'twin'), (101, 'br', 'twin')`);
     await settles(stream, sql, "inserts into a partition attached empty");
     await admin.query(`DELETE FROM ${t("events_br")} WHERE id = 100`);
@@ -255,6 +260,23 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await settles(stream, sql, "a truncated partition");
     await admin.query(`INSERT INTO ${t("events_us")} VALUES (80, 'us', 'after truncate')`);
     await settles(stream, sql, "a write after the truncate");
+  });
+
+  it("refetches both ancestors after truncating a leaf without losing its sibling", { timeout: 60_000 }, async () => {
+    await admin.query(`
+      CREATE TABLE ${t("tree")} (id int PRIMARY KEY) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("branch")} PARTITION OF ${t("tree")} FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("leaf")} PARTITION OF ${t("branch")} FOR VALUES FROM (0) TO (50);
+      CREATE TABLE ${t("sibling")} PARTITION OF ${t("branch")} FOR VALUES FROM (50) TO (100);
+      INSERT INTO ${t("tree")} VALUES (1), (51);
+    `);
+    const branch = `SELECT id FROM ${t("branch")}`;
+    const root = `SELECT id FROM ${t("tree")}`;
+    const middle = await follow(branch);
+    const top = await follow(root);
+    await admin.query(`TRUNCATE ${t("leaf")}`);
+    await settles(top, root, "root after leaf truncate");
+    await settles(middle, branch, "intermediate parent after leaf truncate");
   });
 
   it("tells columns that differ only by case apart", { timeout: 60_000 }, async () => {
