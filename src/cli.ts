@@ -134,6 +134,13 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  // Everything this process writes (the shape log, its WAL and SHM files, anything added
+  // later) holds synced rows, so other local accounts get no access to it, whatever the
+  // mode of a storage directory the operator created. Postgres refuses a data directory
+  // that others can read for the same reason. The stores also create their files 0600
+  // for library users who don't go through this CLI (src/storage/private-file.ts).
+  process.umask(0o077);
+
   try {
     process.loadEnvFile?.();
   } catch {
