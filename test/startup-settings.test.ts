@@ -172,6 +172,8 @@ describe("the CLI stops with status 1 and a line naming the setting", () => {
     });
 
   for (const [name, value] of [
+    ["ELECTRIC_SCHEMA_CHECK_INTERVAL_MS", "abc"],
+    ["ELECTRIC_SNAPSHOT_BATCH_SIZE", "1.5"],
     ["ELECTRIC_CACHE_MAX_AGE", "abc"],
     ["ELECTRIC_CACHE_STALE_AGE", "-5"],
     ["ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD", "0"],

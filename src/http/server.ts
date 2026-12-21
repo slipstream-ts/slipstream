@@ -83,6 +83,7 @@ import {
   type ElectricDashboard,
 } from "./dashboard.ts";
 import {
+  StartupSettingError,
   CACHE_SECONDS_RULE,
   CHUNK_BYTES_RULE,
   checkNumber,
@@ -256,6 +257,10 @@ export async function startElectricServer(
   if (config.publicationName !== undefined) {
     checkPublicationName(config.publicationName);
   }
+  const schemaCheckIntervalMs =
+    config.schemaCheckIntervalMs ??
+    readEnvNumber("ELECTRIC_SCHEMA_CHECK_INTERVAL_MS") ??
+    (config.pgStreamFactory ? 0 : 5_000);
   const sqliteCacheMb = readEnvNumber("ELECTRIC_SQLITE_CACHE_MB");
   const sqliteMmapMb = readEnvNumber("ELECTRIC_SQLITE_MMAP_MB");
   const envWorkerPoolSize = readEnvNumber("ELECTRIC_SNAPSHOT_WORKERS");
@@ -437,10 +442,6 @@ export async function startElectricServer(
 
   // Before serving: a table dropped or changed while the server was down must not be
   // served from what was stored before.
-  const schemaCheckIntervalMs =
-    config.schemaCheckIntervalMs ??
-    envNumber("ELECTRIC_SCHEMA_CHECK_INTERVAL_MS") ??
-    (config.pgStreamFactory ? 0 : 5_000);
   // Someone may drop or alter the publication while the server runs, and Postgres does
   // not say so on the replication stream: each check verifies it and puts it right.
   const createSlotIfMissing = config.createSlotIfMissing ?? true;
@@ -2526,14 +2527,10 @@ async function runReplicationWithReconnect(opts: {
   }
 }
 
-function envNumber(name: string): number | undefined {
-  return readEnvNumber(name);
-}
-
 function envInteger(name: string): number | undefined {
-  const n = envNumber(name);
+  const n = readEnvNumber(name);
   if (n !== undefined && !Number.isSafeInteger(n)) {
-    throw new Error(`${name} must be a whole number, got "${process.env[name]}"`);
+    throw new StartupSettingError(`${name} must be a whole number, got "${process.env[name]}"`);
   }
   return n;
 }
