@@ -16,6 +16,37 @@ On managed Postgres these are usually parameter-group or dashboard settings (for
 `rds.logical_replication = 1` on Amazon RDS, or the logical replication toggle on Neon). Check your
 provider's docs for which ones you can change and whether a restart is needed.
 
+### The database role
+
+The role in `DATABASE_URL` needs:
+
+- `LOGIN` and `REPLICATION`.
+- `SELECT` on every table you sync. Column grants are not enough: a shape or live query on a
+  table the role cannot read in full is refused with a 400, even with `columns=` or a `SELECT` that
+  names only granted columns.
+- Either the right to create the publication (`CREATE` on the database) and own the synced tables,
+  or a publication you create for it, named by `ELECTRIC_PUBLICATION_NAME` (default
+  `electric_ts_publication_default`), that lists the tables to sync.
+- **To bypass row-level security on the tables it syncs.** Postgres applies row-level security to
+  queries but not to logical replication, so a policy cannot limit what the replication stream
+  carries. electric-ts therefore reads tables with `row_security = off` (as `pg_dump` does): if a
+  policy applies to the role on a table, that table is refused with a 400 that says so, instead of a
+  first sync filtered by the policy followed by every later change unfiltered. A role bypasses
+  row-level security when it is a superuser, has `BYPASSRLS`, or owns the table and the table does
+  not `FORCE ROW LEVEL SECURITY`. On Supabase, where every table has row-level security and
+  policies for the application's roles, give the sync role `BYPASSRLS`
+  (`ALTER ROLE sync_role BYPASSRLS`, as a role allowed to grant it).
+
+Row-level security that starts to apply after shapes were built on a table (`ENABLE ROW LEVEL
+SECURITY`, `FORCE ROW LEVEL SECURITY`, or `BYPASSRLS` taken from the role) is found by the schema
+check (`ELECTRIC_SCHEMA_CHECK_INTERVAL_MS`, every 5 s by default, and at startup). The shapes and
+live queries on that table are dropped, so clients get `409 must-refetch` and then the refusal.
+Changes written between the switch and the next check still reach clients. With the check
+disabled (`0`) the switch goes unnoticed.
+
+Scope rows per client with `electric.auth.ts` policies (see the README), not with row-level
+security on the sync role.
+
 ### Why set `max_slot_wal_keep_size`
 
 A replication slot stops Postgres from deleting WAL that the slot's consumer has not confirmed. If
@@ -136,7 +167,7 @@ the numbers.
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | `1` | Each snapshot worker is a separate V8 isolate (tens of MB). Idle workers stop after 30 s either way. `0` runs snapshot queries on the main thread and saves the most memory, but a large initial snapshot then stalls WAL apply and live requests while it streams, so keep it for the tightest boxes. |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | `8`–`16` | SQLite page cache. Shape reads are mostly sequential, so a small cache costs little. |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | leave, or `0` | Mapped file pages show up in RSS but the kernel can drop them. Set `0` if your platform counts page cache against the memory limit and kills the process. |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | lower, for example `1000`, if the default does not fit | Bounds how many shapes and live queries are kept and loaded at startup; see [Live query limits](#live-query-limits). |
+| `ELECTRIC_LIVE_MAX_QUERIES` | automatic | leave unset | Optionally bounds how many shapes and live queries are kept and loaded at startup; see [Live query limits](#live-query-limits). |
 | `MALLOC_ARENA_MAX` | glibc default | `2` | Fewer malloc arenas for SQLite and worker threads; about 50 MB less RSS in the profile. |
 | `NODE_OPTIONS` | – | `--max-old-space-size=160` on 256 MB, `--max-old-space-size=256` on 512 MB | Makes V8 collect garbage before the container limit is hit instead of growing the heap. |
 
@@ -169,16 +200,43 @@ It creates and drops a `memprof_items` table and its own replication slot
 ## Live query limits
 
 Each distinct `/v1/shape` or `/v1/query` subscription (table/filter/columns or SQL plus parameters,
-after auth rewrites) is kept in memory and in SQLite so that clients can follow it. Two limits
-bound how many are kept:
+after auth rewrites) is kept in memory and in SQLite so that clients can follow it. No global count limit is required.
+The server checks resources once a second and checks memory every 16 new queries during bursts.
+Existing subscriptions and wakes can continue when new requests get `503 Retry-After: 1`.
+After a memory refusal, admission resumes when memory returns to the normal range.
+Disk refusals end once free space rises above the critical threshold.
+
+- Below 35% available memory (reserve capped at 512 MiB), or above 70% V8 heap use,
+  the server hibernates idle queries in least-recently-used order. A wake can require
+  a new snapshot. Linux checks host availability and visible memory cgroup
+  limits, including parents. It estimates reclaimable cache by subtracting dirty
+  and writeback bytes from inactive file bytes. Reaching cgroup v2 `memory.high`
+  also triggers hibernation. Where supported, `memory.events` prompts an early
+  check. The timer still detects recovery and limits without early notifications.
+  macOS samples the system pressure level asynchronously (warning or critical).
+  Runtime memory estimates provide a fallback when native readings are unavailable.
+  The heap thresholds apply to Node only. Hidden parent limits and sudden spikes
+  can still lead to an out-of-memory kill.
+- Below 5% free disk (reserve capped at 512 MiB), the server tries ordinary log
+  compaction on idle handles. At half that reserve it can remove up to eight handles
+  idle for at least an hour per pressure episode. SQLite can reuse pages even when
+  the file stays the same size. Cleanup does at most one operation per second.
+- At 25% available memory (capped at 384 MiB), 80% V8 heap use or half the disk reserve, the server refuses new subscriptions.
+  This cannot bound an individual snapshot or writes to existing queries. If memory
+  is critical during restore, startup retries and then fails to avoid serving stale
+  results or deleting handles based on a transient reading. Restored handles get up
+  to 10 seconds to reconnect before the usual count-based eviction rules apply.
+  The first request restores the full grace period.
+
+The following count limits apply independently.
 
 | Variable | Default | Applies to |
 | :--- | :--- | :--- |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | All shapes and live queries on the server. |
+| `ELECTRIC_LIVE_MAX_QUERIES` | automatic | Optional cap across all shapes and live queries on the server. |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | The queries of one caller identity: the `principalId` your auth hook returns, or a fingerprint of its policies, cookie or `Authorization` header. Callers of the shared `ELECTRIC_SECRET` are one identity that speaks for all of your users, and so is everyone on an `ELECTRIC_INSECURE` server, so only the total applies to them. |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | How long after a client's last request its shape or query still counts as in use. |
 
-`0` turns a limit off. When a new shape or query would go over a limit, the server deletes the least
+`0` turns a count limit off. Resource checks stay enabled. When a new shape or query would go over a limit, the server deletes the least
 recently used query that is not in use. A query is in use while a long-poll or SSE stream is open
 on it and for `ELECTRIC_LIVE_QUERY_GRACE_MS` after its last request, so a client that follows a
 query keeps it between two long-polls. A client that comes back to a deleted query gets

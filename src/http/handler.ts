@@ -8,11 +8,12 @@
 import { randomInt } from "node:crypto";
 import {
   applyCorsToPlan,
-  checkSecretAuth,
+  secretAuthSource,
   DEFAULT_STREAMING_JSON_CHAR_THRESHOLD,
   isTransientDatabaseError,
   jsonErrorPlan,
   jsonPlan,
+  snapshotPlan,
   initialChangesOnlyPlan,
   MAX_REQUEST_BODY_BYTES,
   mustRefetchPlan,
@@ -57,8 +58,10 @@ import {
   type ShapeLogOffset,
 } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
+import { rowSecurityRefusalMessage } from "../pg/row-security.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
+import { hasOwn } from "../own-keys.ts";
 import { SubsetAnswerOffsets } from "./subset-answer-offsets.ts";
 import type {
   LogMode,
@@ -260,19 +263,13 @@ export function createElectricCoreHandler(
       );
     }
 
-    const hasValidSecret = checkSecretAuth(
+    const secretSource = secretAuthSource(
       url,
       req.getHeader("authorization"),
       options.secret
     );
-    // True when only the `Authorization` header proved the secret. The URL then
-    // carries no credential, so a shared cache keyed on the URL would replay the
-    // response to callers without the secret (#73): such responses stay `private`.
-    const secretOnlyInHeader = Boolean(
-      options.secret &&
-        hasValidSecret &&
-        !checkSecretAuth(url, null, options.secret)
-    );
+    const hasValidSecret = secretSource !== null;
+    const secretOnlyInHeader = secretSource === "header";
     if (secretOnlyInHeader) sendCacheHeaders = false;
     if (options.secret) {
       const canDelegateToAuth =
@@ -726,7 +723,7 @@ export function createElectricCoreHandler(
           if (isTransientDatabaseError(err)) {
             return transientDatabaseErrorPlan(sendCacheHeaders);
           }
-          return jsonErrorPlan(message, 400, sendCacheHeaders);
+          return jsonErrorPlan(rowSecurityRefusalMessage(err) ?? message, 400, sendCacheHeaders);
         }
       }
     }
@@ -948,7 +945,7 @@ function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean
   const bKeys = Object.keys(bParams);
   if (aKeys.length !== bKeys.length) return false;
   for (const k of aKeys) {
-    if (aParams[k] !== bParams[k]) return false;
+    if (!hasOwn(bParams, k) || aParams[k] !== bParams[k]) return false;
   }
   return true;
 }
@@ -1005,11 +1002,7 @@ async function serveSubsetSnapshotPlan(
       sendCacheHeaders,
     });
 
-    return {
-      status: 200,
-      headers,
-      body: { kind: "text", text: JSON.stringify({ metadata, data }) },
-    };
+    return snapshotPlan(headers, { metadata }, "data", data);
   } catch (err) {
     if (err instanceof ShapeValidationError) {
       return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
@@ -1017,7 +1010,7 @@ async function serveSubsetSnapshotPlan(
     const unavailable = serviceUnavailablePlanFor(err, sendCacheHeaders);
     if (unavailable) return unavailable;
     return jsonErrorPlan(
-      err instanceof Error ? err.message : "Invalid subset query",
+      rowSecurityRefusalMessage(err) ?? (err instanceof Error ? err.message : "Invalid subset query"),
       400,
       sendCacheHeaders
     );
@@ -1259,7 +1252,9 @@ function extractSubsetParams(
 
   let hasAnySubsetParam = method === "POST" || hasQuerySubsetParam;
   const subset: SubsetParams = {};
-  const subsetParamsObj: Record<string, unknown> = {};
+  // No prototype: keys come from the request, and `Object.assign` with a `__proto__`
+  // member would otherwise replace the prototype instead of adding a member (issue 306).
+  const subsetParamsObj = Object.create(null) as Record<string, unknown>;
 
   if (hasQuerySubsetParam) {
     if (sp.has("subset__where")) {

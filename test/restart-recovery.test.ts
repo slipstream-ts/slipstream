@@ -227,6 +227,20 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
     }
   });
 
+  it("keeps serving and shuts down cleanly after the log reader disconnects", async () => {
+    const service = startService();
+    // The CLI writes to both pipes during startup, and again on shutdown.
+    service.proc.stderr!.destroy();
+    service.proc.stdout!.destroy();
+    try {
+      await waitHealthy(5000);
+    } finally {
+      service.proc.kill("SIGTERM");
+      await service.exited;
+    }
+    assert.equal(await service.exited, 0);
+  });
+
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
     it(`loses no rows and keeps the shape handle across a ${signal} restart`, async () => {
       const table = `items_${signal.toLowerCase()}`;

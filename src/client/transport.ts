@@ -1,5 +1,5 @@
 /**
- * Shared Zero-Dependency Browser-Safe Client Transport Core (`slipstream-ts`).
+ * Shared browser-safe client transport (`slipstream-ts`).
  *
  * Unifies HTTP chunk fetching, live long-polling, Server-Sent Events (SSE),
  * atomic `up-to-date` SSE batching, monotonic offset progression, byte-level
@@ -17,6 +17,7 @@ import {
   LIVE_CACHE_BUSTER_HEADER,
   SHAPE_HANDLE_HEADER,
   SHAPE_SCHEMA_HEADER,
+  JSON_BATCH_HEADER,
 } from "../http/headers.ts";
 import { compareNumericOffsets, parseConcreteOffset } from "../offset.ts";
 import { MessageParser, type ScalarParserFn } from "../pg/oids.ts";
@@ -25,6 +26,7 @@ import {
   isControlMessage,
   isEventMessage,
   type ChangeMessage,
+  type SnapshotMetadata,
   type ShapeLogMessage,
   type ShapeOffset,
   type ShapeSchema,
@@ -221,6 +223,49 @@ export class FetchBackoffError extends Error {
     this.retryAfterMs = retryAfterMs;
   }
 }
+
+/**
+ * The server kept telling the client that its shape was replaced (409 or `must-refetch`), or a cache kept
+ * answering with a handle the client already knows is expired, without the client ever getting a
+ * confirmed answer for the new shape. Usually a cache in front of the server ignores the query string
+ * or keeps serving old first pages. Fatal by default; an `onError` handler can return `{ retry: true }`.
+ */
+export class ShapeResetLoopError extends Error {
+  public readonly resets: number;
+  public readonly lastUrl: string | undefined;
+
+  constructor(prefix: string, resets: number, lastUrl: string | undefined) {
+    const lastRequest = lastUrl ? describeResetRequest(lastUrl) : undefined;
+    super(
+      `${prefix}: the shape was replaced ${resets} times in a row without the client receiving the new ` +
+        `shape; a cache in front of the server is probably answering with an expired shape` +
+        (lastRequest ? ` (last request: ${lastRequest})` : "")
+    );
+    this.name = "ShapeResetLoopError";
+    this.resets = resets;
+    this.lastUrl = lastRequest;
+  }
+}
+
+/** Path and position parameters only: the full address can carry `secret` or user parameters. */
+function describeResetRequest(rawUrl: string): string {
+  try {
+    const url = new URL(rawUrl, "http://client.invalid");
+    const kept = new URLSearchParams();
+    for (const name of ["offset", "handle", EXPIRED_HANDLE_QUERY_PARAM]) {
+      const value = url.searchParams.get(name);
+      if (value !== null) kept.set(name, value);
+    }
+    return `${url.pathname}?${kept.toString()}`;
+  } catch {
+    return "";
+  }
+}
+
+/** Resets in a row (409, `must-refetch`, stale cached answer) before the client gives up. */
+export const MAX_RESETS_WITHOUT_PROGRESS = 8;
+const RESET_BACKOFF_BASE_MS = 100;
+const RESET_BACKOFF_MAX_MS = 5_000;
 
 export class LiveRequestWatchdogTimeoutError extends Error {
   constructor(timeoutMs: number) {
@@ -650,11 +695,55 @@ export function raceWithWatchdog<T>(
   return Promise.race([op, watchdog.timedOutPromise]);
 }
 
-/**
- * Reads an HTTP `Response` body incrementally while rearming `watchdog` on every arriving
- * byte chunk so slow/large responses that are actively streaming bytes never spuriously
- * trigger the silence watchdog, while genuinely stalled connections abort promptly.
- */
+// Cancel the body once on abort. Racing every read against a single pending
+// timeout promise retains all settled results and their bytes until disconnect.
+function watchBody(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
+  const reader = body.getReader();
+  const cancel = () => {
+    // The underlying source may take arbitrarily long to acknowledge cancellation.
+    void reader.cancel().catch(() => {});
+  };
+  if (signal.aborted) cancel();
+  else signal.addEventListener("abort", cancel, { once: true });
+  return {
+    reader,
+    cancel,
+    release() {
+      signal.removeEventListener("abort", cancel);
+      reader.releaseLock();
+    },
+  };
+}
+
+// All non-SSE response readers share the same cancellation and watchdog
+// rules. A parse error stops the download without waiting for cancellation.
+async function consumeText(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  watchdog: LiveRequestWatchdog | undefined,
+  consume: (text: string) => void
+): Promise<void> {
+  const { reader, cancel, release } = watchBody(body, signal);
+  const decoder = new TextDecoder();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (signal.aborted) throw signal.reason;
+      if (done) break;
+      watchdog?.rearm();
+      const text = decoder.decode(value, { stream: true });
+      if (text) consume(text);
+    }
+    const tail = decoder.decode();
+    if (tail) consume(tail);
+  } catch (error) {
+    cancel();
+    throw error;
+  } finally {
+    release();
+  }
+}
+
 export async function readResponseTextWithWatchdog(
   res: Response,
   watchdog: LiveRequestWatchdog
@@ -664,35 +753,81 @@ export async function readResponseTextWithWatchdog(
     watchdog.rearm();
     return text;
   }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder("utf-8");
   const chunks: string[] = [];
+  await consumeText(res.body, watchdog.signal, watchdog, text => chunks.push(text));
+  return chunks.join("");
+}
+
+// A schema parse failure happens before any reader takes ownership of the body.
+export function readResponseSchema(res: Response): ShapeSchema | undefined {
+  const raw = res.headers.get(SHAPE_SCHEMA_HEADER);
+  if (raw === null) return undefined;
   try {
-    while (true) {
-      let readRes: ReadableStreamReadResult<Uint8Array>;
-      try {
-        readRes = await raceWithWatchdog(reader.read(), watchdog);
-      } catch (err) {
-        await reader.cancel().catch(() => {});
-        throw err;
-      }
-      if (readRes.done) {
-        const tail = decoder.decode();
-        if (tail) chunks.push(tail);
-        return chunks.join("");
-      }
-      watchdog.rearm();
-      if (readRes.value && readRes.value.byteLength > 0) {
-        chunks.push(decoder.decode(readRes.value, { stream: true }));
-      }
+    const schema = JSON.parse(raw);
+    if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+      throw new SyntaxError("Invalid electric-schema header");
     }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore lock release errors
-    }
+    return schema;
+  } catch (error) {
+    void res.body?.cancel().catch(() => {});
+    throw error;
   }
+}
+
+export function isSnapshotMetadata(
+  meta: Partial<SnapshotMetadata> | null | undefined
+): meta is SnapshotMetadata {
+  return !!meta && Number.isSafeInteger(meta.snapshot_mark) &&
+    typeof meta.database_lsn === "string" &&
+    typeof meta.xmin === "string" && typeof meta.xmax === "string" &&
+    Array.isArray(meta.xip_list) && meta.xip_list.every(xid => typeof xid === "string");
+}
+
+// Decode only marked responses. Network reads may split any UTF-8 sequence.
+// Parse complete groups as they arrive, but publish only after the closing
+// delimiter and EOF so a truncated page never commits a partial transaction.
+export async function readJsonBatches<T>(
+  body: ReadableStream<Uint8Array>,
+  parse: (rows: T[]) => T[],
+  signal: AbortSignal,
+  watchdog?: LiveRequestWatchdog
+): Promise<{ metadata?: SnapshotMetadata; data: T[] }> {
+  let batchCount = 0;
+  let opened = false;
+  const data: T[] = [];
+  let metadata: SnapshotMetadata | undefined;
+  const parts: string[] = [];
+  await consumeText(body, signal, watchdog, text => {
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length - 1; i++) {
+      parts.push(lines[i]!);
+      const line = parts.join("");
+      parts.length = 0;
+      if (!opened) {
+        opened = true;
+        if (line === "[") continue;
+        if (!line.endsWith(',"data":[')) throw new Error("Invalid snapshot header");
+        const head = JSON.parse(line + "]}");
+        if (!isSnapshotMetadata(head.metadata) || !Array.isArray(head.data) || head.data.length) {
+          throw new Error("Invalid snapshot header");
+        }
+        metadata = head.metadata;
+        continue;
+      }
+      if (!line || (batchCount && !line.startsWith(","))) {
+        throw new Error("Invalid JSON batch");
+      }
+      const rows = JSON.parse("[" + (batchCount ? line.slice(1) : line) + "]");
+      if (!rows.length) throw new Error("Empty JSON batch");
+      batchCount++;
+      for (const row of parse(rows)) data.push(row);
+    }
+    parts.push(lines[lines.length - 1]!);
+  });
+  if (!batchCount || parts.join("") !== (metadata ? "]}" : "]")) {
+    throw new Error("Incomplete JSON page");
+  }
+  return { metadata, data };
 }
 
 export async function readResponseJsonWithWatchdog<T = unknown>(
@@ -727,7 +862,7 @@ export interface ConsumeSseResult {
 export async function consumeSseStreamAtomic(
   options: ConsumeSseOptions
 ): Promise<ConsumeSseResult> {
-  const reader = options.body.getReader();
+  const { reader, cancel, release } = watchBody(options.body, options.watchdog.signal);
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let trailingCr = false;
@@ -756,36 +891,12 @@ export async function consumeSseStreamAtomic(
     while (!options.watchdog.isAborted()) {
       let readRes: ReadableStreamReadResult<Uint8Array>;
       try {
-        readRes = await raceWithWatchdog(reader.read(), options.watchdog);
+        readRes = await reader.read();
       } catch (err) {
-        if (options.watchdog.didTimeout()) {
-          await reader.cancel().catch(() => {});
-          return {
-            outcome: "timed-out",
-            hadUnflushedMessages: pendingMessages.length > 0,
-          };
-        }
-        if (options.watchdog.isAborted()) {
-          await reader.cancel().catch(() => {});
-          return {
-            outcome: "aborted",
-            hadUnflushedMessages: pendingMessages.length > 0,
-          };
-        }
+        if (options.watchdog.isAborted()) break;
         throw err;
       }
-
-      if (options.watchdog.isAborted()) {
-        await reader.cancel().catch(() => {});
-        return {
-          outcome: options.watchdog.didTimeout() ? "timed-out" : "aborted",
-          hadUnflushedMessages: pendingMessages.length > 0,
-        };
-      }
-
-      if (readRes.done) {
-        break;
-      }
+      if (readRes.done || options.watchdog.isAborted()) break;
 
       // Rearm silence watchdog on EVERY byte chunk — including `: keep-alive` comments (#4840)!
       options.watchdog.rearm();
@@ -836,7 +947,7 @@ export async function consumeSseStreamAtomic(
           if (isControlMessage(msg) && msg.headers.control === "must-refetch") {
             pendingMessages.length = 0;
             await options.onMustRefetch();
-            await reader.cancel().catch(() => {});
+            cancel();
             return { outcome: "must-refetch", hadUnflushedMessages: false };
           }
 
@@ -868,30 +979,24 @@ export async function consumeSseStreamAtomic(
               committedOffset
             );
             if (shouldStop === true) {
-              await reader.cancel().catch(() => {});
+              cancel();
               return { outcome: "closed", hadUnflushedMessages: false };
             }
           }
         }
       }
     }
-
-    return {
-      outcome: "closed",
-      hadUnflushedMessages: pendingMessages.length > 0,
-    };
   } catch (err) {
-    // A parse or delivery failure can leave a live response open during retry.
-    // Don't let a pending cancel operation delay reporting the original error.
-    void reader.cancel().catch(() => {});
+    cancel();
     throw err;
   } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore if lock already released
-    }
+    release();
   }
+  return {
+    outcome: options.watchdog.didTimeout() ? "timed-out"
+      : options.watchdog.isAborted() ? "aborted" : "closed",
+    hadUnflushedMessages: pendingMessages.length > 0,
+  };
 }
 
 // ============================================================================
@@ -999,9 +1104,12 @@ export function applyExpiredHandleAndCacheBuster(
     forceCacheBuster?: boolean;
   }
 ): void {
+  // Sent whenever a first-page request follows an expired handle, also when the client already knows
+  // the new handle from a 409: request builders leave `handle` out at offset -1, so without this the
+  // request would have the exact address of a first visit and a cache could answer it with the old
+  // shape's first page (issue 302).
   if (
     options.expiredHandle &&
-    !options.handle &&
     (options.offset === "-1" || options.offset === "now")
   ) {
     url.searchParams.set(EXPIRED_HANDLE_QUERY_PARAM, options.expiredHandle);
@@ -1082,6 +1190,7 @@ export class ElectricSyncEngine {
   private activeWatchdog: LiveRequestWatchdog | null = null;
   private resumeGateResolve: (() => void) | null = null;
   private loopRunning = false;
+  private resetsWithoutProgress = 0;
   private readonly disposeVisibility: () => void;
   private readonly onExternalAbort = () => this.close();
 
@@ -1226,6 +1335,16 @@ export class ElectricSyncEngine {
     nextHandle: string | undefined,
     isAborted: boolean
   ): Promise<void> {
+    this.resetPosition(cacheKey, previousHandle, nextHandle, isAborted);
+    await this.cfg.onReset();
+  }
+
+  public resetPosition(
+    cacheKey: string,
+    previousHandle: string | undefined,
+    nextHandle: string | undefined,
+    isAborted: boolean
+  ): void {
     if (previousHandle && previousHandle !== nextHandle) {
       expiredHandlesCache.markExpired(cacheKey, previousHandle, isAborted);
     }
@@ -1233,7 +1352,30 @@ export class ElectricSyncEngine {
     this.currentOffset = "-1";
     this.currentCursor = undefined;
     this.upToDate = false;
-    await this.cfg.onReset();
+  }
+
+  /**
+   * Counts a reset (409, `must-refetch`, stale cached answer) that came before any confirmed answer for
+   * the current shape. The first one continues at once (the normal path after a shape is replaced);
+   * later ones wait with a growing delay, and past MAX_RESETS_WITHOUT_PROGRESS the client reports
+   * ShapeResetLoopError instead of asking again.
+   */
+  private async noteResetWithoutProgress(lastUrl: string): Promise<void> {
+    this.resetsWithoutProgress++;
+    if (this.resetsWithoutProgress > MAX_RESETS_WITHOUT_PROGRESS) {
+      const resets = this.resetsWithoutProgress;
+      this.resetsWithoutProgress = 0;
+      throw new ShapeResetLoopError(this.cfg.errorPrefix, resets, lastUrl);
+    }
+    if (this.resetsWithoutProgress < 2) return;
+    const attemptBackoffMs = Math.min(
+      RESET_BACKOFF_BASE_MS * 2 ** (this.resetsWithoutProgress - 2),
+      RESET_BACKOFF_MAX_MS
+    );
+    await abortableSleep(
+      computeRetryDelayMs({ attemptBackoffMs }),
+      this.lifecycleAbort.signal
+    );
   }
 
   private async waitWhileHeldOrPaused(): Promise<void> {
@@ -1281,11 +1423,12 @@ export class ElectricSyncEngine {
         );
         if (watchdog.isAborted()) continue;
 
-        const expiredHandle =
-          !this.currentHandle &&
-          (this.currentOffset === "-1" || this.currentOffset === "now")
-            ? expiredHandlesCache.get(cacheKey)
-            : undefined;
+        const isInitialRequest =
+          this.currentOffset === "-1" || this.currentOffset === "now";
+        // Looked up also when a 409 already named the new handle (issue 302).
+        const expiredHandle = isInitialRequest
+          ? expiredHandlesCache.get(cacheKey)
+          : undefined;
         const useCacheBuster = forceOneShotCacheBuster;
         forceOneShotCacheBuster = false;
 
@@ -1305,18 +1448,17 @@ export class ElectricSyncEngine {
         const startedAt = useSse ? Date.now() : 0;
         const res = await raceWithWatchdog(fetchFn(reqUrl, init), watchdog);
         if (watchdog.isAborted()) {
-          await res.body?.cancel().catch(() => {});
+          void res.body?.cancel().catch(() => {});
           continue;
         }
         watchdog.rearm();
 
         const respHandle = res.headers.get(SHAPE_HANDLE_HEADER);
         const respCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
-        const respSchemaRaw = res.headers.get(SHAPE_SCHEMA_HEADER);
         const respNextOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
 
         if (res.status === 409) {
-          await res.body?.cancel().catch(() => {});
+          void res.body?.cancel().catch(() => {});
           await this.triggerReset(
             cacheKey,
             this.currentHandle,
@@ -1325,6 +1467,7 @@ export class ElectricSyncEngine {
           );
           forceLongPollUntilUpToDate = false;
           backoffMs = 100;
+          await this.noteResetWithoutProgress(reqUrl);
           continue;
         }
 
@@ -1349,16 +1492,16 @@ export class ElectricSyncEngine {
           );
         }
 
-        if (
-          !this.currentHandle &&
-          expiredHandle &&
-          respHandle === expiredHandle
-        ) {
-          await res.body?.cancel().catch(() => {});
+        // The answer names the handle this request said was expired: a cache answered with the old
+        // shape. Ask again with a cache buster (issue 302).
+        if (expiredHandle && respHandle === expiredHandle) {
+          void res.body?.cancel().catch(() => {});
           forceOneShotCacheBuster = true;
+          await this.noteResetWithoutProgress(reqUrl);
           continue;
         }
 
+        const proposedSchema = readResponseSchema(res) ?? this.currentSchema;
         // A server that ignores live_sse may return a normal JSON batch.
         const contentType = res.headers.get("content-type");
         if (
@@ -1366,9 +1509,6 @@ export class ElectricSyncEngine {
           res.body &&
           (!contentType || /^text\/event-stream\b/i.test(contentType))
         ) {
-          const proposedSchema = respSchemaRaw
-            ? (JSON.parse(respSchemaRaw) as ShapeSchema)
-            : this.currentSchema;
           this.setError(null);
           backoffMs = 100;
           if (respHandle) this.currentHandle = respHandle;
@@ -1376,6 +1516,7 @@ export class ElectricSyncEngine {
           if (proposedSchema) this.currentSchema = proposedSchema;
 
           let receivedBatch = false;
+          let sawMustRefetchInStream = false;
           const sseRes = await consumeSseStreamAtomic({
             body: res.body,
             watchdog,
@@ -1389,9 +1530,11 @@ export class ElectricSyncEngine {
                 watchdog.isAborted()
               );
               forceLongPollUntilUpToDate = false;
+              sawMustRefetchInStream = true;
             },
             onUpToDateBatch: async (rawBatch, committedOffset) => {
               receivedBatch = true;
+              this.resetsWithoutProgress = 0;
               const deserialized = this.deserializeMessages(
                 rawBatch,
                 this.currentSchema
@@ -1419,24 +1562,31 @@ export class ElectricSyncEngine {
           if (sseRes.hadUnflushedMessages || closedEarly) {
             forceLongPollUntilUpToDate = true;
           }
+          if (sawMustRefetchInStream) {
+            await this.noteResetWithoutProgress(reqUrl);
+          }
           continue;
         }
 
-        const rawJson = await readResponseJsonWithWatchdog(res, watchdog);
-        if (watchdog.isAborted()) continue;
-        if (!Array.isArray(rawJson)) {
-          throw new FetchBackoffError(
-            `${this.cfg.errorPrefix} expected JSON array response body`,
-            res.status
+        let messages: ShapeLogMessage[];
+        if (res.headers.get(JSON_BATCH_HEADER) === "lines-v1" && res.body) {
+          const page = await readJsonBatches<ShapeLogMessage>(
+            res.body, rows => this.deserializeMessages(rows, proposedSchema),
+            watchdog.signal, watchdog
           );
+          if (page.metadata) throw new FetchBackoffError("Expected a JSON array", res.status);
+          messages = page.data;
+        } else {
+          const rawJson = await readResponseJsonWithWatchdog(res, watchdog);
+          if (watchdog.isAborted()) continue;
+          if (!Array.isArray(rawJson)) {
+            throw new FetchBackoffError(
+              `${this.cfg.errorPrefix} expected JSON array response body`,
+              res.status
+            );
+          }
+          messages = this.deserializeMessages(rawJson, proposedSchema);
         }
-        const proposedSchema = respSchemaRaw
-          ? (JSON.parse(respSchemaRaw) as ShapeSchema)
-          : this.currentSchema;
-        const messages = this.deserializeMessages(
-          rawJson as ShapeLogMessage[],
-          proposedSchema
-        );
         if (watchdog.isAborted()) continue;
 
         let sawMustRefetch = false;
@@ -1461,9 +1611,13 @@ export class ElectricSyncEngine {
             watchdog.isAborted()
           );
           forceLongPollUntilUpToDate = false;
+          await this.noteResetWithoutProgress(reqUrl);
           continue;
         }
 
+        // A successful answer to a request that named its handle confirms the shape on the server. A
+        // first page does not: a cache may hold one of a shape that was replaced since.
+        if (!isInitialRequest) this.resetsWithoutProgress = 0;
         this.setError(null);
         backoffMs = 100;
         if (respHandle) this.currentHandle = respHandle;
@@ -1539,7 +1693,7 @@ export class ElectricSyncEngine {
             ? (directive.retry ?? true)
             : err instanceof FetchBackoffError
               ? isRetryableHttpStatus(err.status)
-              : true;
+              : !(err instanceof ShapeResetLoopError);
 
         if (!shouldRetry) {
           this.stoppedOnFatalError = true;
