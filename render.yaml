@@ -6,7 +6,7 @@ services:
     runtime: node
     plan: starter
     numInstances: 1
-    buildCommand: echo "Zero runtime dependencies — skipping build"
+    buildCommand: npm ci --omit=dev
     startCommand: exec node src/cli.ts
     healthCheckPath: /v1/health
     maxShutdownDelaySeconds: 30

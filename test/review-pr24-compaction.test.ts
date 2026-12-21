@@ -307,3 +307,53 @@ it("keeps larger shared incremental pages independent across clients and writes"
     store.close();
   }
 });
+
+it("leaves checkpoints and resumable pages alone when the head needs no folding", () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  try {
+    initStore(store, 120);
+    const entries = Array.from({ length: 10 }, (_, n) =>
+      change(BigInt(n + 1), 0, String(n), "insert", { id: String(n) }));
+    store.appendBatch(HANDLE, entries, [], "10_0");
+    store.appendBatch(HANDLE, [change(11n, 0, "1", "update", { v: "tail" })], [], "11_0");
+    const pages = () => ["-1", ...entries.map(e => e.offset)].map(offset =>
+      store.readChunkRaw(HANDLE, offset, 100));
+    const expected = pages();
+    const { db } = store.getSharedSqliteHandle();
+    const changes = () => db.prepare("SELECT total_changes() AS n").get();
+    const before = changes();
+    assert.deepEqual(store.compact(HANDLE, { keepTailCount: 1 }), {
+      removedEntries: 0, remainingEntries: 11,
+    });
+    assert.deepEqual(changes(), before);
+    assert.deepEqual(pages(), expected);
+    // Purging still advances the watermark even without a deletion to remove.
+    store.compact(HANDLE, { keepTailCount: 1, purgeTombstones: true });
+    assert.equal(store.getShapeMeta(HANDLE)?.minValidOffset, "10_0");
+  } finally {
+    store.close();
+  }
+});
+
+it("folds sparse escaped keys and rebuilds chunks by UTF-8 bytes", () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  try {
+    initStore(store, 4096);
+    const key = '彩"\\🌊';
+    const rows = Array.from({ length: 32 }, (_, i) => {
+      const id = i === 0 ? key : String(i);
+      return change(1n, i, id, "insert", { id, v: "界".repeat(40) });
+    });
+    store.appendBatch(HANDLE, rows, [], "1_31");
+    store.appendBatch(HANDLE, [change(2n, 0, key, "update", { v: "🌊" })], [], "2_0");
+    assert.deepEqual(store.compact(HANDLE), { removedEntries: 1, remainingEntries: 32 });
+    const last = store.readChunk(HANDLE, "1_31", 1).entries[0]!;
+    assert.deepEqual("value" in last && last.value, { id: key, v: "🌊" });
+    const first = store.readChunkRaw(HANDLE, "-1", 100);
+    const bytes = first.rawJsonItems.reduce((n, json) => n + Buffer.byteLength(json) + 1, 0);
+    assert.ok(first.hasMore && bytes >= 4096);
+    assert.ok(bytes - Buffer.byteLength(first.rawJsonItems.at(-1)!) - 1 < 4096);
+  } finally {
+    store.close();
+  }
+});

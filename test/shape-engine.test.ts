@@ -414,3 +414,39 @@ it("keeps full rows private when a projected shape catches up after hibernation"
     store.close();
   }
 });
+
+it("binds identical filter syntax separately across project moves and projections", async () => {
+  const a = { id: "1", project_id: "a", title: "A", secret_notes: "one" };
+  const b = { id: "2", project_id: "b", title: "B", secret_notes: "two" };
+  const store = new SqliteShapeLogStore(":memory:");
+  const { provider } = makeSnapshotProvider([a, b]);
+  const manager = new ShapeManager({ store, snapshotProvider: provider });
+  try {
+    const open = (project: string, columns: string[]) => manager.getOrCreateShape({
+      schema: "public", table: "tasks", replica: "default", columns,
+      where: "project_id = $1", params: { "1": project },
+    });
+    const first = await open("a", ["id", "title"]);
+    const second = await open("b", ["id", "project_id"]);
+    assert.notEqual(first.handle, second.handle);
+    const offsetA = first.currentOffset;
+    const offsetB = second.currentOffset;
+    assert.deepEqual([...store.getAllRowStates(first.handle).values()], [a]);
+    assert.deepEqual([...store.getAllRowStates(second.handle).values()], [b]);
+    await manager.applyTransaction({
+      xid: 101, lsn: 101n, commitTimestampUs: 1n,
+      changes: [{
+        kind: "update", relation: tasksRel, oldRow: a, newRow: { ...a, project_id: "b" },
+        keyRow: null, unchangedToastColumns: new Set(),
+      }],
+    });
+    const left = first.readAfter(offsetA, 10)!.entries;
+    const joined = second.readAfter(offsetB, 10)!.entries;
+    assert.deepEqual(left.map(m => m.headers.operation), ["delete"]);
+    assert.deepEqual(joined.map(m => m.headers.operation), ["insert"]);
+    assert.deepEqual(joined[0]!.value, { id: "1", project_id: "b" });
+  } finally {
+    manager.liveQueryManager.close();
+    store.close();
+  }
+});
