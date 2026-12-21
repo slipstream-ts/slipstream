@@ -131,6 +131,16 @@ describe("storage files are private (#87)", { skip: !posix }, () => {
     }
   });
 
+  it("does not grant new owner permissions when tightening existing files", () => {
+    const file = path.join(tmp(), "existing.sqlite");
+    fs.writeFileSync(file, "existing");
+    fs.chmodSync(file, 0o444);
+    preparePrivateDatabaseFile(file);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o400);
+    fs.chmodSync(file, 0o600);
+    assert.equal(fs.readFileSync(file, "utf8"), "existing");
+  });
+
   it("leaves in-memory databases and file: URIs alone and never creates files for them", () => {
     const dir = tmp();
     const cwd = process.cwd();
