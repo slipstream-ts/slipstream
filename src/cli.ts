@@ -15,6 +15,12 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ensureLiftoffOnly } from "./liftoff.ts";
 import type { ElectricTlsConfig } from "./http/server.ts";
+import {
+  StartupSettingError,
+  readEnvNumber,
+  resolveReplicationNames,
+  readShutdownTimeoutMs,
+} from "./settings.ts";
 
 function isWritableDir(dir: string): boolean {
   try {
@@ -217,30 +223,16 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const streamId = process.env.ELECTRIC_REPLICATION_STREAM_ID ?? "default";
-  const slotName =
-    process.env.ELECTRIC_REPLICATION_SLOT ?? `electric_ts_slot_${streamId}`;
-  const publicationName =
-    process.env.ELECTRIC_PUBLICATION_NAME ??
-    `electric_ts_publication_${streamId}`;
-
-  const shutdownTimeoutMs = Math.max(
-    1_000,
-    Number(process.env.ELECTRIC_SHUTDOWN_TIMEOUT_MS ?? "20000") || 20_000
-  );
-  const configuredDrainMs = process.env.ELECTRIC_DRAIN_TIMEOUT_MS
-    ? Number(process.env.ELECTRIC_DRAIN_TIMEOUT_MS)
-    : 5_000;
+  const { slotName, publicationName } = resolveReplicationNames();
+  const shutdownTimeoutMs = readShutdownTimeoutMs();
+  const preDrainDelayMs = readEnvNumber("ELECTRIC_PRE_DRAIN_DELAY_MS");
+  const sqliteLockTimeoutMs = readEnvNumber("ELECTRIC_SQLITE_LOCK_TIMEOUT_MS");
+  const publicationLockTimeoutMs = readEnvNumber("ELECTRIC_PUBLICATION_LOCK_TIMEOUT_MS");
   // Always reserve budget after HTTP drain for replication CopyDone + SQLite WAL checkpoint.
   const drainTimeoutMs = Math.min(
-    Number.isFinite(configuredDrainMs) && configuredDrainMs >= 0
-      ? configuredDrainMs
-      : 5_000,
+    readEnvNumber("ELECTRIC_DRAIN_TIMEOUT_MS") ?? 5_000,
     Math.max(500, shutdownTimeoutMs - 3_000)
   );
-  const preDrainDelayMs = process.env.ELECTRIC_PRE_DRAIN_DELAY_MS
-    ? Math.max(0, Number(process.env.ELECTRIC_PRE_DRAIN_DELAY_MS) || 0)
-    : undefined;
 
   let dashboardSwitch: boolean | undefined;
   try {
@@ -276,12 +268,8 @@ async function main(): Promise<void> {
     http2: http2Enabled,
     databaseUrl,
     sqlitePath,
-    sqliteLockTimeoutMs: process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS
-      ? Number(process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS)
-      : undefined,
-    publicationLockTimeoutMs: process.env.ELECTRIC_PUBLICATION_LOCK_TIMEOUT_MS
-      ? Number(process.env.ELECTRIC_PUBLICATION_LOCK_TIMEOUT_MS)
-      : undefined,
+    sqliteLockTimeoutMs,
+    publicationLockTimeoutMs,
     drainTimeoutMs,
     preDrainDelayMs,
     secret,
@@ -375,6 +363,10 @@ const runMain = () => {
   process.stderr.on("error", onLogError);
 
   main().catch((err) => {
+    if (err instanceof StartupSettingError) {
+      console.error(`Error: ${err.message}`);
+      process.exit(1);
+    }
     console.error(
       JSON.stringify({
         level: "error",

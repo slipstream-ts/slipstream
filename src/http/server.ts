@@ -84,6 +84,15 @@ import {
   createDashboard,
   type ElectricDashboard,
 } from "./dashboard.ts";
+import {
+  StartupSettingError,
+  CACHE_SECONDS_RULE,
+  CHUNK_BYTES_RULE,
+  checkNumber,
+  checkPublicationName,
+  checkSlotName,
+  readEnvNumber,
+} from "../settings.ts";
 
 export interface ElectricTlsConfig {
   cert: string | Buffer;
@@ -233,6 +242,29 @@ class RequestTimeoutError extends Error {
 export async function startElectricServer(
   config: ElectricServerConfig
 ): Promise<RunningElectricServer> {
+  // Checked before anything is opened, so a bad setting leaves nothing behind (issue #145).
+  const chunkBytesThreshold =
+    config.chunkBytesThreshold !== undefined
+      ? checkNumber("chunkBytesThreshold", config.chunkBytesThreshold, CHUNK_BYTES_RULE)
+      : readEnvNumber("ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD", CHUNK_BYTES_RULE);
+  const cacheMaxAge =
+    config.cacheMaxAge !== undefined
+      ? checkNumber("cacheMaxAge", config.cacheMaxAge, CACHE_SECONDS_RULE)
+      : readEnvNumber("ELECTRIC_CACHE_MAX_AGE", CACHE_SECONDS_RULE);
+  const cacheStaleAge =
+    config.cacheStaleAge !== undefined
+      ? checkNumber("cacheStaleAge", config.cacheStaleAge, CACHE_SECONDS_RULE)
+      : readEnvNumber("ELECTRIC_CACHE_STALE_AGE", CACHE_SECONDS_RULE);
+  if (config.slotName !== undefined) checkSlotName(config.slotName);
+  if (config.publicationName !== undefined) {
+    checkPublicationName(config.publicationName);
+  }
+  const schemaCheckIntervalMs =
+    config.schemaCheckIntervalMs ??
+    readEnvNumber("ELECTRIC_SCHEMA_CHECK_INTERVAL_MS") ??
+    (config.pgStreamFactory ? 0 : 5_000);
+  const workerPoolSize = config.snapshotWorkerPoolSize ?? readEnvNumber("ELECTRIC_SNAPSHOT_WORKERS");
+
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
     idleQueryTtlMs: config.idleQueryTtlMs ?? envInteger("ELECTRIC_LIVE_IDLE_MS"),
@@ -250,7 +282,7 @@ export async function startElectricServer(
   // array-backed snapshot providers from advancing to the next batch.
   if (snapshotBatchSize !== undefined &&
       (!Number.isInteger(snapshotBatchSize) || snapshotBatchSize < 1 || snapshotBatchSize > 0x7fffffff)) {
-    throw new Error("snapshotBatchSize (ELECTRIC_SNAPSHOT_BATCH_SIZE) must be an integer from 1 to 2147483647");
+    throw new StartupSettingError("snapshotBatchSize (ELECTRIC_SNAPSHOT_BATCH_SIZE) must be an integer from 1 to 2147483647");
   }
   const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
     ? normalizeElectricAuth(config.auth)
@@ -272,13 +304,11 @@ export async function startElectricServer(
     config.store ??
     new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
       lockTimeoutMs: config.sqliteLockTimeoutMs,
-      cacheSizeMb: envNumber("ELECTRIC_SQLITE_CACHE_MB"),
-      mmapSizeMb: envNumber("ELECTRIC_SQLITE_MMAP_MB"),
+      cacheSizeMb: readEnvNumber("ELECTRIC_SQLITE_CACHE_MB"),
+      mmapSizeMb: readEnvNumber("ELECTRIC_SQLITE_MMAP_MB"),
     });
   // ELECTRIC_SNAPSHOT_WORKERS=0 runs snapshots on the main thread, which saves a
   // V8 isolate per worker on small machines.
-  const workerPoolSize =
-    config.snapshotWorkerPoolSize ?? envNumber("ELECTRIC_SNAPSHOT_WORKERS");
   const useWorkerPool =
     config.useSnapshotWorkerPool ??
     (Boolean(config.databaseUrl && !config.pgStreamFactory) &&
@@ -338,23 +368,6 @@ export async function startElectricServer(
     }
   }
 
-  const chunkBytesThreshold =
-    config.chunkBytesThreshold ??
-    (process.env.ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD
-      ? Number(process.env.ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD)
-      : undefined);
-
-  const cacheMaxAge =
-    config.cacheMaxAge ??
-    (process.env.ELECTRIC_CACHE_MAX_AGE
-      ? Number(process.env.ELECTRIC_CACHE_MAX_AGE)
-      : undefined);
-
-  const cacheStaleAge =
-    config.cacheStaleAge ??
-    (process.env.ELECTRIC_CACHE_STALE_AGE
-      ? Number(process.env.ELECTRIC_CACHE_STALE_AGE)
-      : undefined);
 
   const liveQueryManager = new LiveQueryManager({
     store,
@@ -427,10 +440,6 @@ export async function startElectricServer(
 
   // Before serving: a table dropped or changed while the server was down must not be
   // served from what was stored before.
-  const schemaCheckIntervalMs =
-    config.schemaCheckIntervalMs ??
-    envNumber("ELECTRIC_SCHEMA_CHECK_INTERVAL_MS") ??
-    (config.pgStreamFactory ? 0 : 5_000);
   // Someone may drop or alter the publication while the server runs, and Postgres does
   // not say so on the replication stream: each check verifies it and puts it right.
   const createSlotIfMissing = config.createSlotIfMissing ?? true;
@@ -2521,20 +2530,10 @@ async function runReplicationWithReconnect(opts: {
   }
 }
 
-function envNumber(name: string): number | undefined {
-  const raw = process.env[name];
-  if (raw === undefined || raw.trim() === "") return undefined;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) {
-    throw new Error(`${name} must be a non-negative number, got "${raw}"`);
-  }
-  return n;
-}
-
 function envInteger(name: string): number | undefined {
-  const n = envNumber(name);
+  const n = readEnvNumber(name);
   if (n !== undefined && !Number.isSafeInteger(n)) {
-    throw new Error(`${name} must be a whole number, got "${process.env[name]}"`);
+    throw new StartupSettingError(`${name} must be a whole number, got "${process.env[name]}"`);
   }
   return n;
 }
