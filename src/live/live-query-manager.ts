@@ -369,22 +369,6 @@ interface SharedRightJoinEntry {
   readonly rowGate: CompiledRowGate | null;
   readonly descriptor: SharedRightTableDescriptor;
   readonly refHandles: Set<string>;
-  /** Set once the copy is thrown away: a live query still loading against it must start over. */
-  retired?: boolean;
-}
-
-/**
- * A shared join copy this live query bound to in phase 1 was thrown away before phase 2
- * registered (a partition of that table was truncated while another one loaded): the query
- * must load again instead of completing against an emptied index (#118).
- */
-function throwIfSharedJoinRetired(entries: readonly SharedRightJoinEntry[]): void {
-  const gone = entries.find((e) => e.retired);
-  if (gone) {
-    throw new SnapshotWalBufferOverflowError(
-      `Referenced table "${gone.tableKey}" was reset while the live query was loading`
-    );
-  }
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -2018,15 +2002,14 @@ export class LiveQueryManager {
     for (let i = 0; i < rawTx.changes.length; i++) {
       const change = rawTx.changes[i]!;
       if (change.kind === "truncate") {
-        const truncatedKeys = change.relations.map((r) => `${r.schema}.${r.table}`);
+        const truncatedKeys = new Set(change.relations.map((r) => `${r.schema}.${r.table}`));
         const expandedKeys = this.partitions.expandTruncatedTables(truncatedKeys);
         // A truncated partition empties only its part of the parent. Which of the parent's
         // rows came from it is not known here, so the parent is not truncated with it: its
         // queries start over instead (#118).
         for (const key of truncatedKeys) {
           const root = this.partitions.getRootForPartition(key);
-          if (root && !truncatedKeys.includes(root)) {
-            expandedKeys.delete(root);
+          if (root && !truncatedKeys.has(root) && expandedKeys.delete(root)) {
             this.dropQueriesOnTable(
               root,
               `A partition of referenced table "${root}" was truncated`
@@ -2034,12 +2017,9 @@ export class LiveQueryManager {
           }
         }
         if (expandedKeys.size > change.relations.length) {
-          const existingKeys = new Set(
-            change.relations.map((r) => `${r.schema}.${r.table}`)
-          );
           const extraRels = [...change.relations];
           for (const key of expandedKeys) {
-            if (existingKeys.has(key)) continue;
+            if (truncatedKeys.has(key)) continue;
             const known = this.knownRelationsByName.get(key);
             if (known) {
               extraRels.push(known);
@@ -2536,43 +2516,21 @@ export class LiveQueryManager {
         buf.triggerOverflow(`${reason} while the live query was loading`);
       }
     }
-    const shared = this.sharedJoinsByTable.get(key);
-    if (shared) {
-      for (const entry of [...shared]) {
-        for (const handle of [...entry.refHandles]) {
-          const state = this.inFlightPhase2ByHandle.get(handle);
-          if (state && state.error === null) {
-            state.error = new SnapshotWalBufferOverflowError(
-              `${reason} while the live query was loading`
-            );
-          }
-        }
-        // The entry's rows are stale now and the WAL will not tell it which ones to
-        // remove: a later live query must load the table again, not reuse this copy.
-        this.retireSharedJoinEntry(entry);
-      }
+    for (const entry of [...(this.sharedJoinsByTable.get(key) ?? [])]) {
+      this.dropFailedSharedJoin(entry, new SnapshotWalBufferOverflowError(reason));
     }
   }
 
-  /** Forgets a shared join copy of a table for good, whoever still refers to it. */
-  private retireSharedJoinEntry(entry: SharedRightJoinEntry): void {
-    entry.retired = true;
-    if (this.activeSharedJoins.get(entry.sharedHandle) === entry) {
-      this.activeSharedJoins.delete(entry.sharedHandle);
+  // While loading another table, a join can be removed and even replaced
+  // under the same handle. Only the original index is safe to use here.
+  private checkSharedJoins(entries: readonly SharedRightJoinEntry[]): void {
+    for (const entry of entries) {
+      if (this.activeSharedJoins.get(entry.sharedHandle) !== entry) {
+        throw new SnapshotWalBufferOverflowError(
+          `Referenced table "${entry.tableKey}" was reset while the live query was loading`
+        );
+      }
     }
-    const byTable = this.sharedJoinsByTable.get(entry.tableKey);
-    if (byTable) {
-      byTable.delete(entry);
-      if (byTable.size === 0) this.sharedJoinsByTable.delete(entry.tableKey);
-    }
-    for (const handle of entry.refHandles) {
-      const set = this.instanceSharedHandles.get(handle);
-      if (!set) continue;
-      set.delete(entry.sharedHandle);
-      if (set.size === 0) this.instanceSharedHandles.delete(handle);
-    }
-    entry.refHandles.clear();
-    this.ivmStore.clearSharedIndex(entry.sharedHandle);
   }
 
   /**
@@ -3945,7 +3903,7 @@ export class LiveQueryManager {
       }
       // Phase 2 registers itself below with no await in between, so from here on a
       // retired copy reaches this query through `inFlightPhase2ByHandle`.
-      throwIfSharedJoinRetired(boundShared);
+      this.checkSharedJoins(boundShared);
 
       const phase2State =
         sharedDescs.size > 0
@@ -4122,7 +4080,7 @@ export class LiveQueryManager {
     if (sharedDescs.size > 0) {
       preSnapshotWalBuf?.excludeTables(sharedDescs.keys());
     }
-    throwIfSharedJoinRetired(boundShared);
+    this.checkSharedJoins(boundShared);
 
     const fallbackPhase2State =
       sharedDescs.size > 0
