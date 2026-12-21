@@ -272,11 +272,15 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     `);
     const branch = `SELECT id FROM ${t("branch")}`;
     const root = `SELECT id FROM ${t("tree")}`;
+    const sibling = await follow(`SELECT id FROM ${t("sibling")}`);
+    const original = sibling.handle;
     const middle = await follow(branch);
     const top = await follow(root);
     await admin.query(`TRUNCATE ${t("leaf")}`);
     await settles(top, root, "root after leaf truncate");
     await settles(middle, branch, "intermediate parent after leaf truncate");
+    assert.equal(sibling.handle, original);
+    assert.equal(sorted(sibling.rows), sorted([{ id: 51 }]));
   });
 
   it("tells columns that differ only by case apart", { timeout: 60_000 }, async () => {

@@ -2492,17 +2492,19 @@ export class LiveQueryManager {
     key: string,
     reason: string,
     stale?: (rel: RelationInfo) => boolean,
-    keepShapes = false
+    partitionAttach = false
   ): void {
     for (const inst of [...(this.tableRouters.get(key)?.all ?? [])]) {
-      if (keepShapes && inst.getShapeDefinition() !== undefined) continue;
+      if (partitionAttach && inst.getShapeDefinition() !== undefined) continue;
       if (stale && !inst.getTableRelations().some(
         (r) => `${r.schema}.${r.table}` === key && stale(r)
       )) continue;
       this.isolateQueryError(inst, new Error(reason));
     }
     for (const [buf, rel] of this.inFlightWalBuffersByTable.get(key) ?? []) {
-      if (!stale || !rel || stale(rel)) {
+      // SchemaWatcher has fence identities for served queries only. A loader
+      // may hold a different catalog object, so retry it on a schema reset.
+      if (!partitionAttach || !rel || !stale || stale(rel)) {
         buf.triggerOverflow(`${reason} while the live query was loading`);
       }
     }
@@ -2536,8 +2538,10 @@ export class LiveQueryManager {
    * the live query as "missing from the publication". Its replica identity is then the
    * operator's to set, like every other table's.
    */
-  private publicationRelsFor(rels: Iterable<RelationInfo>): PublishedRelation[] {
-    const withPartitions = !this.publicationManager?.publishesTablesManually;
+  private publicationRelsFor(rels: Iterable<RelationInfo>, liveSql: boolean): PublishedRelation[] {
+    // Shapes follow the parent and can adopt an empty child without explicitly
+    // publishing it. Their restart must require only the same parent.
+    const withPartitions = liveSql && !this.publicationManager?.publishesTablesManually;
     const out: PublishedRelation[] = [];
     const seen = new Set<string>();
     const add = (r: PublishedRelation) => {
@@ -3554,6 +3558,19 @@ export class LiveQueryManager {
         const notSyncable = rel && notSyncableMessage(rel);
         if (notSyncable) throw new LiveSqlValidationError(notSyncable);
         if (rel) {
+          // A catalog read can see an attached table with rows before the
+          // first WAL message or schema check. Never reuse the old join.
+          if (rel.relkind === "p" && rel.children?.length) {
+            const key = `${rel.schema}.${rel.table}`;
+            const previous = this.partitions.getRootRelation(key);
+            if (previous) {
+              const known = new Set(previous.children?.map((c) => c.oid));
+              const added = rel.children.flatMap((c) =>
+                c.oid !== undefined && !known.has(c.oid) ? [c.oid] : []
+              );
+              if (added.length) this.partitionAdded(key, added);
+            }
+          }
           this.recordKnownRelation(rel);
           preRels.push(rel);
         }
@@ -3562,7 +3579,7 @@ export class LiveQueryManager {
         this.publicationManager &&
         preRels.length === parsed.baseTables.length
       ) {
-        publishedPreSnapshot = this.publicationRelsFor(preRels);
+        publishedPreSnapshot = this.publicationRelsFor(preRels, !shapeConfig);
         await this.publicationManager.addShape(handle, publishedPreSnapshot);
       }
     }
@@ -3612,9 +3629,9 @@ export class LiveQueryManager {
           async (metas) => {
             if (!this.publicationManager || !parsed.baseTables.length) return;
             if (!publishedPreSnapshot) {
-              const rels = this.publicationRelsFor([...metas.values()].map((m) => m.relation));
+              const rels = this.publicationRelsFor([...metas.values()].map((m) => m.relation), !shapeConfig);
               await this.publicationManager.addShape(handle, rels);
-            } else if (!this.publicationManager.publishesTablesManually) {
+            } else if (!shapeConfig && !this.publicationManager.publishesTablesManually) {
               // DDL can land while addShape waits, before the WAL buffer exists.
               let registered: Set<number> | undefined;
               for (const { relation } of metas.values()) {
@@ -5178,7 +5195,7 @@ export class LiveQueryManager {
           }
           if (this.publicationManager) {
             this.pendingPublicationRels.set(handle, {
-              rels: this.publicationRelsFor([meta.relation]),
+              rels: this.publicationRelsFor([meta.relation], false),
               fromPersistedIvm: true,
             });
           }
@@ -5424,7 +5441,7 @@ export class LiveQueryManager {
               this.globalLastSeenLsn = instLsn;
             }
             if (this.publicationManager && persistedIvm.fences.length > 0) {
-              const snapRels = this.publicationRelsFor(persistedIvm.fences.map((m) => m.relation));
+              const snapRels = this.publicationRelsFor(persistedIvm.fences.map((m) => m.relation), isLiveSql);
               this.pendingPublicationRels.set(handle, {
                 rels: snapRels,
                 fromPersistedIvm: true,
@@ -5458,7 +5475,7 @@ export class LiveQueryManager {
                   parsed.baseTables.length > 0
                 ) {
                   const snapRels = this.publicationRelsFor(
-                    [...streamedMetas.values()].map((m) => m.relation)
+                    [...streamedMetas.values()].map((m) => m.relation), isLiveSql
                   );
                   await this.publicationManager.addShape(handle, snapRels);
                 }
@@ -5479,7 +5496,7 @@ export class LiveQueryManager {
             this.publicationManager &&
             parsed.baseTables.length > 0
           ) {
-            const snapRels = this.publicationRelsFor([...metas.values()].map((m) => m.relation));
+            const snapRels = this.publicationRelsFor([...metas.values()].map((m) => m.relation), !shapeConfig);
             this.pendingPublicationRels.set(handle, {
               rels: snapRels,
               fromPersistedIvm: false,

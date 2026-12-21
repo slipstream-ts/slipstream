@@ -136,6 +136,26 @@ describe("shared join copy of a partitioned table (#118)", () => {
     }
   });
 
+  it("retries an in-flight read even if the watcher saw a different catalog object", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({
+      store,
+      snapshotProvider: {
+        async getRelationInfo() { return { ...commentsRel }; },
+        async queryTableSnapshot() {
+          manager.invalidateQueriesBuiltOn([commentsRel]);
+          return { relation: { ...commentsRel }, lsn: 50n, rows: [] };
+        },
+      },
+    });
+    try {
+      await assert.rejects(manager.getOrCreateQuery({ sql: "SELECT id FROM comments" }), /Schema changed/);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+
   it("refuses a snapshot that saw an unpublished child while registration waited", async () => {
     const store = new SqliteShapeLogStore(":memory:");
     const pm = new PublicationManager({ publicationName: "test", databaseUrl: "postgres://localhost/test" });
@@ -157,7 +177,7 @@ describe("shared join copy of a partitioned table (#118)", () => {
     }
   });
 
-  for (const event of ["truncate", "attach", "empty attach", "schema check"]) {
+  for (const event of ["truncate", "attach", "empty attach", "schema check", "catalog read"]) {
     it(`retires a shared copy during ${event} while a second query loads`, async () => {
       const posts: RowData[] = [
         { id: 1, org_id: 1, title: "P1" },
@@ -231,18 +251,20 @@ describe("shared join copy of a partitioned table (#118)", () => {
         } else {
           const added = { schema: child.schema, table: child.table, oid: child.oid };
           catalog = { ...commentsRel, children: [...commentsRel.children!, added] };
-          if (event === "attach" || event === "schema check") {
+          if (event !== "empty attach") {
             comments.push({ id: 105, post_id: 1, points: 2 });
             if (event === "attach") await manager.handleObservedRelation(child);
-            else manager.invalidateQueriesBuiltOn([commentsRel]);
+            else if (event === "schema check") manager.invalidateQueriesBuiltOn([commentsRel]);
           } else {
             manager.adoptEmptyPartitions(commentsRel, [added]);
           }
         }
-        assert.equal(first.instance.isInvalidated(), true, "the served query starts over");
+
 
         // A new live query arrives while the second tenant is still loading.
-        const later = await manager.getOrCreateQuery({ sql: joinSql, params: [1] });
+        const sql = event === "catalog read" ? joinSql.replace("p.title,", "p.title AS title,") : joinSql;
+        const later = await manager.getOrCreateQuery({ sql, params: [1] });
+        assert.equal(first.instance.isInvalidated(), true, "the served query starts over");
         assert.equal(commentSnapshots, 2, "the comments table is loaded again");
         const cnt = event === "truncate" ? 1 : event === "empty attach" ? 2 : 3;
         const pts = event === "truncate" ? 11 : event === "empty attach" ? 16 : 18;
@@ -352,6 +374,7 @@ describe("shared join copy of a partitioned table (#118)", () => {
           { kind: "truncate", relations: [commentsARel], cascade: false, restartIdentity: false },
         ],
       });
+      const replacement = await manager.getOrCreateQuery({ sql: joinSql, params: [1] });
       holdLikes = null;
       release();
       const outcome = await loading;
@@ -368,6 +391,7 @@ describe("shared join copy of a partitioned table (#118)", () => {
         );
       }
 
+      assert.equal(replacement.instance.isInvalidated(), false);
       const again = await manager.getOrCreateQuery({ sql: twoJoinSql, params: [1] });
       assert.equal(commentSnapshots, 2, "the comments table is loaded again");
       assert.deepEqual(again.instance.getCurrentOrderedRows(), [{ pid: 1, cid: 103, lid: 201 }]);
