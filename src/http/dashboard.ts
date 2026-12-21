@@ -7,9 +7,11 @@
  * - `POST /dashboard/api/shapes/:handle/compact`   compact one shape/query's log
  * - `DELETE /dashboard/api/shapes/:handle`         delete (invalidate) one shape/query; clients get 409 must-refetch
  *
- * Every `/dashboard/api/*` route requires the server secret (`Authorization: Bearer <secret>` or
+ * Every `/dashboard/api/*` route requires the dashboard secret (`Authorization: Bearer <secret>` or
  * `?secret=`), compared in constant time. The page keeps the secret in `sessionStorage` and only
- * ever sends it as a header, so there are no cookies and no CSRF surface.
+ * ever sends it as a header, so there are no cookies and no CSRF surface. Without a secret the API
+ * stays closed (401) unless `allowUnauthenticated` is set, so a deployment that authenticates
+ * through a policy file never exposes it by turning the dashboard on.
  */
 
 import { timingSafeEqual } from "node:crypto";
@@ -38,8 +40,16 @@ export type DashboardNodeResponse = http.ServerResponse | http2.Http2ServerRespo
 export interface DashboardOptions {
   liveQueryManager: LiveQueryManager;
   store: ShapeLogStore;
-  /** Same secret that guards `/v1/shape`. Without one, the dashboard API is open (only enable it locally). */
+  /**
+   * Secret that guards `/dashboard/api/*`. Without one the API answers 401 to everyone, unless
+   * `allowUnauthenticated` is set.
+   */
   secret?: string;
+  /**
+   * Serve the API with no secret at all. Only for local development, where the whole server is
+   * already open (the CLI sets it for `ELECTRIC_INSECURE=true`). Ignored when `secret` is set.
+   */
+  allowUnauthenticated?: boolean;
   /** Mount path. Default `/dashboard`. */
   basePath?: string;
   /** SQLite file backing the store, for file/WAL size. Omit or `:memory:` to skip. */
@@ -64,11 +74,16 @@ export interface ElectricDashboard {
   /** Returns a Response for dashboard paths, `null` for everything else. */
   handle(request: Request): Promise<Response | null>;
   /**
-   * Node HTTP/1.1 & HTTP/2 hook, called early for every request. Counts live long-poll / SSE
-   * clients for non-dashboard requests and serves dashboard requests. Returns `true` when it
-   * handled the request.
+   * Node HTTP/1.1 & HTTP/2 hook. Serves dashboard requests and returns `true` when it handled the
+   * request. Call it after the Host header and method have been validated, and pass the parsed
+   * request URL; without `url` the hook builds one from the raw Host header and answers 400 when
+   * that fails.
    */
-  handleNode(req: DashboardNodeRequest, res: DashboardNodeResponse): boolean | Promise<boolean>;
+  handleNode(
+    req: DashboardNodeRequest,
+    res: DashboardNodeResponse,
+    url?: URL
+  ): boolean | Promise<boolean>;
   /** Snapshot used by `/dashboard/api/stats` (exposed for tests and embedding). */
   collectStats(): DashboardStats;
   close(): void;
@@ -319,7 +334,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
   }
 
   function authorized(request: Request, url: URL): boolean {
-    if (!secretBuf) return true;
+    if (!secretBuf) return options.allowUnauthenticated === true;
     const header = request.headers.get("authorization");
     const candidate = header?.startsWith("Bearer ")
       ? header.slice(7).trim()
@@ -380,7 +395,14 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
     }
 
     if (!authorized(request, url)) {
-      return json({ error: "Unauthorized: invalid or missing secret" }, 401);
+      return json(
+        {
+          error: secretBuf
+            ? "Unauthorized: invalid or missing secret"
+            : "Unauthorized: the dashboard API is closed because no dashboard secret is configured (set ELECTRIC_SECRET or ELECTRIC_DASHBOARD_SECRET)",
+        },
+        401
+      );
     }
 
     const route = pathname.slice(apiPrefix.length);
@@ -394,7 +416,12 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
 
     const shapeMatch = /^shapes\/([^/]+)(\/compact)?$/.exec(route);
     if (shapeMatch) {
-      const handleId = decodeURIComponent(shapeMatch[1]!);
+      let handleId: string;
+      try {
+        handleId = decodeURIComponent(shapeMatch[1]!);
+      } catch {
+        return json({ error: "Malformed shape handle" }, 400);
+      }
       if (shapeMatch[2] && request.method === "POST") {
         const inst = liveQueryManager.getByHandle(handleId);
         if (!inst || inst.isInvalidated()) {
@@ -437,37 +464,90 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
 
   function handleNode(
     req: DashboardNodeRequest,
-    res: DashboardNodeResponse
+    res: DashboardNodeResponse,
+    url?: URL
   ): boolean | Promise<boolean> {
-    const rawUrl = req.url ?? "/";
-    if (!rawUrl.startsWith(basePath)) {
-      return false;
+    let pathname: string;
+    if (url) {
+      pathname = url.pathname;
+    } else {
+      const rawUrl = req.url ?? "/";
+      if (!rawUrl.startsWith(basePath)) {
+        return false;
+      }
+      const q = rawUrl.indexOf("?");
+      pathname = q === -1 ? rawUrl : rawUrl.slice(0, q);
     }
-    const q = rawUrl.indexOf("?");
-    const pathname = q === -1 ? rawUrl : rawUrl.slice(0, q);
     if (!isDashboardPath(pathname)) return false;
-    return serveNode(req, res);
+    return serveNode(req, res, url);
+  }
+
+  function writeNode(
+    req: DashboardNodeRequest,
+    res: DashboardNodeResponse,
+    status: number,
+    headers: Record<string, string>,
+    body: Buffer
+  ): void {
+    headers["content-length"] = String(body.length);
+    const compatRes = res as unknown as {
+      writeHead(statusCode: number, headers: Record<string, string>): void;
+      end(chunk?: Buffer): void;
+    };
+    compatRes.writeHead(status, headers);
+    if (req.method === "HEAD") {
+      compatRes.end();
+    } else {
+      compatRes.end(body);
+    }
   }
 
   async function serveNode(
     req: DashboardNodeRequest,
-    res: DashboardNodeResponse
+    res: DashboardNodeResponse,
+    url?: URL
   ): Promise<boolean> {
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(req.headers)) {
-      // Skip HTTP/2 pseudo-headers (`:method`, `:path`, `:scheme`, `:authority`).
-      if (k.startsWith(":")) continue;
-      if (typeof v === "string") headers.set(k, v);
-      else if (Array.isArray(v)) headers.set(k, v.join(", "));
-    }
     const rawHost =
       (typeof req.headers[":authority"] === "string" ? req.headers[":authority"] : undefined) ??
       (typeof req.headers.host === "string" ? req.headers.host : undefined) ??
       "localhost";
-    const request = new Request(`http://${rawHost}${req.url ?? "/"}`, {
-      method: req.method ?? "GET",
-      headers,
-    });
+    let request: Request;
+    try {
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        // Skip HTTP/2 pseudo-headers (`:method`, `:path`, `:scheme`, `:authority`).
+        if (k.startsWith(":")) continue;
+        if (typeof v === "string") headers.set(k, v);
+        else if (Array.isArray(v)) headers.set(k, v.join(", "));
+      }
+      // `new Request` throws on an unparsable Host and on methods Fetch forbids (TRACE, CONNECT,
+      // TRACK). Those are the caller's mistakes, so they get a 4xx, never the internal message.
+      request = new Request(url ? url.href : `http://${rawHost}${req.url ?? "/"}`, {
+        method: req.method ?? "GET",
+        headers,
+      });
+    } catch {
+      const method = (req.method ?? "GET").toUpperCase();
+      const forbidden = method === "TRACE" || method === "CONNECT" || method === "TRACK";
+      writeNode(
+        req,
+        res,
+        forbidden ? 405 : 400,
+        {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          ...(forbidden ? { allow: "GET, POST, DELETE, OPTIONS" } : {}),
+        },
+        Buffer.from(
+          JSON.stringify(
+            forbidden
+              ? { error: "Method not allowed" }
+              : { error: "Invalid request target or Host header" }
+          )
+        )
+      );
+      return true;
+    }
     const response = await handle(request);
     if (!response) return false;
     const body = Buffer.from(await response.arrayBuffer());
@@ -475,17 +555,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
     response.headers.forEach((v, k) => {
       outHeaders[k] = v;
     });
-    outHeaders["content-length"] = String(body.length);
-    const compatRes = res as unknown as {
-      writeHead(statusCode: number, headers: Record<string, string>): void;
-      end(chunk?: Buffer): void;
-    };
-    compatRes.writeHead(response.status, outHeaders);
-    if (req.method === "HEAD") {
-      compatRes.end();
-    } else {
-      compatRes.end(body);
-    }
+    writeNode(req, res, response.status, outHeaders, body);
     return true;
   }
 
