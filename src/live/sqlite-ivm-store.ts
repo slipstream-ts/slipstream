@@ -20,6 +20,7 @@
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
+import { preparePrivateDatabaseFile } from "../storage/private-file.ts";
 import {
   MultiSet,
   type IStreamBuilder,
@@ -822,6 +823,7 @@ export class SqliteIvmStateStore {
   ) {
     if (typeof filenameOrShared === "string") {
       this.filename = filenameOrShared;
+      preparePrivateDatabaseFile(filenameOrShared);
       this.db = new DatabaseSync(filenameOrShared);
       this.ownsDatabase = true;
       this.sharedTx = null;

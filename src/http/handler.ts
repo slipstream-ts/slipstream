@@ -85,6 +85,7 @@ import {
   computeNextLiveCursor,
   parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
+  withContentTypeOptions,
 } from "./headers.ts";
 import {
   applyAuthTransformToDefinition,
@@ -893,7 +894,7 @@ export function webHandlerFromCore(
             });
       },
     });
-    return syncPlanToWebResponse(plan);
+    return withContentTypeOptions(syncPlanToWebResponse(plan));
   };
 }
 
