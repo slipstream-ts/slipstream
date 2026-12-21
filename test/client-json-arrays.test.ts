@@ -69,10 +69,13 @@ it("preserves nested escapes, unusual keys, SQL nulls and unrelated strings at e
 it("keeps default and custom JSONB decoding distinct on subset snapshots", async () => {
   for (const custom of [false, true]) {
     const wire = '{"metadata":' + JSON.stringify(metadata) + ',"data":[\n' + JSON.stringify(update) + '\n]}';
+    const parser = custom ? { jsonb: (s: string) => s.length } : undefined;
     const stream = new ShapeStream({
-      ...options, parser: custom ? { jsonb: (s: string) => s.length } : undefined,
+      ...options, parser,
       fetchClient: async () => new Response(wire, { headers }),
     });
+    // MessageParser copies its options at construction.
+    if (parser) Reflect.deleteProperty(parser, "jsonb");
     try {
       const { data } = await stream.requestSnapshot({ limit: 1 });
       assert.deepEqual(data[0]!.value, { id: 7, parts: custom ? raw.length : parts, note: "[not JSON]" });
@@ -137,5 +140,17 @@ it("decodes old and new values on an open long poll with only the initial schema
     assert.equal(stream.lastOffset, "50_0");
   } finally {
     stream.stop();
+  }
+});
+
+it("uses the last occurrence of duplicate columns and value objects like JSON.parse", () => {
+  for (const [wire, parts] of [
+    ['{"value":{"parts":"[1]","parts":null}}', null],
+    ['{"value":{"parts":"[1]","parts":"[2]"}}', [2]],
+    ['{"value":{"parts":"[1]"},"value":{"parts":null}}', null],
+  ] as const) {
+    const batch = new LargeBatch(schema);
+    batch.push(wire);
+    assert.deepEqual(batch.finish(), [{ value: { parts } }]);
   }
 });

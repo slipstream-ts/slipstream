@@ -1608,7 +1608,7 @@ export class ElectricSyncEngine {
         if (res.headers.get(JSON_BATCH_HEADER) === "lines-v1" && res.body) {
           const page = await readJsonBatches<ShapeLogMessage>(
             res.body, rows => this.deserializeMessages(rows, proposedSchema),
-            watchdog.signal, watchdog, this.cfg.parser?.jsonb ? undefined : proposedSchema
+            watchdog.signal, watchdog, this.messageParser.usesDefaultJsonbParser ? proposedSchema : undefined
           );
           if (page.metadata) throw new FetchBackoffError("Expected a JSON array", res.status);
           messages = page.data;

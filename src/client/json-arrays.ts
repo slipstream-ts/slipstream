@@ -65,7 +65,9 @@ export class LargeBatch {
   private keyText = "";
   private array?: ArrayGroups;
   private carry = "";
-  private readonly arrays: { row: number; field: string; column: string; group: ArrayGroups }[] = [];
+  private readonly arrays = new Map<string, {
+    row: number; field: string; columns: Map<string, ArrayGroups>;
+  }>();
 
   private readonly schema: ShapeSchema;
 
@@ -97,8 +99,15 @@ export class LargeBatch {
             start = m.index + 1;
           } else if (this.readingKey) {
             const name = JSON.parse('"' + this.keyText + text.slice(start, m.index) + '"');
-            if (this.depth === 1) this.field = name;
-            if (this.depth === 2) this.column = name;
+            // JSON.parse keeps the last occurrence of a key. Discard any
+            // earlier decoded arrays, including when a whole row is replaced.
+            if (this.depth === 1) {
+              this.field = name;
+              this.arrays.delete(`${this.row}:${name}`);
+            } else {
+              this.column = name;
+              this.arrays.get(`${this.row}:${this.field}`)?.columns.delete(name);
+            }
             this.keyText = "";
           }
           this.readingKey = false;
@@ -120,7 +129,13 @@ export class LargeBatch {
           this.envelope += text.slice(start, m.index) + "null";
           start = m.index + 1;
           this.array = new ArrayGroups();
-          this.arrays.push({ row: this.row, field: this.field, column: this.column, group: this.array });
+          const key = `${this.row}:${this.field}`;
+          let entry = this.arrays.get(key);
+          if (!entry) {
+            entry = { row: this.row, field: this.field, columns: new Map() };
+            this.arrays.set(key, entry);
+          }
+          entry.columns.set(this.column, this.array);
         }
       } else {
         if (c === "{" || c === "[") this.depth++;
@@ -140,10 +155,12 @@ export class LargeBatch {
   finish() {
     if (this.quoted || this.carry) throw new SyntaxError("Incomplete JSON string");
     const rows = JSON.parse("[" + this.envelope + "]");
-    for (const { row, field, column, group } of this.arrays) {
+    for (const { row, field, columns } of this.arrays.values()) {
       const target = rows[row]?.[field];
-      if (target?.[column] !== null) throw new SyntaxError("Invalid JSONB column");
-      target[column] = group.values;
+      for (const [column, group] of columns) {
+        if (target?.[column] !== null) throw new SyntaxError("Invalid JSONB column");
+        target[column] = group.values;
+      }
     }
     return rows;
   }

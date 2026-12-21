@@ -440,7 +440,7 @@ export class ShapeStream {
     let payload: { metadata: SnapshotMetadata; data: ChangeMessage[] };
     if (res.headers.get(JSON_BATCH_HEADER) === "lines-v1" && res.body) {
       const { metadata, data } = await readJsonBatches(
-        res.body, parse, abortSignal, undefined, this.options.parser?.jsonb ? undefined : activeSchema
+        res.body, parse, abortSignal, undefined, this.engine.messageParser.usesDefaultJsonbParser ? activeSchema : undefined
       );
       if (!metadata) throw new Error("Expected subset metadata");
       payload = { metadata, data };
