@@ -7,6 +7,7 @@
 
 import { ShapeValidationError } from "../engine/key.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
+import { getOwn } from "../own-keys.ts";
 import type {
   RelationInfo,
   RowData,
@@ -457,7 +458,7 @@ export function evaluateSubsetInMemory(
     // O(N) Schwartzian key pre-coercion so `coerceTypedValue` runs once per row instead of O(N log N)
     const decorated = result.map((row, origIdx) => {
       const keys = orderItems.map((item) => {
-        const raw = row[item.column];
+        const raw = getOwn(row, item.column);
         if (raw === null || raw === undefined) return undefined;
         const meta = colMap.get(item.column);
         return meta

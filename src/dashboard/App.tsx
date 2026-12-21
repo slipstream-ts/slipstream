@@ -68,7 +68,7 @@ export function App() {
     if (res.status === 401) {
       sessionStorage.removeItem(SECRET_KEY);
       setLocked(true);
-      setAuthError(currentSecret ? "Invalid secret. Please try again." : "");
+      setAuthError(currentSecret ? "Invalid dashboard password. Please try again." : "");
       return null;
     }
     return res;

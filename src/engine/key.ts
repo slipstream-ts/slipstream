@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import { applyTypeModifierToSchema, isBuiltinPgTypeName } from "../pg/oids.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 import type {
   ColumnSchema,
   RelationColumn,
@@ -247,7 +248,7 @@ export function computeShapeKey(def: ShapeDefinition): string {
   const normalizedParams: Record<string, unknown> = {};
   if (def.params) {
     for (const k of Object.keys(def.params).sort()) {
-      normalizedParams[k] = def.params[k];
+      setOwn(normalizedParams, k, def.params[k]);
     }
   }
 
@@ -294,14 +295,14 @@ function getRelationKeyMeta(relation: RelationInfo): CachedRelationKeyMeta {
 export function buildRowKey(relation: RelationInfo, row: RowData): string {
   const { keyCols, escapedPrefix } = getRelationKeyMeta(relation);
   if (keyCols.length === 1) {
-    const val = row[keyCols[0]!.name];
+    const val = getOwn(row, keyCols[0]!.name);
     const seg =
       val === null || val === undefined ? "NULL" : escapeKeySegment(String(val));
     return `${escapedPrefix}/${seg}`;
   }
   let out = escapedPrefix;
   for (let i = 0; i < keyCols.length; i++) {
-    const val = row[keyCols[i]!.name];
+    const val = getOwn(row, keyCols[i]!.name);
     out +=
       "/" +
       (val === null || val === undefined
@@ -390,7 +391,27 @@ export function buildShapeSchema(
     }
     const isBuiltin = col.isBuiltinType ?? isBuiltinPgTypeName(col.typeName);
     applyTypeModifierToSchema(entry, col.typeName, col.typeMod, isBuiltin);
-    schema[col.name] = entry;
+    setOwn(schema, col.name, entry);
   }
   return schema;
+}
+
+/**
+ * Why no shape or live query can follow `relation`, as a sentence for a 400 response, or
+ * undefined when Postgres can publish it. Postgres writes no logical replication for system
+ * catalogs, unlogged tables or temporary tables, so a snapshot of them could never be kept
+ * current.
+ */
+export function notSyncableMessage(relation: RelationInfo): string | undefined {
+  const name = `"${relation.schema}"."${relation.table}"`;
+  switch (relation.notSyncable) {
+    case "system":
+      return `Table ${name} is a system table. Postgres does not publish changes to system tables, so it cannot be synced.`;
+    case "unlogged":
+      return `Table ${name} is unlogged. Postgres does not publish changes to unlogged tables, so it cannot be synced.`;
+    case "temporary":
+      return `Table ${name} is a temporary table. Postgres does not publish changes to temporary tables, so it cannot be synced.`;
+    default:
+      return undefined;
+  }
 }

@@ -31,6 +31,7 @@ import type {
 import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
 import { normalizeWireValue, resolvePgTypeOid } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
@@ -42,6 +43,13 @@ export const PG_DISPLAY_SETTINGS = [
   // Must hold on every connection that receives client-written text: our lexer and
   // `quoteLiteral` treat a backslash inside '...' as an ordinary character.
   "SET standard_conforming_strings = on",
+  // Not a display setting either (#114). Postgres applies row-level security to queries
+  // but not to logical replication, so a role subject to a policy would get a filtered
+  // first sync and then every later change, hidden rows included. With `off` a query
+  // that a policy would filter fails instead (42501), as `pg_dump` does, and the request
+  // is refused. Roles that bypass row-level security (superuser, BYPASSRLS, an owner
+  // without FORCE) are not affected.
+  "SET row_security = off",
   "SET bytea_output = 'hex'",
   "SET DateStyle = 'ISO, DMY'",
   "SET TimeZone = 'UTC'",
@@ -367,14 +375,45 @@ function toPgFieldDesc(f: pg.FieldDef): PgFieldDesc {
   };
 }
 
-function toPgQueryResult(res: pg.QueryResult<Record<string, string | null>>): PgQueryResult {
+/**
+ * Turns rows fetched with `rowMode: "array"` into objects keyed by column name.
+ *
+ * `pg` builds object rows with `row[name] = value`, which loses a column named
+ * `__proto__` (issue 306): the assignment changes the row's prototype instead of
+ * creating a member. Building the objects here with `setOwn` keeps every column; a
+ * name used twice keeps its last value, as `pg` does.
+ */
+function rowsFromArrays(
+  fields: readonly pg.FieldDef[] | undefined,
+  rows: readonly unknown[][] | undefined
+): Array<Record<string, string | null>> {
+  if (!rows || rows.length === 0) return [];
+  const names = (fields ?? []).map((f) => f.name);
+  // Every row starts as a copy of a template that already has each column as an own
+  // member (spread copies `__proto__` as a member too), so plain assignment is safe below
+  // and all rows share one shape.
+  const template: Record<string, string | null> = {};
+  for (const name of names) setOwn(template, name, null);
+  const out = new Array<Record<string, string | null>>(rows.length);
+  for (let r = 0; r < rows.length; r++) {
+    const values = rows[r]!;
+    const obj = { ...template };
+    for (let i = 0; i < names.length; i++) {
+      obj[names[i]!] = (values[i] ?? null) as string | null;
+    }
+    out[r] = obj;
+  }
+  return out;
+}
+
+function toPgQueryResult(res: pg.QueryResult<unknown[]>): PgQueryResult {
   const tag =
     res.command && res.rowCount !== null && res.rowCount !== undefined
       ? `${res.command} ${res.rowCount}`
       : (res.command ?? "");
   return {
     fields: (res.fields ?? []).map(toPgFieldDesc),
-    rows: res.rows ?? [],
+    rows: rowsFromArrays(res.fields, res.rows),
     commandTag: tag,
   };
 }
@@ -959,7 +998,7 @@ export class PostgresWireClient {
   async query(sql: string): Promise<PgQueryResult[]> {
     if (!this.pgClient) throw new Error("PostgresWireClient is not connected");
     try {
-      const res = await this.pgClient.query<Record<string, string | null>>(sql);
+      const res = await this.pgClient.query<unknown[]>({ text: sql, rowMode: "array" });
       return Array.isArray(res) ? res.map(toPgQueryResult) : [toPgQueryResult(res)];
     } catch (err) {
       throw wrapPgError(err);
@@ -973,7 +1012,11 @@ export class PostgresWireClient {
     }
     try {
       const serialized = params.map(serializeParamForPg);
-      const res = await this.pgClient.query<Record<string, string | null>>(sql, serialized);
+      const res = await this.pgClient.query<unknown[]>({
+        text: sql,
+        values: serialized,
+        rowMode: "array",
+      });
       return Array.isArray(res) ? res.map(toPgQueryResult) : [toPgQueryResult(res)];
     } catch (err) {
       throw wrapPgError(err);
@@ -997,24 +1040,24 @@ export class PostgresWireClient {
     const effectiveBatch = Math.max(1, Math.floor(batchSize));
     const serialized = params.map(serializeParamForPg);
     const cursor = this.pgClient.query(
-      new Cursor<Record<string, string | null>>(sql, serialized, {
+      new Cursor<unknown[]>(sql, serialized, {
         types: RAW_TEXT_TYPES,
+        rowMode: "array",
       })
     );
 
     try {
       while (true) {
-        let rows: Array<Record<string, string | null>>;
+        let rawRows: unknown[][];
         try {
-          rows = await cursor.read(effectiveBatch);
+          rawRows = await cursor.read(effectiveBatch);
         } catch (err) {
           throw wrapPgError(err);
         }
-        if (rows.length === 0) break;
-        const fields = (
-          (cursor as unknown as { _result?: { fields?: pg.FieldDef[] } })._result?.fields ?? []
-        ).map(toPgFieldDesc);
-        await onBatch(rows, fields);
+        if (rawRows.length === 0) break;
+        const pgFields =
+          (cursor as unknown as { _result?: { fields?: pg.FieldDef[] } })._result?.fields ?? [];
+        await onBatch(rowsFromArrays(pgFields, rawRows), pgFields.map(toPgFieldDesc));
       }
     } finally {
       if (this.isConnected) {
@@ -1044,16 +1087,10 @@ export class PostgresWireClient {
   async applyDisplaySettings(): Promise<void> {
     try {
       await this.query(PG_DISPLAY_SETTINGS.join("; "));
-      return;
     } catch {
-      // Fallback for mock servers that parse single statements only
-    }
-    for (const stmt of PG_DISPLAY_SETTINGS) {
-      try {
-        await this.query(stmt);
-      } catch {
-        // Ignore if unsupported on mock server
-      }
+      // Some servers only accept one statement at a time. Never use a
+      // connection if a required setting such as row_security failed.
+      for (const stmt of PG_DISPLAY_SETTINGS) await this.query(stmt);
     }
   }
 
@@ -1822,6 +1859,20 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     }
   }
 
+  // Keep the full catalog for compilation and WAL decoding. A stateful plan
+  // may need the whole base row for later retractions, so require every PK
+  // column in the output and exact catalog matches before pruning anything.
+  private snapshotSelect(def: ShapeDefinition, relation: RelationInfo): string {
+    const hint = def.snapshotColumns;
+    if (!hint) return "*";
+    const keys = relation.columns.filter(c => c.isKey && c.notNull !== false);
+    if (!keys.length || !keys.every(c => hint.targets.includes(c.name))) return "*";
+    const needed = new Set([...hint.targets, ...hint.filters]);
+    const columns = relation.columns.filter(c => needed.has(c.name));
+    if (columns.length !== needed.size || columns.length === relation.columns.length) return "*";
+    return columns.map(c => quoteIdent(c.name)).join(", ");
+  }
+
   async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
     if (this.streamFactory) {
       return this.withClient(async (client) => {
@@ -1833,7 +1884,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
 
-        let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
+        let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
         let bindParams: unknown[] = [];
         if (def.where) {
           selectSql += ` WHERE ${def.where}`;
@@ -1892,7 +1943,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
       const meta = { relation, lsn, pgSnapshot };
 
-      let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
+      let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
       let bindParams: unknown[] = [];
       if (def.where) {
         selectSql += ` WHERE ${def.where}`;
@@ -2011,6 +2062,19 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     });
   }
 
+  async getRestoreHorizon(): Promise<{ lsn: bigint; xid: bigint }> {
+    return this.withClient(async (client) => {
+      // Allocate a fresh xid8 *after* reading the insert position. Every
+      // commit through that position must have an earlier transaction ID.
+      const result = await client.query(`
+        WITH position AS MATERIALIZED (SELECT pg_current_wal_insert_lsn() AS lsn)
+        SELECT lsn, pg_current_xact_id()::text AS xid FROM position
+      `);
+      const row = result[0]!.rows[0]!;
+      return { lsn: parseLsn(row.lsn!), xid: BigInt(row.xid!) };
+    });
+  }
+
   async getRelationInfo(
     schema: string,
     table: string
@@ -2044,12 +2108,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     client: PostgresWireClient
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     const res = await client.query(
-      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot"
+      // REPEATABLE READ takes its snapshot before evaluating this SELECT.
+      // Asynchronous commits can already be visible ahead of the WAL write
+      // position, so use the insert position as the visibility upper bound.
+      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot, pg_current_wal_insert_lsn() AS insert_lsn"
     );
     const row = res[0]?.rows[0];
     const lsn = parseLsn(row?.lsn ?? "0/0");
     const snapStr = row?.snapshot ?? null;
     const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
+    if (pgSnapshot && row?.insert_lsn) pgSnapshot.walInsertLsn = parseLsn(row.insert_lsn);
     return { lsn, pgSnapshot };
   }
 
@@ -2060,11 +2128,11 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     return rawRows.map((raw) => {
       const normalized: RowData = {};
       for (const col of relation.columns) {
-        const v = raw[col.name] ?? null;
-        normalized[col.name] = normalizeWireValue(
-          v,
-          col.typeName,
-          col.dimensions ?? 0
+        const v = getOwn(raw, col.name) ?? null;
+        setOwn(
+          normalized,
+          col.name,
+          normalizeWireValue(v, col.typeName, col.dimensions ?? 0)
         );
       }
       return normalized;
@@ -2077,7 +2145,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     table: string
   ): Promise<RelationInfo | null> {
     const relSql = `
-      SELECT c.oid, c.relreplident, c.relkind
+      SELECT c.oid, c.relreplident, c.relkind, c.relpersistence
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = ${quoteLiteral(schema)}
@@ -2089,6 +2157,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     if (!relRow) return null;
 
     const oid = Number(relRow.oid ?? "0");
+    const notSyncable = notSyncableReason(oid, relRow.relpersistence);
     const replChar = relRow.relreplident ?? "d";
     const replicaIdentity =
       replChar === "d" || replChar === "n" || replChar === "f" || replChar === "i"
@@ -2278,6 +2347,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       children,
       columns,
       ...(defaultCollation ? { defaultCollation } : {}),
+      ...(notSyncable ? { notSyncable } : {}),
       catalogVersion: RELATION_CATALOG_VERSION,
     };
   }
@@ -2401,4 +2471,20 @@ export function collationFromCatalog(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Why Postgres would refuse to publish this table, if it would (`is_publishable_class`):
+ * its changes never reach logical replication, so no shape or live query can follow it.
+ * Objects created by initdb (system catalogs, information_schema) have OIDs below
+ * FirstNormalObjectId (16384).
+ */
+export function notSyncableReason(
+  oid: number,
+  relpersistence: string | null | undefined
+): RelationInfo["notSyncable"] {
+  if (oid > 0 && oid < 16384) return "system";
+  if (relpersistence === "u") return "unlogged";
+  if (relpersistence === "t") return "temporary";
+  return undefined;
 }

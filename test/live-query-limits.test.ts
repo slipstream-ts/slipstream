@@ -5,6 +5,9 @@
  *
  * Runs without Postgres (in-memory snapshot provider).
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
 import {
@@ -376,6 +379,167 @@ describe("live query limits (#90)", () => {
       }
     } finally {
       restore();
+    }
+  });
+});
+
+describe("automatic query admission", () => {
+  const start = () => startElectricServer({ port: 0, hostname: "127.0.0.1", snapshotProvider });
+  const sql = "SELECT id FROM users";
+
+  for (const resource of ["memory", "disk"]) {
+    it(`protects existing handles and resumes both routes after critical ${resource} pressure`, async () => {
+      const server = await start();
+      const manager = server.liveQueryManager;
+      try {
+        const existing = await subscribe(server, sql);
+        const shape = server.url + "/v1/shape?table=users&offset=-1";
+        const first = await fetch(shape);
+        await first.arrayBuffer();
+        const handle = first.headers.get(SHAPE_HANDLE_HEADER);
+        assert.ok(handle);
+        const requests = [shape + "&where=id%3D1", queryUrl(server, "SELECT name FROM users", "&offset=-1")];
+        for (const url of requests) {
+          manager["checkPressure"](resource === "memory" ? "critical" : "normal",
+            resource === "disk" ? "critical" : "normal");
+          const res = await fetch(url);
+          assert.equal(res.status, 503, await res.text());
+          assert.equal(res.headers.get("retry-after"), "1");
+        }
+        assert.equal((await subscribe(server, sql)).handle, existing.handle);
+        const again = await fetch(shape);
+        await again.arrayBuffer();
+        assert.equal(again.headers.get(SHAPE_HANDLE_HEADER), handle);
+        if (resource === "memory") {
+          manager["checkPressure"]("high", "normal");
+          const retry = await fetch(requests[0]!);
+          assert.equal(retry.status, 503, await retry.text());
+        }
+        manager["checkPressure"]("normal", "normal");
+        for (const url of requests) {
+          const res = await fetch(url);
+          assert.equal(res.status, 200, await res.text());
+        }
+      } finally {
+        await server.stop();
+      }
+    });
+  }
+
+  it("hibernates in LRU order, skips readers and wakes the same handle", async () => {
+    const server = await start();
+    const manager = server.liveQueryManager;
+    try {
+      const { handle } = await subscribe(server, sql);
+      const second = await subscribe(server, "SELECT name FROM users");
+      const reader = await subscribe(server, "SELECT * FROM users");
+      const busy = manager.getByHandle(reader.handle)!;
+      busy.beginActiveStream();
+      busy.touch(1);
+      manager.getByHandle(handle)!.touch(3);
+      manager.getByHandle(second.handle)!.touch(2);
+      manager["checkPressure"]("high", "normal");
+      assert.deepEqual(manager.listHibernatedHandles(), [second.handle]);
+      manager["checkPressure"]("high", "normal");
+      assert.equal(manager.listHibernatedHandles().length, 2);
+      assert.equal(busy.isHibernated(), false);
+      busy.endActiveStream();
+      assert.equal((await subscribe(server, sql)).handle, handle);
+      assert.equal(manager.getByHandle(handle)!.isHibernated(), false);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("keeps a handle registered if SQLite cannot delete it", async () => {
+    const server = await start();
+    const manager = server.liveQueryManager;
+    try {
+      const { handle } = await subscribe(server, sql);
+      const inst = manager.getByHandle(handle)!;
+      inst.touch(1);
+      manager["checkPressure"]("normal", "high");
+      const failure = mock.method(manager["store"], "deleteShape", () => {
+        throw new Error("disk full");
+      });
+      manager["checkPressure"]("normal", "critical");
+      failure.mock.restore();
+      assert.equal(manager.getByHandle(handle), inst);
+      assert.equal(inst.isInvalidated(), false);
+      assert.equal((await subscribe(server, sql)).handle, handle);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("shortens grace only until the first request after a restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "query-reconnect-"));
+    const open = () => startElectricServer({
+      port: 0, hostname: "127.0.0.1", snapshotProvider, sqlitePath: join(dir, "queries.sqlite"),
+    });
+    let server = await open();
+    try {
+      const { handle } = await subscribe(server, sql);
+      await server.stop();
+      server = await open();
+      const manager = server.liveQueryManager;
+      const inst = manager.getByHandle(handle)!;
+      const idleAfter = (ms: number) =>
+        manager["isInstanceIdleForEviction"](inst, inst.getLastAccessedAtMs() + ms);
+      assert.equal(idleAfter(9_999), false);
+      assert.equal(idleAfter(10_000), true);
+      assert.equal((await subscribe(server, sql)).handle, handle);
+      assert.equal(idleAfter(10_000), false);
+      assert.equal(idleAfter(60_000), true);
+    } finally {
+      await server.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("moves past a failed compaction to reclaim other idle handles", async () => {
+    const server = await start();
+    const manager = server.liveQueryManager;
+    try {
+      const first = await subscribe(server, sql);
+      const next = await subscribe(server, "SELECT name FROM users");
+      const oldest = manager.getByHandle(first.handle)!;
+      oldest.touch(1);
+      manager.getByHandle(next.handle)!.touch(2);
+      mock.method(oldest, "getLogEntryCount", () => 5000);
+      const compact = mock.method(oldest, "compact", () => {
+        throw new Error("disk full");
+      });
+      for (let i = 0; i < 40; i++) manager["checkPressure"]("high", "critical");
+      assert.equal(compact.mock.callCount(), 1);
+      assert.equal(manager.getByHandle(first.handle), oldest);
+      assert.equal(manager.getByHandle(next.handle), undefined);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("tries compaction first and bounds disk eviction even if space never returns", async () => {
+    const server = await start();
+    const manager = server.liveQueryManager;
+    try {
+      for (let i = 0; i < 10; i++) {
+        const { handle } = await subscribe(server, `SELECT id, ${i} AS n FROM users`);
+        manager.getByHandle(handle)!.touch(i);
+      }
+      const recent = await subscribe(server, sql);
+      const oldest = manager.getByHandle(manager.listAllHandles()[0]!)!;
+      mock.method(oldest, "getLogEntryCount", () => 5000);
+      const compact = mock.method(oldest, "compact");
+      manager["checkPressure"]("normal", "critical");
+      assert.equal(compact.mock.callCount(), 1);
+      assert.equal(manager.listAllHandles().length, 11);
+      for (let i = 0; i < 40; i++) manager["checkPressure"]("normal", "critical");
+      assert.equal(manager.listAllHandles().length, 3);
+      assert.ok(manager.getByHandle(recent.handle));
+      assert.equal(manager.getByHandle(oldest.handle), undefined);
+    } finally {
+      await server.stop();
     }
   });
 });
