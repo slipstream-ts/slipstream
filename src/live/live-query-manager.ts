@@ -1488,7 +1488,12 @@ export class LiveQueryManager {
       if (publishedByName) {
         const missingOrRecreated = pending.rels.some((rel) => {
           const pub = publishedByName.get(`${rel.schema}.${rel.table}`);
-          if (!pub) return true;
+          // Older releases published only the parent, which also covers its
+          // partitions. Let restoreShapes validate and add those children by
+          // OID, but never resume across a gap in a directly queried table.
+          if (!pub) {
+            return inst.baseTables.some((t) => t.schema === rel.schema && t.table === rel.table);
+          }
           return rel.oid > 0 && pub.oid > 0 && pub.oid !== rel.oid;
         });
         if (missingOrRecreated) {

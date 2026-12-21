@@ -79,40 +79,49 @@ const joinSql = `
 `;
 
 describe("shared join copy of a partitioned table (#118)", () => {
-  it("restores the child publication registrations without resnapshotting", async () => {
-    const store = new SqliteShapeLogStore(":memory:");
-    let snapshots = 0;
-    const provider: SnapshotProvider = {
-      async getRelationInfo() { return commentsRel; },
-      async queryTableSnapshot() {
-        snapshots++;
-        return { relation: commentsRel, lsn: 50n, rows: [] };
-      },
-    };
-    const pm = new PublicationManager({ publicationName: "test", databaseUrl: "postgres://localhost/test" });
-    const restored: string[] = [];
-    pm.restoreShapes = async (entries) => {
-      for (const entry of entries) restored.push(...entry.relations.map((r) => r.table));
-    };
-    let manager = new LiveQueryManager({ store, snapshotProvider: provider });
-    try {
-      const { instance } = await manager.getOrCreateQuery({ sql: "SELECT id FROM comments" });
-      manager.close();
-      manager = new LiveQueryManager({
-        store, snapshotProvider: provider, rehydrateMode: "persisted",
-        publicationManager: pm, deferPublicationRestore: true,
-      });
-      await manager.ensureRehydrated();
-      await manager.restorePublication([commentsRel, commentsARel, { ...commentsARel, oid: 9104, table: "comments_b" }]);
-      assert.ok(manager.getByHandle(instance.handle));
-      assert.equal(snapshots, 1);
-      assert.deepEqual(restored.sort(), ["comments", "comments_a", "comments_b"]);
-    } finally {
-      manager.close();
-      await pm.close();
-      store.close();
-    }
-  });
+  for (const state of ["complete", "parent only", "missing parent", "recreated child"]) {
+    it(`restores partitioned live SQL without resnapshotting (publication: ${state})`, async () => {
+      const store = new SqliteShapeLogStore(":memory:");
+      let snapshots = 0;
+      const provider: SnapshotProvider = {
+        async getRelationInfo() { return commentsRel; },
+        async queryTableSnapshot() {
+          snapshots++;
+          return { relation: commentsRel, lsn: 50n, rows: [] };
+        },
+      };
+      const pm = new PublicationManager({ publicationName: "test", databaseUrl: "postgres://localhost/test" });
+      const restored: string[] = [];
+      pm.restoreShapes = async (entries) => {
+        for (const entry of entries) restored.push(...entry.relations.map((r) => r.table));
+      };
+      let manager = new LiveQueryManager({ store, snapshotProvider: provider });
+      try {
+        const { instance } = await manager.getOrCreateQuery({ sql: "SELECT id FROM comments" });
+        manager.close();
+        manager = new LiveQueryManager({
+          store, snapshotProvider: provider, rehydrateMode: "persisted",
+          publicationManager: pm, deferPublicationRestore: true,
+        });
+        await manager.ensureRehydrated();
+        const published = state === "missing parent" ? [] : [commentsRel];
+        if (state !== "parent only") {
+          published.push(commentsARel, {
+            ...commentsARel, oid: state === "recreated child" ? 9999 : 9104, table: "comments_b",
+          });
+        }
+        await manager.restorePublication(published);
+        const valid = state === "complete" || state === "parent only";
+        assert.equal(Boolean(manager.getByHandle(instance.handle)), valid);
+        assert.equal(snapshots, 1);
+        assert.deepEqual(restored.sort(), valid ? ["comments", "comments_a", "comments_b"] : []);
+      } finally {
+        manager.close();
+        await pm.close();
+        store.close();
+      }
+    });
+  }
 
   it("retries a private snapshot when a child joins during the read", async () => {
     const store = new SqliteShapeLogStore(":memory:");
