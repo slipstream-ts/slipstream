@@ -4,19 +4,19 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 /**
- * Production-ready Next.js proxy route for `electric-ts` `/v1/shape`.
+ * Production-ready Next.js proxy route for `slipstream-ts` `/v1/shape`.
  *
- * Keeps `ELECTRIC_SECRET` and table/WHERE scoping on the server while streaming
- * `electric-ts` shape responses (including SSE & long-polling) to the browser.
+ * Keeps `SLIPSTREAM_SECRET` and table/WHERE scoping on the server while streaming
+ * `slipstream-ts` shape responses (including SSE & long-polling) to the browser.
  */
 export async function GET(request: Request) {
   const incomingUrl = new URL(request.url);
-  const electricBaseUrl =
-    process.env.ELECTRIC_URL ??
-    process.env.NEXT_PUBLIC_ELECTRIC_URL ??
+  const slipstreamBaseUrl =
+    process.env.SLIPSTREAM_URL ??
+    process.env.NEXT_PUBLIC_SLIPSTREAM_URL ??
     "http://127.0.0.1:3001";
 
-  const originUrl = new URL("/v1/shape", electricBaseUrl);
+  const originUrl = new URL("/v1/shape", slipstreamBaseUrl);
 
   incomingUrl.searchParams.forEach((value, key) => {
     if (ELECTRIC_PROTOCOL_QUERY_PARAMS.includes(key)) {
@@ -27,8 +27,8 @@ export async function GET(request: Request) {
   // Pin the server-authorized shape table here
   originUrl.searchParams.set("table", "todos");
 
-  if (process.env.ELECTRIC_SECRET) {
-    originUrl.searchParams.set("secret", process.env.ELECTRIC_SECRET);
+  if (process.env.SLIPSTREAM_SECRET) {
+    originUrl.searchParams.set("secret", process.env.SLIPSTREAM_SECRET);
   }
 
   const response = await fetch(originUrl, {

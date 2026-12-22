@@ -9,8 +9,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -34,7 +34,7 @@ for (const mode of ["drop", "rename"] as const) {
       const slotName = `rv24_slot_${tag}`;
       const publicationName = `rv24_pub_${tag}`;
       let admin: PostgresWireClient;
-      let electric: RunningElectricServer;
+      let electric: RunningSlipstreamServer;
 
       async function get(query: string): Promise<ShapeResponse> {
         const res = await fetch(
@@ -67,7 +67,7 @@ for (const mode of ["drop", "rename"] as const) {
         await admin.query(
           `INSERT INTO "${schema}".items VALUES (1,'old-1'),(2,'old-2')`
         );
-        electric = await startElectricServer({
+        electric = await startServer({
           port: 0,
           hostname: "127.0.0.1",
           databaseUrl: LIVE_PG_URL,

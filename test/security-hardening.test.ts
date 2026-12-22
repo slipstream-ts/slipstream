@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { compileWhereClause, matchSqlLike } from "../src/where/evaluator.ts";
 import { parseWhereClause } from "../src/where/parser.ts";
 import { SqlSyntaxError } from "../src/where/lexer.ts";
@@ -56,7 +56,7 @@ describe("Security hardening", () => {
   });
 
   it("rejects oversized POST request bodies with 413 Payload Too Large", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       secret: "test_secret",
       snapshotProvider: {

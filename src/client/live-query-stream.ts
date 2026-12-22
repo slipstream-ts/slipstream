@@ -2,7 +2,7 @@
  * `LiveQueryStream` & `LiveQuery` Client SDK for Arbitrary Live SQL (`/v1/query`).
  *
  * Delegates HTTP/SSE transport, silence watchdogs, `Retry-After` jitter, `409` CDN cache-busting,
- * `onError` recovery, and `pause()` / `resume()` to `ElectricSyncEngine` (`./transport.ts`).
+ * `onError` recovery, and `pause()` / `resume()` to `SlipstreamSyncEngine` (`./transport.ts`).
  */
 
 import type { ScalarParserFn } from "../pg/oids.ts";
@@ -16,7 +16,7 @@ import {
 import {
   applyExpiredHandleAndCacheBuster,
   computeCanonicalShapeCacheKey,
-  ElectricSyncEngine,
+  SlipstreamSyncEngine,
   resolveClientUrl,
   serializeBigIntSafe,
   type ClientErrorHandler,
@@ -30,9 +30,9 @@ export type HeaderValueProvider = ClientHeaderValueProvider;
 export interface LiveQueryStreamOptions {
   /** URL of the `/v1/query` endpoint (supports full URLs and browser-relative paths like `"/v1/query"`). */
   url: string;
-  /** SQL `SELECT` query (optional if `name` is resolved by server `authorizeQuery` / `electric.auth.ts`). */
+  /** SQL `SELECT` query (optional if `name` is resolved by server `authorizeQuery` / `slipstream.config.ts`). */
   sql?: string;
-  /** Optional named query resolved by server `authorizeQuery` / `electric.auth.ts`. */
+  /** Optional named query resolved by server `authorizeQuery` / `slipstream.config.ts`. */
   name?: string;
   /** Positional `$1..$N` parameters (`[v1, v2]` or `{ "1": v1 }`). */
   params?: readonly unknown[] | Record<string, unknown>;
@@ -109,7 +109,7 @@ const MAX_CHANGES_PLACED_ONE_BY_ONE = 64;
 export class LiveQueryStream<T extends RowData = RowData> {
   private readonly options: LiveQueryStreamOptions;
   private activeParams: readonly unknown[] | Record<string, unknown> | undefined;
-  private readonly engine: ElectricSyncEngine;
+  private readonly engine: SlipstreamSyncEngine;
   private readonly subscribers = new Set<LiveQuerySubscriber<T>>();
   private readonly stateListeners = new Set<() => void>();
   private readonly rowsByKey = new Map<string, RowEntry<T>>();
@@ -127,7 +127,7 @@ export class LiveQueryStream<T extends RowData = RowData> {
   constructor(options: LiveQueryStreamOptions) {
     this.options = options;
     this.activeParams = options.params;
-    this.engine = new ElectricSyncEngine({
+    this.engine = new SlipstreamSyncEngine({
       errorPrefix: "LiveQuery",
       initialOffset: options.offset,
       initialHandle: options.handle,

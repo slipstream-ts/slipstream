@@ -2,7 +2,7 @@
  * Database location detection & provider region recommendation helpers
  * for `scripts/deploy.ts`.
  *
- * Placing `electric-ts` in the same region (or closest metro) as PostgreSQL
+ * Placing `slipstream-ts` in the same region (or closest metro) as PostgreSQL
  * minimizes logical replication latency, snapshot round-trips, and egress fees.
  */
 

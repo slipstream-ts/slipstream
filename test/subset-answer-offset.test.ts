@@ -18,7 +18,7 @@ import {
   CHUNK_UP_TO_DATE_HEADER,
   SHAPE_HANDLE_HEADER,
 } from "../src/http/headers.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { SubsetAnswerOffsets } from "../src/http/subset-answer-offsets.ts";
 import { compareOffsets } from "../src/offset.ts";
 import { parsePgSnapshot } from "../src/pg/xid.ts";
@@ -73,7 +73,7 @@ async function setup(listenHttp = false) {
     table.set(String(i), { id: String(i), tenant: String(i <= 3 ? 1 : 2), n: "0" });
   }
   let duringSubsetQuery: (() => Promise<void>) | null = null;
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp,
     port: 0,
     hostname: "127.0.0.1",

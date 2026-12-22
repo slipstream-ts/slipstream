@@ -40,9 +40,9 @@ const DEPLOY_OPTIONS = [
     name: "LINUX VPS",
     meta: "~$4/mo",
     note: "Bare-metal Hetzner / DigitalOcean systemd service.",
-    code: `sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/electric-ts
-sudo cp /opt/electric-ts/deploy/electric-ts.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts`,
+    code: `sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/slipstream-ts
+sudo cp /opt/slipstream-ts/deploy/slipstream-ts.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now slipstream-ts`,
   },
   {
     id: "local",
@@ -50,13 +50,13 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts`,
     meta: "node 24+",
     note: "Run locally in one command against any Postgres with wal_level=logical.",
     code: `DATABASE_URL="postgres://localhost:5432/app" \\
-  HOST=127.0.0.1 ELECTRIC_INSECURE=true npx slipstream-ts`,
+  HOST=127.0.0.1 SLIPSTREAM_INSECURE=true npx slipstream-ts`,
   },
 ] as const;
 
-const AUTH_CODE = `import { defineAuth } from "slipstream-ts/server";
+const AUTH_CODE = `import { defineConfig } from "slipstream-ts/server";
 
-export default defineAuth({
+export default defineConfig({
   async authenticate(req) {
     // Verify JWT, Clerk, Better Auth, or session cookie
     const user = await verifySession(req);
@@ -140,7 +140,7 @@ export function QuickSetup() {
           <p className="mt-4 max-w-[580px] text-[16px] leading-[1.6] text-[#425863]">
             One always-on Node 24 process, a tiny{" "}
             <code className="bg-[#eff2f6] px-1.5 py-0.5 font-mono text-[14px] text-[#0b222c]">
-              electric.auth.ts
+              slipstream.config.ts
             </code>{" "}
             file, and a live TanStack DB collection in React.
           </p>
@@ -231,7 +231,7 @@ export function QuickSetup() {
             </div>
           </div>
 
-          {/* STEP 02: ELECTRIC.AUTH.TS */}
+          {/* STEP 02: SLIPSTREAM.CONFIG.TS */}
           <div className="grid grid-cols-1 lg:grid-cols-12">
             <div className="flex flex-col justify-between p-7 sm:p-10 lg:col-span-5 lg:border-r lg:border-[#0b222c]/15">
               <div>
@@ -243,13 +243,13 @@ export function QuickSetup() {
                 </div>
 
                 <h3 className="mt-4 text-[24px] leading-[1.15] font-medium tracking-[-0.025em] text-[#0b222c] sm:text-[28px]">
-                  Scope rows in electric.auth.ts
+                  Scope rows in slipstream.config.ts
                 </h3>
 
                 <p className="mt-3 max-w-[420px] text-[15px] leading-[1.6] text-[#425863]">
                   Drop an{" "}
                   <code className="bg-[#eff2f6] px-1 py-0.5 font-mono text-[13px] text-[#0b222c]">
-                    electric.auth.ts
+                    slipstream.config.ts
                   </code>{" "}
                   file in your project root to verify tokens and enforce
                   fail-closed row and column policies—no separate auth proxy
@@ -265,7 +265,7 @@ export function QuickSetup() {
 
             <div className="flex flex-col bg-[#040507] text-white lg:col-span-7">
               <div className="flex items-center justify-between border-b border-white/10 px-5 py-2.5 font-mono text-[11px]">
-                <span className="text-zinc-400">electric.auth.ts</span>
+                <span className="text-zinc-400">slipstream.config.ts</span>
                 <button
                   type="button"
                   onClick={() => copyCode("02", AUTH_CODE)}

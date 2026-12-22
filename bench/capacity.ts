@@ -38,7 +38,7 @@ async function main() {
   const report = await runCliff({
     axis, steps, stepDurationS: 30, baseShapes: 100, baseClients: 200, baseRate: 50,
     rowsPerTx: 3, seedRows: 10000, transport: "sse", whereMode: "eq",
-    targetUrl: "http://127.0.0.1:3001", slotName: "electric_ts_slot_parity",
+    targetUrl: "http://127.0.0.1:3001", slotName: "slipstream_slot_parity",
     label: `${memory} MiB / 1 vCPU`,
     slo: { maxP99Ms: 500, maxWalLagMb: 64, maxWalLagGrowthMbPerMin: 1, minAchievedRateRatio: 0.95 },
     checkStep(load) {

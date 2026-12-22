@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { isTransientDatabaseError } from "../src/http/handler.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { PostgresConnectionError, PostgresQueryError } from "../src/pg/wire.ts";
 import type { RelationInfo } from "../src/types.ts";
 
@@ -26,7 +26,7 @@ const itemsRel: RelationInfo = {
 /** A server whose first snapshot query fails with `failure`, and whose later ones succeed. */
 async function serverFailingOnce(failure: Error) {
   let calls = 0;
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false,
     snapshotProvider: {
       async queryTableSnapshot() {

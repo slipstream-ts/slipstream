@@ -47,7 +47,7 @@ export interface DashboardOptions {
   secret?: string;
   /**
    * Serve the API with no secret at all. Only for local development, where the whole server is
-   * already open (the CLI sets it for `ELECTRIC_INSECURE=true`). Ignored when `secret` is set.
+   * already open (the CLI sets it for `SLIPSTREAM_INSECURE=true`). Ignored when `secret` is set.
    */
   allowUnauthenticated?: boolean;
   /** Mount path. Default `/dashboard`. */
@@ -69,7 +69,7 @@ export interface DashboardOptions {
   maxShapes?: number;
 }
 
-export interface ElectricDashboard {
+export interface SlipstreamDashboard {
   readonly basePath: string;
   /** Returns a Response for dashboard paths, `null` for everything else. */
   handle(request: Request): Promise<Response | null>;
@@ -92,7 +92,7 @@ export interface ElectricDashboard {
 const HISTORY_SIZE = 150;
 const PG_CACHE_MS = 10_000;
 
-export function createDashboard(options: DashboardOptions): ElectricDashboard {
+export function createDashboard(options: DashboardOptions): SlipstreamDashboard {
   const basePath = (options.basePath ?? "/dashboard").replace(/\/+$/, "");
   const apiPrefix = `${basePath}/api/`;
   const appJsPath = `${basePath}/app.js`;
@@ -399,7 +399,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
         {
           error: secretBuf
             ? "Unauthorized: invalid or missing secret"
-            : "Unauthorized: the dashboard API is closed because no dashboard secret is configured (set ELECTRIC_SECRET or ELECTRIC_DASHBOARD_SECRET)",
+            : "Unauthorized: the dashboard API is closed because no dashboard secret is configured (set SLIPSTREAM_SECRET or SLIPSTREAM_DASHBOARD_SECRET)",
         },
         401
       );

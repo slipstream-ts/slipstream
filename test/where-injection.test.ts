@@ -15,8 +15,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
@@ -35,7 +35,7 @@ interface ShapeResponse {
 }
 
 async function getShape(
-  server: RunningElectricServer,
+  server: RunningSlipstreamServer,
   query: Record<string, string>
 ): Promise<ShapeResponse> {
   const url = new URL(`${server.url}/v1/shape`);
@@ -228,7 +228,7 @@ describe(
     const slotName = `inj_slot_${runTag}`;
     const pubName = `inj_pub_${runTag}`;
     let admin: PostgresWireClient;
-    let electric: RunningElectricServer;
+    let electric: RunningSlipstreamServer;
 
     async function advisoryLocksHeld(key: number): Promise<number> {
       const res = await admin.query(
@@ -256,7 +256,7 @@ describe(
         `CREATE TABLE "${table}" (id INT PRIMARY KEY, org INT, name TEXT);
          INSERT INTO "${table}" VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 2, 'c')`
       );
-      electric = await startElectricServer({
+      electric = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: LIVE_PG_URL,
@@ -600,7 +600,7 @@ describe(
     const slotName = `inj_kw_slot_${runTag}`;
     const pubName = `inj_kw_pub_${runTag}`;
     let admin: PostgresWireClient;
-    let electric: RunningElectricServer;
+    let electric: RunningSlipstreamServer;
 
     before(async () => {
       admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -609,7 +609,7 @@ describe(
         `CREATE TABLE "${table}" (id INT PRIMARY KEY, org INT);
          INSERT INTO "${table}" VALUES (1, 1), (2, 2)`
       );
-      electric = await startElectricServer({
+      electric = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: LIVE_PG_URL,
@@ -701,7 +701,7 @@ describe(
     const slotName = `inj_pubcase_slot_${runTag}`;
     const pubName = `Inj_Mixed,Case_${runTag}`;
     let admin: PostgresWireClient;
-    let electric: RunningElectricServer;
+    let electric: RunningSlipstreamServer;
 
     before(async () => {
       admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -710,7 +710,7 @@ describe(
         `CREATE TABLE "${table}" (id INT PRIMARY KEY, name TEXT);
          INSERT INTO "${table}" VALUES (1, 'a')`
       );
-      electric = await startElectricServer({
+      electric = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: LIVE_PG_URL,
@@ -762,7 +762,7 @@ describe(
     const slotName = `inj_scs_slot_${runTag}`;
     const pubName = `inj_scs_pub_${runTag}`;
     let admin: PostgresWireClient;
-    let electric: RunningElectricServer;
+    let electric: RunningSlipstreamServer;
 
     before(async () => {
       admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -776,7 +776,7 @@ describe(
       const url = new URL(LIVE_PG_URL);
       url.username = role;
       url.password = "password";
-      electric = await startElectricServer({
+      electric = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: url.toString(),

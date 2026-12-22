@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
@@ -53,7 +53,7 @@ describe("a second instance on old storage waits for the slot before resetting (
   });
 
   const start = (name: string) =>
-    startElectricServer({
+    startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
@@ -64,9 +64,9 @@ describe("a second instance on old storage waits for the slot before resetting (
       initialConnectTimeoutMs: 1_000,
     });
 
-  const base = (s: RunningElectricServer) => s.url.replace(/\/$/, "");
+  const base = (s: RunningSlipstreamServer) => s.url.replace(/\/$/, "");
 
-  async function waitHealthy(s: RunningElectricServer, ms = 15_000): Promise<void> {
+  async function waitHealthy(s: RunningSlipstreamServer, ms = 15_000): Promise<void> {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
       const res = await fetch(`${base(s)}/v1/health`).catch(() => null);
@@ -79,7 +79,7 @@ describe("a second instance on old storage waits for the slot before resetting (
 
   type Mirror = { handle: string; offset: string; ids: Set<string> };
 
-  async function readAll(s: RunningElectricServer): Promise<Mirror> {
+  async function readAll(s: RunningSlipstreamServer): Promise<Mirror> {
     let offset = "-1";
     let handle = "";
     const ids = new Set<string>();
@@ -97,7 +97,7 @@ describe("a second instance on old storage waits for the slot before resetting (
   }
 
   /** Follows until `id` arrives or time runs out; returns the last status. */
-  async function followUntil(s: RunningElectricServer, m: Mirror, id: string, ms = 8_000): Promise<number> {
+  async function followUntil(s: RunningSlipstreamServer, m: Mirror, id: string, ms = 8_000): Promise<number> {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline && !m.ids.has(id)) {
       const res = await fetch(`${base(s)}/v1/shape?table=${table}&handle=${m.handle}&offset=${m.offset}&live=true`);
@@ -122,8 +122,8 @@ describe("a second instance on old storage waits for the slot before resetting (
   }
 
   it("leaves the serving instance's publication alone, then resets on takeover", { timeout: 60_000 }, async () => {
-    let a: RunningElectricServer | null = await start("a");
-    let b: RunningElectricServer | null = null;
+    let a: RunningSlipstreamServer | null = await start("a");
+    let b: RunningSlipstreamServer | null = null;
     try {
       await waitHealthy(a);
       const onA = await readAll(a);
@@ -180,8 +180,8 @@ describe("a second instance on old storage waits for the slot before resetting (
     }
   });
   it("an instance that loses the slot on a reconnect leaves the new holder alone", { timeout: 60_000 }, async () => {
-    let a: RunningElectricServer | null = null;
-    let b: RunningElectricServer | null = null;
+    let a: RunningSlipstreamServer | null = null;
+    let b: RunningSlipstreamServer | null = null;
     try {
       a = await start("ra");
       await waitHealthy(a);

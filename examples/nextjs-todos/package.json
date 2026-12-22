@@ -1,9 +1,9 @@
 {
-  "name": "electric-ts-nextjs-todos",
+  "name": "slipstream-ts-nextjs-todos",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Minimal Next.js + shadcn/ui real-time Todos app synced with electric-ts",
+  "description": "Minimal Next.js + shadcn/ui real-time Todos app synced with slipstream-ts",
   "engines": {
     "node": "24.x"
   },
@@ -38,6 +38,7 @@
     "pg": "^8.16.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
+    "slipstream-ts": "0.1.0-alpha.3",
     "tailwind-merge": "^3.3.0"
   },
   "devDependencies": {

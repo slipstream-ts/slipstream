@@ -22,18 +22,18 @@ import { LiveSqlValidationError } from "./pg-ast.ts";
 export interface LiveEvalLimits {
   /**
    * Longest one synchronous evaluation slice may run, in milliseconds. While it runs no
-   * other request is served. `0` disables. Env: `ELECTRIC_LIVE_MAX_EVAL_MS` (default 500).
+   * other request is served. `0` disables. Env: `SLIPSTREAM_LIVE_MAX_EVAL_MS` (default 500).
    */
   readonly maxEvalMs: number;
   /**
    * Largest single text, array or JSON value an expression may build, in bytes
-   * (approximate: string length). `0` disables. Env: `ELECTRIC_LIVE_MAX_VALUE_BYTES`
+   * (approximate: string length). `0` disables. Env: `SLIPSTREAM_LIVE_MAX_VALUE_BYTES`
    * (default 1 MiB).
    */
   readonly maxValueBytes: number;
   /**
    * Most bytes of values that expressions may build in one evaluation slice. `0`
-   * disables. Env: `ELECTRIC_LIVE_MAX_BUILT_BYTES` (default 64 MiB).
+   * disables. Env: `SLIPSTREAM_LIVE_MAX_BUILT_BYTES` (default 64 MiB).
    */
   readonly maxBuiltBytes: number;
 }
@@ -50,9 +50,9 @@ function readLimit(name: string, fallback: number): number {
 
 /** Defaults, read once from the environment when the module loads. */
 export const DEFAULT_LIVE_EVAL_LIMITS: LiveEvalLimits = Object.freeze({
-  maxEvalMs: readLimit("ELECTRIC_LIVE_MAX_EVAL_MS", 500),
-  maxValueBytes: readLimit("ELECTRIC_LIVE_MAX_VALUE_BYTES", 1 * MiB),
-  maxBuiltBytes: readLimit("ELECTRIC_LIVE_MAX_BUILT_BYTES", 64 * MiB),
+  maxEvalMs: readLimit("SLIPSTREAM_LIVE_MAX_EVAL_MS", 500),
+  maxValueBytes: readLimit("SLIPSTREAM_LIVE_MAX_VALUE_BYTES", 1 * MiB),
+  maxBuiltBytes: readLimit("SLIPSTREAM_LIVE_MAX_BUILT_BYTES", 64 * MiB),
 });
 
 /** Fills in the fields `overrides` leaves out from the defaults. */
@@ -139,7 +139,7 @@ export class LiveQueryLimitError extends LiveSqlValidationError {
 function overTime(guard: Guard): never {
   throw new LiveQueryLimitError(
     "maxEvalMs",
-    `Query exceeded the evaluation time limit of ${guard.limits.maxEvalMs} ms (ELECTRIC_LIVE_MAX_EVAL_MS); add filters, a LIMIT or simpler expressions`
+    `Query exceeded the evaluation time limit of ${guard.limits.maxEvalMs} ms (SLIPSTREAM_LIVE_MAX_EVAL_MS); add filters, a LIMIT or simpler expressions`
   );
 }
 
@@ -166,7 +166,7 @@ export function checkValueSize(bytes: number, what: string): void {
   if (limits.maxValueBytes > 0 && bytes > limits.maxValueBytes) {
     throw new LiveQueryLimitError(
       "maxValueBytes",
-      `${what} would build a value of ${formatBytes(bytes)}; the limit is ${formatBytes(limits.maxValueBytes)} (ELECTRIC_LIVE_MAX_VALUE_BYTES)`
+      `${what} would build a value of ${formatBytes(bytes)}; the limit is ${formatBytes(limits.maxValueBytes)} (SLIPSTREAM_LIVE_MAX_VALUE_BYTES)`
     );
   }
 }
@@ -187,7 +187,7 @@ export function chargeBuiltValue(bytes: number, what: string): void {
   if (limits.maxBuiltBytes > 0 && guard.built > limits.maxBuiltBytes) {
     throw new LiveQueryLimitError(
       "maxBuiltBytes",
-      `Query built more than ${formatBytes(limits.maxBuiltBytes)} of values (ELECTRIC_LIVE_MAX_BUILT_BYTES); add filters or a LIMIT`
+      `Query built more than ${formatBytes(limits.maxBuiltBytes)} of values (SLIPSTREAM_LIVE_MAX_BUILT_BYTES); add filters or a LIMIT`
     );
   }
   // Building a value costs time in proportion to its size.

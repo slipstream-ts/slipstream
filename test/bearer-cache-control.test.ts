@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { defineAuth } from "../src/http/auth.ts";
+import { defineConfig } from "../src/http/auth.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
 
@@ -59,10 +59,10 @@ function describeHeaders(res: Response): string {
 const bearer = { authorization: `Bearer ${SECRET}` };
 
 describe("Cache-Control for secret-authorised shape responses (#73)", () => {
-  describe("ELECTRIC_SECRET only", () => {
-    let server: RunningElectricServer;
+  describe("SLIPSTREAM_SECRET only", () => {
+    let server: RunningSlipstreamServer;
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         secret: SECRET,
         snapshotProvider,
@@ -149,10 +149,10 @@ describe("Cache-Control for secret-authorised shape responses (#73)", () => {
     });
   });
 
-  describe("ELECTRIC_SECRET with an auth hook that asks for public caching", () => {
-    let server: RunningElectricServer;
+  describe("SLIPSTREAM_SECRET with an auth hook that asks for public caching", () => {
+    let server: RunningSlipstreamServer;
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         secret: SECRET,
         snapshotProvider,
@@ -202,14 +202,14 @@ describe("Cache-Control for secret-authorised shape responses (#73)", () => {
     });
   });
 
-  describe("ELECTRIC_SECRET with a policy that marks the table public", () => {
-    let server: RunningElectricServer;
+  describe("SLIPSTREAM_SECRET with a policy that marks the table public", () => {
+    let server: RunningSlipstreamServer;
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         secret: SECRET,
         snapshotProvider,
-        auth: defineAuth({
+        auth: defineConfig({
           async authenticate() {
             return null;
           },

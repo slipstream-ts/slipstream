@@ -43,10 +43,10 @@ let wasmLoadPromise: Promise<void> | null = null;
 /**
  * Longest live SQL statement accepted, in UTF-8 bytes. Parsing and planning cost grows
  * with the statement and runs on the event loop: a 100,000-item `IN` list (600 kB)
- * held it for seconds (#70). Env: `ELECTRIC_LIVE_MAX_SQL_BYTES` (default 256 KiB).
+ * held it for seconds (#70). Env: `SLIPSTREAM_LIVE_MAX_SQL_BYTES` (default 256 KiB).
  */
 export const MAX_LIVE_SQL_BYTES = (() => {
-  const raw = Number(process.env.ELECTRIC_LIVE_MAX_SQL_BYTES?.trim() || NaN);
+  const raw = Number(process.env.SLIPSTREAM_LIVE_MAX_SQL_BYTES?.trim() || NaN);
   return Number.isSafeInteger(raw) && raw > 0 ? raw : 256 * 1024;
 })();
 /** Most parse-tree nodes in one statement. */
@@ -61,7 +61,7 @@ export function assertLiveSqlLength(sql: string): void {
   const bytes = Buffer.byteLength(sql, "utf8");
   if (bytes > MAX_LIVE_SQL_BYTES) {
     throw new LiveSqlValidationError(
-      `SQL statement is ${bytes} bytes; the limit is ${MAX_LIVE_SQL_BYTES} (ELECTRIC_LIVE_MAX_SQL_BYTES)`
+      `SQL statement is ${bytes} bytes; the limit is ${MAX_LIVE_SQL_BYTES} (SLIPSTREAM_LIVE_MAX_SQL_BYTES)`
     );
   }
 }

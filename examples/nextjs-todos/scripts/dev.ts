@@ -3,7 +3,7 @@
  * One-command local dev runner (`npm run dev`):
  * 1. Boots database (real `DATABASE_URL` / local Postgres `:5432`, or embedded SQLite-backed Postgres wire server)
  * 2. Seeds `public.todos` with sample tasks
- * 3. Starts `electric-ts` sync server on `http://127.0.0.1:3001`
+ * 3. Starts `slipstream-ts` sync server on `http://127.0.0.1:3001`
  * 4. Launches `next dev` on `http://localhost:3000`
  */
 
@@ -19,10 +19,10 @@ async function main() {
   const stack = await startLocalSyncStack();
   const nextPort = process.env.PORT
     ? Number(process.env.PORT)
-    : await findAvailablePort(3000, stack.electric.port);
+    : await findAvailablePort(3000, stack.slipstream.port);
 
   console.log("");
-  console.log("  ⚡ electric-ts + Next.js + shadcn/ui Todos");
+  console.log("  ⚡ slipstream-ts + Next.js + shadcn/ui Todos");
   console.log(
     `  ├─ Database : ${stack.databaseUrl} (${
       stack.mode === "postgres"
@@ -30,11 +30,11 @@ async function main() {
         : "embedded zero-setup SQLite + PG wire"
     })`
   );
-  console.log(`  ├─ Sync API : ${stack.electricUrl}/v1/shape?table=todos`);
+  console.log(`  ├─ Sync API : ${stack.slipstreamUrl}/v1/shape?table=todos`);
   console.log(`  └─ Web App  : http://localhost:${nextPort}`);
   console.log("");
 
-  if (process.argv.includes("--electric-only")) {
+  if (process.argv.includes("--slipstream-only")) {
     const shutdown = async () => {
       await stack.stop();
       process.exit(0);
@@ -57,8 +57,8 @@ async function main() {
     env: {
       ...process.env,
       DATABASE_URL: stack.databaseUrl,
-      ELECTRIC_URL: stack.electricUrl,
-      NEXT_PUBLIC_ELECTRIC_URL: stack.electricUrl,
+      SLIPSTREAM_URL: stack.slipstreamUrl,
+      NEXT_PUBLIC_SLIPSTREAM_URL: stack.slipstreamUrl,
     },
   });
 

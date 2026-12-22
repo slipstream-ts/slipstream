@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
-import { createElectricHttpHandler } from "../src/http/handler.ts";
+import { createSlipstreamHttpHandler } from "../src/http/handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import { createLiveQueryShapeBackend } from "../src/live/shape-adapter.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
@@ -173,7 +173,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       },
     });
     const liveQueryManager = new LiveQueryManager({ store, snapshotProvider });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
 
     try {
       // 1. Initial snapshot with WHERE + $1 param + columns + replica=default
@@ -300,7 +300,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       },
     });
     const liveQueryManager = new LiveQueryManager({ store, snapshotProvider });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
 
     try {
       // 1. Subquery shape (`WHERE project_id IN (SELECT id FROM projects WHERE active = true)`)
@@ -449,7 +449,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       },
     });
     const liveQueryManager = new LiveQueryManager({ store, snapshotProvider });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
 
     try {
       const url =
@@ -629,7 +629,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       },
     });
     const shapeBackend = createLiveQueryShapeBackend(lqm);
-    const handler = createElectricHttpHandler({ liveQueryManager: lqm });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager: lqm });
 
     // 1. Subscribe via HTTP /v1/shape
     const res1 = await handler(
