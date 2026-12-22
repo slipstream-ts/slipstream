@@ -21,7 +21,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import {
   checkDatabaseHistory,
   identifySystem,
@@ -177,7 +177,7 @@ describe("the database's history changes under the server", { skip: BIN ? false 
       INSERT INTO ${table} SELECT g, g FROM generate_series(1, 20) g`);
     const sqlitePath = path.join(ROOT, `${name}.sqlite`);
     const start = () =>
-      startElectricServer({
+      startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: primary.url,
@@ -189,7 +189,7 @@ describe("the database's history changes under the server", { skip: BIN ? false 
     return { table, other, sqlitePath, start };
   }
 
-  async function waitHealthy(server: RunningElectricServer): Promise<void> {
+  async function waitHealthy(server: RunningSlipstreamServer): Promise<void> {
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
       const res = await fetch(`${server.url.replace(/\/$/, "")}/v1/health`).catch(() => null);
@@ -201,7 +201,7 @@ describe("the database's history changes under the server", { skip: BIN ? false 
   }
 
   /** Reads a shape from the start; returns its handle, offset and id -> n. */
-  async function readAll(server: RunningElectricServer, table: string, where?: string) {
+  async function readAll(server: RunningSlipstreamServer, table: string, where?: string) {
     const base = server.url.replace(/\/$/, "");
     const filter = where ? `&where=${encodeURIComponent(where)}` : "";
     let offset = "-1";
@@ -222,7 +222,7 @@ describe("the database's history changes under the server", { skip: BIN ? false 
 
   /** Follows a shape from (handle, offset) until `until` holds; returns the final status. */
   async function follow(
-    server: RunningElectricServer,
+    server: RunningSlipstreamServer,
     table: string,
     start: { handle: string; offset: string; got: Map<string, string> },
     until: (got: Map<string, string>) => boolean,

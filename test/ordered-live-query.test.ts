@@ -26,7 +26,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { LiveQueryStream } from "../src/client/index.ts";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer as startSlipstreamServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { bytesToOrderedText, encodeRowSortKey, type SortKeyColumn } from "../src/live/sort-key.ts";
 import { sqlCompareTotalOrder } from "../src/live/sql-evaluator.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
@@ -378,9 +378,9 @@ class FoldingClient {
   offset = "-1";
   readonly sql: string;
   /** Not readonly: a follower goes on against the server that replaces this one. */
-  server: RunningElectricServer;
+  server: RunningSlipstreamServer;
 
-  constructor(server: RunningElectricServer, sql: string) {
+  constructor(server: RunningSlipstreamServer, sql: string) {
     this.server = server;
     this.sql = sql;
   }
@@ -446,7 +446,7 @@ function assertResult(actual: RowData[], query: OrderedQuery, db: Database, what
   assert.deepEqual(actual.map(query.ties), expected.map(query.ties), `${what}: ${query.sql} (order)`);
 }
 
-async function rowsFormat(server: RunningElectricServer, sql: string): Promise<RowData[]> {
+async function rowsFormat(server: RunningSlipstreamServer, sql: string): Promise<RowData[]> {
   const res = await server.handler(
     new Request(`http://localhost/v1/query?${new URLSearchParams({ sql, format: "rows", sort_keys: "1" })}`)
   );
@@ -455,8 +455,8 @@ async function rowsFormat(server: RunningElectricServer, sql: string): Promise<R
   return body.rows.map(normalize);
 }
 
-function startServer(db: Database, store?: SqliteShapeLogStore): Promise<RunningElectricServer> {
-  return startElectricServer({
+function startServer(db: Database, store?: SqliteShapeLogStore): Promise<RunningSlipstreamServer> {
+  return startSlipstreamServer({
     listenHttp: false,
     snapshotProvider: db.snapshotProvider,
     autoCompactThreshold: 0,
@@ -570,7 +570,7 @@ describe("ordered live queries", () => {
   it("never exposes a hidden named-query sort value through a capability flag", async () => {
     const db = new Database();
     db.items.set(1, { id: 1, grp: 1, score: 1, label: "a" });
-    const server = await startElectricServer({
+    const server = await startSlipstreamServer({
       listenHttp: false, snapshotProvider: db.snapshotProvider,
       authorizeQuery: () => ({ sql: "SELECT id FROM items ORDER BY score" }),
     });
@@ -903,7 +903,7 @@ describe("ordered live queries", () => {
 
       let snapshots = 0;
       const store2 = new SqliteShapeLogStore(dbPath);
-      const server2 = await startElectricServer({
+      const server2 = await startSlipstreamServer({
         listenHttp: false,
         store: store2,
         autoCompactThreshold: 0,
@@ -1011,7 +1011,7 @@ describe("ordered live queries", () => {
     docs.set(values.length + 1, { id: values.length + 1, payload: "{}" });
     let lsn = 100n;
     let xid = 100;
-    const server = await startElectricServer({
+    const server = await startSlipstreamServer({
       listenHttp: false,
       autoCompactThreshold: 0,
       snapshotProvider: {
@@ -1095,7 +1095,7 @@ describe("LiveQueryStream with ORDER BY", () => {
     const db = new Database();
     seedDatabase(db, rnd, 60);
     const nextId = { value: 1_000 };
-    const server = await startElectricServer({
+    const server = await startSlipstreamServer({
       listenHttp: false,
       snapshotProvider: db.snapshotProvider,
       autoCompactThreshold: 0,

@@ -10,7 +10,7 @@ import {
 import { capacitySteps, evidenceFailures } from "../bench/capacity.ts";
 import type { LoadReport } from "../bench/load.ts";
 import { runCdnCollapseEval } from "../bench/edge-evals.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
 
 const itemsRel: RelationInfo = {
@@ -137,7 +137,7 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
   });
 
   it("BenchFollower syncs live mutations across h1 long-poll and sse and forwards electric-cursor", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       livePollTimeoutMs: 400,
@@ -209,7 +209,7 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
   });
 
   it("runCdnCollapseEval achieves >85% cache collapse on clean shared shapes and detects Authorization header bypass", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       cacheMaxAge: 60,

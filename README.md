@@ -28,7 +28,9 @@ stream.subscribe(messages => console.log(messages))
 
 - React 18+ apps can import `useShape` and `useLiveQuery` from `slipstream-ts/react`.
 - Servers can import `startServer` and `defineAuth` from `slipstream-ts/server`.
-- Run `npx slipstream-ts --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
+- Run `npx slipstream-ts --help` for CLI options. Use `SLIPSTREAM_*` environment variables and `slipstream.auth.ts` for auth policies.
+
+**Upgrading from 0.1.0-alpha.2 or earlier** — Rename your environment variables and auth file before starting the new server. Previous names are ignored. The default replication slot and publication are now `slipstream_slot_default` and `slipstream_publication_default`. To resume an existing stream, set `SLIPSTREAM_REPLICATION_SLOT` and `SLIPSTREAM_PUBLICATION_NAME` to its current names and keep the same storage directory. If you start a fresh stream, retire the unused slot after verifying sync so it stops retaining WAL.
 
 ### Lower peak memory for large sync responses
 
@@ -47,13 +49,25 @@ Five runs per version against [the previous implementation](https://github.com/W
 
 The requested rows must still fit in memory. A single row can exceed the batch target. The direct `/v1/query?format=rows` endpoint streams large JSON responses after materializing the result. Callers using `response.json()` still buffer that whole document.
 
+## Automatic memory and disk management
+
+A filtered list and a live join can have very different memory costs. Slipstream checks the memory and disk space available to the server, so you can start without choosing a global subscription limit.
+
+- **Memory gets tight.** Slipstream hibernates idle subscriptions, least recently used first. Their handles survive, though waking one can require a new snapshot.
+- **Disk space runs low.** Slipstream compacts idle logs first. If space stays critical, it can remove up to eight handles idle for at least an hour per pressure episode.
+- **Either resource becomes critical.** Existing subscriptions can keep syncing. Requests that would create a new subscription get `503 Retry-After: 1`. Admission resumes automatically as resources recover.
+
+We verified memory detection and recovery on **Railway (0.5 GB)**, **Render (512 MiB)**, and **Fly.io (512 MiB Machine)**. In **Docker (256 MiB)**, we also verified that new subscriptions received a 503 while existing reads returned 200, then new subscriptions succeeded after recovery.
+
+A single large snapshot or a sudden spike can still exhaust memory. See [Memory & Disk Pressure](https://slipstream-ts.com/docs/memory-disk-pressure) for the test results and [deployment tuning](docs/deploy-tuning.md#live-query-limits) for thresholds and optional limits.
+
 ## Local Quick Start
 
 Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because the server uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
 
 ```bash
 DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
-HOST=127.0.0.1 ELECTRIC_INSECURE="true" \
+HOST=127.0.0.1 SLIPSTREAM_INSECURE="true" \
 npx slipstream-ts
 ```
 
@@ -65,16 +79,16 @@ Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per 
 
 Slipstream runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), which multiplexes hundreds of shape streams onto a single TCP connection—but **browsers only enable HTTP/2 over `https://`**:
 
-1. **Connecting directly to Slipstream (e.g. with `electric.auth.ts` in-process auth — no Caddy needed):**
-   Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` (`ELECTRIC_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
+1. **Connecting directly to Slipstream (e.g. with `slipstream.auth.ts` in-process auth — no Caddy needed):**
+   Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` (`SLIPSTREAM_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
    ```bash
    mkcert -install && mkcert localhost
    DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
-   ELECTRIC_HTTPS="true" \
+   SLIPSTREAM_HTTPS="true" \
    npm start
    ```
 
-2. **Proxying shapes through Next.js or another HTTP/1.1 dev server (without `electric.auth.ts`):**
+2. **Proxying shapes through Next.js or another HTTP/1.1 dev server (without `slipstream.auth.ts`):**
    If you proxy `/api/shape` through a framework dev server that only speaks HTTP/1.1 in local dev—such as **`next dev`** (even `next dev --experimental-https` still uses HTTP/1.1)—6 open shapes on `localhost:3000` will freeze page loads, Server Actions, and hot reload. Run [**Caddy**](https://caddyserver.com/) in front of your dev server so the browser talks HTTP/2 (`https://`) to Caddy while Caddy forwards HTTP/1.1 + HMR WebSockets to your app:
    ```bash
    caddy reverse-proxy --from https://localhost:3001 --to http://localhost:3000
@@ -99,7 +113,7 @@ You can also pass `--db-region <region>` (e.g. `us-east-1`, `eu-central-1`) or `
 ### 1. Railway (~$1.50–$3/mo usage, covered by $5 Hobby credit)
 Runs `node src/cli.ts` natively via `railway.json` (zero Docker):
 ```bash
-npx @railway/cli init --name electric-ts
+npx @railway/cli init --name slipstream-ts
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railway
 ```
 
@@ -111,37 +125,37 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:fly
 
 ### 3. Render (~$7.75/mo — Starter Always-On + 3 GB Disk)
 1. Push this repo to GitHub.
-2. Go to **Render Dashboard → Blueprints → New Blueprint Instance** and select the repo (`render.yaml` auto-configures the `/data` disk and `ELECTRIC_SECRET`; just paste `DATABASE_URL`).
+2. Go to **Render Dashboard → Blueprints → New Blueprint Instance** and select the repo (`render.yaml` auto-configures the `/data` disk and `SLIPSTREAM_SECRET`; just paste `DATABASE_URL`).
 
 ### 4. Linux VPS — Hetzner / DigitalOcean (~$4–$6/mo)
 ```bash
-sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/electric-ts
-sudo mkdir -p /var/lib/electric-ts
-sudo tee /etc/electric-ts.env >/dev/null <<EOF
+sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/slipstream-ts
+sudo mkdir -p /var/lib/slipstream-ts
+sudo tee /etc/slipstream-ts.env >/dev/null <<EOF
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require"
-ELECTRIC_SECRET="$(openssl rand -hex 32)"
+SLIPSTREAM_SECRET="$(openssl rand -hex 32)"
 EOF
-sudo cp /opt/electric-ts/deploy/electric-ts.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
+sudo cp /opt/slipstream-ts/deploy/slipstream-ts.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now slipstream-ts
 ```
 
 ---
 
-## In-Process Auth & Row Scoping (`electric.auth.ts`)
+## In-Process Auth & Row Scoping (`slipstream.auth.ts`)
 
 Normally with ElectricSQL, you have to deploy a separate backend API proxy to verify user tokens and inject row-level `where` filters before forwarding requests to Electric.
 
-With Slipstream, you can skip the extra server and drop an optional **`electric.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
-- **Auto-discovered on boot** (or specify a path via `ELECTRIC_AUTH=./path/to/auth.ts` or `slipstream-ts --auth ./path/to/auth.ts`; set `ELECTRIC_AUTH=false` to disable).
-- **`ELECTRIC_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
-- **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `ELECTRIC_SECRET` or `onDelete` allows them.
+With Slipstream, you can skip the extra server and drop an optional **`slipstream.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
+- **Auto-discovered on boot** (or specify a path via `SLIPSTREAM_AUTH=./path/to/auth.ts` or `slipstream-ts --auth ./path/to/auth.ts`; set `SLIPSTREAM_AUTH=false` to disable).
+- **`SLIPSTREAM_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
+- **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `SLIPSTREAM_SECRET` or `onDelete` allows them.
 
-### 1. Server: Declarative Table Policies in `electric.auth.ts`
+### 1. Server: Declarative Table Policies in `slipstream.auth.ts`
 
 Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-auth`, etc.) and declare fail-closed per-table policies with `defineAuth({ authenticate, tables })`:
 
 ```ts
-// electric.auth.ts
+// slipstream.auth.ts
 import { verifyToken } from "@clerk/backend";
 import { defineAuth } from "slipstream-ts/server";
 
@@ -185,6 +199,47 @@ export default defineAuth({
   },
 });
 ```
+
+#### Dashboard password and event webhooks
+
+Add either option to your existing `defineAuth` object. For a server using only `SLIPSTREAM_SECRET`, this example works as a complete `slipstream.auth.ts` file. Keep your existing sync authentication in place.
+
+```ts
+import { defineAuth } from "slipstream-ts/server";
+
+export default defineAuth({
+  // Keep your existing authenticate and tables options here.
+  dashboardPassword: process.env.DASHBOARD_PASSWORD,
+  async onEvent(event) {
+    const url = process.env.OPERATIONS_WEBHOOK;
+    if (!url) return;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(event),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) throw new Error("Webhook delivery failed");
+  },
+});
+```
+
+The server exports `SlipstreamEvent` from `slipstream-ts/server`. Check `event.type` to narrow the TypeScript type. Every event has an ISO `timestamp`. Payloads omit raw errors, credentials, SQL and row data.
+
+| Event | When it fires | Details |
+| --- | --- | --- |
+| `memory_pressure`, `disk_pressure` | A pressure level changes. | `previousLevel`, `level` (normal, high or critical), `queryCount`, `rssBytes`, `heapUsedBytes` and `memorySource` (cgroup, host, macos, runtime or heap). `availableMemoryBytes` and `availableDiskBytes` come from the admission checks when known. macOS pressure levels have no byte estimate. |
+| `replication_disconnected` | An established replication stream drops. | One alert per outage. Initial startup and intentional shutdown are excluded. |
+| `replication_reconnected` | Replication resumes after an outage. | `downtimeMs`. After a storage failure, recovery waits for a successful commit. |
+| `replication_lag` | Unconfirmed WAL reaches 64 MiB or falls back to 16 MiB. | `level` (high or normal) and `lagBytes`. |
+| `storage_error` | SQLite reports a full disk or an I/O error. | `source` (request, replication or maintenance). Repeated errors within 10 seconds of each other share one alert. |
+| `snapshot_failed` | An initial snapshot fails during loading or WAL replay. | `target` (shape or query) and `reason` (storage, wal_buffer or snapshot). At most one alert per 10 seconds. |
+
+With `onEvent` enabled, the server checks the active replication slot on the schema check connection (every five seconds by default). `lagBytes` measures the gap between the current PostgreSQL WAL position and the slot’s confirmed flush position. Disabling schema checks also disables lag sampling.
+
+Use the data for your own metrics, logs or alerts. The server never waits for the returned promise. Keep synchronous work short. Delivery is best effort with no retries. If eight calls are still pending, further notifications are dropped until a call finishes.
+
+`dashboardPassword` enables the dashboard and replaces the server secret for dashboard login only. Use a nonempty printable ASCII password with no leading or trailing spaces. Omit it to keep the server secret as the default. An explicit `SLIPSTREAM_DASHBOARD_SECRET` (or `dashboard.secret` in `startServer`) takes precedence. `SLIPSTREAM_DASHBOARD=off` or `dashboard: false` keeps the dashboard disabled.
 
 ### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
 
@@ -247,42 +302,46 @@ A dropped, renamed or recreated table, a change to column names, types, primary-
 
 A rewrite that leaves the watched metadata unchanged can go unnoticed. Examples include replacing the last column with an identical definition, reordering the same primary-key columns and using `ALTER COLUMN ... TYPE ... USING` to rewrite values without changing the type. Plan an explicit refresh of affected subscriptions for these migrations.
 
-Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables the catalog watcher, including the startup check. When embedding with a custom `pgStreamFactory`, set a positive `schemaCheckIntervalMs` to enable it.
+Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables the catalog watcher, including the startup check. When embedding with a custom `pgStreamFactory`, set a positive `schemaCheckIntervalMs` to enable it.
 
 ## Environment Variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
-| `ELECTRIC_AUTH` | `electric.auth.ts` | Optional path to in-process auth/scoping module |
-| `ELECTRIC_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
-| `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
-| `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
-| `ELECTRIC_DASHBOARD` | on when a secret is set | Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`); any other value stops the server at startup |
-| `ELECTRIC_DASHBOARD_SECRET` | `ELECTRIC_SECRET` | Secret for the dashboard API. Without any secret the API answers `401` to everyone (open only with `ELECTRIC_INSECURE`), so set this to use the dashboard with an auth file |
-| `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
+| `SLIPSTREAM_AUTH` | `slipstream.auth.ts` | Optional path to in-process auth/scoping module |
+| `SLIPSTREAM_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
+| `SLIPSTREAM_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
+| `SLIPSTREAM_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
+| `SLIPSTREAM_DASHBOARD` | on when a secret is set | Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`); any other value stops the server at startup |
+| `SLIPSTREAM_DASHBOARD_SECRET` | `dashboardPassword`, then `SLIPSTREAM_SECRET` | Overrides the dashboard password. Without any password the API answers `401` unless explicitly opened for local development. |
+| `SLIPSTREAM_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP/HTTPS listen port |
-| `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
-| `ELECTRIC_TLS_CERT` | *(unset)* | Explicit path to TLS certificate PEM file (enables HTTPS + HTTP/2) |
-| `ELECTRIC_TLS_KEY` | *(unset)* | Explicit path to TLS private key PEM file |
-| `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
-| `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
-| `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
-| `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream, and row-level security that starts to apply to the server's role. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
-| `ELECTRIC_SNAPSHOT_BATCH_SIZE` | `2000` | Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips. |
-| `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
-| `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
-| `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
-| `ELECTRIC_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
-| `ELECTRIC_LIVE_IDLE_MS` | off | Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot. |
-| `ELECTRIC_LIVE_EXPIRE_MS` | off | Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap. |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | Most shapes and `/v1/query` live queries kept at once (`0` = no limit). See [live query limits](docs/deploy-tuning.md#live-query-limits) |
-| `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `ELECTRIC_SECRET` or `ELECTRIC_INSECURE` callers |
-| `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
-| `ELECTRIC_LIVE_MAX_EVAL_MS` | `500` | Time budget in milliseconds for one synchronous evaluation step. The evaluator checks periodically and returns 400 when over budget (`0` disables) |
-| `ELECTRIC_LIVE_MAX_VALUE_BYTES` | `1048576` | Estimated size limit for one value built by a live SQL expression (`repeat`, `lpad`, `\|\|`, `string_agg`, ...) |
-| `ELECTRIC_LIVE_MAX_BUILT_BYTES` | `67108864` | Total estimated size of values built during one live SQL evaluation step |
-| `ELECTRIC_LIVE_MAX_SQL_BYTES` | `262144` | Maximum SQL statement length in UTF-8 bytes |
+| `SLIPSTREAM_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
+| `SLIPSTREAM_TLS_CERT` | *(unset)* | Explicit path to TLS certificate PEM file (enables HTTPS + HTTP/2) |
+| `SLIPSTREAM_TLS_KEY` | *(unset)* | Explicit path to TLS private key PEM file |
+| `SLIPSTREAM_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
+| `SLIPSTREAM_SHUTDOWN_TIMEOUT_MS` | `20000` | Grace period before forced exit. Zero keeps the default. Positive values below 1000 use 1000 ms. |
+| `SLIPSTREAM_REPLICATION_STREAM_ID` | `default` | Suffix for derived replication names. Use lowercase letters, digits and underscores. Both default prefixes fit up to 40 bytes. |
+| `SLIPSTREAM_REPLICATION_SLOT` | `slipstream_slot_default` | PostgreSQL logical replication slot name, up to 63 lowercase letters, digits or underscores |
+| `SLIPSTREAM_PUBLICATION_NAME` | `slipstream_publication_default` | PostgreSQL publication name, up to 63 bytes |
+| `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream, and row-level security that starts to apply to the server's role. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
+| `SLIPSTREAM_SNAPSHOT_BATCH_SIZE` | `2000` | Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips. |
+| `SLIPSTREAM_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
+| `SLIPSTREAM_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
+| `SLIPSTREAM_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
+| `SLIPSTREAM_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
+| `SLIPSTREAM_LIVE_IDLE_MS` | off | Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot. |
+| `SLIPSTREAM_LIVE_EXPIRE_MS` | off | Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap. |
+| `SLIPSTREAM_LIVE_MAX_QUERIES` | automatic | Memory and disk pressure govern new subscriptions. Set a positive value for an additional count cap. See [live query limits](docs/deploy-tuning.md#live-query-limits) |
+| `SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `SLIPSTREAM_SECRET` or `SLIPSTREAM_INSECURE` callers |
+| `SLIPSTREAM_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
+| `SLIPSTREAM_LIVE_MAX_EVAL_MS` | `500` | Time budget in milliseconds for one synchronous evaluation step. The evaluator checks periodically and returns 400 when over budget (`0` disables) |
+| `SLIPSTREAM_LIVE_MAX_VALUE_BYTES` | `1048576` | Estimated size limit for one value built by a live SQL expression (`repeat`, `lpad`, `\|\|`, `string_agg`, ...) |
+| `SLIPSTREAM_LIVE_MAX_BUILT_BYTES` | `67108864` | Total estimated size of values built during one live SQL evaluation step |
+| `SLIPSTREAM_LIVE_MAX_SQL_BYTES` | `262144` | Maximum SQL statement length in UTF-8 bytes |
+
+**Upgrading an existing deployment.** Startup now rejects replication names longer than 63 bytes. If Postgres previously shortened a name, compare the suggested values in the startup error with the existing slot and publication in Postgres. Set `SLIPSTREAM_REPLICATION_SLOT` and `SLIPSTREAM_PUBLICATION_NAME` to the verified names so the server resumes on the same slot.
 
 The evaluation limits use whole numbers. Set either value limit to `0` to disable it. Value sizes are estimates based on JavaScript string lengths and collection contents. They do not cap process memory.
 
@@ -310,7 +369,7 @@ npm run test:bun      # Bun test suite
 
 The tests connect with `DATABASE_URL`, which defaults to `postgresql://postgres:password@127.0.0.1:5432/electric`. The user in it must be able to create databases and roles, and use replication.
 
-If Postgres is not reachable, the live suites are **skipped** and a warning is printed, so a green run without a database does not cover replication. Set `ELECTRIC_TEST_REQUIRE_PG=1` (for example in CI) to make the run fail instead.
+If Postgres is not reachable, the live suites are **skipped** and a warning is printed, so a green run without a database does not cover replication. Set `SLIPSTREAM_TEST_REQUIRE_PG=1` (for example in CI) to make the run fail instead.
 
 ### Upstream client suite
 
@@ -328,6 +387,6 @@ The checkout goes to `/tmp/electric-upstream` (set `UPSTREAM_REPO_DIR` to change
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | `postgresql://postgres:password@127.0.0.1:5432/electric` | Postgres used by the live tests and `test:setup` |
-| `ELECTRIC_TEST_REQUIRE_PG` | unset | `1` makes the live suites fail instead of skip when Postgres is unreachable |
-| `ELECTRIC_TEST_UNPRIV_DATABASE_URL` | `DATABASE_URL` with `unprivileged:password` | Non-superuser connection for the permission-error tests |
+| `SLIPSTREAM_TEST_REQUIRE_PG` | unset | `1` makes the live suites fail instead of skip when Postgres is unreachable |
+| `SLIPSTREAM_TEST_UNPRIV_DATABASE_URL` | `DATABASE_URL` with `unprivileged:password` | Non-superuser connection for the permission-error tests |
 | `UPSTREAM_REPO_DIR` | `/tmp/electric-upstream` | Where `test:setup -- --upstream` clones the upstream repo |

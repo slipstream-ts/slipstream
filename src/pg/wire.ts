@@ -1840,6 +1840,19 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     });
   }
 
+  async getRestoreHorizon(): Promise<{ lsn: bigint; xid: bigint }> {
+    return this.withClient(async (client) => {
+      // Allocate a fresh xid8 *after* reading the insert position. Every
+      // commit through that position must have an earlier transaction ID.
+      const result = await client.query(`
+        WITH position AS MATERIALIZED (SELECT pg_current_wal_insert_lsn() AS lsn)
+        SELECT lsn, pg_current_xact_id()::text AS xid FROM position
+      `);
+      const row = result[0]!.rows[0]!;
+      return { lsn: parseLsn(row.lsn!), xid: BigInt(row.xid!) };
+    });
+  }
+
   async getRelationInfo(
     schema: string,
     table: string
@@ -1873,12 +1886,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     client: PostgresWireClient
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     const res = await client.query(
-      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot"
+      // REPEATABLE READ takes its snapshot before evaluating this SELECT.
+      // Asynchronous commits can already be visible ahead of the WAL write
+      // position, so use the insert position as the visibility upper bound.
+      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot, pg_current_wal_insert_lsn() AS insert_lsn"
     );
     const row = res[0]?.rows[0];
     const lsn = parseLsn(row?.lsn ?? "0/0");
     const snapStr = row?.snapshot ?? null;
     const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
+    if (pgSnapshot && row?.insert_lsn) pgSnapshot.walInsertLsn = parseLsn(row.insert_lsn);
     return { lsn, pgSnapshot };
   }
 
@@ -1906,7 +1923,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     table: string
   ): Promise<RelationInfo | null> {
     const relSql = `
-      SELECT c.oid, c.relreplident, c.relkind
+      SELECT c.oid, c.relreplident, c.relkind, c.relpersistence
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = ${quoteLiteral(schema)}
@@ -1918,6 +1935,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     if (!relRow) return null;
 
     const oid = Number(relRow.oid ?? "0");
+    const notSyncable = notSyncableReason(oid, relRow.relpersistence);
     const replChar = relRow.relreplident ?? "d";
     const replicaIdentity =
       replChar === "d" || replChar === "n" || replChar === "f" || replChar === "i"
@@ -2107,6 +2125,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       children,
       columns,
       ...(defaultCollation ? { defaultCollation } : {}),
+      ...(notSyncable ? { notSyncable } : {}),
       catalogVersion: RELATION_CATALOG_VERSION,
     };
   }
@@ -2230,4 +2249,20 @@ export function collationFromCatalog(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Why Postgres would refuse to publish this table, if it would (`is_publishable_class`):
+ * its changes never reach logical replication, so no shape or live query can follow it.
+ * Objects created by initdb (system catalogs, information_schema) have OIDs below
+ * FirstNormalObjectId (16384).
+ */
+export function notSyncableReason(
+  oid: number,
+  relpersistence: string | null | undefined
+): RelationInfo["notSyncable"] {
+  if (oid > 0 && oid < 16384) return "system";
+  if (relpersistence === "u") return "unlogged";
+  if (relpersistence === "t") return "temporary";
+  return undefined;
 }

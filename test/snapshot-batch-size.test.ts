@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { startElectricServer, type RelationInfo } from "../src/index.ts";
+import { startServer, type RelationInfo } from "../src/index.ts";
 
 it("passes the configured cursor size to streaming snapshots and rejects invalid sizes", async () => {
   const relation: RelationInfo = {
@@ -9,7 +9,7 @@ it("passes the configured cursor size to streaming snapshots and rejects invalid
   };
   async function run(snapshotBatchSize?: number) {
     let size: number | undefined;
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false, snapshotBatchSize,
       snapshotProvider: {
         async getRelationInfo() { return relation; },
@@ -28,7 +28,7 @@ it("passes the configured cursor size to streaming snapshots and rejects invalid
     }
   }
 
-  const name = "ELECTRIC_SNAPSHOT_BATCH_SIZE";
+  const name = "SLIPSTREAM_SNAPSHOT_BATCH_SIZE";
   const saved = process.env[name];
   try {
     delete process.env[name];
@@ -37,7 +37,7 @@ it("passes the configured cursor size to streaming snapshots and rejects invalid
     assert.equal(await run(), 250);
     for (const bad of ["0", "-1", "1.5", "2147483648", "oops"]) {
       process.env[name] = bad;
-      await assert.rejects(run(), /ELECTRIC_SNAPSHOT_BATCH_SIZE/);
+      await assert.rejects(run(), /SLIPSTREAM_SNAPSHOT_BATCH_SIZE/);
     }
     assert.equal(await run(42), 42);
     await assert.rejects(run(0), /snapshotBatchSize/);

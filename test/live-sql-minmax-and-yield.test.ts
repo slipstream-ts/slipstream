@@ -47,7 +47,7 @@ const readingsRel: RelationInfo = {
 describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", () => {
   it("maintains O(log U) algebraic MIN/MAX alongside COUNT/SUM across duplicates, BigInts, NULLs, FILTER, and disk restarts", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-ts-minmax-disk-")
+      path.join(os.tmpdir(), "slipstream-ts-minmax-disk-")
     );
     const dbPath = path.join(tmpDir, "shapes.db");
 
@@ -729,7 +729,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
 
   it("reconciles legacy pre-upgrade opReduce MIN/MAX disk state on startup without corrupting accumulators or issuing 409s", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-ts-minmax-upgrade-")
+      path.join(os.tmpdir(), "slipstream-ts-minmax-upgrade-")
     );
     const dbPath = path.join(tmpDir, "shapes.db");
     const currentRows: RowData[] = [
@@ -1339,7 +1339,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
 
   it("reconciles legacy pre-upgrade Top-K sort keys (including NaN float sort values) across SQLite restarts", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-ts-topk-upgrade-")
+      path.join(os.tmpdir(), "slipstream-ts-topk-upgrade-")
     );
     const dbPath = path.join(tmpDir, "shapes.db");
     const floatsRel: RelationInfo = {
@@ -1698,7 +1698,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
 
   it("spills pending snapshot WAL to SQLite in O(1) V8 heap and replays in bounded pages", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-ts-wal-spill-")
+      path.join(os.tmpdir(), "slipstream-ts-wal-spill-")
     );
     const dbPath = path.join(tmpDir, "shapes.db");
 

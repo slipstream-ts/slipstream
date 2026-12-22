@@ -37,7 +37,7 @@ export function AuthGate({ error, onSubmit }: AuthGateProps) {
         </div>
         <form className="auth-body" onSubmit={handleSubmit}>
           <label className="auth-label" htmlFor="secret-input">
-            ELECTRIC_SECRET
+            Dashboard password
           </label>
           <input
             className="auth-input"
@@ -45,7 +45,7 @@ export function AuthGate({ error, onSubmit }: AuthGateProps) {
             type="password"
             autoComplete="current-password"
             autoFocus
-            placeholder="Enter server secret"
+            placeholder="Enter dashboard password"
             value={value}
             onChange={(e) => setValue(e.target.value)}
             required

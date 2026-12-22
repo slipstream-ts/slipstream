@@ -42,6 +42,8 @@ export interface PgSnapshot {
   xmin: bigint;
   xmax: bigint;
   xipList: bigint[];
+  /** Upper bound for the end LSN of every commit visible in this snapshot. */
+  walInsertLsn?: bigint;
 }
 
 export interface SnapshotMetadata extends PostgresSnapshotWire {
@@ -171,6 +173,11 @@ export interface RelationInfo {
   columns: RelationColumn[];
   /** The database's default collation (used for text literals compared to each other). */
   defaultCollation?: PgCollationInfo;
+  /**
+   * Set when Postgres cannot publish this table (`is_publishable_class`), so its changes
+   * never reach logical replication: a system catalog, an unlogged or a temporary table.
+   */
+  notSyncable?: "system" | "unlogged" | "temporary";
   /**
    * Version of the catalog introspection that produced this metadata. Shapes persist their
    * relation, so this tells a restored shape whether fields added later (2: `enumLabels`)
@@ -368,6 +375,8 @@ export type PgCanonicalizeResult =
   | { ok: false; error: string };
 
 export interface SnapshotProvider {
+  /** One upgrade probe for persisted snapshots that predate WAL insert bounds. */
+  getRestoreHorizon?(): Promise<{ lsn: bigint; xid: bigint }>;
   queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot>;
   queryTableSnapshotStream?(
     def: ShapeDefinition,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Shape, ShapeStream } from "../src/client/shape-stream.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import type { RelationInfo } from "../src/types.ts";
 import { MockPostgresTcpServer } from "./mock-pg-server.ts";
@@ -69,7 +69,7 @@ describe("End-to-End PostgreSQL v3 Wire + pgoutput + HTTP + Shape Client", () =>
       },
     ]);
 
-    const electric = await startElectricServer({
+    const electric = await startServer({
       listenHttp: false,
       databaseUrl: pg.connectionUrl,
       pgStreamFactory: () => pg.connectInMemoryStream(),

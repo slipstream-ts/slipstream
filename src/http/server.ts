@@ -13,6 +13,8 @@ import { createPageEncoder, gzipPage, MIN_GZIP_BYTES, type BufferedPage } from "
 import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
+  CONTENT_TYPE_OPTIONS_HEADER,
+  CONTENT_TYPE_OPTIONS_VALUE,
   parseCorsOrigins,
 } from "./headers.ts";
 import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken, prepareJsonBody } from "./sync-protocol.ts";
@@ -29,6 +31,7 @@ import type { SchemaChangeEvent } from "../pg/ingestor.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
+  readSlotLag,
   describeSlotCheck,
   recreateReplicationSlot,
 } from "../pg/replication-slot.ts";
@@ -55,21 +58,21 @@ import {
   type ReplicationControl,
 } from "../pg/replication-control.ts";
 import {
-  createElectricCoreHandler,
+  createSlipstreamCoreHandler,
   webHandlerFromCore,
   PayloadTooLargeError,
-  type ElectricHttpHandlerOptions,
-  type ElectricResponsePlan,
+  type SlipstreamHttpHandlerOptions,
+  type SlipstreamResponsePlan,
 } from "./handler.ts";
 import {
-  loadElectricAuthFile,
-  normalizeElectricAuth,
-  type ElectricAuthConfig,
-  type NormalizedElectricAuth,
+  loadSlipstreamAuthFile,
+  normalizeSlipstreamAuth,
+  type SlipstreamAuthConfig,
+  type NormalizedSlipstreamAuth,
 } from "./auth.ts";
 import {
   createLiveQueryCoreHandler,
-  type ElectricLiveQueryAuthFn,
+  type SlipstreamLiveQueryAuthFn,
   type LiveQueryHttpHandlerOptions,
 } from "../live/http-handler.ts";
 import { LiveQueryManager } from "../live/live-query-manager.ts";
@@ -79,20 +82,29 @@ import {
 } from "../live/shape-adapter.ts";
 import {
   createDashboard,
-  type ElectricDashboard,
+  type SlipstreamDashboard,
 } from "./dashboard.ts";
+import {
+  StartupSettingError,
+  CACHE_SECONDS_RULE,
+  CHUNK_BYTES_RULE,
+  checkNumber,
+  checkPublicationName,
+  checkSlotName,
+  readEnvNumber,
+} from "../settings.ts";
 
-export interface ElectricTlsConfig {
+export interface SlipstreamTlsConfig {
   cert: string | Buffer;
   key: string | Buffer;
 }
 
-export interface ElectricServerConfig {
+export interface SlipstreamServerConfig {
   port?: number;
   hostname?: string;
   listenHttp?: boolean;
   /** Optional TLS certificate + private key. Enables HTTPS with ALPN HTTP/2 (`h2`) + HTTP/1.1 fallback. */
-  tls?: ElectricTlsConfig;
+  tls?: SlipstreamTlsConfig;
   /** Enable native HTTP/2 (`h2` over TLS, and `h2c` cleartext prior-knowledge alongside HTTP/1.1). Defaults to `true`. */
   http2?: boolean;
   /** HTTP/1.1 keep-alive idle socket timeout in ms (default: `65_000`). */
@@ -123,17 +135,17 @@ export interface ElectricServerConfig {
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
   maxActiveQueries?: number;
-  /** Total live queries kept (default `ELECTRIC_LIVE_MAX_QUERIES`, else 4096; `0` = no limit). */
+  /** Total live queries kept (default `SLIPSTREAM_LIVE_MAX_QUERIES`, else automatic; `0` = no count cap). */
   maxPersistedQueries?: number;
-  /** Live queries kept per caller identity (default `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY`, else 512; `0` = no limit). */
+  /** Live queries kept per caller identity (default `SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY`, else 512; `0` = no limit). */
   maxPersistedQueriesPerPrincipal?: number;
-  /** How long after a client's last request its live query is kept in use (default `ELECTRIC_LIVE_QUERY_GRACE_MS`, else 60000). */
+  /** How long after a client's last request its live query is kept in use (default `SLIPSTREAM_LIVE_QUERY_GRACE_MS`, else 60000). */
   queryInUseGraceMs?: number;
   maxQueryWorkBudget?: number;
   /**
    * How often to compare the tables that shapes and live queries were built on with the
    * catalog, to notice a dropped table or a schema change Postgres has not announced on the
-   * replication stream (`ELECTRIC_SCHEMA_CHECK_INTERVAL_MS`, default 5000). The check also
+   * replication stream (`SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS`, default 5000). The check also
    * runs once at startup. 0 turns both off. Off by default with `pgStreamFactory`.
    */
   schemaCheckIntervalMs?: number;
@@ -141,17 +153,16 @@ export interface ElectricServerConfig {
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
   snapshotWorkerPoolSize?: number;
-  /** Rows per snapshot cursor fetch. Defaults to ELECTRIC_SNAPSHOT_BATCH_SIZE or 2000. */
+  /** Rows per snapshot cursor fetch. Defaults to SLIPSTREAM_SNAPSHOT_BATCH_SIZE or 2000. */
   snapshotBatchSize?: number;
   onShapeError?: (handle: string, error: Error) => void;
   onQueryError?: (handle: string, error: Error) => void;
   secret?: string;
   /**
    * Built-in observability status dashboard at `/dashboard` (or custom `{ path }`).
-   * Defaults to enabled when `secret` (or `dashboard.secret`) is configured, and disabled
-   * otherwise unless explicitly turned on. Its API needs `dashboard.secret`, else `secret`; with
-   * neither, the API answers 401 to everyone unless `allowUnauthenticated` is set (local
-   * development only).
+   * Enabled by default with a password. Uses `dashboard.secret`, then
+   * `auth.dashboardPassword`, then `secret`. Without a password the API returns
+   * 401 unless `allowUnauthenticated` is set (local development only).
    */
   dashboard?:
     | boolean
@@ -176,11 +187,14 @@ export interface ElectricServerConfig {
   snapshotQueueWaitMs?: number;
   /** Most new shapes and live queries waiting for a snapshot slot at once (default 16 per slot). */
   maxQueuedSnapshots?: number;
-  auth?: ElectricAuthConfig;
+  auth?: SlipstreamAuthConfig;
+  /** Permit a settings-only auth file without sync credentials for local development.
+   * Does not bypass configured policies, server secrets or dashboard passwords. */
+  allowUnauthenticatedSync?: boolean;
   authFile?: string;
   corsOrigin?: string | readonly string[];
-  authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
-  authorizeQuery?: ElectricLiveQueryAuthFn;
+  authorizeRequest?: SlipstreamHttpHandlerOptions["authorizeRequest"];
+  authorizeQuery?: SlipstreamLiveQueryAuthFn;
   authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"];
   /**
    * How long `stop()` waits for in-flight HTTP requests to finish after waking live
@@ -194,13 +208,13 @@ export interface ElectricServerConfig {
    */
   preDrainDelayMs?: number;
   /**
-   * Maximum time (ms) `startElectricServer` waits for the initial replication slot
+   * Maximum time (ms) `startServer` waits for the initial replication slot
    * handshake (`ensureSlotCanResume`) before returning (default 5000 ms).
    */
   initialConnectTimeoutMs?: number;
 }
 
-export interface RunningElectricServer {
+export interface RunningSlipstreamServer {
   readonly port: number;
   readonly url: string;
   readonly handler: (request: Request) => Promise<Response>;
@@ -225,45 +239,76 @@ class RequestTimeoutError extends Error {
   }
 }
 
-export async function startElectricServer(
-  config: ElectricServerConfig
-): Promise<RunningElectricServer> {
+export async function startServer(
+  config: SlipstreamServerConfig
+): Promise<RunningSlipstreamServer> {
+  // Checked before anything is opened, so a bad setting leaves nothing behind (issue #145).
+  const chunkBytesThreshold =
+    config.chunkBytesThreshold !== undefined
+      ? checkNumber("chunkBytesThreshold", config.chunkBytesThreshold, CHUNK_BYTES_RULE)
+      : readEnvNumber("SLIPSTREAM_SHAPE_CHUNK_BYTES_THRESHOLD", CHUNK_BYTES_RULE);
+  const cacheMaxAge =
+    config.cacheMaxAge !== undefined
+      ? checkNumber("cacheMaxAge", config.cacheMaxAge, CACHE_SECONDS_RULE)
+      : readEnvNumber("SLIPSTREAM_CACHE_MAX_AGE", CACHE_SECONDS_RULE);
+  const cacheStaleAge =
+    config.cacheStaleAge !== undefined
+      ? checkNumber("cacheStaleAge", config.cacheStaleAge, CACHE_SECONDS_RULE)
+      : readEnvNumber("SLIPSTREAM_CACHE_STALE_AGE", CACHE_SECONDS_RULE);
+  if (config.slotName !== undefined) checkSlotName(config.slotName);
+  if (config.publicationName !== undefined) {
+    checkPublicationName(config.publicationName);
+  }
+  const schemaCheckIntervalMs =
+    config.schemaCheckIntervalMs ??
+    readEnvNumber("SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS") ??
+    (config.pgStreamFactory ? 0 : 5_000);
+  const workerPoolSize = config.snapshotWorkerPoolSize ?? readEnvNumber("SLIPSTREAM_SNAPSHOT_WORKERS");
+
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
-    idleQueryTtlMs: config.idleQueryTtlMs ?? envInteger("ELECTRIC_LIVE_IDLE_MS"),
-    abandonedQueryTtlMs: config.abandonedQueryTtlMs ?? envInteger("ELECTRIC_LIVE_EXPIRE_MS"),
+    idleQueryTtlMs: config.idleQueryTtlMs ?? envInteger("SLIPSTREAM_LIVE_IDLE_MS"),
+    abandonedQueryTtlMs: config.abandonedQueryTtlMs ?? envInteger("SLIPSTREAM_LIVE_EXPIRE_MS"),
     maxPersistedQueries:
-      config.maxPersistedQueries ?? envInteger("ELECTRIC_LIVE_MAX_QUERIES"),
+      config.maxPersistedQueries ?? envInteger("SLIPSTREAM_LIVE_MAX_QUERIES"),
     maxPersistedQueriesPerPrincipal:
       config.maxPersistedQueriesPerPrincipal ??
-      envInteger("ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY"),
+      envInteger("SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY"),
     queryInUseGraceMs:
-      config.queryInUseGraceMs ?? envInteger("ELECTRIC_LIVE_QUERY_GRACE_MS"),
+      config.queryInUseGraceMs ?? envInteger("SLIPSTREAM_LIVE_QUERY_GRACE_MS"),
   };
-  const snapshotBatchSize = config.snapshotBatchSize ?? envInteger("ELECTRIC_SNAPSHOT_BATCH_SIZE");
+  const snapshotBatchSize = config.snapshotBatchSize ?? envInteger("SLIPSTREAM_SNAPSHOT_BATCH_SIZE");
   // A portal Execute uses a signed 32-bit row count. Zero also prevents
   // array-backed snapshot providers from advancing to the next batch.
   if (snapshotBatchSize !== undefined &&
       (!Number.isInteger(snapshotBatchSize) || snapshotBatchSize < 1 || snapshotBatchSize > 0x7fffffff)) {
-    throw new Error("snapshotBatchSize (ELECTRIC_SNAPSHOT_BATCH_SIZE) must be an integer from 1 to 2147483647");
+    throw new StartupSettingError("snapshotBatchSize (SLIPSTREAM_SNAPSHOT_BATCH_SIZE) must be an integer from 1 to 2147483647");
   }
-  const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
-    ? normalizeElectricAuth(config.auth)
+  const resolvedAuth: NormalizedSlipstreamAuth | undefined = config.auth
+    ? normalizeSlipstreamAuth(config.auth)
     : config.authFile
-      ? await loadElectricAuthFile(config.authFile)
+      ? await loadSlipstreamAuthFile(config.authFile)
       : undefined;
+
+  // Server options alone must neither grant sync access nor change HTTP caching.
+  const hasRequestHooks = resolvedAuth && (
+    resolvedAuth.shape || resolvedAuth.query || resolvedAuth.onRequest ||
+    resolvedAuth.onDelete || resolvedAuth.onDeleteQuery
+  );
+  if (resolvedAuth && !hasRequestHooks && !config.secret && config.allowUnauthenticatedSync !== true &&
+      !config.authorizeRequest && !config.authorizeQuery) {
+    throw new Error("dashboardPassword and onEvent do not authorize sync requests. Configure a server secret or an auth policy.");
+  }
 
   const store =
     config.store ??
     new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
       lockTimeoutMs: config.sqliteLockTimeoutMs,
-      cacheSizeMb: envNumber("ELECTRIC_SQLITE_CACHE_MB"),
-      mmapSizeMb: envNumber("ELECTRIC_SQLITE_MMAP_MB"),
+      cacheSizeMb: readEnvNumber("SLIPSTREAM_SQLITE_CACHE_MB"),
+      mmapSizeMb: readEnvNumber("SLIPSTREAM_SQLITE_MMAP_MB"),
     });
-  // ELECTRIC_SNAPSHOT_WORKERS=0 runs snapshots on the main thread, which saves a
+  // SLIPSTREAM_SNAPSHOT_WORKERS=0 runs snapshots on the main thread, which saves a
   // V8 isolate per worker on small machines.
-  const workerPoolSize =
-    config.snapshotWorkerPoolSize ?? envNumber("ELECTRIC_SNAPSHOT_WORKERS");
   const useWorkerPool =
     config.useSnapshotWorkerPool ??
     (Boolean(config.databaseUrl && !config.pgStreamFactory) &&
@@ -282,14 +327,14 @@ export async function startElectricServer(
 
   if (!snapshotProvider) {
     throw new Error(
-      "startElectricServer requires either `databaseUrl` or a custom `snapshotProvider`"
+      "startServer requires either `databaseUrl` or a custom `snapshotProvider`"
     );
   }
 
   const shouldManagePublications =
     config.managePublications ?? Boolean(config.databaseUrl && !config.pgStreamFactory);
 
-  const publicationName = config.publicationName ?? "electric_publication";
+  const publicationName = config.publicationName ?? "slipstream_publication";
   let liveQueryManagerForRemovals: LiveQueryManager | undefined;
   const publicationManager =
     config.publicationManager ??
@@ -323,23 +368,6 @@ export async function startElectricServer(
     }
   }
 
-  const chunkBytesThreshold =
-    config.chunkBytesThreshold ??
-    (process.env.ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD
-      ? Number(process.env.ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD)
-      : undefined);
-
-  const cacheMaxAge =
-    config.cacheMaxAge ??
-    (process.env.ELECTRIC_CACHE_MAX_AGE
-      ? Number(process.env.ELECTRIC_CACHE_MAX_AGE)
-      : undefined);
-
-  const cacheStaleAge =
-    config.cacheStaleAge ??
-    (process.env.ELECTRIC_CACHE_STALE_AGE
-      ? Number(process.env.ELECTRIC_CACHE_STALE_AGE)
-      : undefined);
 
   const liveQueryManager = new LiveQueryManager({
     store,
@@ -363,8 +391,10 @@ export async function startElectricServer(
     ...liveQueryLimits,
     maxQueryWorkBudget: config.maxQueryWorkBudget,
     chunkBytesThreshold,
+    onEvent: resolvedAuth?.onEvent,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });
+  const { events } = liveQueryManager;
   liveQueryManagerForRemovals = liveQueryManager;
   const shapeManager = createLiveQueryShapeBackend(liveQueryManager);
 
@@ -410,10 +440,6 @@ export async function startElectricServer(
 
   // Before serving: a table dropped or changed while the server was down must not be
   // served from what was stored before.
-  const schemaCheckIntervalMs =
-    config.schemaCheckIntervalMs ??
-    envNumber("ELECTRIC_SCHEMA_CHECK_INTERVAL_MS") ??
-    (config.pgStreamFactory ? 0 : 5_000);
   // Someone may drop or alter the publication while the server runs, and Postgres does
   // not say so on the replication stream: each check verifies it and puts it right.
   const createSlotIfMissing = config.createSlotIfMissing ?? true;
@@ -466,6 +492,8 @@ export async function startElectricServer(
       }
     : undefined;
 
+  let replicationConnected = !config.databaseUrl;
+  const slotName = config.slotName ?? "slipstream_slot";
   const schemaWatcher =
     config.databaseUrl && schemaCheckIntervalMs > 0
       ? await startSchemaWatcher({
@@ -473,15 +501,18 @@ export async function startElectricServer(
           pgStreamFactory: config.pgStreamFactory,
           intervalMs: schemaCheckIntervalMs,
           liveQueries: liveQueryManager,
-          checkPublication: verifyPublication
+          checkPublication: verifyPublication || events
             ? async (read) => {
-                await verifyPublication(read);
+                await verifyPublication?.(read);
+                if (events && replicationConnected) {
+                  const bytes = await readSlotLag(read, slotName);
+                  if (bytes !== undefined && replicationConnected) events.lag(bytes);
+                }
               }
             : undefined,
         })
       : undefined;
 
-  let replicationConnected = !config.databaseUrl;
   let initialSlotReady = !config.databaseUrl;
   // `/v1/health` answers 503 while the store cannot write (volume full, I/O error, #130):
   // for 10 s after a write failed, in replication or in a request. Replication retries at
@@ -492,6 +523,10 @@ export async function startElectricServer(
   const STORAGE_FAILURE_HEALTH_MS = 10_000;
   const isStorageFailing = (): boolean =>
     performance.now() - storageFailedAt < STORAGE_FAILURE_HEALTH_MS;
+  const onStorageWriteError = () => {
+    events?.storageError("request");
+    storageFailedAt = performance.now();
+  };
   let healthDraining = false;
   const abortController = new AbortController();
   abortController.signal.addEventListener(
@@ -517,7 +552,7 @@ export async function startElectricServer(
     replicationLoopPromise = runReplicationWithReconnect({
       databaseUrl: config.databaseUrl,
       pgStreamFactory: config.pgStreamFactory,
-      slotName: config.slotName ?? "electric_ts_slot",
+      slotName,
       publicationName,
       createSlotIfMissing,
       store,
@@ -530,15 +565,21 @@ export async function startElectricServer(
             return !repair.missing || repair.recreated;
           }
         : undefined,
-      onConnected: () => {
+      onConnected: (storageFailing) => {
+        // A full store can reopen the stream on every retry. Report recovery
+        // only after the stalled transaction actually persists.
+        if (!storageFailing) events?.reconnected();
         replicationConnected = true;
         initialSlotReady = true;
         resolveInitial();
       },
       onDisconnected: () => {
+        if (replicationConnected && !abortController.signal.aborted) events?.disconnected();
         replicationConnected = false;
       },
       onStorageState: (failing) => {
+        if (failing) events?.storageError("replication");
+        else events?.reconnected();
         storageFailedAt = failing ? performance.now() : -Infinity;
       },
     });
@@ -553,15 +594,15 @@ export async function startElectricServer(
 
   // Fail closed across endpoints so neither `/v1/shape` nor `/v1/query` acts as an
   // unauthenticated bypass when only the other endpoint's policy was configured.
-  const effectiveShapeAuth: NormalizedElectricAuth | undefined =
+  const effectiveShapeAuth: NormalizedSlipstreamAuth | undefined =
     !hasShapeAuthPolicy && hasQueryAuthPolicy
       ? {
           ...resolvedAuth,
           shape: () => false,
         }
-      : resolvedAuth;
+      : hasRequestHooks ? resolvedAuth : undefined;
 
-  const coreHandler = createElectricCoreHandler({
+  const coreHandler = createSlipstreamCoreHandler({
     shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
@@ -574,9 +615,7 @@ export async function startElectricServer(
     secret: config.secret,
     isHealthy: () => replicationConnected,
     isStorageFailing,
-    onStorageWriteError: () => {
-      storageFailedAt = performance.now();
-    },
+    onStorageWriteError,
     isDraining: () => healthDraining,
     isReady: () => initialSlotReady,
     auth: effectiveShapeAuth,
@@ -587,9 +626,7 @@ export async function startElectricServer(
 
   const queryCore = createLiveQueryCoreHandler({
     liveQueryManager,
-    onStorageWriteError: () => {
-      storageFailedAt = performance.now();
-    },
+    onStorageWriteError,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
@@ -616,12 +653,12 @@ export async function startElectricServer(
   let getOpenConnections: (() => number) | undefined;
   const dashboardConfig =
     typeof config.dashboard === "object" ? config.dashboard : undefined;
-  const dashboardSecret = dashboardConfig?.secret || config.secret || undefined;
+  const dashboardSecret = dashboardConfig?.secret || resolvedAuth?.dashboardPassword || config.secret || undefined;
   const dashboardEnabled =
     config.dashboard !== undefined
       ? Boolean(config.dashboard)
-      : Boolean(config.secret);
-  const dashboard: ElectricDashboard | null = dashboardEnabled
+      : Boolean(dashboardSecret);
+  const dashboard: SlipstreamDashboard | null = dashboardEnabled
     ? createDashboard({
         liveQueryManager,
         store,
@@ -631,7 +668,7 @@ export async function startElectricServer(
         sqlitePath: config.store ? config.sqlitePath : (config.sqlitePath ?? ":memory:"),
         databaseUrl: config.databaseUrl,
         pgStreamFactory: config.pgStreamFactory,
-        slotName: config.slotName ?? "electric_ts_slot",
+        slotName,
         publicationName,
         isReplicationConnected: () => replicationConnected,
         getOpenConnections: () => (getOpenConnections ? getOpenConnections() : 0),
@@ -791,6 +828,9 @@ export async function startElectricServer(
   ): Promise<void> => {
     servedAnyRequest = true;
     const res = rawRes as CompatServerResponse;
+    // Every answer, including fast paths, errors and plans written directly, carries
+    // nosniff; `writeHead(status, headers)` merges with headers set here.
+    res.setHeader(CONTENT_TYPE_OPTIONS_HEADER, CONTENT_TYPE_OPTIONS_VALUE);
     const isH2 = req.httpVersionMajor >= 2;
     const entry: InFlightEntry = { res, isH2 };
     inFlight.add(entry);
@@ -1015,7 +1055,7 @@ export async function startElectricServer(
       }
 
       const handle = isQuery ? queryCore : coreHandler;
-      let plan: ElectricResponsePlan | null = await handle({
+      let plan: SlipstreamResponsePlan | null = await handle({
         method,
         url: parsedUrl,
         getHeader(lowerName) {
@@ -1666,6 +1706,7 @@ function sendHttp1TimeoutAndDestroy(
     res.writeHead(408, {
       connection: "close",
       "content-length": "0",
+      [CONTENT_TYPE_OPTIONS_HEADER]: CONTENT_TYPE_OPTIONS_VALUE,
     });
     res.end(() => {
       if (!socket.destroyed) socket.destroy();
@@ -1677,7 +1718,8 @@ function sendHttp1TimeoutAndDestroy(
   }
   if (socket.writable) {
     socket.write(
-      "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+      "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n" +
+        `${CONTENT_TYPE_OPTIONS_HEADER}: ${CONTENT_TYPE_OPTIONS_VALUE}\r\n\r\n`,
       () => {
         if (!socket.destroyed) socket.destroy();
       }
@@ -2301,7 +2343,7 @@ async function runReplicationWithReconnect(opts: {
   store: ShapeLogStore;
   liveQueryManager: LiveQueryManager;
   signal: AbortSignal;
-  onConnected: () => void;
+  onConnected: (storageFailing: boolean) => void;
   onDisconnected: () => void;
   control?: ReplicationControl;
   /**
@@ -2368,7 +2410,7 @@ async function runReplicationWithReconnect(opts: {
           // The backoff is not reset here: a stream that fails right after it starts (a
           // change Postgres cannot decode, or storage full) would otherwise be retried 5 times a second.
           if (!storageFailing) connectedAt = Date.now();
-          opts.onConnected();
+          opts.onConnected(storageFailing);
         },
         onRelation: async (rel) => {
           if (relationGuard) {
@@ -2402,9 +2444,15 @@ async function runReplicationWithReconnect(opts: {
         // Never advance past the stored position while replay verification is still pending.
         onIdlePosition: (lsn) => {
           if (verifier && !verifier.isVerified) return;
-          opts.store.setLastAppliedLsn(lsn);
+          try {
+            opts.store.setLastAppliedLsn(lsn);
+          } catch (err) {
+            if (isStorageWriteError(err)) opts.liveQueryManager.events?.storageError("replication");
+            throw err;
+          }
         },
       });
+      if (!opts.signal.aborted) opts.onDisconnected();
     } catch (err) {
       opts.onDisconnected();
       if (opts.signal.aborted) break;
@@ -2482,20 +2530,10 @@ async function runReplicationWithReconnect(opts: {
   }
 }
 
-function envNumber(name: string): number | undefined {
-  const raw = process.env[name];
-  if (raw === undefined || raw.trim() === "") return undefined;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) {
-    throw new Error(`${name} must be a non-negative number, got "${raw}"`);
-  }
-  return n;
-}
-
 function envInteger(name: string): number | undefined {
-  const n = envNumber(name);
+  const n = readEnvNumber(name);
   if (n !== undefined && !Number.isSafeInteger(n)) {
-    throw new Error(`${name} must be a whole number, got "${process.env[name]}"`);
+    throw new StartupSettingError(`${name} must be a whole number, got "${process.env[name]}"`);
   }
   return n;
 }

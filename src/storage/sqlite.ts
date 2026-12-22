@@ -9,6 +9,7 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { preparePrivateDatabaseFile } from "./private-file.ts";
 import { SqliteTransactionLostError } from "./errors.ts";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
@@ -262,6 +263,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.filename = filename;
+    preparePrivateDatabaseFile(filename);
     this.db = new DatabaseSync(filename);
     const cacheKib = Math.round((options.cacheSizeMb ?? 64) * 1024);
     const mmapBytes = Math.round((options.mmapSizeMb ?? 256) * 1024 * 1024);
@@ -289,7 +291,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         const msg = err instanceof Error ? err.message : String(err);
         if (/locked|busy/i.test(msg)) {
           throw new Error(
-            `SQLite file "${filename}" is still in use by another electric-ts process ` +
+            `SQLite file "${filename}" is still in use by another slipstream-ts process ` +
               `(waited ${lockTimeoutMs} ms for it to stop)`
           );
         }

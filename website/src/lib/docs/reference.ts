@@ -31,7 +31,7 @@ export const REFERENCE_GROUP: DocGroup = {
           rows: [
             [
               "`--auth <file>`",
-              "Path to in-process auth/scoping module (auto-discovers `electric.auth.ts` if omitted).",
+              "Path to in-process auth/scoping module (auto-discovers `slipstream.auth.ts` if omitted).",
             ],
             [
               "`--https`",
@@ -68,39 +68,39 @@ export const REFERENCE_GROUP: DocGroup = {
               "Direct PostgreSQL connection URL (`?sslmode=require` supported for Neon, Supabase, RDS).",
             ],
             [
-              "`ELECTRIC_AUTH`",
-              "`electric.auth.ts`",
+              "`SLIPSTREAM_AUTH`",
+              "`slipstream.auth.ts`",
               "Path to auth/scoping module. Set `false`, `0`, or `none` to disable auto-discovery.",
             ],
             [
-              "`ELECTRIC_SECRET`",
+              "`SLIPSTREAM_SECRET`",
               "*(required if no auth file)*",
               "Shared secret checked via `?secret=` or `Authorization: Bearer`. Also authorizes `DELETE /v1/shape`.",
             ],
             [
-              "`ELECTRIC_INSECURE`",
+              "`SLIPSTREAM_INSECURE`",
               "`false`",
               "Set `true` or `1` to disable authentication for local development.",
             ],
             [
-              "`ELECTRIC_DASHBOARD`",
+              "`SLIPSTREAM_DASHBOARD`",
               "on when a secret is set",
               "Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`). Any other value stops the server at startup.",
             ],
             [
-              "`ELECTRIC_DASHBOARD_SECRET`",
-              "`ELECTRIC_SECRET`",
-              "Secret for the dashboard API (`/dashboard/api/*`). With an auth file and no `ELECTRIC_SECRET`, set this to use the dashboard: without any secret its API answers `401` to everyone (open only with `ELECTRIC_INSECURE`).",
+              "`SLIPSTREAM_DASHBOARD_SECRET`",
+              "`dashboardPassword`, then `SLIPSTREAM_SECRET`",
+              "Overrides the dashboard password. Without a password the API answers `401` unless explicitly opened for local development.",
             ],
             [
-              "`ELECTRIC_CORS_ORIGIN`",
+              "`SLIPSTREAM_CORS_ORIGIN`",
               "`*`",
               "Allowed browser origin(s), comma-separated. Explicit origins enable `Access-Control-Allow-Credentials: true`.",
             ],
             [
-              "`PORT` / `ELECTRIC_PORT`",
+              "`PORT` / `SLIPSTREAM_PORT`",
               "`3000`",
-              "HTTP/HTTPS listen port (`ELECTRIC_PORT` takes precedence over `PORT`).",
+              "HTTP/HTTPS listen port (`SLIPSTREAM_PORT` takes precedence over `PORT`).",
             ],
             [
               "`HOST`",
@@ -108,57 +108,57 @@ export const REFERENCE_GROUP: DocGroup = {
               "Network interface to bind.",
             ],
             [
-              "`ELECTRIC_STORAGE_DIR`",
+              "`SLIPSTREAM_STORAGE_DIR`",
               "`/data` or `./data`",
               "Directory where `shapes.sqlite` is stored.",
             ],
             [
               "`SQLITE_PATH`",
               "*(unset)*",
-              "Explicit full path to the SQLite file (overrides `ELECTRIC_STORAGE_DIR`).",
+              "Explicit full path to the SQLite file (overrides `SLIPSTREAM_STORAGE_DIR`).",
             ],
             [
-              "`ELECTRIC_SQLITE_LOCK_TIMEOUT_MS`",
+              "`SLIPSTREAM_SQLITE_LOCK_TIMEOUT_MS`",
               "`60000`",
               "Time in ms to wait at startup for another process to release `shapes.sqlite`.",
             ],
             [
-              "`ELECTRIC_HTTPS`",
+              "`SLIPSTREAM_HTTPS`",
               "`false`",
               "Set `true` to enable HTTPS + ALPN HTTP/2 using auto-discovered `mkcert` certs.",
             ],
             [
-              "`ELECTRIC_TLS_CERT`",
+              "`SLIPSTREAM_TLS_CERT`",
               "*(unset)*",
               "Explicit path to TLS certificate PEM file.",
             ],
             [
-              "`ELECTRIC_TLS_KEY`",
+              "`SLIPSTREAM_TLS_KEY`",
               "*(unset)*",
               "Explicit path to TLS private key PEM file.",
             ],
             [
-              "`ELECTRIC_HTTP2`",
+              "`SLIPSTREAM_HTTP2`",
               "`true`",
               "Enable native HTTP/2 (`h2` + `h2c`). Set `false` for HTTP/1.1-only.",
             ],
             [
-              "`ELECTRIC_REPLICATION_STREAM_ID`",
+              "`SLIPSTREAM_REPLICATION_STREAM_ID`",
               "`default`",
               "Suffix used to derive default slot and publication names.",
             ],
             [
-              "`ELECTRIC_REPLICATION_SLOT`",
-              "`electric_ts_slot_<id>`",
+              "`SLIPSTREAM_REPLICATION_SLOT`",
+              "`slipstream_slot_<id>`",
               "PostgreSQL logical replication slot name.",
             ],
             [
-              "`ELECTRIC_PUBLICATION_NAME`",
-              "`electric_ts_publication_<id>`",
+              "`SLIPSTREAM_PUBLICATION_NAME`",
+              "`slipstream_publication_<id>`",
               "PostgreSQL publication name.",
             ],
             [
-              "`ELECTRIC_SHUTDOWN_TIMEOUT_MS`",
+              "`SLIPSTREAM_SHUTDOWN_TIMEOUT_MS`",
               "`20000`",
               "Maximum ms to wait for graceful shutdown on `SIGTERM`/`SIGINT` before forcing exit.",
             ],
@@ -196,7 +196,7 @@ export const REFERENCE_GROUP: DocGroup = {
             [
               "`name`",
               "No",
-              "Named query identifier resolved by your `query` hook in `electric.auth.ts`.",
+              "Named query identifier resolved by your `query` hook in `slipstream.auth.ts`.",
             ],
             [
               "`offset`",
@@ -327,7 +327,7 @@ export const REFERENCE_GROUP: DocGroup = {
             "`200 OK` — Snapshot or change log batch (JSON array or SSE stream).",
             "`204 No Content` — Long-poll timed out with no new changes.",
             "`400 Bad Request` — Invalid query parameter, SQL syntax error, or unknown table/column.",
-            "`401 Unauthorized` / `403 Forbidden` — Rejected by `ELECTRIC_SECRET` or `electric.auth.ts`.",
+            "`401 Unauthorized` / `403 Forbidden` — Rejected by `SLIPSTREAM_SECRET` or `slipstream.auth.ts`.",
             "`409 Conflict` — Shape handle rotated or reset (`must-refetch`); `@electric-sql/client` automatically clears local state and resyncs.",
             "`503 Service Unavailable` — Server is shutting down / draining.",
           ],
@@ -340,7 +340,7 @@ export const REFERENCE_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "Deletes a shape and its stored SQLite log by `handle` or `(table, where, params)`. Requires `ELECTRIC_SECRET` or explicit approval from `onDelete` in `electric.auth.ts`.",
+          text: "Deletes a shape and its stored SQLite log by `handle` or `(table, where, params)`. Requires `SLIPSTREAM_SECRET` or explicit approval from `onDelete` in `slipstream.auth.ts`.",
         },
         {
           type: "heading",
@@ -376,7 +376,7 @@ export const REFERENCE_GROUP: DocGroup = {
         },
         {
           type: "heading",
-          id: "start-electric-server",
+          id: "start-server",
           level: 2,
           text: "startServer(config)",
         },
@@ -424,7 +424,7 @@ process.on("SIGTERM", async () => {
           type: "heading",
           id: "server-config-options",
           level: 2,
-          text: "Key ElectricServerConfig options",
+          text: "Key SlipstreamServerConfig options",
         },
         {
           type: "table",

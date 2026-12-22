@@ -3,7 +3,7 @@ import { it } from "node:test";
 import { createLiveRequestWatchdog, readJsonBatches } from "../src/client/transport.ts";
 import { ShapeStream } from "../src/client/shape-stream.ts";
 import { LiveQueryStream } from "../src/client/live-query-stream.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { JSON_BATCH_HEADER } from "../src/http/headers.ts";
 import { parsePgSnapshot } from "../src/pg/xid.ts";
 import type { RelationInfo } from "../src/types.ts";
@@ -21,7 +21,7 @@ const rows = Array.from({ length: 10 }, (_, i) => ({
 }));
 
 it("streams shape and query pages and direct SQL rows over native gzip", { timeout: 15000 }, async () => {
-  const server = await startElectricServer({
+  const server = await startServer({
     port: 0, hostname: "127.0.0.1",
     snapshotProvider: {
       async queryTableSnapshot() {
@@ -78,7 +78,7 @@ it("streams shape and query pages and direct SQL rows over native gzip", { timeo
 });
 
 it("keeps a large WAL transaction intact on catch-up and long poll", async () => {
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false,
     snapshotProvider: {
       async queryTableSnapshot() {

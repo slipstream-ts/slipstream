@@ -12,10 +12,10 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import {
-  startElectricServer,
+  startServer,
   type RelationInfo,
   type RowData,
-  type RunningElectricServer,
+  type RunningSlipstreamServer,
   type SnapshotProvider,
 } from "../src/index.ts";
 import { LiveSqlValidationError } from "../src/live/pg-ast.ts";
@@ -407,10 +407,10 @@ function inMemoryUsers(): SnapshotProvider {
 }
 
 describe("one /v1/query request cannot take the server down", () => {
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
 
   before(async () => {
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider: inMemoryUsers(),
@@ -492,7 +492,7 @@ describe("one /v1/query request cannot take the server down", () => {
     assert.ok(res.body.includes('"l":"🙂a🙂x"') && res.body.includes('"r":"🙂aba"') && res.body.includes('"t":"🙂"'), res.body);
     const over = await query("select length(rpad('', 524289, '🙂')) as n");
     assert.equal(over.status, 400, over.body);
-    assert.match(over.body, /ELECTRIC_LIVE_MAX_VALUE_BYTES/);
+    assert.match(over.body, /SLIPSTREAM_LIVE_MAX_VALUE_BYTES/);
   });
 
   it("charges lpad and rpad for what they return when the fill is empty", async () => {
@@ -509,13 +509,13 @@ describe("one /v1/query request cannot take the server down", () => {
     ["regex back-reference", `select 1 as x where 'aa' ~ '(a)\\1'`, /back-references/],
     ["repeat() to 100 MB", "select length(repeat(repeat('a', 10000), 10000)) as n", /repeat\(\) would build/],
     ["lpad() to 200 million characters", "select length(lpad('', 200000000, 'a')) as n", /lpad\(\) would build/],
-    ["string_agg over 100,000 rows", "select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g", /ELECTRIC_LIVE_MAX_/],
-    ["casts to char(10485760) over 1,000 rows", "select g::char(10485760) as s from generate_series(1, 1000) g", /cast to char\(n\)|ELECTRIC_LIVE_MAX_/],
-    ["array_agg over 100,000 rows", "select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g", /ELECTRIC_LIVE_MAX_/],
-    ["recursive CTE doubling a string", "with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t", /would build|ELECTRIC_LIVE_MAX_|budget/],
-    ["LIKE with many wildcards over 100,000 rows", `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, /ELECTRIC_LIVE_MAX_/],
-    ["window over 100,000 rows", "select g, sum(g) over (order by g) as s from generate_series(1, 100000) g", /ELECTRIC_LIVE_MAX_EVAL_MS/],
-    ["a 100,000-item IN list", `select id from users where id in (${Array.from({ length: 100000 }, (_, i) => i).join(",")})`, /ELECTRIC_LIVE_MAX_SQL_BYTES/],
+    ["string_agg over 100,000 rows", "select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
+    ["casts to char(10485760) over 1,000 rows", "select g::char(10485760) as s from generate_series(1, 1000) g", /cast to char\(n\)|SLIPSTREAM_LIVE_MAX_/],
+    ["array_agg over 100,000 rows", "select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
+    ["recursive CTE doubling a string", "with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget/],
+    ["LIKE with many wildcards over 100,000 rows", `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, /SLIPSTREAM_LIVE_MAX_/],
+    ["window over 100,000 rows", "select g, sum(g) over (order by g) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_EVAL_MS/],
+    ["a 100,000-item IN list", `select id from users where id in (${Array.from({ length: 100000 }, (_, i) => i).join(",")})`, /SLIPSTREAM_LIVE_MAX_SQL_BYTES/],
     ["20,000 output columns", `select ${Array.from({ length: 20000 }, (_, i) => `1 as c${i}`).join(", ")}`, /at most 1664 entries|parse nodes/],
   ];
 

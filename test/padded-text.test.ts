@@ -11,8 +11,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import {
   PostgresWireClient,
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/index.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
 import type { RelationInfo } from "../src/types.ts";
@@ -153,7 +153,7 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
   const tag = `${process.pid}_${Date.now().toString(36)}`;
   const S = `padded_${tag}`;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
 
   type Row = Record<string, unknown>;
 
@@ -1159,7 +1159,7 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
       CREATE TABLE "${S}".g (id int PRIMARY KEY, b bpchar);
       INSERT INTO "${S}".g VALUES (1, 'a '), (2, 'a  '), (3, 'b  '), (4, 'b ');
     `);
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

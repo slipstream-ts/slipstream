@@ -490,7 +490,7 @@ export function canonicalNumberKey(domain: SubqueryKeyDomain, v: unknown, from: 
 const infoMemo = new WeakMap<object, WeakMap<WhereAst, NodeInfo>>();
 const NO_COLUMNS: ColumnMap = new Map();
 
-const INFO = Symbol("electric-ts.nodeInfo");
+const INFO = Symbol("slipstream-ts.nodeInfo");
 type InfoSlot = { key: object; info: NodeInfo };
 
 /** Static type info for `node`, memoized per relation column map. */

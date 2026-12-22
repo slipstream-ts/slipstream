@@ -5,17 +5,14 @@
  *    otherwise starts `EmbeddedTodosPgServer` (`node:sqlite` + Postgres v3 TCP wire)
  *    so the example works out-of-the-box with zero external setup.
  * 2. Seeds `public.todos` with initial tasks if empty.
- * 3. Starts the local `electric-ts` sync engine (`startElectricServer`).
+ * 3. Starts the local `slipstream-ts` sync engine (`startServer`).
  */
 
 import { mkdirSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  startElectricServer,
-  type RunningElectricServer,
-} from "../../../src/http/server.ts";
+import { startServer } from "slipstream-ts/server";
 import { closePrisma } from "../src/lib/prisma.ts";
 import { ensureAndSeedTodos } from "../src/lib/seed.ts";
 import { EmbeddedTodosPgServer } from "./embedded-pg.ts";
@@ -39,17 +36,19 @@ async function canReachTcp(host: string, port: number, timeoutMs = 600): Promise
 }
 
 export interface LocalSyncStackOptions {
-  electricPort?: number;
+  slipstreamPort?: number;
   inMemory?: boolean;
   forceEmbeddedPg?: boolean;
   dataDir?: string;
 }
 
+type RunningSlipstreamServer = Awaited<ReturnType<typeof startServer>>;
+
 export interface RunningLocalSyncStack {
   databaseUrl: string;
-  electricUrl: string;
+  slipstreamUrl: string;
   mode: "postgres" | "embedded";
-  electric: RunningElectricServer;
+  slipstream: RunningSlipstreamServer;
   stop(): Promise<void>;
 }
 
@@ -75,10 +74,10 @@ export async function findAvailablePort(
 export async function startLocalSyncStack(
   options: LocalSyncStackOptions = {}
 ): Promise<RunningLocalSyncStack> {
-  const electricPort =
-    options.electricPort ??
-    (process.env.ELECTRIC_PORT
-      ? Number(process.env.ELECTRIC_PORT)
+  const slipstreamPort =
+    options.slipstreamPort ??
+    (process.env.SLIPSTREAM_PORT
+      ? Number(process.env.SLIPSTREAM_PORT)
       : await findAvailablePort(3001));
   const dataDir = options.dataDir ?? path.join(EXAMPLE_ROOT, "data");
   if (!options.inMemory) {
@@ -103,22 +102,22 @@ export async function startLocalSyncStack(
   }
 
   let embeddedPg: EmbeddedTodosPgServer | null = null;
-  let electric: RunningElectricServer;
+  let slipstream: RunningSlipstreamServer;
 
   if (useRealPostgres) {
     process.env.DATABASE_URL = databaseUrl;
     await ensureAndSeedTodos(false);
 
-    electric = await startElectricServer({
-      port: electricPort,
+    slipstream = await startServer({
+      port: slipstreamPort,
       hostname: "127.0.0.1",
       databaseUrl,
       sqlitePath: shapesSqlitePath,
       slotName:
-        process.env.ELECTRIC_REPLICATION_SLOT ?? "electric_ts_nextjs_todos_slot",
+        process.env.SLIPSTREAM_REPLICATION_SLOT ?? "slipstream_nextjs_todos_slot",
       publicationName:
-        process.env.ELECTRIC_PUBLICATION_NAME ??
-        "electric_ts_nextjs_todos_pub",
+        process.env.SLIPSTREAM_PUBLICATION_NAME ??
+        "slipstream_nextjs_todos_pub",
       createSlotIfMissing: true,
     });
   } else {
@@ -130,15 +129,15 @@ export async function startLocalSyncStack(
     databaseUrl = embeddedPg.connectionUrl;
     process.env.DATABASE_URL = databaseUrl;
 
-    electric = await startElectricServer({
-      port: electricPort,
+    slipstream = await startServer({
+      port: slipstreamPort,
       hostname: "127.0.0.1",
       sqlitePath: shapesSqlitePath,
       snapshotProvider: embeddedPg.snapshotProvider,
     });
 
     embeddedPg.onTransaction(async (tx) => {
-      await electric.shapeManager.applyTransaction(tx);
+      await slipstream.shapeManager.applyTransaction(tx);
     });
 
     await ensureAndSeedTodos(false);
@@ -146,12 +145,12 @@ export async function startLocalSyncStack(
 
   return {
     databaseUrl,
-    electricUrl: electric.url,
+    slipstreamUrl: slipstream.url,
     mode: useRealPostgres ? "postgres" : "embedded",
-    electric,
+    slipstream,
     async stop() {
       await closePrisma();
-      await electric.stop();
+      await slipstream.stop();
       if (embeddedPg) {
         await embeddedPg.stop();
       }

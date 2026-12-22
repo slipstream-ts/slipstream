@@ -262,6 +262,8 @@ export class ParserNullValueError extends Error {
 
 export type ScalarParserFn = (val: string) => unknown;
 
+const parseJsonb: ScalarParserFn = (v) => JSON.parse(v);
+
 export const defaultParser: Record<string, ScalarParserFn> = {
   int2: (v) => Number(v),
   int4: (v) => Number(v),
@@ -270,7 +272,7 @@ export const defaultParser: Record<string, ScalarParserFn> = {
   float4: (v) => Number(v),
   float8: (v) => Number(v),
   json: (v) => JSON.parse(v),
-  jsonb: (v) => JSON.parse(v),
+  jsonb: parseJsonb,
 };
 
 /**
@@ -384,6 +386,10 @@ export class MessageParser {
 
   constructor(customParsers?: Record<string, ScalarParserFn>) {
     this.parsers = { ...defaultParser, ...(customParsers ?? {}) };
+  }
+
+  get usesDefaultJsonbParser(): boolean {
+    return this.parsers.jsonb === parseJsonb;
   }
 
   parse<T = unknown>(jsonText: string, schema: ShapeSchema): T {

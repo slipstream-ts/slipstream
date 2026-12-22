@@ -1,5 +1,5 @@
 /**
- * Live PostgreSQL Integration Tests for `electric-ts`:
+ * Live PostgreSQL Integration Tests for `slipstream-ts`:
  * - `PublicationManager` automatic `PUBLICATION` + `REPLICA IDENTITY FULL` + reference-counted cleanup
  *   & unprivileged user errors (`publication_manager_test.exs`)
  * - Parallel transaction `xmin`/`xmax`/`xip_list` snapshot visibility on real PostgreSQL
@@ -12,8 +12,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { Shape, ShapeStream } from "../src/client/shape-stream.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import {
   DbConfigurationError,
@@ -46,14 +46,14 @@ describe(
     const slotName = `ets_slot_${runTag}`;
     const pubName = `ets_pub_${runTag}`;
     let admin: PostgresWireClient;
-    let electric: RunningElectricServer;
+    let electric: RunningSlipstreamServer;
 
     before(async () => {
       admin = PostgresWireClient.fromUrl(PG_SUPER_URL, false);
       await admin.connect();
       await admin.query(`CREATE SCHEMA IF NOT EXISTS "${schemaName}"`);
 
-      electric = await startElectricServer({
+      electric = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: PG_SUPER_URL,

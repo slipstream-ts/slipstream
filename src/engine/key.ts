@@ -395,3 +395,23 @@ export function buildShapeSchema(
   }
   return schema;
 }
+
+/**
+ * Why no shape or live query can follow `relation`, as a sentence for a 400 response, or
+ * undefined when Postgres can publish it. Postgres writes no logical replication for system
+ * catalogs, unlogged tables or temporary tables, so a snapshot of them could never be kept
+ * current.
+ */
+export function notSyncableMessage(relation: RelationInfo): string | undefined {
+  const name = `"${relation.schema}"."${relation.table}"`;
+  switch (relation.notSyncable) {
+    case "system":
+      return `Table ${name} is a system table. Postgres does not publish changes to system tables, so it cannot be synced.`;
+    case "unlogged":
+      return `Table ${name} is unlogged. Postgres does not publish changes to unlogged tables, so it cannot be synced.`;
+    case "temporary":
+      return `Table ${name} is a temporary table. Postgres does not publish changes to temporary tables, so it cannot be synced.`;
+    default:
+      return undefined;
+  }
+}

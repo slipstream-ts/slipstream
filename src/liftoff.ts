@@ -16,10 +16,10 @@
 export const LIFTOFF_FLAG = "--liftoff-only";
 
 /** Set on the re-executed process so that a refused flag can never cause a loop. */
-export const LIFTOFF_RELAUNCH_MARKER = "ELECTRIC_TS_LIFTOFF_RELAUNCHED";
+export const LIFTOFF_RELAUNCH_MARKER = "SLIPSTREAM_LIFTOFF_RELAUNCHED";
 
-/** `ELECTRIC_LIFTOFF_ONLY=false` (or `0`) keeps V8's default WebAssembly tiering. */
-export const LIFTOFF_OPT_OUT_ENV = "ELECTRIC_LIFTOFF_ONLY";
+/** `SLIPSTREAM_LIFTOFF_ONLY=false` (or `0`) keeps V8's default WebAssembly tiering. */
+export const LIFTOFF_OPT_OUT_ENV = "SLIPSTREAM_LIFTOFF_ONLY";
 
 export type LiftoffPlan =
   | { action: "keep"; reason: "not-node" | "already-set" | "opted-out" | "relaunched" }

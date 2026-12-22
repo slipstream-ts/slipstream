@@ -1,5 +1,5 @@
 /**
- * Framework-agnostic React 18 / 19 Hook Factory (`createElectricReactHooks`) for
+ * Framework-agnostic React 18 / 19 Hook Factory (`createSlipstreamReactHooks`) for
  * `useLiveQuery` (`/v1/query`), `useShape` (`/v1/shape`), `preloadLiveQuery`, and `preloadShape`.
  *
  * Architecture:
@@ -983,7 +983,7 @@ function runManagedStoreHook<
   );
 }
 
-export interface ElectricReactHooks {
+export interface SlipstreamReactHooks {
   useLiveQuery<
     T extends RowData = RowData,
     Selection = LiveQuerySnapshot<T>,
@@ -997,9 +997,9 @@ export interface ElectricReactHooks {
   preloadShape: typeof preloadShape;
 }
 
-export function createElectricReactHooks(
+export function createSlipstreamReactHooks(
   react: MinimalReactRuntime
-): ElectricReactHooks {
+): SlipstreamReactHooks {
   return {
     useLiveQuery<
       T extends RowData = RowData,

@@ -11,8 +11,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { defineAuth } from "../src/http/auth.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { isChangeMessage, type ShapeLogMessage } from "../src/types.ts";
@@ -29,7 +29,7 @@ describe(
     const slotName = `rv12i_slot_${tag}`;
     const publicationName = `rv12i_pub_${tag}`;
     let admin: PostgresWireClient;
-    let server: RunningElectricServer;
+    let server: RunningSlipstreamServer;
 
     before(async () => {
       admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -42,7 +42,7 @@ describe(
         CREATE TABLE "${schema}".secrets (id INT PRIMARY KEY, token TEXT);
         INSERT INTO "${schema}".secrets VALUES (1, 'sk_live_abc');
       `);
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: LIVE_PG_URL,

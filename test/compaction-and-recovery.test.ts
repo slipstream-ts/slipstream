@@ -130,7 +130,7 @@ describe("Shape Log compaction and SQLite crash/restart recovery", () => {
   }
 
   it("persists Shape handles, row states, and last_applied_lsn across a full SQLite restart", async () => {
-    const tmpDir = mkdtempSync(path.join(tmpdir(), "electric-ts-test-"));
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-test-"));
     const dbFile = path.join(tmpDir, "shapes.sqlite");
 
     try {
@@ -248,7 +248,7 @@ describe("Shape Log compaction and SQLite crash/restart recovery", () => {
   });
 
   it("maintains exact rowCount/logEntries without triggers and enables incremental auto_vacuum on disk", async () => {
-    const tmpDir = mkdtempSync(path.join(tmpdir(), "electric-ts-vacuum-"));
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-vacuum-"));
     const dbFile = path.join(tmpDir, "shapes.sqlite");
     const store = new SqliteShapeLogStore(dbFile);
     try {

@@ -20,6 +20,7 @@
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
+import { preparePrivateDatabaseFile } from "../storage/private-file.ts";
 import {
   MultiSet,
   type IStreamBuilder,
@@ -724,6 +725,7 @@ export interface PersistedTableFenceMeta {
 }
 
 export interface PersistedLiveQueryIvmMeta {
+  readonly needsWalBound?: boolean;
   readonly handle: string;
   readonly queryKey: string;
   readonly executionMode: "stateless" | "dbsp";
@@ -826,6 +828,7 @@ export class SqliteIvmStateStore {
   ) {
     if (typeof filenameOrShared === "string") {
       this.filename = filenameOrShared;
+      preparePrivateDatabaseFile(filenameOrShared);
       this.db = new DatabaseSync(filenameOrShared);
       this.ownsDatabase = true;
       this.sharedTx = null;
@@ -1322,6 +1325,8 @@ export class SqliteIvmStateStore {
       relation: f.relation,
       snapshotLsn: f.snapshotLsn.toString(10),
       pgSnapshot: f.pgSnapshot ? formatPgSnapshotWire(f.pgSnapshot) : null,
+      // Explicit null distinguishes custom providers without a bound from legacy files.
+      walInsertLsn: f.pgSnapshot?.walInsertLsn?.toString(10) ?? null,
     }));
     const payload =
       meta.planSignature !== undefined
@@ -1357,6 +1362,7 @@ export class SqliteIvmStateStore {
       relation: RelationInfo;
       snapshotLsn: string;
       pgSnapshot: PostgresSnapshotWire | null;
+      walInsertLsn?: string | null;
     };
 
     const parsedJson = JSON.parse(row.fences_json) as
@@ -1379,11 +1385,13 @@ export class SqliteIvmStateStore {
             xmin: BigInt(f.pgSnapshot.xmin),
             xmax: BigInt(f.pgSnapshot.xmax),
             xipList: f.pgSnapshot.xip_list.map((x) => BigInt(x)),
+            ...(f.walInsertLsn ? { walInsertLsn: BigInt(f.walInsertLsn) } : {}),
           }
         : undefined,
     }));
 
     return {
+      needsWalBound: rawFences.some(f => f.pgSnapshot && f.walInsertLsn === undefined),
       handle: row.handle,
       queryKey: row.query_key,
       executionMode: row.execution_mode,
