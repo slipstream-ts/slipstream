@@ -26,6 +26,8 @@ const stream = new ShapeStream({
 stream.subscribe(messages => console.log(messages))
 ```
 
+If the app runs on another origin, add its URL to `cors.origins` in `slipstream.config.ts`. A same-origin proxy needs no CORS configuration.
+
 - React 18+ apps can import `useShape` and `useLiveQuery` from `slipstream-ts/react`.
 - Servers can import `startServer` and `defineConfig` from `slipstream-ts/server`.
 - Run `npx slipstream-ts --help` for CLI options. Use `SLIPSTREAM_*` environment variables and `slipstream.config.ts` for access policies, dashboard settings and event hooks.
@@ -160,6 +162,7 @@ import { verifyToken } from "@clerk/backend";
 import { defineConfig } from "slipstream-ts/server";
 
 export default defineConfig({
+  cors: { origins: ["https://app.example.com"] },
   // 1. Verify identity once per request (returning null/false -> 401 Unauthorized)
   async authenticate(request) {
     const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
@@ -200,16 +203,18 @@ export default defineConfig({
 });
 ```
 
-#### Dashboard password and event webhooks
+#### Browser access, dashboard, limits and event webhooks
 
-Add either option to your existing `defineConfig` object. For a server using only `SLIPSTREAM_SECRET`, this example works as a complete `slipstream.config.ts` file. Keep your existing sync authentication in place.
+Add only the options you need to `defineConfig`. Keep your existing sync authorization. The example uses `SLIPSTREAM_SECRET` for sync and requires a separate `DASHBOARD_PASSWORD` environment variable.
 
 ```ts
 import { defineConfig } from "slipstream-ts/server";
 
 export default defineConfig({
   // Keep your existing authenticate and tables options here.
-  dashboardPassword: process.env.DASHBOARD_PASSWORD,
+  cors: { origins: ["https://app.example.com"], credentials: false },
+  dashboard: { enabled: true, password: process.env.DASHBOARD_PASSWORD },
+  limits: { queriesPerIdentity: 512, maxEvaluationMs: 500 },
   async onEvent(event) {
     const url = process.env.OPERATIONS_WEBHOOK;
     if (!url) return;
@@ -239,7 +244,13 @@ With `onEvent` enabled, the server checks the active replication slot on the sch
 
 Use the data for your own metrics, logs or alerts. The server never waits for the returned promise. Keep synchronous work short. Delivery is best effort with no retries. If eight calls are still pending, further notifications are dropped until a call finishes.
 
-`dashboardPassword` enables the dashboard and replaces the server secret for dashboard login only. Use a nonempty printable ASCII password with no leading or trailing spaces. Omit it to keep the server secret as the default. An explicit `SLIPSTREAM_DASHBOARD_SECRET` (or `dashboard.secret` in `startServer`) takes precedence. `SLIPSTREAM_DASHBOARD=off` or `dashboard: false` keeps the dashboard disabled.
+By default, browsers can read responses only from the same origin. For a separate frontend, add its exact origin (scheme, host and port, without a trailing slash) to `cors.origins`. Leave the array empty for a same-origin proxy. Set `cors.credentials` to `true` for cookies. An explicit `["*"]` allows all origins and cannot be combined with credentials. CORS does not authorize sync requests.
+
+The dashboard is off by default. Set `dashboard.enabled` to `true` and supply `dashboard.password` through your secret manager. Use a nonempty printable ASCII password without surrounding spaces. The sync secret never enables the dashboard. Set `dashboard.path` to change the default `/dashboard` route.
+
+Optional `limits` settings override the corresponding live-query environment defaults. Use `maxQueries` for the total cap and `queriesPerIdentity` for callers identified by an auth hook. Shared-secret callers count only toward the total. Use `idleMs`, `expireMs` and `queryGraceMs` for query lifetime, and `maxEvaluationMs`, `maxValueBytes` and `maxBuiltBytes` for evaluation budgets. Values must be nonnegative whole numbers.
+
+**Migration from alpha.3** — Replace `corsOrigin` or `SLIPSTREAM_CORS_ORIGIN` with `cors.origins`. Replace `dashboardPassword`, `dashboard.secret`, `SLIPSTREAM_DASHBOARD` and `SLIPSTREAM_DASHBOARD_SECRET` with the nested dashboard settings. You can still read an existing secret explicitly with `process.env.SLIPSTREAM_DASHBOARD_SECRET`.
 
 ### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
 
@@ -310,11 +321,8 @@ Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables 
 | :--- | :--- | :--- |
 | `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
 | `SLIPSTREAM_CONFIG` | `slipstream.config.ts` | Optional path to in-process server configuration file |
-| `SLIPSTREAM_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
 | `SLIPSTREAM_SECRET` | *(required without a sync policy)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
 | `SLIPSTREAM_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
-| `SLIPSTREAM_DASHBOARD` | on when a secret is set | Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`); any other value stops the server at startup |
-| `SLIPSTREAM_DASHBOARD_SECRET` | `dashboardPassword`, then `SLIPSTREAM_SECRET` | Overrides the dashboard password. Without any password the API answers `401` unless explicitly opened for local development. |
 | `SLIPSTREAM_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP/HTTPS listen port |
 | `SLIPSTREAM_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |

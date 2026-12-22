@@ -29,6 +29,7 @@ import {
 import type { ControlMessage, ShapeLogMessage, PostgresSnapshotWire } from "../types.ts";
 import {
   baseCorsHeaders,
+  type CorsConfig,
   JSON_BATCH_HEADER,
   buildShapeResponseHeadersRecord,
   computeNextLiveCursor,
@@ -216,16 +217,11 @@ export function secretAuthSource(
 export function applyCorsToResponse(
   response: Response,
   requestOrigin: string | null,
-  allowedCorsOrigins: readonly string[] | undefined,
+  policy: CorsConfig | undefined,
   varyAuth = false
 ): Response {
   const headers = new Headers();
-  const cors = allowedCorsOrigins
-    ? baseCorsHeaders(requestOrigin, allowedCorsOrigins)
-    : !response.headers.has("access-control-allow-origin")
-      ? baseCorsHeaders()
-      : null;
-
+  const cors = baseCorsHeaders(requestOrigin, policy);
   response.headers.forEach((value, key) => {
     if (key.toLowerCase() === "set-cookie") return;
     headers.set(key, value);
@@ -233,18 +229,12 @@ export function applyCorsToResponse(
   for (const cookie of response.headers.getSetCookie()) {
     headers.append("set-cookie", cookie);
   }
-  if (cors) {
-    if (allowedCorsOrigins) {
-      headers.delete("access-control-allow-origin");
-      headers.delete("access-control-allow-credentials");
-    }
-    for (const [k, v] of Object.entries(cors)) {
-      if (k === "vary") {
-        appendHeaderToken(headers, "vary", v);
-      } else {
-        headers.set(k, v);
-      }
-    }
+  // Apply the server policy even when a hook supplied its own CORS headers.
+  headers.delete("access-control-allow-origin");
+  headers.delete("access-control-allow-credentials");
+  for (const [key, value] of Object.entries(cors)) {
+    if (key === "vary") appendHeaderToken(headers, key, value);
+    else headers.set(key, value);
   }
   if (varyAuth) {
     appendHeaderToken(headers, "vary", "Authorization");
@@ -259,7 +249,7 @@ export function applyCorsToResponse(
 export function applyCorsToPlan(
   plan: SyncResponsePlan,
   requestOrigin: string | null,
-  allowedCorsOrigins: readonly string[] | undefined
+  policy: CorsConfig | undefined
 ): SyncResponsePlan {
   if (plan.body.kind === "web-response") {
     return {
@@ -270,20 +260,20 @@ export function applyCorsToPlan(
         response: applyCorsToResponse(
           plan.body.response,
           requestOrigin,
-          allowedCorsOrigins
+          policy
         ),
       },
     };
   }
-  if (!allowedCorsOrigins) return plan;
-  const cors = baseCorsHeaders(requestOrigin, allowedCorsOrigins);
   delete plan.headers["access-control-allow-origin"];
   delete plan.headers["access-control-allow-credentials"];
+  if (!policy?.origins?.length) return plan;
+  const cors = baseCorsHeaders(requestOrigin, policy);
   for (const [k, v] of Object.entries(cors)) {
     if (k === "vary") {
       plan.headers["vary"] = mergeHeaderToken(plan.headers["vary"], v);
     } else {
-      plan.headers[k] = v;
+      plan.headers[k] ??= v;
     }
   }
   return plan;

@@ -35,6 +35,7 @@ export const AUTH_GROUP: DocGroup = {
           code: `import { defineConfig } from "slipstream-ts/server";
 
 export default defineConfig({
+  cors: { origins: ["https://app.example.com"] },
   // Verify identity once per request (returning null/false -> 401 Unauthorized)
   async authenticate(request) {
     const user = await verifySession(request);
@@ -122,7 +123,7 @@ export default defineConfig({
           type: "list",
           items: [
             "**File discovery**: Auto-loads `slipstream.config.ts` (or `.mts` / `.js` / `.mjs`) from the working directory. Override with `--config <path>` or `SLIPSTREAM_CONFIG=<path>`, or disable with `SLIPSTREAM_CONFIG=false`.",
-            "**Cookies & CORS**: Set `SLIPSTREAM_CORS_ORIGIN=https://your-app.com` (comma-separated for multiple origins) to enable `Access-Control-Allow-Credentials: true`.",
+            "By default, browsers can read responses only from the same origin. For a separate frontend, add its exact origin (scheme, host and port, without a trailing slash) to `cors.origins`. Leave the array empty for a same-origin proxy. Set `cors.credentials` to `true` for cookies. An explicit `[\"*\"]` allows all origins and cannot be combined with credentials. CORS does not authorize sync requests.",
             "**Private caching**: Authenticated responses default to `Cache-Control: private` so CDNs never mix tenant data.",
             "**Token refresh & handle isolation**: `401`/`403` responses preserve CORS headers for client token refresh, and cross-user `handle` reuse is rejected.",
           ],
@@ -131,11 +132,11 @@ export default defineConfig({
           type: "heading",
           id: "dashboard-and-events",
           level: 2,
-          text: "Dashboard password and event webhooks",
+          text: "Browser access, dashboard, limits and event webhooks",
         },
         {
           type: "paragraph",
-          text: "Add either option to your existing `defineConfig` object. For a server using only `SLIPSTREAM_SECRET`, this example works as a complete `slipstream.config.ts` file. Keep your existing sync authentication in place.",
+          text: "Add only the options you need to `defineConfig`. Keep your existing sync authorization. The example uses `SLIPSTREAM_SECRET` for sync and requires a separate `DASHBOARD_PASSWORD` environment variable.",
         },
         {
           type: "code",
@@ -145,7 +146,9 @@ export default defineConfig({
 
 export default defineConfig({
   // Keep your existing authenticate and tables options here.
-  dashboardPassword: process.env.DASHBOARD_PASSWORD,
+  cors: { origins: ["https://app.example.com"], credentials: false },
+  dashboard: { enabled: true, password: process.env.DASHBOARD_PASSWORD },
+  limits: { queriesPerIdentity: 512, maxEvaluationMs: 500 },
   async onEvent(event) {
     const url = process.env.OPERATIONS_WEBHOOK;
     if (!url) return;
@@ -185,7 +188,11 @@ export default defineConfig({
         },
         {
           type: "paragraph",
-          text: "`dashboardPassword` enables the dashboard and replaces the server secret for dashboard login only. Use a nonempty printable ASCII password with no leading or trailing spaces. Omit it to keep the server secret as the default. An explicit `SLIPSTREAM_DASHBOARD_SECRET` (or `dashboard.secret` in `startServer`) takes precedence. `SLIPSTREAM_DASHBOARD=off` or `dashboard: false` keeps the dashboard disabled.",
+          text: "The dashboard is off by default. Set `dashboard.enabled` to `true` and supply `dashboard.password` through your secret manager. Use a nonempty printable ASCII password without surrounding spaces. The sync secret never enables the dashboard. Set `dashboard.path` to change the default `/dashboard` route.",
+        },
+        {
+          type: "paragraph",
+          text: "Optional `limits` settings override the corresponding live-query environment defaults. Use `maxQueries` for the total cap and `queriesPerIdentity` for callers identified by an auth hook. Shared-secret callers count only toward the total. Use `idleMs`, `expireMs` and `queryGraceMs` for query lifetime, and `maxEvaluationMs`, `maxValueBytes` and `maxBuiltBytes` for evaluation budgets. Values must be nonnegative whole numbers.",
         },
         {
           type: "heading",
