@@ -284,6 +284,8 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
 
   const CHECKS: Check[] = [
     valueQuery("SELECT id, (ARRAY[ch, nm] @> ARRAY['z '::name])::text AS v FROM {t} CROSS JOIN (VALUES ('z '::name)) s(nm)"),
+    shape("greatest(ARRAY[ch], ARRAY['z '::name]) @> ARRAY['z '::name]"),
+    shape("least(ARRAY[ch], '{\"0 \"}'::name[]) @> ARRAY['0 '::name]"),
     shape("ARRAY[ch, NULLIF('z '::name, 'x')] @> ARRAY['z '::name]"),
     rowsWhere("ARRAY[ch, NULLIF('z '::name, 'x')] @> ARRAY['z '::name]"),
     valueOf("(lag(ch, 1, 'z '::name) OVER (PARTITION BY id) = 'z '::name)::text"),

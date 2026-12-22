@@ -501,6 +501,19 @@ const NO_COLUMNS: ColumnMap = new Map();
 const INFO = Symbol("slipstream-ts.nodeInfo");
 type InfoSlot = { key: object; info: NodeInfo };
 
+// Arrays compare as arrays but keep their element's string type for coercion
+// in COALESCE, GREATEST and LEAST. Only char(n) padding is insignificant.
+function arrayInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
+  const elem = arrayElementInfo(node, colMap);
+  return {
+    type: "other",
+    ...(node.kind === "column" ? { collation: elem.collation } : {}),
+    ...(elem.bpchar ? { bpchar: true } : {}),
+    ...(elem.varchar ? { varchar: true } : {}),
+    ...(elem.pgName ? { pgName: true } : {}),
+  };
+}
+
 /** Static type info for `node`, memoized per relation column map. */
 export function nodeInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   const key = colMap ?? NO_COLUMNS;
@@ -573,25 +586,11 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "column": {
       const meta = colMap?.get(node.name);
       if (!meta) return OTHER;
-      if ((meta.dimensions ?? 0) > 0) {
-        // char(n)[] and varchar[] keep their element's flags: `chs = '{"a  "}'` compares the
-        // elements as bpchar.
-        return {
-          type: "other",
-          collation: meta.collation,
-          ...(meta.typeName === "bpchar" ? { bpchar: true as const } : {}),
-          ...(meta.typeName === "varchar" ? { varchar: true as const } : {}),
-        };
-      }
+      if ((meta.dimensions ?? 0) > 0) return arrayInfo(node, colMap);
       return columnValueInfo(meta);
     }
     case "cast": {
-      if (node.isArray) {
-        // `'{"a  "}'::char(3)[]` keeps its element's flags, like a char(n)[] column (#309).
-        if (BPCHAR_NAMES.has(node.targetType)) return { type: "other", bpchar: true };
-        if (VARCHAR_NAMES.has(node.targetType)) return { type: "other", varchar: true };
-        return OTHER;
-      }
+      if (node.isArray) return arrayInfo(node, colMap);
       const inner = nodeInfo(node.expr, colMap);
       const target = castTargetInfo(node.targetType, colMap);
       if (target.type !== "text") return target;
@@ -625,11 +624,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           return withBpcharCompare(comparisonInfo(commonType(l.type, r.type), l, r), l, r);
         case "||": {
           if (isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap)) {
-            // ARRAY[ch] || vc is a char(n)[]: comparisons trim the other side's elements (#309).
-            const elem = arrayElementInfo(node, colMap);
-            if (elem.bpchar) return { type: "other", bpchar: true };
-            if (elem.varchar) return { type: "other", varchar: true };
-            return OTHER;
+            return arrayInfo(node, colMap);
           }
           return { type: "text", collation: l.collation ?? r.collation };
         }
@@ -720,14 +715,8 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "in_subquery":
       return BOOL;
     case "row_tuple":
-    case "array": {
-      // ARRAY[ch] is a char(n)[]: it keeps its elements' flags, like an array cast or column,
-      // so `ARRAY[ch] = '{"a  "}'` compares its elements as bpchar (#309).
-      const elem = arrayElementInfo(node, colMap);
-      if (elem.bpchar) return { type: "other", bpchar: true };
-      if (elem.varchar) return { type: "other", varchar: true };
-      return OTHER;
-    }
+    case "array":
+      return arrayInfo(node, colMap);
     case "call": {
       const args = node.args.map((a) => nodeInfo(a, colMap));
       const firstCollation = args.find((a) => a.collation)?.collation;
