@@ -781,6 +781,13 @@ interface IvmPreparedStmts {
   deleteDistinctEntry: StatementSync;
   deleteDistinctByHandle: StatementSync;
 
+  addPrintFormDelta: StatementSync;
+  deletePrintForm: StatementSync;
+  getPrintForm: StatementSync;
+  getFirstPrintForm: StatementSync;
+  deletePrintFormsOfEntry: StatementSync;
+  deletePrintFormsByHandle: StatementSync;
+
   addTopKEntryDelta: StatementSync;
   deleteTopKEntry: StatementSync;
   scanTopKByCorr: StatementSync;
@@ -920,6 +927,20 @@ export class SqliteIvmStateStore {
         mult INTEGER NOT NULL,
         PRIMARY KEY (handle, op_id, id_key)
       ) WITHOUT ROWID;
+
+      CREATE TABLE IF NOT EXISTS ivm_print_forms (
+        handle TEXT NOT NULL,
+        op_id INTEGER NOT NULL,
+        entry_key TEXT NOT NULL,
+        form_key TEXT NOT NULL,
+        form_json TEXT NOT NULL,
+        mult INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        PRIMARY KEY (handle, op_id, entry_key, form_key)
+      ) WITHOUT ROWID;
+
+      CREATE INDEX IF NOT EXISTS idx_ivm_print_forms_seq
+        ON ivm_print_forms (handle, op_id, entry_key, seq);
 
       CREATE TABLE IF NOT EXISTS ivm_topk_entries (
         handle TEXT NOT NULL,
@@ -1083,6 +1104,33 @@ export class SqliteIvmStateStore {
       `),
       deleteDistinctByHandle: this.db.prepare(`
         DELETE FROM ivm_distinct_entries WHERE handle = ?
+      `),
+
+      addPrintFormDelta: this.db.prepare(`
+        INSERT INTO ivm_print_forms (handle, op_id, entry_key, form_key, form_json, mult, seq)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (handle, op_id, entry_key, form_key) DO UPDATE SET
+          mult = ivm_print_forms.mult + excluded.mult
+        RETURNING mult
+      `),
+      deletePrintForm: this.db.prepare(`
+        DELETE FROM ivm_print_forms
+        WHERE handle = ? AND op_id = ? AND entry_key = ? AND form_key = ?
+      `),
+      getPrintForm: this.db.prepare(`
+        SELECT form_json, mult FROM ivm_print_forms
+        WHERE handle = ? AND op_id = ? AND entry_key = ? AND form_key = ?
+      `),
+      getFirstPrintForm: this.db.prepare(`
+        SELECT form_key, form_json FROM ivm_print_forms
+        WHERE handle = ? AND op_id = ? AND entry_key = ? AND mult > 0
+        ORDER BY seq LIMIT 1
+      `),
+      deletePrintFormsOfEntry: this.db.prepare(`
+        DELETE FROM ivm_print_forms WHERE handle = ? AND op_id = ? AND entry_key = ?
+      `),
+      deletePrintFormsByHandle: this.db.prepare(`
+        DELETE FROM ivm_print_forms WHERE handle = ?
       `),
 
       addTopKEntryDelta: this.db.prepare(`
@@ -1408,6 +1456,7 @@ export class SqliteIvmStateStore {
       this.stmts.deleteIndexPresenceByHandle.run(handle);
       this.stmts.deleteGroupAccByHandle.run(handle);
       this.stmts.deleteDistinctByHandle.run(handle);
+      this.stmts.deletePrintFormsByHandle.run(handle);
       this.stmts.deleteTopKByHandle.run(handle);
       this.stmts.deleteOutputsByHandle.run(handle);
       this.stmts.removeSharedKeySubsByQuery.run(handle);
@@ -1538,6 +1587,7 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_index_presence;
         DELETE FROM ivm_group_acc;
         DELETE FROM ivm_distinct_entries;
+        DELETE FROM ivm_print_forms;
         DELETE FROM ivm_topk_entries;
         DELETE FROM ivm_output_entries;
         DELETE FROM ivm_shared_key_subs;
@@ -1834,11 +1884,69 @@ export class SqliteIvmStateStore {
     return null;
   }
 
+  // --------------------------------------------------------------------------
+  // Printed forms of equal keys (char(n) values differing only in padding, #309)
+  // --------------------------------------------------------------------------
+
+  /**
+   * Adds `diff` rows to one printed form of an entry (a DISTINCT key or a group), one indexed
+   * row per form, so a delta touches only its own forms however many an entry has. Charges
+   * a form's row to the materialized state while it is stored.
+   */
+  /**
+   * Orders printed forms by when they were first stored (a form that replaces the shown one
+   * is the oldest left, as Postgres keeps the first row it saw); seeded from the clock so it
+   * keeps growing across restarts.
+   */
+  private printFormSeq = Date.now() * 1000;
+
+  public addPrintForm(
+    handle: string,
+    opId: number,
+    entryKey: string,
+    formKey: string,
+    formJson: string,
+    diff: number,
+    chargeMaterializedState?: (deltaUnits: number) => void
+  ): void {
+    if (diff === 0) return;
+    const row = this.stmts.addPrintFormDelta.get(handle, opId, entryKey, formKey, formJson, diff, this.printFormSeq++) as
+      | { mult: number }
+      | undefined;
+    const next = row?.mult ?? diff;
+    const units = Math.max(1, Math.ceil((entryKey.length + formKey.length + formJson.length) / 256));
+    if (next === diff) chargeMaterializedState?.(units);
+    if (next === 0) {
+      this.stmts.deletePrintForm.run(handle, opId, entryKey, formKey);
+      chargeMaterializedState?.(-units);
+    }
+  }
+
+  /** A printed form's payload while it has rows. */
+  public getPrintForm(handle: string, opId: number, entryKey: string, formKey: string): string | undefined {
+    const row = this.stmts.getPrintForm.get(handle, opId, entryKey, formKey) as
+      | { form_json: string; mult: number }
+      | undefined;
+    return row && row.mult > 0 ? row.form_json : undefined;
+  }
+
+  /** The printed form of an entry stored first among those that have rows. */
+  public firstPrintForm(handle: string, opId: number, entryKey: string): { formKey: string; formJson: string } | undefined {
+    const row = this.stmts.getFirstPrintForm.get(handle, opId, entryKey) as
+      | { form_key: string; form_json: string }
+      | undefined;
+    return row ? { formKey: row.form_key, formJson: row.form_json } : undefined;
+  }
+
+  public deletePrintForms(handle: string, opId: number, entryKey: string): void {
+    this.stmts.deletePrintFormsOfEntry.run(handle, opId, entryKey);
+  }
+
   /**
    * `applyDistinctDelta` for a key whose payloads can print differently (char(n) values that
    * differ only in padding, #309): counts each printed form (`repKey`) with one payload, and
    * when the shown form loses its last row, retracts it and shows a surviving form.
-   * The entry is `[shownRepKey, [repKey, payloadJson, count][]]`.
+   * The entry holds the shown form's key; the forms are rows of `ivm_print_forms`.
    */
   public applyDistinctRepDelta<V>(
     handle: string,
@@ -1846,41 +1954,30 @@ export class SqliteIvmStateStore {
     idKey: string,
     repKey: string,
     incomingPayload: V,
-    diff: number
+    diff: number,
+    chargeMaterializedState?: (deltaUnits: number) => void
   ): Array<[V, 1 | -1]> {
     if (diff === 0) return [];
     const existing = this.stmts.getDistinctEntry.get(handle, opId, idKey) as
       | { val_json: string; mult: number }
       | undefined;
-    const [prevShown, prevReps] = existing
-      ? (JSON.parse(existing.val_json) as [string | null, Array<[string, string, number]>])
-      : [null, []];
-    const reps = new Map<string, { json: string; n: number }>();
-    for (const [k, json, n] of prevReps) reps.set(k, { json, n });
-    const oldShown = (existing?.mult ?? 0) > 0 && prevShown !== null ? reps.get(prevShown) : undefined;
-    const oldShownJson = oldShown?.json;
-    const r = reps.get(repKey);
-    if (r) r.n += diff;
-    else reps.set(repKey, { json: encodeIvmValue(incomingPayload), n: diff });
-    if (reps.get(repKey)!.n === 0) reps.delete(repKey);
-    const nextMult = (existing?.mult ?? 0) + diff;
-    let shown: string | null = null;
+    const prevShown = existing ? (JSON.parse(existing.val_json) as string | null) : null;
+    const oldMult = existing?.mult ?? 0;
+    const oldShownJson = oldMult > 0 && prevShown !== null ? this.getPrintForm(handle, opId, idKey, prevShown) : undefined;
+    this.addPrintForm(handle, opId, idKey, repKey, encodeIvmValue(incomingPayload), diff, chargeMaterializedState);
+    const nextMult = oldMult + diff;
+    let shown: { formKey: string; formJson: string } | undefined;
     if (nextMult > 0) {
-      if (prevShown !== null && (reps.get(prevShown)?.n ?? 0) > 0) shown = prevShown;
-      else for (const [k, e] of reps) if (e.n > 0) { shown = k; break; }
+      const kept = prevShown !== null ? this.getPrintForm(handle, opId, idKey, prevShown) : undefined;
+      shown = kept !== undefined ? { formKey: prevShown!, formJson: kept } : this.firstPrintForm(handle, opId, idKey);
     }
-    if (nextMult === 0 && reps.size === 0) {
+    // With no rows the entry shows nothing; its forms' counts stay in their own rows.
+    if (nextMult === 0) {
       if (existing) this.stmts.deleteDistinctEntry.run(handle, opId, idKey);
     } else {
-      this.stmts.upsertDistinctEntry.run(
-        handle,
-        opId,
-        idKey,
-        JSON.stringify([shown, [...reps].map(([k, e]) => [k, e.json, e.n])]),
-        nextMult
-      );
+      this.stmts.upsertDistinctEntry.run(handle, opId, idKey, JSON.stringify(shown?.formKey ?? null), nextMult);
     }
-    const newShownJson = shown !== null ? reps.get(shown)!.json : undefined;
+    const newShownJson = shown?.formJson;
     if (oldShownJson === newShownJson) return [];
     const out: Array<[V, 1 | -1]> = [];
     if (oldShownJson !== undefined) out.push([decodeIvmValue<V>(oldShownJson), -1]);
@@ -2632,9 +2729,9 @@ function finalizeAlgebraicAccValue(
 
 /**
  * A group's metadata: correlation key, key values as sent, correlation values; with char(n)
- * keys also each printed form with its row count and the one sent.
+ * keys also the key of the printed form sent (the forms are rows of `ivm_print_forms`).
  */
-type GroupMeta = [string, unknown[], unknown[], Array<[string, unknown[], number]>?, string?];
+type GroupMeta = [string, unknown[], unknown[], (string | null)?];
 
 /**
  * **True `O(1)` SQLite Algebraic Ring Group-By Operator** (explicit `GROUP BY` & ungrouped global aggregates).
@@ -2842,25 +2939,23 @@ export function createSqliteAlgebraicGroupByOperator(options: {
               : [batch.corrKey, batch.gVals, batch.corrVals];
           if (hasPaddedGroups) {
             // Equal char(n) keys printed differently share the group: it is sent as one of the
-            // rows still in it prints it, the one sent so far while it stays.
+            // rows still in it prints it, the one sent so far while it stays. Each printed form
+            // is its own indexed row, so a delta reads and writes only the forms it touches.
             const prevMeta = prev ? decodeIvmValue<GroupMeta>(prev.metaJson) : undefined;
-            const reps = new Map<string, { gVals: unknown[]; n: number }>();
-            for (const [k, g, n] of prevMeta?.[3] ?? []) reps.set(k, { gVals: g, n });
             for (const [k, d] of batch.reps) {
-              const r = reps.get(k);
-              if (r) r.n += d.n;
-              else reps.set(k, { gVals: d.gVals, n: d.n });
+              const formJson = encodeIvmValue(d.gVals);
+              chargeWork?.(Math.max(1, Math.ceil((k.length + formJson.length) / 256)));
+              store.addPrintForm(handle, opId, gKey, k, formJson, d.n, chargeMaterializedState);
             }
-            for (const [k, r] of reps) if (r.n <= 0) reps.delete(k);
-            const shownKey = prevMeta?.[4];
+            const shownKey = prevMeta?.[3] ?? undefined;
+            const keptJson = shownKey !== undefined ? store.getPrintForm(handle, opId, gKey, shownKey) : undefined;
             const shown =
-              (shownKey !== undefined && reps.has(shownKey) ? shownKey : undefined) ?? reps.keys().next().value;
+              keptJson !== undefined ? { formKey: shownKey!, formJson: keptJson } : store.firstPrintForm(handle, opId, gKey);
             meta = [
               meta[0],
-              shown !== undefined ? reps.get(shown)!.gVals : meta[1],
+              shown !== undefined ? decodeIvmValue<unknown[]>(shown.formJson) : meta[1],
               meta[2],
-              [...reps].map(([k, r]): [string, unknown[], number] => [k, r.gVals, r.n]),
-              shown,
+              shown?.formKey ?? null,
             ];
           }
 
@@ -2881,6 +2976,7 @@ export function createSqliteAlgebraicGroupByOperator(options: {
             if (prev) {
               store.deleteGroupAccumulator(handle, opId, gKey);
             }
+            if (hasPaddedGroups) store.deletePrintForms(handle, opId, gKey);
             continue;
           }
 
@@ -3820,9 +3916,10 @@ export function createSqliteDistinctOperator<K, V>(
   opId: number,
   by: (item: KeyValue<K, V>) => unknown,
   chargeWork?: (units: number) => void,
-  rep?: (payload: V) => string
+  rep?: (payload: V) => string,
+  chargeMaterializedState?: (deltaUnits: number) => void
 ): PipedOperator<KeyValue<K, V>, KeyValue<number, V>> {
-  if (rep) return createSqliteRepDistinctOperator(store, handle, opId, by, rep, chargeWork);
+  if (rep) return createSqliteRepDistinctOperator(store, handle, opId, by, rep, chargeWork, chargeMaterializedState);
   return (stream) => {
     const reader = stream.connectReader();
     const outStream = stream.graph.newInput<KeyValue<number, V>>();
@@ -3891,7 +3988,8 @@ function createSqliteRepDistinctOperator<K, V>(
   opId: number,
   by: (item: KeyValue<K, V>) => unknown,
   rep: (payload: V) => string,
-  chargeWork?: (units: number) => void
+  chargeWork?: (units: number) => void,
+  chargeMaterializedState?: (deltaUnits: number) => void
 ): PipedOperator<KeyValue<K, V>, KeyValue<number, V>> {
   return (stream) => {
     const reader = stream.connectReader();
@@ -3925,7 +4023,7 @@ function createSqliteRepDistinctOperator<K, V>(
           const ordered = [...forms].sort((a, b) => b[1].diff - a[1].diff);
           for (const [repKey, { payload, diff }] of ordered) {
             if (diff === 0) continue;
-            for (const [p, d] of store.applyDistinctRepDelta<V>(handle, opId, idKey, repKey, payload, diff)) {
+            for (const [p, d] of store.applyDistinctRepDelta<V>(handle, opId, idKey, repKey, payload, diff, chargeMaterializedState)) {
               const k = encodeIvmValue(p);
               const e = net.get(k);
               if (e) e.diff += d;

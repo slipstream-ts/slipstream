@@ -582,7 +582,8 @@ function createSqliteOperatorBackend(
         id,
         by,
         chargeWork,
-        rep
+        rep,
+        chargeMaterializedState
       );
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
@@ -3446,6 +3447,12 @@ function combineStreamsWithJoin(
     arrayType?: string;
     /** The merged column holds rows with padded char(n) fields, as its inputs do. */
     padShape?: PadShape;
+    /**
+     * The inputs hold rows of different field types (a FULL JOIN can merge ROW(1, ch) with
+     * ROW(2, t)): each side's value is held as compared, without its padding, under no shape.
+     */
+    leftShape?: PadShape;
+    rightShape?: PadShape;
   }> = [];
 
   if (usingCols && usingCols.length > 0) {
@@ -3485,7 +3492,7 @@ function combineStreamsWithJoin(
         ...(varchar ? { varchar } : {}),
         ...(trimRight ? { trimRight } : {}),
         ...(arrayType ? { arrayType } : {}),
-        ...withPadShape(typeof lRes.padShape === "object" ? lRes.padShape : typeof rRes.padShape === "object" ? rRes.padShape : undefined),
+        ...usingPadShapes(lRes.padShape, rRes.padShape),
       });
     }
   }
@@ -3570,7 +3577,14 @@ function combineStreamsWithJoin(
       const spec = usingResolved[u]!;
       const lv = lTup ? lTup[spec.leftIdx] : null;
       const rv = rTup ? rTup[spec.rightIdx] : null;
-      out[u] = lv !== null && lv !== undefined ? lv : spec.trimRight ? trimBpcharValue(rv ?? null) : (rv ?? null);
+      out[u] =
+        lv !== null && lv !== undefined
+          ? spec.leftShape !== undefined ? applyPadShape(spec.leftShape, lv) : lv
+          : spec.trimRight
+            ? trimBpcharValue(rv ?? null)
+            : spec.rightShape !== undefined
+              ? applyPadShape(spec.rightShape, rv ?? null)
+              : (rv ?? null);
     }
     for (let i = 0; i < leftNonInternalSlots.length; i++) {
       const origIdx = leftNonInternalSlots[i]!.index;
@@ -6234,4 +6248,19 @@ function extractCorrKeyFromTuple(
     return idx !== undefined ? tuple[idx] : null;
   });
   return canonicalTupleKey(vals);
+}
+
+/**
+ * The padding shape of a USING column merged from two row columns: theirs when both agree;
+ * otherwise none, each side's rows settled with their own shape (`leftShape`, `rightShape`).
+ */
+function usingPadShapes(
+  l: PadShape | undefined,
+  r: PadShape | undefined
+): { padShape?: PadShape; leftShape?: PadShape; rightShape?: PadShape } {
+  const ls = typeof l === "object" ? l : undefined;
+  const rs = typeof r === "object" ? r : undefined;
+  if (ls === undefined && rs === undefined) return {};
+  if (JSON.stringify(ls ?? null) === JSON.stringify(rs ?? null)) return { padShape: ls };
+  return { ...(ls ? { leftShape: ls } : {}), ...(rs ? { rightShape: rs } : {}) };
 }

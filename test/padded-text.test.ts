@@ -378,6 +378,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     rowsWhere("vc NOT BETWEEN SYMMETRIC ch AND 'a'::text"),
     rowsWhere("id NOT BETWEEN SYMMETRIC NULL::int AND 5"),
     query("SELECT id FROM {t} JOIN (SELECT k AS ch FROM {u}) s USING (ch) WHERE ch = 'a'"),
+    // A FULL JOIN USING merges rows of different field types: each side keeps its own padding rule.
+    valueQuery("SELECT coalesce(a.id, b.id + 100) AS id, (r = ROW(2, 'a '::text))::text AS v FROM (SELECT id, ROW(1, ch) AS r FROM {t} WHERE id = 10) a FULL JOIN (SELECT id, ROW(2, t) AS r FROM {t} WHERE id = 10) b USING (r)"),
+    valueQuery("SELECT coalesce(a.id, b.id + 100) AS id, (r = ROW(1, 'a'::char(3)))::text AS v FROM (SELECT id, ROW(1, ch) AS r FROM {t} WHERE id = 10) a FULL JOIN (SELECT id, ROW(2, t) AS r FROM {t} WHERE id = 10) b USING (r)"),
+    valueQuery("SELECT coalesce(a.id, b.id + 100) AS id, (r = ROW(1, 'a '::text))::text AS v FROM (SELECT id, ROW(1, t) AS r FROM {t} WHERE id = 10) a FULL JOIN (SELECT id, ROW(2, ch) AS r FROM {t} WHERE id = 10) b USING (r)"),
     query("SELECT id FROM {t} JOIN (SELECT k AS ch FROM {u}) s USING (ch) WHERE ch LIKE 'a  '"),
     {
       label: "live query of a char(n) USING column",
