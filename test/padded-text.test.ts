@@ -283,6 +283,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
   });
 
   const CHECKS: Check[] = [
+    shape("ARRAY[ch, NULLIF('z '::name, 'x')] @> ARRAY['z '::name]"),
+    rowsWhere("ARRAY[ch, NULLIF('z '::name, 'x')] @> ARRAY['z '::name]"),
+    valueOf("(lag(ch, 1, 'z '::name) OVER (PARTITION BY id) = 'z '::name)::text"),
+    valueOf("lead(ch, 1, 'z '::name) OVER (ORDER BY id)"),
     valueOf(`(to_json(CASE WHEN id = 10 THEN ROW(ch) ELSE ROW(t) END)::text LIKE '%"a  "%')::text`),
     valueOf(`(to_json(COALESCE(ROW(ch), ROW(t)))::text LIKE '%"a  "%')::text`),
     shape("ARRAY[ch, 'z '::name] @> ARRAY['z '::name]"),

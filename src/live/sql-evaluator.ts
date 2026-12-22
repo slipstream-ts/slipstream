@@ -1466,18 +1466,8 @@ function kindOfTypeName(t: string | undefined): ResolvedStringKind {
   return n === "bpchar" || n === "varchar" || n === "name" ? n : "other";
 }
 
-// bpchar and varchar convert implicitly to name, but name cannot convert back to bpchar.
 function commonStringKind(nodes: readonly (Node | undefined)[], ctx: EvalContext): ResolvedStringKind {
-  let first: ResolvedStringKind | undefined;
-  for (const node of nodes) {
-    if (!node) continue;
-    const kind = resolvedStringKind(node, ctx);
-    if (kind === "unknown") continue;
-    if (kind === "name") return kind;
-    first ??= kind;
-    if (first === "other") break;
-  }
-  return first ?? "other";
+  return commonKind(nodes.flatMap((n) => n ? [resolvedStringKind(n, ctx)] : []));
 }
 
 /** CASE considers ELSE first when choosing a common type. */
@@ -1516,7 +1506,10 @@ function computeStringKind(node: Node, ctx: EvalContext): ResolvedStringKind {
   // NULLIF returns the first argument of its implied `=`, converted to the type that compares
   // in: NULLIF(ch, 'z'::text) is text, NULLIF(vc, ch) bpchar.
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
-    return comparesAsBpchar(node.A_Expr.lexpr, node.A_Expr.rexpr, ctx) ? "bpchar" : "other";
+    const { lexpr, rexpr } = node.A_Expr;
+    const first = resolvedStringKind(lexpr, ctx);
+    if (first === "name" || (first === "unknown" && resolvedStringKind(rexpr, ctx) === "name")) return "name";
+    return comparesAsBpchar(lexpr, rexpr, ctx) ? "bpchar" : "other";
   }
   // chs[1] is an element of a char(n)[]: a bpchar value.
   if ("A_Indirection" in node && node.A_Indirection && subscriptKind(node.A_Indirection) === "element") {
@@ -2318,9 +2311,9 @@ export function evalSubLinkResult(
  * String kind of each output column of an `IN (SELECT ...)` / `op ANY|ALL (SELECT ...)`
  * subquery, recorded when it is compiled. The subquery's bpchar values arrive trimmed.
  */
-const SUBLINK_OUTPUT_KINDS = new WeakMap<SubLink, readonly StringKind[]>();
+const SUBLINK_OUTPUT_KINDS = new WeakMap<SubLink, readonly ResolvedStringKind[]>();
 /** The element kinds of a subquery's char(n)[] / varchar[] output columns. */
-const SUBLINK_OUTPUT_ARRAY_KINDS = new WeakMap<SubLink, readonly StringKind[]>();
+const SUBLINK_OUTPUT_ARRAY_KINDS = new WeakMap<SubLink, readonly ResolvedStringKind[]>();
 
 /** The pad shape of a subquery's first output column when it is a row with char(n) fields. */
 const SUBLINK_OUTPUT_SHAPES = new WeakMap<SubLink, PadShape>();
@@ -2338,15 +2331,11 @@ export function recordSubLinkCorrelation(subLink: SubLink, readsOuterColumns: bo
 }
 
 export function recordSubLinkOutputKinds(subLink: SubLink, typeNames: readonly (string | undefined)[]): void {
-  const kinds = typeNames.map((t): StringKind => {
-    const n = t?.toLowerCase();
-    return isBpcharTypeName(n) ? "bpchar" : n === "varchar" ? "varchar" : "other";
-  });
+  const kinds = typeNames.map(kindOfTypeName);
   if (kinds.some((k) => k !== "other")) SUBLINK_OUTPUT_KINDS.set(subLink, kinds);
-  const arrayKinds = typeNames.map((t): StringKind => {
-    const n = t?.toLowerCase();
-    return n === "bpchar[]" || n === "_bpchar" ? "bpchar" : n === "varchar[]" || n === "_varchar" ? "varchar" : "other";
-  });
+  const arrayKinds = typeNames.map((t) =>
+    kindOfTypeName(t?.endsWith("[]") ? t.slice(0, -2) : t?.startsWith("_") ? t.slice(1) : undefined)
+  );
   if (arrayKinds.some((k) => k !== "other")) SUBLINK_OUTPUT_ARRAY_KINDS.set(subLink, arrayKinds);
 }
 
@@ -2372,7 +2361,7 @@ function subLinkBpcharPlan(
     const array = arrays && arrays[i] !== "other";
     const lk = array ? arrayStringKind(n, ctx) : n ? stringKindOf(n, ctx) : "other";
     const rk = (array ? arrays : outKinds)?.[i] ?? "other";
-    const bp = (lk === "bpchar" && rk !== "other") || (rk === "bpchar" && lk !== "other");
+    const bp = (lk === "bpchar" && rk !== "other" && rk !== "name") || (rk === "bpchar" && lk !== "other");
     const trim = bp && (array ? "bpchar[]" : "bpchar");
     lhs.push(trim);
     rhs.push(rk !== "bpchar" && trim);
@@ -2598,11 +2587,11 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
 }
 
 /**
- * The common string kind of array parts taken in order: the first typed one's, except that
+ * The common string kind of scalars or array elements taken in order: the first typed one's, except that
  * bpchar and varchar give way to name, which they convert to implicitly but not back
  * (ARRAY[ch, nm] and chs || nms are name[]).
  */
-function commonArrayKind(kinds: readonly ResolvedStringKind[]): ResolvedStringKind {
+function commonKind(kinds: readonly ResolvedStringKind[]): ResolvedStringKind {
   const first = kinds.find((k) => k !== "unknown");
   if (first === undefined) return "other";
   return (first === "bpchar" || first === "varchar") && kinds.includes("name") ? "name" : first;
@@ -2612,7 +2601,6 @@ function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): Reso
   if (!node) return "other";
   if ("A_Const" in node && node.A_Const) return node.A_Const.sval !== undefined ? "unknown" : "other";
   if ("ParamRef" in node && node.ParamRef) return "unknown";
-  const kindOf = (t: string | undefined): ResolvedStringKind => kindOfTypeName(t);
   // An aggregate or window result (min(chs), first_value(chs) OVER ...) has its slot's type.
   const mapped = "SubLink" in node ? undefined : ctx.sublinkSlotMap?.get(node);
   if (mapped !== undefined) {
@@ -2622,13 +2610,13 @@ function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): Reso
   if ("TypeCast" in node && node.TypeCast) {
     const tn = node.TypeCast.typeName;
     if (!tn?.arrayBounds?.length) return "other";
-    return kindOf(extractQualifiedNameLast(tn.names)?.toLowerCase());
+    return kindOfTypeName(extractQualifiedNameLast(tn.names)?.toLowerCase());
   }
   if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
     // ARRAY(SELECT ch ...) is a char(n)[], ARRAY(SELECT vc ...) a varchar[].
     // ARRAY(SELECT chs ...) of a char(n)[] column is a char(n)[][].
     const k = SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0] ?? SUBLINK_OUTPUT_ARRAY_KINDS.get(node.SubLink)?.[0];
-    return k === "bpchar" || k === "varchar" ? k : "other";
+    return k ?? "other";
   }
   // A scalar subquery of a char(n)[] column is a char(n)[].
   if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
@@ -2652,7 +2640,7 @@ function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): Reso
       }
       kinds.push(k);
     }
-    return commonArrayKind(kinds);
+    return commonKind(kinds);
   }
   // COALESCE, GREATEST/LEAST and CASE (ELSE first) take their first typed branch's type, as
   // for scalars; NULLIF its first argument's. coalesce(chs, chs) is a bpchar[].
@@ -2663,7 +2651,7 @@ function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): Reso
       if (!b || ("A_Const" in b && b.A_Const?.isnull)) continue;
       kinds.push(resolvedArrayStringKind(b, ctx));
     }
-    return commonArrayKind(kinds);
+    return commonKind(kinds);
   }
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
     const k = resolvedArrayStringKind(node.A_Expr.lexpr, ctx);
@@ -2677,7 +2665,7 @@ function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): Reso
     const lk = resolvedArrayStringKind(l, ctx);
     const rk = resolvedArrayStringKind(r, ctx);
     if ((lk === "other" || lk === "unknown") && (rk === "other" || rk === "unknown")) return "other";
-    return commonArrayKind([lk === "other" ? resolvedStringKind(l, ctx) : lk, rk === "other" ? resolvedStringKind(r, ctx) : rk]);
+    return commonKind([lk === "other" ? resolvedStringKind(l, ctx) : lk, rk === "other" ? resolvedStringKind(r, ctx) : rk]);
   }
   if ("FuncCall" in node && node.FuncCall) {
     const fc = node.FuncCall;
@@ -2693,8 +2681,8 @@ function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): Reso
     if (!res || (res.kind !== "local" && res.kind !== "outer")) return "other";
     const t = res.typeName?.toLowerCase();
     if (t === undefined) return "other";
-    if (t.startsWith("_")) return kindOf(t.slice(1));
-    if (t.endsWith("[]")) return kindOf(t.slice(0, -2));
+    if (t.startsWith("_")) return kindOfTypeName(t.slice(1));
+    if (t.endsWith("[]")) return kindOfTypeName(t.slice(0, -2));
     return "other";
   }
   return "other";
@@ -3403,20 +3391,13 @@ export function valueReturningStringType(fc: FuncCall, ctx: EvalContext): string
   const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
   if (!VALUE_RETURNING_FNS.has(name)) return undefined;
   const args = fc.args ?? [];
-  // lag/lead(x, n, default) take the first typed of x and default.
-  const candidates = name === "lag" || name === "lead" ? [args[0], args[2]] : [args[0]];
-  for (const a of candidates) {
-    if (!a) continue;
-    const k = stringKindOf(a, ctx);
-    if (k === "bpchar") return k;
-    // min/max have no varchar version: min(vc) is min(text), a text (window value functions
-    // are polymorphic and keep varchar).
-    if (k === "varchar") return name === "min" || name === "max" ? undefined : k;
-    const ak = arrayStringKind(a, ctx);
-    if (ak === "bpchar" || ak === "varchar") return `${ak}[]`;
-    if (k !== "unknown") return undefined;
-  }
-  return undefined;
+  // LAG and LEAD choose one result type for both the value and the default.
+  const candidates = (name === "lag" || name === "lead") && args[2] ? [args[0], args[2]] : [args[0]];
+  const kind = commonStringKind(candidates, ctx);
+  if (kind === "bpchar" || kind === "name") return kind;
+  if (kind === "varchar") return name === "min" || name === "max" ? undefined : kind;
+  const element = commonKind(candidates.map((a) => resolvedArrayStringKind(a, ctx)));
+  return element === "other" ? undefined : `${element}[]`;
 }
 
 /**
@@ -3451,10 +3432,10 @@ export function aggregateResultStringType(fc: FuncCall, ctx: EvalContext): strin
   if (extractQualifiedNameLast(fc.funcname).toLowerCase() !== "array_agg") return undefined;
   const a = fc.args?.[0];
   if (!a) return undefined;
-  const k = stringKindOf(a, ctx);
-  if (k === "bpchar" || k === "varchar") return `${k}[]`;
-  const ak = arrayStringKind(a, ctx);
-  return ak === "bpchar" || ak === "varchar" ? `${ak}[]` : undefined;
+  const k = resolvedStringKind(a, ctx);
+  if (k === "bpchar" || k === "varchar" || k === "name") return `${k}[]`;
+  const ak = resolvedArrayStringKind(a, ctx);
+  return ak === "bpchar" || ak === "varchar" || ak === "name" ? `${ak}[]` : undefined;
 }
 
 /**

@@ -773,6 +773,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
             domain,
             collation: firstCollation,
             ...(enumType ? { enumType } : {}),
+            ...(first?.pgName || (a === "unknown" && second?.pgName) ? { pgName: true } : {}),
             // ... and so is its string type: NULLIF(ch, 'z'::text) is text, NULLIF(vc, ch) bpchar.
             ...(first && second && comparesAsBpchar(first, second)
               ? { bpchar: true as const, bpcharCompare: true as const }
