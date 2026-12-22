@@ -6,7 +6,7 @@ import path from "node:path";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
 import { parseDashboardSwitch } from "../src/cli.ts";
-import { defineAuth, normalizeSlipstreamAuth, startServer, type DashboardStats, type SlipstreamEvent } from "../src/index.ts";
+import { defineConfig, normalizeSlipstreamAuth, startServer, type DashboardStats, type SlipstreamEvent } from "../src/index.ts";
 import type { RelationInfo, SnapshotProvider, TableSnapshot } from "../src/types.ts";
 
 const ITEMS_RELATION: RelationInfo = {
@@ -199,10 +199,10 @@ describe("Built-in /dashboard status page", () => {
   });
 
 
-  it("uses defineAuth's dashboard password separately from the API secret", async () => {
+  it("uses defineConfig's dashboard password separately from the API secret", async () => {
     const server = await startServer({
       port: 0, secret: "api-only",
-      auth: defineAuth({ dashboardPassword: "operator-only" }),
+      auth: defineConfig({ dashboardPassword: "operator-only" }),
       snapshotProvider: makeFakeSnapshotProvider([]),
     });
     try {
@@ -226,7 +226,7 @@ describe("Built-in /dashboard status page", () => {
     const events: Extract<SlipstreamEvent, { type: "memory_pressure" | "disk_pressure" }>[] = [];
     const server = await startServer({
       port: 0,
-      auth: defineAuth({
+      auth: defineConfig({
         tables: { items: { public: true } },
         dashboardPassword: "private-dashboard",
         onEvent(event) {
@@ -275,7 +275,7 @@ describe("Built-in /dashboard status page", () => {
     const blocked = new Promise<void>((resolve) => { release = resolve; });
     const server = await startServer({
       port: 0, secret: "api-only",
-      auth: defineAuth({ onEvent() { calls++; return blocked; } }),
+      auth: defineConfig({ onEvent() { calls++; return blocked; } }),
       snapshotProvider: makeFakeSnapshotProvider([]),
     });
     try {
@@ -302,7 +302,7 @@ describe("Built-in /dashboard status page", () => {
       port: 0,
       allowUnauthenticatedSync: true,
       dashboard: { allowUnauthenticated: true },
-      auth: defineAuth({ dashboardPassword: "dev-dashboard", onEvent() {} }),
+      auth: defineConfig({ dashboardPassword: "dev-dashboard", onEvent() {} }),
       snapshotProvider: makeFakeSnapshotProvider([]),
     });
     try {
@@ -323,7 +323,7 @@ describe("Built-in /dashboard status page", () => {
     assert.throws(() => normalizeSlipstreamAuth({ tables: {}, dashboardPassword: "  " }), /dashboardPassword/);
     assert.throws(() => normalizeSlipstreamAuth({ onEvent: 1 as never }), /onEvent/);
     await assert.rejects(startServer({
-      auth: defineAuth({ onEvent: () => {} }),
+      auth: defineConfig({ onEvent: () => {} }),
       snapshotProvider: makeFakeSnapshotProvider([]),
     }), /do not authorize sync/);
   });
@@ -333,7 +333,7 @@ describe("Built-in /dashboard status page", () => {
       port: 0,
       secret: "shape-secret",
       dashboard: { secret: "dash-only-secret", allowUnauthenticated: true },
-      auth: defineAuth({ dashboardPassword: "from-auth" }),
+      auth: defineConfig({ dashboardPassword: "from-auth" }),
       snapshotProvider: makeFakeSnapshotProvider([]),
     });
     try {
@@ -408,7 +408,7 @@ describe("Built-in /dashboard status page", () => {
         DATABASE_URL: "postgres://nobody@127.0.0.1:1/none",
         SLIPSTREAM_SECRET: "s3cr3t",
         SLIPSTREAM_DASHBOARD: "disabled",
-        SLIPSTREAM_AUTH: "",
+        SLIPSTREAM_CONFIG: "",
       },
       cwd: os.tmpdir(),
       encoding: "utf8",

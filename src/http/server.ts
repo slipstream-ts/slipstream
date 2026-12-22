@@ -65,7 +65,7 @@ import {
   type SlipstreamResponsePlan,
 } from "./handler.ts";
 import {
-  loadSlipstreamAuthFile,
+  loadSlipstreamConfigFile,
   normalizeSlipstreamAuth,
   type SlipstreamAuthConfig,
   type NormalizedSlipstreamAuth,
@@ -188,10 +188,10 @@ export interface SlipstreamServerConfig {
   /** Most new shapes and live queries waiting for a snapshot slot at once (default 16 per slot). */
   maxQueuedSnapshots?: number;
   auth?: SlipstreamAuthConfig;
-  /** Permit a settings-only auth file without sync credentials for local development.
+  /** Permit a settings-only config file without sync credentials for local development.
    * Does not bypass configured policies, server secrets or dashboard passwords. */
   allowUnauthenticatedSync?: boolean;
-  authFile?: string;
+  configFile?: string;
   corsOrigin?: string | readonly string[];
   authorizeRequest?: SlipstreamHttpHandlerOptions["authorizeRequest"];
   authorizeQuery?: SlipstreamLiveQueryAuthFn;
@@ -286,8 +286,8 @@ export async function startServer(
   }
   const resolvedAuth: NormalizedSlipstreamAuth | undefined = config.auth
     ? normalizeSlipstreamAuth(config.auth)
-    : config.authFile
-      ? await loadSlipstreamAuthFile(config.authFile)
+    : config.configFile
+      ? await loadSlipstreamConfigFile(config.configFile)
       : undefined;
 
   // Server options alone must neither grant sync access nor change HTTP caching.

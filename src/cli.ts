@@ -145,7 +145,7 @@ export function parseDashboardSwitch(raw: string | undefined): boolean | undefin
 async function main(): Promise<void> {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
-      `Usage: slipstream-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --auth <file>            Path to auth/scoping module (auto-discovers slipstream.auth.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  SLIPSTREAM_AUTH            Optional path to auth module (or auto-discovers slipstream.auth.ts)\n  SLIPSTREAM_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  SLIPSTREAM_SECRET          Bearer/query secret (required unless SLIPSTREAM_AUTH or SLIPSTREAM_INSECURE=true)\n  SLIPSTREAM_DASHBOARD       on/off (also true/false, yes/no, 1/0): built-in /dashboard status UI (default: on when a secret is set)\n  SLIPSTREAM_DASHBOARD_SECRET  Secret for the dashboard API (default: dashboardPassword or SLIPSTREAM_SECRET; without either the API answers 401)\n  SLIPSTREAM_INSECURE=true   Disable secret check for local dev\n  SLIPSTREAM_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  SLIPSTREAM_TLS_CERT        Path to TLS certificate PEM file\n  SLIPSTREAM_TLS_KEY         Path to TLS private key PEM file\n  SLIPSTREAM_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  SLIPSTREAM_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
+      `Usage: slipstream-ts [--config <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --config <file>          Path to server configuration file (auto-discovers slipstream.config.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  SLIPSTREAM_CONFIG          Optional path to server configuration file (or auto-discovers slipstream.config.ts)\n  SLIPSTREAM_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  SLIPSTREAM_SECRET          Bearer/query secret (required unless a sync policy is configured or SLIPSTREAM_INSECURE=true)\n  SLIPSTREAM_DASHBOARD       on/off (also true/false, yes/no, 1/0): built-in /dashboard status UI (default: on when a secret is set)\n  SLIPSTREAM_DASHBOARD_SECRET  Secret for the dashboard API (default: dashboardPassword or SLIPSTREAM_SECRET; without either the API answers 401)\n  SLIPSTREAM_INSECURE=true   Disable secret check for local dev\n  SLIPSTREAM_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  SLIPSTREAM_TLS_CERT        Path to TLS certificate PEM file\n  SLIPSTREAM_TLS_KEY         Path to TLS private key PEM file\n  SLIPSTREAM_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  SLIPSTREAM_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
     );
     process.exit(0);
   }
@@ -167,7 +167,7 @@ async function main(): Promise<void> {
   ensureLiftoffOnly();
 
   // Loaded only after the re-exec above, so that the server's module graph loads once.
-  const { discoverAuthFilePath, loadSlipstreamAuthFile } = await import("./http/auth.ts");
+  const { discoverConfigFilePath, loadSlipstreamConfigFile } = await import("./http/auth.ts");
   const { startServer } = await import("./http/server.ts");
 
   const databaseUrl = process.env.DATABASE_URL;
@@ -178,17 +178,15 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const rawAuthEnv = process.env.SLIPSTREAM_AUTH?.trim();
-  const authDisabled =
-    rawAuthEnv === "false" || rawAuthEnv === "0" || rawAuthEnv === "none";
-  const explicitAuthArg =
-    readCliFlagValue(process.argv.slice(2), "--auth") ??
-    (authDisabled ? undefined : rawAuthEnv);
-  const authFilePath = authDisabled
+  const rawConfigEnv = process.env.SLIPSTREAM_CONFIG?.trim();
+  const configDisabled =
+    rawConfigEnv === "false" || rawConfigEnv === "0" || rawConfigEnv === "none";
+  const explicitConfigArg = readCliFlagValue(process.argv.slice(2), "--config");
+  const configFilePath = configDisabled && !explicitConfigArg
     ? null
-    : discoverAuthFilePath(explicitAuthArg);
-  const loadedAuth = authFilePath
-    ? await loadSlipstreamAuthFile(authFilePath)
+    : discoverConfigFilePath(explicitConfigArg ?? rawConfigEnv);
+  const loadedAuth = configFilePath
+    ? await loadSlipstreamConfigFile(configFilePath)
     : undefined;
 
   const insecure =
@@ -206,7 +204,7 @@ async function main(): Promise<void> {
   }
   if (!secret && !insecure && !loadedAuth?.shape && !loadedAuth?.query) {
     console.error(
-      "Error: Provide a `slipstream.auth.ts` file (`SLIPSTREAM_AUTH`), set `SLIPSTREAM_SECRET`, or set `SLIPSTREAM_INSECURE=true` for local development."
+      "Error: Define a sync policy in `slipstream.config.ts` (`SLIPSTREAM_CONFIG`), set `SLIPSTREAM_SECRET`, or set `SLIPSTREAM_INSECURE=true` for local development."
     );
     process.exit(1);
   }
@@ -306,7 +304,7 @@ async function main(): Promise<void> {
       sqlitePath,
       slotName,
       publicationName,
-      ...(authFilePath ? { authFile: authFilePath } : {}),
+      ...(configFilePath ? { configFile: configFilePath } : {}),
     })
   );
 

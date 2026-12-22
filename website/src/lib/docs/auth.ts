@@ -8,7 +8,7 @@ export const AUTH_GROUP: DocGroup = {
     {
       slug: "integrated-auth",
       groupId: "auth",
-      title: "Integrated Auth (slipstream.auth.ts)",
+      title: "Integrated Auth (slipstream.config.ts)",
       shortTitle: "Integrated Auth",
       badge: { text: "Recommended", variant: "recommended" },
       description:
@@ -16,7 +16,7 @@ export const AUTH_GROUP: DocGroup = {
       blocks: [
         {
           type: "paragraph",
-          text: "With Integrated Auth, your client makes requests directly to your Slipstream server — no separate API proxy needed. You add a `slipstream.auth.ts` file in your project root, verify who the user is on each request, and declare which tables and rows they're allowed to sync.",
+          text: "With Integrated Auth, your client makes requests directly to your Slipstream server — no separate API proxy needed. You add a `slipstream.config.ts` file in your project root, verify who the user is on each request, and declare which tables and rows they're allowed to sync.",
         },
         {
           type: "heading",
@@ -31,10 +31,10 @@ export const AUTH_GROUP: DocGroup = {
         {
           type: "code",
           language: "ts",
-          filename: "slipstream.auth.ts",
-          code: `import { defineAuth } from "slipstream-ts/server";
+          filename: "slipstream.config.ts",
+          code: `import { defineConfig } from "slipstream-ts/server";
 
-export default defineAuth({
+export default defineConfig({
   // Verify identity once per request (returning null/false -> 401 Unauthorized)
   async authenticate(request) {
     const user = await verifySession(request);
@@ -121,7 +121,7 @@ export default defineAuth({
         {
           type: "list",
           items: [
-            "**File discovery**: Auto-loads `slipstream.auth.ts` (or `.mts` / `.js` / `.mjs`) from the working directory. Override with `--auth <path>` or `SLIPSTREAM_AUTH=<path>`, or disable with `SLIPSTREAM_AUTH=false`.",
+            "**File discovery**: Auto-loads `slipstream.config.ts` (or `.mts` / `.js` / `.mjs`) from the working directory. Override with `--config <path>` or `SLIPSTREAM_CONFIG=<path>`, or disable with `SLIPSTREAM_CONFIG=false`.",
             "**Cookies & CORS**: Set `SLIPSTREAM_CORS_ORIGIN=https://your-app.com` (comma-separated for multiple origins) to enable `Access-Control-Allow-Credentials: true`.",
             "**Private caching**: Authenticated responses default to `Cache-Control: private` so CDNs never mix tenant data.",
             "**Token refresh & handle isolation**: `401`/`403` responses preserve CORS headers for client token refresh, and cross-user `handle` reuse is rejected.",
@@ -135,15 +135,15 @@ export default defineAuth({
         },
         {
           type: "paragraph",
-          text: "Add either option to your existing `defineAuth` object. For a server using only `SLIPSTREAM_SECRET`, this example works as a complete `slipstream.auth.ts` file. Keep your existing sync authentication in place.",
+          text: "Add either option to your existing `defineConfig` object. For a server using only `SLIPSTREAM_SECRET`, this example works as a complete `slipstream.config.ts` file. Keep your existing sync authentication in place.",
         },
         {
           type: "code",
           language: "ts",
-          filename: "slipstream.auth.ts",
-          code: `import { defineAuth } from "slipstream-ts/server";
+          filename: "slipstream.config.ts",
+          code: `import { defineConfig } from "slipstream-ts/server";
 
-export default defineAuth({
+export default defineConfig({
   // Keep your existing authenticate and tables options here.
   dashboardPassword: process.env.DASHBOARD_PASSWORD,
   async onEvent(event) {
@@ -195,7 +195,7 @@ export default defineAuth({
         },
         {
           type: "paragraph",
-          text: "Declarative `tables` covers most apps, but `defineAuth` also exposes low-level hooks when you need custom routes or dynamic query/shape rewriting.",
+          text: "Declarative `tables` covers most apps, but `defineConfig` also exposes low-level hooks when you need custom routes or dynamic query/shape rewriting.",
         },
         {
           type: "heading",
@@ -210,10 +210,10 @@ export default defineAuth({
         {
           type: "code",
           language: "ts",
-          filename: "slipstream.auth.ts",
-          code: `import { defineAuth } from "slipstream-ts/server";
+          filename: "slipstream.config.ts",
+          code: `import { defineConfig } from "slipstream-ts/server";
 
-export default defineAuth({
+export default defineConfig({
   async onRequest(request) {
     const url = new URL(request.url);
     if (url.pathname === "/v1/whoami") {
@@ -258,10 +258,10 @@ export default defineAuth({
         {
           type: "code",
           language: "ts",
-          filename: "slipstream.auth.ts",
-          code: `import { defineAuth } from "slipstream-ts/server";
+          filename: "slipstream.config.ts",
+          code: `import { defineConfig } from "slipstream-ts/server";
 
-export default defineAuth({
+export default defineConfig({
   async shape({ request, shape }) {
     const tenantId = await verifyTenantHeader(request);
     if (!tenantId) {
@@ -298,7 +298,7 @@ export default defineAuth({
           type: "callout",
           variant: "warning",
           title: "Prefer Integrated Auth for new apps",
-          text: "For most applications, use [Integrated Auth](/docs/integrated-auth) (`slipstream.auth.ts`) instead — it eliminates the extra network hop, avoids serverless/edge streaming limits on long-lived SSE connections, and works over native HTTP/2 without a local reverse proxy. Use **Proxy Auth** when migrating an existing ElectricSQL proxy setup or when your backend already owns all upstream HTTP traffic.",
+          text: "For most applications, use [Integrated Auth](/docs/integrated-auth) (`slipstream.config.ts`) instead — it eliminates the extra network hop, avoids serverless/edge streaming limits on long-lived SSE connections, and works over native HTTP/2 without a local reverse proxy. Use **Proxy Auth** when migrating an existing ElectricSQL proxy setup or when your backend already owns all upstream HTTP traffic.",
         },
         {
           type: "heading",
@@ -308,7 +308,7 @@ export default defineAuth({
         },
         {
           type: "paragraph",
-          text: "Run Slipstream without a `slipstream.auth.ts` file (or set `SLIPSTREAM_AUTH=false`) and provide a strong `SLIPSTREAM_SECRET`. Every request to `/v1/query` and `/v1/shape` will then require `Authorization: Bearer <secret>` or `?secret=<secret>`:",
+          text: "Run Slipstream without a `slipstream.config.ts` file (or set `SLIPSTREAM_CONFIG=false`) and provide a strong `SLIPSTREAM_SECRET`. Every request to `/v1/query` and `/v1/shape` will then require `Authorization: Bearer <secret>` or `?secret=<secret>`:",
         },
         {
           type: "code",
@@ -316,7 +316,7 @@ export default defineAuth({
           filename: "terminal",
           code: `DATABASE_URL="postgres://user:pass@host/db?sslmode=require" \\
 SLIPSTREAM_SECRET="$(openssl rand -hex 32)" \\
-SLIPSTREAM_AUTH="false" \\
+SLIPSTREAM_CONFIG="false" \\
 npx slipstream-ts`,
         },
         {

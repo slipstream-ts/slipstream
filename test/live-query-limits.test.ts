@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
 import {
   CHUNK_LAST_OFFSET_HEADER,
-  defineAuth,
+  defineConfig,
   SHAPE_HANDLE_HEADER,
   startServer,
   type RelationInfo,
@@ -274,7 +274,7 @@ describe("live query limits (#90)", () => {
       secret: "s3cret",
       maxPersistedQueriesPerPrincipal: 2,
       maxPersistedQueries: 10,
-      auth: defineAuth({
+      auth: defineConfig({
         shape: () => false,
         query: ({ request, hasValidSecret }) => {
           if (hasValidSecret) return true;
