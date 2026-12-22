@@ -22,7 +22,7 @@ import {
   trimSpaces,
 } from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
-import { roundHalfEven } from "../where/numeric.ts";
+import { parsePgInteger, PgNumeric, roundHalfEven } from "../where/numeric.ts";
 import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
 import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
@@ -2483,6 +2483,17 @@ const FRAMEOPTION_EXCLUDE_CURRENT_ROW = 0x08000;
 const FRAMEOPTION_EXCLUDE_GROUP = 0x10000;
 const FRAMEOPTION_EXCLUDE_TIES = 0x20000;
 
+// Floating-point arithmetic retains floating-point rounding through operators.
+function floatingOffset(expr: Node | undefined): boolean {
+  if (!expr) return false;
+  if ("TypeCast" in expr) {
+    const type = extractQualifiedNameLast(expr.TypeCast?.typeName?.names ?? []);
+    return type === "float4" || type === "float8";
+  }
+  return "A_Expr" in expr &&
+    (floatingOffset(expr.A_Expr?.lexpr) || floatingOffset(expr.A_Expr?.rexpr));
+}
+
 /**
  * Evaluates a frame offset (`<expr> PRECEDING` / `FOLLOWING`). The parser already refused
  * column references, so the expression is a constant or a parameter. ROWS and GROUPS offsets
@@ -2500,19 +2511,23 @@ function frameOffsetValue(
     throw new LiveSqlValidationError(`frame ${which} offset must not be null`);
   }
   if ((frameOpts & (FRAMEOPTION_ROWS | FRAMEOPTION_GROUPS)) !== 0) {
-    if (typeof raw === "string" && !/^[+-]?\d+$/.test(raw.trim())) {
-      throw new LiveSqlValidationError(`invalid input syntax for type bigint: "${raw}"`);
+    // Preserve literal precision through the bigint cast. Floating arithmetic rounds
+    // ties to even, whereas Postgres numeric rounds ties away from zero.
+    const literal = expr && "A_Const" in expr ? expr.A_Const?.fval?.fval : undefined;
+    let rounded: bigint | number | null | undefined;
+    if (literal !== undefined) {
+      rounded = PgNumeric.parse(literal)?.toBigInt();
+    } else if (typeof raw === "string") {
+      rounded = parsePgInteger(raw);
+      if (rounded === null) throw new LiveSqlValidationError(`invalid input syntax for type bigint: "${raw}"`);
+    } else if (typeof raw === "bigint") {
+      rounded = raw;
+    } else if (typeof raw === "number") {
+      rounded = floatingOffset(expr) ? roundHalfEven(raw) : Math.sign(raw) * Math.round(Math.abs(raw));
     }
-    const num = typeof raw === "bigint" ? raw : Number(raw);
-    if (typeof num === "number" && !Number.isFinite(num)) {
-      throw new LiveSqlValidationError(`frame ${which} offset must be a finite integer`);
+    if (rounded == null || !Number.isFinite(Number(rounded)) || rounded >= 9223372036854775808n) {
+      throw new LiveSqlValidationError(`frame ${which} offset is out of range for bigint`);
     }
-    // Floating casts round ties to even. Numeric literals round ties away from zero.
-    const cast = expr && "TypeCast" in expr ? expr.TypeCast?.typeName?.names : undefined;
-    const type = cast && extractQualifiedNameLast(cast);
-    const rounded = typeof num === "bigint" ? num
-      : type === "float4" || type === "float8" ? roundHalfEven(num)
-      : Math.sign(num) * Math.round(Math.abs(num));
     if (rounded < 0) {
       throw new LiveSqlValidationError(`frame ${which} offset must not be negative`);
     }

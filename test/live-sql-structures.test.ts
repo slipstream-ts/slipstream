@@ -32,7 +32,7 @@ describe(
     const slotName = `ets_struct_slot_${runTag}`;
     const pubName = `ets_struct_pub_${runTag}`;
     let admin: PostgresWireClient;
-    let electric: RunningSlipstreamServer;
+    let server: RunningSlipstreamServer;
 
     // `{p}`, `{c}`, `{w}`, `{e}` and `{x}` stand for the tables of this run's schema.
     const sqlFor = (sql: string): string =>
@@ -57,7 +57,7 @@ describe(
       let offset = "-1";
       let handle = "";
       for (let i = 0; i < 50; i++) {
-        const url = new URL(`${electric.url}/v1/query`);
+        const url = new URL(`${server.url}/v1/query`);
         url.searchParams.set("sql", sqlFor(sql));
         url.searchParams.set("offset", offset);
         if (handle) url.searchParams.set("handle", handle);
@@ -122,8 +122,10 @@ describe(
           (3, 'NaN', 30, 'NaN', '2024-01-05'), (4, NULL, NULL, NULL, NULL),
           (5, -1, 5, -1, '2024-01-02'), (6, 'Infinity', 9000000000, 100, '2024-02-01'),
           (7, 2.5, 21, 2.5, '2024-01-03'), (8, '-Infinity', -3, -3, '2023-01-01');
+        ALTER TABLE "${schema}".w ADD COLUMN r real;
+        UPDATE "${schema}".w SET r = CASE id WHEN 1 THEN 0.2 WHEN 2 THEN 0.3 END;
       `);
-      electric = await startServer({
+      server = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: LIVE_PG_URL,
@@ -134,7 +136,7 @@ describe(
     });
 
     after(async () => {
-      await electric?.stop();
+      await server?.stop();
       if (admin) {
         await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
         await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
@@ -163,6 +165,9 @@ describe(
       `SELECT id, count(*) OVER "w" AS a, sum(v) OVER "W" AS b FROM {c} WINDOW "w" AS (PARTITION BY pid), "W" AS (PARTITION BY g)`,
       "SELECT g, rank() OVER w AS r FROM {c} GROUP BY g WINDOW w AS (ORDER BY count(*), g)",
       "SELECT 1 AS x FROM {c} WINDOW w AS (ORDER BY count(*))",
+      "SELECT id, count(*) OVER (ORDER BY r RANGE 0.1 PRECEDING) AS n FROM {w}",
+      "SELECT id, count(*) OVER (ORDER BY id ROWS (2.5::float8 + 0) PRECEDING) AS n FROM {c}",
+      "SELECT id, count(*) OVER (ORDER BY id ROWS 0.49999999999999999999 PRECEDING) AS n FROM {c}",
       "SELECT id, count(*) OVER (ORDER BY id ROWS 2.5::float8 PRECEDING) AS n FROM {c}",
       "SELECT id, count(*) OVER (ORDER BY g GROUPS 0.5::float8 PRECEDING) AS n FROM {c}",
       "SELECT id, count(*) OVER (ORDER BY id ROWS 1.5 PRECEDING) AS n FROM {c}",
@@ -239,11 +244,11 @@ describe(
 
     it("marks the plans whose window results changed, so saved state is rebuilt", async () => {
       const plan = async (sql: string): Promise<string> => {
-        const url = new URL(`${electric.url}/v1/query`);
+        const url = new URL(`${server.url}/v1/query`);
         url.searchParams.set("sql", sqlFor(sql));
         url.searchParams.set("offset", "-1");
         const handle = (await fetch(url)).headers.get("electric-handle")!;
-        return electric.liveQueryManager.getIvmStore().getQueryState(handle)?.planSignature ?? "";
+        return server.liveQueryManager.getIvmStore().getQueryState(handle)?.planSignature ?? "";
       };
       for (const sql of [
         "SELECT id, sum(v) OVER w AS s FROM {c} WINDOW w AS (PARTITION BY g)",
@@ -262,11 +267,11 @@ describe(
       // so the row of `count(*)` over no rows must still be seeded when the query is rebuilt.
       const sql = "SELECT count(*) AS n, max(y.name) AS m FROM {e} x JOIN {p} y ON y.id = x.id";
       await assertSame(sql, "first answer");
-      const url = new URL(`${electric.url}/v1/query`);
+      const url = new URL(`${server.url}/v1/query`);
       url.searchParams.set("sql", sqlFor(sql));
       url.searchParams.set("offset", "-1");
       const handle = (await fetch(url)).headers.get("electric-handle")!;
-      assert.equal(electric.liveQueryManager.hibernateQuery(handle), true);
+      assert.equal(server.liveQueryManager.hibernateQuery(handle), true);
       // A write to a table of the query while it sleeps makes the wake rebuild it from snapshots.
       await admin.query(sqlFor("INSERT INTO {p} VALUES (5, 'e')"));
       await waitForCatchUp(answered[0]!);
