@@ -1,7 +1,7 @@
 /**
  * Web-standard HTTP, Long-Polling (`live=true`), and Server-Sent Events (`live_sse=true`)
  * Handler for `/v1/query`, integrated directly with `Slipstream`'s built-in auth
- * architecture (`defineAuth` / `slipstream.auth.ts` `query` hook + `SLIPSTREAM_SECRET`).
+ * architecture (`defineConfig` / `slipstream.config.ts` `query` hook + `SLIPSTREAM_SECRET`).
  *
  * Wire-compatible with ElectricSQL's ShapeLog HTTP protocol (`offset=-1`, `0_0`,
  * `electric-handle`, `electric-offset`, `electric-schema`, `electric-up-to-date`,
@@ -104,7 +104,7 @@ export interface SlipstreamLiveQueryAuthTransform {
   params?: LiveAuthParamsInput;
   /**
    * Per-table RLS security-barrier policies (`"schema.table"` or `"table"` -> `{ columns, where }`).
-   * Automatically synthesized when using declarative `defineAuth({ authenticate, tables })`.
+   * Automatically synthesized when using declarative `defineConfig({ authenticate, tables })`.
    */
   tablePolicies?: Readonly<Record<string, LiveQueryTableSecurityPolicy>>;
   /**
@@ -164,7 +164,7 @@ export interface LiveQueryHttpHandlerOptions {
   corsOrigin?: string | readonly string[];
   onRequest?: SlipstreamAuthConfigObject["onRequest"];
   /**
-   * Built-in `slipstream.auth.ts` / `defineAuth` hook for authorizing, resolving,
+   * Built-in `slipstream.config.ts` / `defineConfig` hook for authorizing, resolving,
    * or tenant-scoping `/v1/query` requests directly in-process (no `seal()` round-trip required).
    */
   authorizeQuery?: SlipstreamLiveQueryAuthFn;
@@ -1422,7 +1422,7 @@ async function handleDeleteLiveQuery(
       return jsonResponse({ message: "Forbidden" }, 403, false);
     }
   } else if (authorizeQuery && !hasValidSecret) {
-    // Match `slipstream.auth.ts` safe default: client DELETE without secret or explicit delete hook is 403
+    // Match `slipstream.config.ts` safe default: client DELETE without secret or explicit delete hook is 403
     return jsonResponse({ message: "Forbidden" }, 403, false);
   } else if (secret && !hasValidSecret) {
     return jsonResponse({ message: "Unauthorized" }, 401, false);

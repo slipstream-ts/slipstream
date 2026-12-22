@@ -27,10 +27,10 @@ stream.subscribe(messages => console.log(messages))
 ```
 
 - React 18+ apps can import `useShape` and `useLiveQuery` from `slipstream-ts/react`.
-- Servers can import `startServer` and `defineAuth` from `slipstream-ts/server`.
-- Run `npx slipstream-ts --help` for CLI options. Use `SLIPSTREAM_*` environment variables and `slipstream.auth.ts` for auth policies.
+- Servers can import `startServer` and `defineConfig` from `slipstream-ts/server`.
+- Run `npx slipstream-ts --help` for CLI options. Use `SLIPSTREAM_*` environment variables and `slipstream.config.ts` for access policies, dashboard settings and event hooks.
 
-**Upgrading from 0.1.0-alpha.2 or earlier** — Rename your environment variables and auth file before starting the new server. Previous names are ignored. The default replication slot and publication are now `slipstream_slot_default` and `slipstream_publication_default`. To resume an existing stream, set `SLIPSTREAM_REPLICATION_SLOT` and `SLIPSTREAM_PUBLICATION_NAME` to its current names and keep the same storage directory. If you start a fresh stream, retire the unused slot after verifying sync so it stops retaining WAL.
+**Upgrading from 0.1.0-alpha.2 or earlier** — Rename your environment variables and config file before starting the new server. Previous names are ignored. The default replication slot and publication are now `slipstream_slot_default` and `slipstream_publication_default`. To resume an existing stream, set `SLIPSTREAM_REPLICATION_SLOT` and `SLIPSTREAM_PUBLICATION_NAME` to its current names and keep the same storage directory. If you start a fresh stream, retire the unused slot after verifying sync so it stops retaining WAL.
 
 ### Lower peak memory for large sync responses
 
@@ -79,7 +79,7 @@ Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per 
 
 Slipstream runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), which multiplexes hundreds of shape streams onto a single TCP connection—but **browsers only enable HTTP/2 over `https://`**:
 
-1. **Connecting directly to Slipstream (e.g. with `slipstream.auth.ts` in-process auth — no Caddy needed):**
+1. **Connecting directly to Slipstream (e.g. with `slipstream.config.ts` in-process auth — no Caddy needed):**
    Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` (`SLIPSTREAM_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
    ```bash
    mkcert -install && mkcert localhost
@@ -88,7 +88,7 @@ Slipstream runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over c
    npm start
    ```
 
-2. **Proxying shapes through Next.js or another HTTP/1.1 dev server (without `slipstream.auth.ts`):**
+2. **Proxying shapes through Next.js or another HTTP/1.1 dev server (without `slipstream.config.ts`):**
    If you proxy `/api/shape` through a framework dev server that only speaks HTTP/1.1 in local dev—such as **`next dev`** (even `next dev --experimental-https` still uses HTTP/1.1)—6 open shapes on `localhost:3000` will freeze page loads, Server Actions, and hot reload. Run [**Caddy**](https://caddyserver.com/) in front of your dev server so the browser talks HTTP/2 (`https://`) to Caddy while Caddy forwards HTTP/1.1 + HMR WebSockets to your app:
    ```bash
    caddy reverse-proxy --from https://localhost:3001 --to http://localhost:3000
@@ -141,25 +141,25 @@ sudo systemctl daemon-reload && sudo systemctl enable --now slipstream-ts
 
 ---
 
-## In-Process Auth & Row Scoping (`slipstream.auth.ts`)
+## In-Process Auth & Row Scoping (`slipstream.config.ts`)
 
 Normally with ElectricSQL, you have to deploy a separate backend API proxy to verify user tokens and inject row-level `where` filters before forwarding requests to Electric.
 
-With Slipstream, you can skip the extra server and drop an optional **`slipstream.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
-- **Auto-discovered on boot** (or specify a path via `SLIPSTREAM_AUTH=./path/to/auth.ts` or `slipstream-ts --auth ./path/to/auth.ts`; set `SLIPSTREAM_AUTH=false` to disable).
-- **`SLIPSTREAM_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
+With Slipstream, you can skip the extra server and drop an optional **`slipstream.config.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
+- **Auto-discovered on boot** (or specify a path via `SLIPSTREAM_CONFIG=./path/to/config.ts` or `slipstream-ts --config ./path/to/config.ts`; set `SLIPSTREAM_CONFIG=false` to disable).
+- **`SLIPSTREAM_SECRET` becomes optional** when the config defines a shape or query policy so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
 - **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `SLIPSTREAM_SECRET` or `onDelete` allows them.
 
-### 1. Server: Declarative Table Policies in `slipstream.auth.ts`
+### 1. Server: Declarative Table Policies in `slipstream.config.ts`
 
-Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-auth`, etc.) and declare fail-closed per-table policies with `defineAuth({ authenticate, tables })`:
+Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-auth`, etc.) and declare fail-closed per-table policies with `defineConfig({ authenticate, tables })`:
 
 ```ts
-// slipstream.auth.ts
+// slipstream.config.ts
 import { verifyToken } from "@clerk/backend";
-import { defineAuth } from "slipstream-ts/server";
+import { defineConfig } from "slipstream-ts/server";
 
-export default defineAuth({
+export default defineConfig({
   // 1. Verify identity once per request (returning null/false -> 401 Unauthorized)
   async authenticate(request) {
     const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
@@ -202,12 +202,12 @@ export default defineAuth({
 
 #### Dashboard password and event webhooks
 
-Add either option to your existing `defineAuth` object. For a server using only `SLIPSTREAM_SECRET`, this example works as a complete `slipstream.auth.ts` file. Keep your existing sync authentication in place.
+Add either option to your existing `defineConfig` object. For a server using only `SLIPSTREAM_SECRET`, this example works as a complete `slipstream.config.ts` file. Keep your existing sync authentication in place.
 
 ```ts
-import { defineAuth } from "slipstream-ts/server";
+import { defineConfig } from "slipstream-ts/server";
 
-export default defineAuth({
+export default defineConfig({
   // Keep your existing authenticate and tables options here.
   dashboardPassword: process.env.DASHBOARD_PASSWORD,
   async onEvent(event) {
@@ -276,7 +276,7 @@ Each entry in `tables` supports:
 Need custom HTTP routes (e.g. webhooks), `DELETE /v1/shape` authorization, or a dynamic low-level `shape(ctx)` hook?
 
 ```ts
-export default defineAuth({
+export default defineConfig({
   async onRequest(request) {
     if (new URL(request.url).pathname === "/v1/whoami") {
       return Response.json({ ok: true });
@@ -309,9 +309,9 @@ Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
-| `SLIPSTREAM_AUTH` | `slipstream.auth.ts` | Optional path to in-process auth/scoping module |
+| `SLIPSTREAM_CONFIG` | `slipstream.config.ts` | Optional path to in-process server configuration file |
 | `SLIPSTREAM_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
-| `SLIPSTREAM_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
+| `SLIPSTREAM_SECRET` | *(required without a sync policy)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
 | `SLIPSTREAM_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `SLIPSTREAM_DASHBOARD` | on when a secret is set | Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`); any other value stops the server at startup |
 | `SLIPSTREAM_DASHBOARD_SECRET` | `dashboardPassword`, then `SLIPSTREAM_SECRET` | Overrides the dashboard password. Without any password the API answers `401` unless explicitly opened for local development. |

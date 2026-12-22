@@ -23,15 +23,15 @@ export const REFERENCE_GROUP: DocGroup = {
           type: "code",
           language: "bash",
           filename: "terminal",
-          code: `slipstream-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]`,
+          code: `slipstream-ts [--config <file>] [--https] [--tls-cert <path> --tls-key <path>]`,
         },
         {
           type: "table",
           headers: ["Flag", "Description"],
           rows: [
             [
-              "`--auth <file>`",
-              "Path to in-process auth/scoping module (auto-discovers `slipstream.auth.ts` if omitted).",
+              "`--config <file>`",
+              "Path to in-process server configuration file (auto-discovers `slipstream.config.ts` if omitted).",
             ],
             [
               "`--https`",
@@ -68,13 +68,13 @@ export const REFERENCE_GROUP: DocGroup = {
               "Direct PostgreSQL connection URL (`?sslmode=require` supported for Neon, Supabase, RDS).",
             ],
             [
-              "`SLIPSTREAM_AUTH`",
-              "`slipstream.auth.ts`",
-              "Path to auth/scoping module. Set `false`, `0`, or `none` to disable auto-discovery.",
+              "`SLIPSTREAM_CONFIG`",
+              "`slipstream.config.ts`",
+              "Path to server configuration file. Set `false`, `0`, or `none` to disable auto-discovery.",
             ],
             [
               "`SLIPSTREAM_SECRET`",
-              "*(required if no auth file)*",
+              "*(required without a sync policy)*",
               "Shared secret checked via `?secret=` or `Authorization: Bearer`. Also authorizes `DELETE /v1/shape`.",
             ],
             [
@@ -196,7 +196,7 @@ export const REFERENCE_GROUP: DocGroup = {
             [
               "`name`",
               "No",
-              "Named query identifier resolved by your `query` hook in `slipstream.auth.ts`.",
+              "Named query identifier resolved by your `query` hook in `slipstream.config.ts`.",
             ],
             [
               "`offset`",
@@ -327,7 +327,7 @@ export const REFERENCE_GROUP: DocGroup = {
             "`200 OK` — Snapshot or change log batch (JSON array or SSE stream).",
             "`204 No Content` — Long-poll timed out with no new changes.",
             "`400 Bad Request` — Invalid query parameter, SQL syntax error, or unknown table/column.",
-            "`401 Unauthorized` / `403 Forbidden` — Rejected by `SLIPSTREAM_SECRET` or `slipstream.auth.ts`.",
+            "`401 Unauthorized` / `403 Forbidden` — Rejected by `SLIPSTREAM_SECRET` or `slipstream.config.ts`.",
             "`409 Conflict` — Shape handle rotated or reset (`must-refetch`); `@electric-sql/client` automatically clears local state and resyncs.",
             "`503 Service Unavailable` — Server is shutting down / draining.",
           ],
@@ -340,7 +340,7 @@ export const REFERENCE_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "Deletes a shape and its stored SQLite log by `handle` or `(table, where, params)`. Requires `SLIPSTREAM_SECRET` or explicit approval from `onDelete` in `slipstream.auth.ts`.",
+          text: "Deletes a shape and its stored SQLite log by `handle` or `(table, where, params)`. Requires `SLIPSTREAM_SECRET` or explicit approval from `onDelete` in `slipstream.config.ts`.",
         },
         {
           type: "heading",
@@ -368,11 +368,11 @@ export const REFERENCE_GROUP: DocGroup = {
       title: "Programmatic API",
       shortTitle: "Programmatic API",
       description:
-        "Embed Slipstream directly in a custom Node.js 24+ or Bun server using startServer and defineAuth.",
+        "Embed Slipstream directly in a custom Node.js 24+ or Bun server using startServer and defineConfig.",
       blocks: [
         {
           type: "paragraph",
-          text: "Instead of running the CLI, you can import `startServer` and `defineAuth` directly from `slipstream-ts/server` to embed the sync engine inside your own Node 24+ or Bun process.",
+          text: "Instead of running the CLI, you can import `startServer` and `defineConfig` directly from `slipstream-ts/server` to embed the sync engine inside your own Node 24+ or Bun process.",
         },
         {
           type: "heading",
@@ -384,9 +384,9 @@ export const REFERENCE_GROUP: DocGroup = {
           type: "code",
           language: "ts",
           filename: "server.ts",
-          code: `import { startServer, defineAuth } from "slipstream-ts/server";
+          code: `import { startServer, defineConfig } from "slipstream-ts/server";
 
-const auth = defineAuth({
+const auth = defineConfig({
   async authenticate(request) {
     const user = await verifySession(request);
     return user ? { id: user.id } : null;
@@ -436,7 +436,7 @@ process.on("SIGTERM", async () => {
             ["`tls`", "`undefined`", "`{ cert, key }` buffers/strings to enable HTTPS + ALPN `h2`."],
             ["`databaseUrl`", "*(required)*", "Direct PostgreSQL URL."],
             ["`sqlitePath`", "In-memory if omitted", "Path to persistent `shapes.sqlite` file."],
-            ["`auth` / `authFile`", "`undefined`", "Inline `defineAuth(...)` object or path to auth module."],
+            ["`auth` / `configFile`", "`undefined`", "Inline `defineConfig(...)` object or path to server configuration file."],
             ["`secret`", "`undefined`", "Shared secret for `?secret=` / `Bearer` and `DELETE`."],
             ["`corsOrigin`", "`*`", "Allowed origin string or `string[]`."],
             ["`useSnapshotWorkerPool`", "`true`", "Run initial Postgres snapshots on worker threads."],

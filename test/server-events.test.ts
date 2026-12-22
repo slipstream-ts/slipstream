@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { defineAuth, startServer, type SlipstreamEvent } from "../src/index.ts";
+import { defineConfig, startServer, type SlipstreamEvent } from "../src/index.ts";
 import { createEventReporter } from "../src/server-events.ts";
 import { readSlotLag } from "../src/pg/replication-slot.ts";
 
@@ -36,7 +36,7 @@ for (const target of ["shape", "query"] as const) {
     const events: SlipstreamEvent[] = [];
     const server = await startServer({
       port: 0, hostname: "127.0.0.1", secret: "api-secret",
-      auth: defineAuth({ onEvent: (event) => events.push(event) }),
+      auth: defineConfig({ onEvent: (event) => events.push(event) }),
       snapshotProvider: {
         async queryTableSnapshot() {
           throw Object.assign(new Error("private database detail"), { errcode: 13 });

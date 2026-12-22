@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { after, before, describe, it } from "node:test";
 import {
-  defineAuth,
+  defineConfig,
   PostgresWireClient,
   startServer,
   type RelationInfo,
@@ -239,7 +239,7 @@ describe("HTTP answers client mistakes with a 4xx", () => {
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: (request: Request) =>
           request.headers.get("x-user") ? { org: 1 } : null,
         tables: {
@@ -320,7 +320,7 @@ describe("live Postgres: malformed shape requests get 400, not 503", { skip: !pg
       slotName,
       publicationName: pubName,
       // A policy that adds its own parameter: a client's unused parameter used to shift it.
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: (request: Request) => {
           const user = request.headers.get("x-user");
           return user && /^[0-9]+$/.test(user) ? { owner: Number(user) } : null;
