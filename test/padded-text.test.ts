@@ -283,6 +283,16 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
   });
 
   const CHECKS: Check[] = [
+    valueOf("coalesce(ch, 'x'::name)", true),
+    valueQuery("SELECT id, ch AS v FROM {t} UNION ALL SELECT 99 AS id, 'x'::name AS v", true),
+    shape("coalesce(ch, 'x'::name) LIKE 'a'"),
+    valueOf("CASE 'a  ' WHEN ch THEN 'yes' ELSE 'no' END"),
+    valueOf("ARRAY['a'::char(3)]::char(3)", true),
+    shape(`chs::char(3) = '{"a'`),
+    valueOf("(ROW(ROW(ch), id) = ROW(ROW(ch), id))::text"),
+    query(`SELECT id FROM {t} WHERE '{"a  ",zz}' IN (SELECT chs FROM {t})`),
+    query("SELECT l.id FROM {t} l JOIN {t} r ON ROW(ROW(l.ch), l.id) = ROW(ROW(r.ch), r.id)"),
+    valueQuery("SELECT r.id, x AS v FROM (SELECT vc AS x FROM {t} WHERE id = 10) l RIGHT JOIN (SELECT id, ch AS x FROM {t}) r USING (x)"),
     // A text argument (concat_ws separator, format string) loses the padding.
     valueOf("concat_ws('|'::char(3), 'x', ch)"),
     // Scalar and ARRAY subqueries keep char(n) padding in what they return.

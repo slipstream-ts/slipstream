@@ -24,6 +24,7 @@ import { getOwn, setOwn } from "../own-keys.ts";
 import {
   codePointLength,
   padBpcharText,
+  pgArrayText,
   toBpchar,
   matchSqlLike,
   trimChars,
@@ -461,14 +462,6 @@ export function shallowEqualRows(a: RowData, b: RowData): boolean {
   return true;
 }
 
-export function containsAnyNull(val: unknown): boolean {
-  if (val === null || val === undefined) return true;
-  if (val instanceof SqlRowTuple) {
-    return val.elements.some(containsAnyNull);
-  }
-  return false;
-}
-
 function toNumericIfBothNumeric(
   a: unknown,
   b: unknown
@@ -825,7 +818,11 @@ export function sqlCompareTriBool(
     if (op === "=" || op === "!=") {
       let sawNull = false;
       for (let i = 0; i < lElems.length; i++) {
-        const sub = sqlCompareTriBool("=", lElems[i], rElems[i]);
+        const l = lElems[i];
+        const r = rElems[i];
+        const sub = l instanceof SqlRowTuple && r instanceof SqlRowTuple
+          ? sqlIsNotDistinctFrom(l, r)
+          : sqlCompareTriBool("=", l, r);
         if (sub === false) {
           return op === "!=";
         }
@@ -1178,9 +1175,11 @@ export function evalSqlExpr(
     const arg = node.TypeCast.arg;
     // A char(n)[] (or a row with char(n) fields) cast to text is printed as Postgres prints
     // it, its elements keeping their padding (`chs::text` is '{"a  "}') (#309).
-    const inner = castPrintsPadding(node.TypeCast, ctx)
-      ? evalPaddedText(arg, tuple, ctx)
-      : evalSqlExpr(arg, tuple, ctx);
+    const printed = castPrintsPadding(node.TypeCast, ctx);
+    let inner = printed ? evalPaddedText(arg, tuple, ctx) : evalSqlExpr(arg, tuple, ctx);
+    if (printed && Array.isArray(inner) && arrayStringKind(arg, ctx) === "bpchar") {
+      inner = pgArrayText(inner, "text");
+    }
     return castSqlValue(inner, node.TypeCast.typeName);
   }
 
@@ -1414,9 +1413,11 @@ export function isBpcharTypeName(typeName: string | undefined): boolean {
  */
 export type StringKind = "bpchar" | "varchar" | "unknown" | "other";
 
+type ResolvedStringKind = StringKind | "name";
+
 const stringKindCache = new WeakMap<
   object,
-  { layout: RowLayout; slots: EvalContext["sublinkSlotMap"]; kind: StringKind }
+  { layout: RowLayout; slots: EvalContext["sublinkSlotMap"]; kind: ResolvedStringKind }
 >();
 
 function columnRefResolution(ref: ColumnRef, layout: RowLayout): ColumnResolution | null {
@@ -1437,6 +1438,11 @@ function typeNameLast(tn: TypeName | undefined): string | undefined {
 
 /** Whether `node` is of type bpchar, varchar, an untyped literal or parameter, or other. */
 export function stringKindOf(node: Node | undefined, ctx: EvalContext): StringKind {
+  const kind = resolvedStringKind(node, ctx);
+  return kind === "name" ? "other" : kind;
+}
+
+export function resolvedStringKind(node: Node | undefined, ctx: EvalContext): ResolvedStringKind {
   if (!node) return "other";
   const cached = stringKindCache.get(node);
   // Aggregate, window and subquery results resolve through sublinkSlotMap, so it is part of
@@ -1447,12 +1453,26 @@ export function stringKindOf(node: Node | undefined, ctx: EvalContext): StringKi
   return kind;
 }
 
-function kindOfTypeName(t: string | undefined): StringKind {
+function kindOfTypeName(t: string | undefined): ResolvedStringKind {
   const n = t?.toLowerCase();
-  return n === "bpchar" ? "bpchar" : n === "varchar" ? "varchar" : "other";
+  return n === "bpchar" || n === "varchar" || n === "name" ? n : "other";
 }
 
-function computeStringKind(node: Node, ctx: EvalContext): StringKind {
+// bpchar and varchar convert implicitly to name, but name cannot convert back to bpchar.
+function commonStringKind(nodes: readonly (Node | undefined)[], ctx: EvalContext): ResolvedStringKind {
+  let first: ResolvedStringKind | undefined;
+  for (const node of nodes) {
+    if (!node) continue;
+    const kind = resolvedStringKind(node, ctx);
+    if (kind === "unknown") continue;
+    if (kind === "name") return kind;
+    first ??= kind;
+    if (first === "other") break;
+  }
+  return first ?? "other";
+}
+
+function computeStringKind(node: Node, ctx: EvalContext): ResolvedStringKind {
   // A scalar subquery has the type of its output column.
   if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
     return SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0] ?? "other";
@@ -1468,18 +1488,10 @@ function computeStringKind(node: Node, ctx: EvalContext): StringKind {
   if ("ColumnRef" in node && node.ColumnRef) {
     const res = columnRefResolution(node.ColumnRef, ctx.layout);
     if (!res || (res.kind !== "local" && res.kind !== "outer")) return "other";
-    const t = res.typeName?.toLowerCase();
-    return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
+    return kindOfTypeName(res.typeName);
   }
-  if ("TypeCast" in node && node.TypeCast) {
-    // A cast to char(n)[] is an array, not a bpchar value (see arrayStringKind).
-    if (node.TypeCast.typeName?.arrayBounds?.length) return "other";
-    const t = typeNameLast(node.TypeCast.typeName);
-    return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
-  }
-  // COALESCE, GREATEST/LEAST and CASE take the common type of their branches. Every string
-  // type converts implicitly to every other, so Postgres keeps the first typed one; CASE puts
-  // its ELSE first. `coalesce(vc, ch)` is varchar, `coalesce(ch, t)` bpchar.
+  if ("TypeCast" in node && node.TypeCast) return kindOfTypeName(typeNameLast(node.TypeCast.typeName));
+  // CASE considers its ELSE first when selecting a common type.
   const branches: Array<Node | undefined> | undefined =
     "CoalesceExpr" in node && node.CoalesceExpr
       ? node.CoalesceExpr.args
@@ -1493,14 +1505,7 @@ function computeStringKind(node: Node, ctx: EvalContext): StringKind {
               ),
             ]
           : undefined;
-  if (branches) {
-    for (const b of branches) {
-      if (!b) continue;
-      const k = stringKindOf(b, ctx);
-      if (k !== "unknown") return k;
-    }
-    return "other";
-  }
+  if (branches) return commonStringKind(branches, ctx);
   // NULLIF returns the first argument of its implied `=`, converted to the type that compares
   // in: NULLIF(ch, 'z'::text) is text, NULLIF(vc, ch) bpchar.
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
@@ -1571,22 +1576,22 @@ function bpcharOperands(
   const ak = arrayStringKind(a, ctx);
   const bk = arrayStringKind(b, ctx);
   if ((ak === "bpchar" && bk !== "other") || (bk === "bpchar" && ak !== "other")) {
-    const asArray = (v: unknown): unknown => (typeof v === "string" ? pgArrayParser(v) : v);
-    return [trimBpcharValue(asArray(av)), trimBpcharValue(asArray(bv))];
+    return [trimBpcharValue(asParsedArray(av)), trimBpcharValue(asParsedArray(bv))];
   }
   return [av, bv];
 }
 
 /** The result expression a CASE picks for this row (its ELSE, or undefined for none). */
 function caseBranch(c: CaseExpr, tuple: TupleValues, ctx: EvalContext): Node | undefined {
-  const hasSwitchArg = Boolean(c.arg);
-  const switchVal = hasSwitchArg ? evalSqlExpr(c.arg, tuple, ctx) : undefined;
+  // Postgres resolves an untyped CASE operand to text before comparing WHEN values.
+  const switchVal = c.arg ? evalSqlExpr(c.arg, tuple, ctx) : undefined;
+  const asText = c.arg && stringKindOf(c.arg, ctx) === "unknown";
   for (const wNode of c.args ?? []) {
     if (!("CaseWhen" in wNode) || !wNode.CaseWhen) continue;
     const cw = wNode.CaseWhen;
-    if (hasSwitchArg) {
+    if (c.arg) {
       const candidate = evalSqlExpr(cw.expr, tuple, ctx);
-      const [sv, cv] = bpcharOperands(c.arg, cw.expr, switchVal, candidate, ctx);
+      const [sv, cv] = asText ? [switchVal, candidate] : bpcharOperands(c.arg, cw.expr, switchVal, candidate, ctx);
       if (sqlCompareTriBool("=", sv, cv) === true) return cw.result;
     } else if (evalSqlPredicate(cw.expr, tuple, ctx)) {
       return cw.result;
@@ -1623,10 +1628,11 @@ function inItemsCompareAsBpchar(
   let groupTrim: InGroupTrim = false;
   if (grouped) {
     // The first typed one: a char(n) value, or an array whose elements are char(n).
-    for (const n of [lexpr, ...items.filter((_item, idx) => constant[idx])]) {
+    const group = [lexpr, ...items.filter((_item, idx) => constant[idx])];
+    for (const n of group) {
       const scalar = stringKindOf(n, ctx);
       if (scalar === "unknown") continue;
-      if (scalar === "bpchar") groupTrim = "bpchar";
+      if (scalar === "bpchar" && commonStringKind(group, ctx) === "bpchar") groupTrim = "bpchar";
       else if (scalar === "other" && arrayStringKind(n, ctx) === "bpchar") groupTrim = "bpchar[]";
       break;
     }
@@ -2348,30 +2354,33 @@ export function recordSubLinkOutputKinds(subLink: SubLink, typeNames: readonly (
 function subLinkBpcharPlan(
   subLink: SubLink,
   ctx: EvalContext
-): { lhs: boolean[]; rhs: boolean[] } | undefined {
+): { lhs: InGroupTrim[]; rhs: InGroupTrim[] } | undefined {
   const outKinds = SUBLINK_OUTPUT_KINDS.get(subLink);
-  if (!outKinds) return undefined;
+  const arrays = SUBLINK_OUTPUT_ARRAY_KINDS.get(subLink);
+  if (!outKinds && !arrays) return undefined;
   const te = subLink.testexpr;
   const lhsNodes: Array<Node | undefined> =
     te && "RowExpr" in te && te.RowExpr ? (te.RowExpr.args ?? []) : [te];
-  const lhs: boolean[] = [];
-  const rhs: boolean[] = [];
+  const lhs: InGroupTrim[] = [];
+  const rhs: InGroupTrim[] = [];
   lhsNodes.forEach((n, i) => {
-    const lk = n ? stringKindOf(n, ctx) : "other";
-    const rk = outKinds[i] ?? "other";
-    const asBpchar = (lk === "bpchar" && rk !== "other") || (rk === "bpchar" && lk !== "other");
-    lhs.push(asBpchar);
-    rhs.push(asBpchar && rk !== "bpchar");
+    const array = arrays && arrays[i] !== "other";
+    const lk = array ? arrayStringKind(n, ctx) : n ? stringKindOf(n, ctx) : "other";
+    const rk = (array ? arrays : outKinds)?.[i] ?? "other";
+    const bp = (lk === "bpchar" && rk !== "other") || (rk === "bpchar" && lk !== "other");
+    const trim = bp && (array ? "bpchar[]" : "bpchar");
+    lhs.push(trim);
+    rhs.push(rk !== "bpchar" && trim);
   });
-  return lhs.some(Boolean) || rhs.some(Boolean) ? { lhs, rhs } : undefined;
+  return lhs.some(Boolean) ? { lhs, rhs } : undefined;
 }
 
-/** `v` with the flagged fields (one for a scalar, one per field for a row) trimmed. */
-function trimFields(v: unknown, trim: readonly boolean[]): unknown {
-  if (v instanceof SqlRowTuple) {
-    return new SqlRowTuple(v.elements.map((e, i) => (trim[i] ? trimBpcharValue(e) : e)));
+function trimFields(v: unknown, trim: readonly InGroupTrim[]): unknown {
+  function field(value: unknown, i: number): unknown {
+    if (!trim[i]) return value;
+    return trimBpcharValue(trim[i] === "bpchar[]" ? asParsedArray(value) : value);
   }
-  return trim[0] ? trimBpcharValue(v) : v;
+  return v instanceof SqlRowTuple ? new SqlRowTuple(v.elements.map(field)) : field(v, 0);
 }
 
 function normalizeComparisonOp(

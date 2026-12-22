@@ -323,7 +323,7 @@ function subqueryKeyScan(set: ReadonlySet<string>, options: unknown[][]): boolea
 }
 
 /** An array as Postgres prints it (array_out): `{a,"b c",NULL}`, elements quoted when needed. */
-function pgArrayText(arr: readonly unknown[], elemType: SqlType): string {
+export function pgArrayText(arr: readonly unknown[], elemType: SqlType): string {
   const parts = arr.map((el) => {
     if (el === null || el === undefined) return "NULL";
     if (Array.isArray(el)) return pgArrayText(el, elemType);
@@ -1218,7 +1218,9 @@ function evalExpr(
       if (inner === null || inner === undefined) return null;
       if (!ast.isArray && Array.isArray(inner) && sqlTypeOfPgType(pgType) === "text") {
         // The array's text keeps the padding of char(n) elements: `chs::text` is {"a  "}.
-        return pgArrayText(paddedArray(ast.expr, row, params, colMap, subqueryValues, precompiled) ?? inner, arrayElementInfo(ast.expr, colMap).type);
+        const elements = paddedArray(ast.expr, row, params, colMap, subqueryValues, precompiled) ?? inner;
+        const text = pgArrayText(elements, arrayElementInfo(ast.expr, colMap).type);
+        return nodeInfo(ast, colMap).bpchar ? toBpchar(text, ast.charLength) : text;
       }
       if (!ast.isArray) {
         const castInfo = nodeInfo(ast, colMap);
