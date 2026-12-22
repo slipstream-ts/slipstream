@@ -122,18 +122,6 @@ export interface NodeInfo {
 const BPCHAR_NAMES = new Set(["bpchar", "char", "character"]);
 const VARCHAR_NAMES = new Set(["varchar", "character varying"]);
 
-/**
- * The string flags of an array built from `infos` (ARRAY[...], COALESCE of arrays, `||`): the
- * first typed element's, except that bpchar and varchar give way to name, which they convert to
- * implicitly but not back (ARRAY[ch, nm] is a name[], its name elements keep their spaces).
- */
-function arrayStringFlags(infos: readonly NodeInfo[]): { bpchar?: true; varchar?: true; pgName?: true } {
-  const first = infos.find((i) => i.type !== "unknown");
-  if (!first) return {};
-  if ((first.bpchar || first.varchar) && infos.some((i) => i.pgName)) return { pgName: true };
-  return first.bpchar ? { bpchar: true } : first.varchar ? { varchar: true } : first.pgName ? { pgName: true } : {};
-}
-
 function commonStringInfo(args: readonly NodeInfo[]): NodeInfo | undefined {
   const first = args.find((a) => a.type !== "unknown");
   return first?.bpchar || first?.varchar ? args.find((a) => a.pgName) ?? first : first;
@@ -1027,27 +1015,7 @@ function isEmptyArrayConstructor(node: WhereAst): boolean {
 
 /** Element type of an array-valued node (`ARRAY[...]`, an array column or `::type[]`). */
 export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
-  if (node.kind === "array") {
-    if (isEmptyArrayConstructor(node)) return UNKNOWN;
-    let t: SqlType = "unknown";
-    let collation: PgCollationInfo | undefined;
-    // ARRAY[...] of strings takes its first typed element's string type: ARRAY[ch, 'x'] is a
-    // char(n)[], ARRAY[vc, ch] a varchar[], ARRAY['a'] a text[] (but ARRAY[ch, nm] a name[]).
-    const infos: NodeInfo[] = [];
-    for (const el of node.elements) {
-      // ARRAY[ARRAY[r]] is a two-dimensional real[]: nested arrays pass their element type up.
-      const i = isArrayNode(el, colMap) ? arrayElementInfo(el, colMap) : nodeInfo(el, colMap);
-      infos.push(i);
-      t = unionType(t, i.type);
-      collation ??= i.collation;
-    }
-    const stringFlags = arrayStringFlags(infos);
-    // Postgres resolves ARRAY['a'] and ARRAY[NULL] to text[] (select_common_type).
-    const type = comparisonDomain(t);
-    const enumType =
-      type === "enum" ? node.elements.map((el) => nodeInfo(el, colMap)).find((i) => i.enumType)?.enumType : undefined;
-    return { type, collation, ...(enumType ? { enumType } : {}), ...(type === "text" ? stringFlags : {}) };
-  }
+  if (node.kind === "array" && isEmptyArrayConstructor(node)) return UNKNOWN;
   if (node.kind === "const" && node.isArray) {
     return node.enumType ? { type: node.type, enumType: node.enumType } : { type: node.type };
   }
@@ -1061,36 +1029,33 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
     if (target.type !== "text") return target;
     if (BPCHAR_NAMES.has(node.targetType)) return { ...target, bpchar: true };
     if (VARCHAR_NAMES.has(node.targetType)) return { ...target, varchar: true };
+    if (node.targetType === "name") return { ...target, pgName: true };
     return target;
   }
   // Array-valued expressions keep their element type: ARRAY[r] || ARRAY[r] is real[], and
   // array || element appends an element of the array's type.
-  const parts =
-    node.kind === "binary" && node.op === "||" && isArrayNode(node, colMap)
+  const parts = node.kind === "array"
+    ? node.elements
+    : node.kind === "binary" && node.op === "||" && isArrayNode(node, colMap)
       ? [node.left, node.right]
       : node.kind === "call" && ARRAY_PASSTHROUGH_FNS.has(node.fnName) && isArrayNode(node, colMap)
         ? node.args
         : null;
   if (parts) {
+    const elements = parts.map((p) => isArrayNode(p, colMap) ? arrayElementInfo(p, colMap) : nodeInfo(p, colMap));
     let t: SqlType = "unknown";
-    let collation: PgCollationInfo | undefined;
-    let enumType: PgEnumType | undefined;
-    // The string type is the first typed part's: COALESCE(vcs, vcs) and vcs || vcs are varchar[],
-    // chs || vcs a char(n)[] (as for ARRAY[...]; chs || nm is a name[]).
-    const infos: NodeInfo[] = [];
-    for (const p of parts) {
-      const i = isArrayNode(p, colMap) ? arrayElementInfo(p, colMap) : nodeInfo(p, colMap);
-      infos.push(i);
-      t = unionType(t, i.type);
-      collation ??= i.collation;
-      enumType ??= i.enumType;
-    }
-    const stringFlags = arrayStringFlags(infos);
+    for (const i of elements) t = unionType(t, i.type);
+    // ARRAY[NULL] and arrays of only untyped literals resolve to text[].
+    const type = node.kind === "array" ? comparisonDomain(t) : t;
+    const collation = elements.find((i) => i.collation)?.collation;
+    const enumType = type === "enum" ? elements.find((i) => i.enumType)?.enumType : undefined;
+    const common = type === "text" ? commonStringInfo(elements) : undefined;
     return {
-      type: t,
-      collation,
-      ...(t === "enum" && enumType ? { enumType } : {}),
-      ...(t === "text" ? stringFlags : {}),
+      type, collation,
+      ...(enumType ? { enumType } : {}),
+      ...(common?.bpchar ? { bpchar: true } : {}),
+      ...(common?.varchar ? { varchar: true } : {}),
+      ...(common?.pgName ? { pgName: true } : {}),
     };
   }
   return UNKNOWN;

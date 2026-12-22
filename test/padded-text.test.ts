@@ -283,12 +283,13 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
   });
 
   const CHECKS: Check[] = [
+    shape("ARRAY[ch, 'z '::name] @> ARRAY['z '::name]"),
+    rowsWhere("ARRAY[ch, 'z '::name] @> ARRAY['z '::name]"),
     valueOf("coalesce(ch, 'x'::name)", true),
     valueQuery("SELECT id, ch AS v FROM {t} UNION ALL SELECT 99 AS id, 'x'::name AS v", true),
     shape("coalesce(ch, 'x'::name) LIKE 'a'"),
     // bpchar and varchar convert to name but not back: these arrays are name[], whose name
     // elements keep their spaces.
-    shape("ARRAY[ch, 'z '::name] @> ARRAY['z '::name]"),
     shape("ARRAY[vc, 'z '::name] @> ARRAY['z '::name]"),
     shape("(chs || 'z '::name) @> ARRAY['z '::name]"),
     shape("coalesce(chs, ARRAY['z '::name]) @> ARRAY['z '::name]"),
