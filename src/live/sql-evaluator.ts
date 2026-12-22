@@ -7,7 +7,6 @@ import type {
   A_Expr,
   CaseExpr,
   ColumnRef,
-  A_Indices,
   A_Indirection,
   FuncCall,
   Node,
@@ -46,9 +45,16 @@ export type TupleValues = readonly unknown[];
 
 /** Wrapper distinguishing a SQL `ROW(a, b)` composite tuple from a SQL `ARRAY[a, b]`. */
 export class SqlRowTuple {
-  public readonly elements: readonly unknown[];
-  constructor(elements: readonly unknown[]) {
+  // Only the selected row knows which fields are char(n) in a mixed CASE or UNION.
+  // Keep this metadata out of JSON output.
+  readonly #bpcharFields?: readonly number[];
+  readonly elements: readonly unknown[];
+  constructor(elements: readonly unknown[], bpcharFields?: readonly number[]) {
     this.elements = elements;
+    this.#bpcharFields = bpcharFields;
+  }
+  get bpcharFields(): readonly number[] | undefined {
+    return this.#bpcharFields;
   }
 }
 
@@ -105,19 +111,10 @@ export interface ColumnSlot {
    * read for a comparison drops it (#309). Outputs read the slot as held.
    */
   readonly padShape?: PadShape;
-  /** Internal aggregate/window slot carrying both forms of a mixed record. */
-  readonly mixedRows?: true;
 }
 
-/**
- * Where a value holds char(n) padding: "bpchar" for a char(n) value or the elements of a
- * char(n)[], `row` for the fields of a row, `items` for the elements of an array of rows.
- */
-export type PadShape =
-  | "bpchar"
-  | { readonly row: readonly (PadShape | undefined)[] }
-  | { readonly items: readonly (PadShape | undefined)[] }
-  | { readonly each: PadShape };
+/** A scalar or array of char(n), or records carrying their own field types. */
+export type PadShape = "bpchar" | "record";
 
 export type ColumnResolution =
   | { kind: "local"; index: number; typeName?: string; padShape?: PadShape }
@@ -432,7 +429,7 @@ export function canonicalValueKey(val: unknown): string {
     return `TS:${(BigInt(val.getTime()) * 1000n).toString(10)}`;
   }
   if (val instanceof SqlRowTuple) {
-    return `R:[${val.elements.map(canonicalValueKey).join(",")}]`;
+    return `R${val.bpcharFields?.join(",") ?? ""}:[${val.elements.map(canonicalValueKey).join(",")}]`;
   }
   if (val instanceof Set) {
     return `SET:[${[...val].map(canonicalValueKey).sort().join(",")}]`;
@@ -1116,8 +1113,7 @@ export function evalSqlExpr(
     // and so are the elements of a char(n)[] one, and the char(n) fields of held rows.
     const slotType = ctx.layout.slots[slotIdx]?.typeName;
     const slotShape = ctx.layout.slots[slotIdx]?.padShape;
-    if (typeof slotShape === "object") return applyPadShape(slotShape, mappedVal);
-    if (ctx.layout.slots[slotIdx]?.mixedRows) return (mappedVal as RecordResult | null)?.value ?? null;
+    if (slotShape === "record") return applyPadShape(slotShape, mappedVal);
     if (typeof mappedVal === "string" && isBpcharTypeName(slotType)) return trimBpcharText(mappedVal);
     if (Array.isArray(mappedVal) && slotType?.toLowerCase() === "bpchar[]") return trimBpcharValue(mappedVal);
     return mappedVal;
@@ -1693,7 +1689,7 @@ const PADDED_ARG_FNS = new Set([
 function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalContext): unknown {
   const mapped = node ? ctx.sublinkSlotMap?.get(node) : undefined;
   if (node && mapped !== undefined) {
-    if (typeof ctx.layout.slots[mapped]?.padShape === "object") return tuple[mapped] ?? null;
+    if (ctx.layout.slots[mapped]?.padShape === "record") return tuple[mapped] ?? null;
     if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
       return evalSubLinkResult(node.SubLink, tuple[mapped] as SublinkRuntimeValue | null | undefined, tuple, ctx);
     }
@@ -1702,7 +1698,6 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
       const v = evalSqlExpr(node, tuple, ctx);
       return v !== null && v !== undefined && sv?.kind === "scalar" && sv.padded !== undefined ? sv.padded : v;
     }
-    if (ctx.layout.slots[mapped]?.mixedRows) return (tuple[mapped] as RecordResult | null)?.padded ?? null;
     const slotType = ctx.layout.slots[mapped]?.typeName;
     if (isBpcharTypeName(slotType) || slotType?.toLowerCase() === "bpchar[]") return tuple[mapped] ?? null;
     // A row (or array of rows) a window function picked is held with its char(n) fields padded.
@@ -1711,7 +1706,13 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
   }
   if (node && "RowExpr" in node && node.RowExpr) {
     // ROW(ch) keeps the padding of its char(n) fields: ("a  ").
-    return new SqlRowTuple((node.RowExpr.args ?? []).map((a) => evalOutputExpr(a, tuple, ctx)));
+    const args = node.RowExpr.args ?? [];
+    const fields: number[] = [];
+    const elements = args.map((a, i) => {
+      if (padShapeOf(a, ctx) === "bpchar") fields.push(i);
+      return evalOutputExpr(a, tuple, ctx);
+    });
+    return new SqlRowTuple(elements, fields.length ? fields : undefined);
   }
   if (node && "ColumnRef" in node && node.ColumnRef && stringKindOf(node, ctx) === "bpchar") {
     const res = columnRefResolution(node.ColumnRef, ctx.layout);
@@ -1730,8 +1731,7 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     node.A_Indirection &&
     subscriptKind(node.A_Indirection) !== undefined &&
     (arrayStringKind(node.A_Indirection.arg, ctx) === "bpchar" ||
-      typeof padShapeOf(node.A_Indirection.arg, ctx) === "object" ||
-      mixedRecordSlot(node.A_Indirection.arg, ctx))
+      padShapeOf(node.A_Indirection.arg, ctx) === "record")
   ) {
     // chs[1] and chs[1:2] keep the padding of the elements they select, and so do the rows
     // of (array_agg(ROW(ch)))[1].
@@ -1760,7 +1760,7 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     if (l === null || l === undefined || r === null || r === undefined) return evalSqlExpr(node, tuple, ctx);
     return evalBinaryOperator("||", l, r);
   }
-  if (node && holdsPaddedRow(node, ctx, true)) {
+  if (node && padShapeOf(node, ctx) === "record") {
     if ("MinMaxExpr" in node && node.MinMaxExpr) {
       // The row GREATEST / LEAST picks (compared without the padding), as it is.
       const isLeast = node.MinMaxExpr.op === "IS_LEAST";
@@ -1881,26 +1881,12 @@ function bpcharTypmod(tn: TypeName | undefined): number | undefined {
 function arrayHoldsRowExprs(node: Node, ctx: EvalContext): boolean {
   if (!("A_ArrayExpr" in node) || !node.A_ArrayExpr) return false;
   return (node.A_ArrayExpr.elements ?? []).some(
-    (e) => typeof padShapeOf(e, ctx) === "object" || arrayHoldsRowExprs(e, ctx)
+    (e) => padShapeOf(e, ctx) === "record"
   );
 }
 
-export function evalOutputExpr(
-  node: Node | undefined, tuple: TupleValues, ctx: EvalContext, finalOutput = true
-): unknown {
-  if (node && stringKindOf(node, ctx) === "bpchar") {
-    return evalPaddedText(node, tuple, ctx);
-  }
-  // char(n)[] values (a column, ARRAY[...], a slice) are sent with padded elements.
-  if (node && arrayStringKind(node, ctx) === "bpchar") return evalPaddedText(node, tuple, ctx);
-  if (node && "RowExpr" in node && node.RowExpr) return evalPaddedText(node, tuple, ctx);
-  if (node && arrayHoldsRowExprs(node, ctx)) return evalPaddedText(node, tuple, ctx);
-  // A derived table's row column, and CASE / COALESCE picking a row, keep its fields' padding.
-  if (node && holdsPaddedRow(node, ctx, finalOutput)) return evalPaddedText(node, tuple, ctx);
-  if (node && "SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
-    return evalPaddedText(node, tuple, ctx);
-  }
-  return evalSqlExpr(node, tuple, ctx);
+export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: EvalContext): unknown {
+  return padShapeOf(node, ctx) ? evalPaddedText(node, tuple, ctx) : evalSqlExpr(node, tuple, ctx);
 }
 
 function readResolvedColumn(
@@ -1917,7 +1903,7 @@ function readResolvedColumn(
   if (Array.isArray(v) && t?.toLowerCase() === "bpchar[]") return trimBpcharValue(v);
   // A row (or array of rows) is held with its char(n) fields padded.
   const shape = res.kind === "local" || res.kind === "outer" ? res.padShape : undefined;
-  if (typeof shape === "object") return applyPadShape(shape, v);
+  if (shape === "record") return applyPadShape(shape, v);
   return v;
 }
 
@@ -1928,10 +1914,7 @@ function readResolvedColumn(
  */
 function castPrintsPadding(tc: TypeCast, ctx: EvalContext): boolean {
   if (!tc.arg || !castsToString(tc)) return false;
-  if (arrayStringKind(tc.arg, ctx) === "bpchar" || typeof padShapeOf(tc.arg, ctx) === "object") return true;
-  // Text is printed: a record picked among others of different field types (CASE, COALESCE,
-  // lag/lead, array_agg of them) is printed with the picked record's padding too.
-  return holdsPaddedRow(tc.arg, ctx, true);
+  return arrayStringKind(tc.arg, ctx) === "bpchar" || padShapeOf(tc.arg, ctx) === "record";
 }
 
 /** Whether `tc` casts to a scalar string type (text, varchar, name or bpchar). */
@@ -1946,11 +1929,15 @@ function castsToString(tc: TypeCast): boolean {
 export function applyPadShape(shape: PadShape | undefined, v: unknown): unknown {
   if (shape === undefined || v === null || v === undefined) return v;
   if (shape === "bpchar") return trimBpcharValue(v);
-  if ("row" in shape) {
-    return v instanceof SqlRowTuple ? new SqlRowTuple(v.elements.map((e, i) => applyPadShape(shape.row[i], e))) : v;
-  }
-  if ("each" in shape) return Array.isArray(v) ? v.map((e) => applyPadShape(shape.each, e)) : v;
-  return Array.isArray(v) ? v.map((e, i) => applyPadShape(shape.items[i], e)) : v;
+  return comparisonRecord(v);
+}
+
+function comparisonRecord(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(comparisonRecord);
+  if (!(v instanceof SqlRowTuple)) return v;
+  const fields = v.elements.map(comparisonRecord);
+  for (const i of v.bpcharFields ?? []) fields[i] = trimBpcharValue(fields[i]);
+  return new SqlRowTuple(fields);
 }
 
 /**
@@ -1964,220 +1951,31 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
   if (mapped !== undefined) {
     // An aggregate result slot holding rows with padded char(n) fields (array_agg(ROW(ch))).
     const slotShape = ctx.layout.slots[mapped]?.padShape;
-    if (typeof slotShape === "object") return slotShape;
+    if (slotShape === "record") return slotShape;
   }
   if ("RowExpr" in node && node.RowExpr) {
-    const row = (node.RowExpr.args ?? []).map((a) => padShapeOf(a, ctx));
-    return row.some(Boolean) ? { row } : undefined;
+    return "record";
   }
-  if ("A_ArrayExpr" in node && node.A_ArrayExpr && arrayHoldsRowExprs(node, ctx)) {
-    const items = (node.A_ArrayExpr.elements ?? []).map((e) => padShapeOf(e, ctx));
-    return items.some(Boolean) ? { items } : undefined;
-  }
+  if (arrayHoldsRowExprs(node, ctx)) return "record";
   if ("ColumnRef" in node && node.ColumnRef) {
     const res = columnRefResolution(node.ColumnRef, ctx.layout);
-    if (res && (res.kind === "local" || res.kind === "outer") && typeof res.padShape === "object") return res.padShape;
+    if (res && (res.kind === "local" || res.kind === "outer") && res.padShape === "record") return res.padShape;
   }
   const branches = resultBranches(node);
-  if (branches) {
-    const shape = agreedBranchShape(branches, ctx);
-    if (shape) return shape;
-  }
-  if ("A_Indirection" in node && node.A_Indirection) {
-    // (array_agg(ROW(ch)))[1] is one of the rows, [1:2] an array of them.
-    const kind = subscriptKind(node.A_Indirection);
-    const shape = kind ? padShapeOf(node.A_Indirection.arg, ctx) : undefined;
-    // subscriptKind checked that every entry is an A_Indices.
-    const indices = (node.A_Indirection.indirection ?? []).map((i) => (i as { A_Indices: A_Indices }).A_Indices);
-    // (ARRAY[ROW(ch)])[1] is the first constructor item, [1:2] the array of the first two, and
-    // (ARRAY[ARRAY[ROW(ch)]])[1][1] the item of the item.
-    const picked = kind === "slice" ? sliceShape(shape, indices) : elementShape(shape, indices);
-    if (typeof picked === "object") return picked;
-  }
-  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
-    // NULLIF(ROW(ch), ...) returns its first argument, row padding included.
-    const shape = padShapeOf(node.A_Expr.lexpr, ctx);
-    if (typeof shape === "object") return shape;
-  }
-  if (isArrayConcat(node)) {
-    // ARRAY[ROW(ch)] || ARRAY[ROW(ch)] (or || ROW(ch)) keeps the padding of its rows' fields.
-    const lexpr = node.A_Expr.lexpr;
-    const rexpr = node.A_Expr.rexpr;
-    const l = padShapeOf(lexpr, ctx);
-    const r = padShapeOf(rexpr, ctx);
-    if (typeof l === "object" || typeof r === "object") {
-      const isItems = (x: PadShape | undefined): x is { items: (PadShape | undefined)[] } =>
-        typeof x === "object" && "items" in x;
-      const isRowExpr = (n: Node | undefined): boolean => !!n && "RowExpr" in n && !!n.RowExpr;
-      // Constructors keep their items' shapes by position, and so does a ROW(...) appended or
-      // prepended to one: ARRAY[ROW(ch)] || ROW(t) holds a ROW(t) element with no padding.
-      if (isItems(l) && isItems(r)) return { items: [...l.items, ...r.items] };
-      if (isItems(l) && isRowExpr(rexpr)) return { items: [...l.items, typeof r === "object" ? r : undefined] };
-      if (isRowExpr(lexpr) && isItems(r)) return { items: [typeof l === "object" ? l : undefined, ...r.items] };
-      // Otherwise one element shape for all elements, only when both sides agree on it.
-      const asElement = (x: PadShape | undefined): PadShape | undefined =>
-        typeof x === "object" && "row" in x ? x : elementPadShape(x);
-      const sides = [lexpr, rexpr].filter((n): n is Node => !!n && !isNullConstant(n));
-      const shapes = sides.map((n) => asElement(padShapeOf(n, ctx)));
-      const key = JSON.stringify(shapes[0] ?? null);
-      if (shapes[0] !== undefined && shapes.every((x) => JSON.stringify(x ?? null) === key)) {
-        return { each: shapes[0] };
-      }
-    }
-  }
-  if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
-    // ARRAY(SELECT ROW(ch) ...) holds its rows with their fields' padding.
-    const shape = SUBLINK_OUTPUT_SHAPES.get(node.SubLink);
-    if (shape !== undefined) return { each: shape };
-  }
-  if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
-    // (SELECT ROW(ch) ...) returns its row with its fields' padding.
-    const shape = SUBLINK_OUTPUT_SHAPES.get(node.SubLink);
-    if (typeof shape === "object") return shape;
-  }
-  if ("FuncCall" in node && node.FuncCall?.over) {
-    // A row (or array of rows) a window value function picks keeps its fields' padding.
-    const shape = resultRowShape(node.FuncCall, ctx);
-    if (typeof shape === "object") return shape;
-  }
+  if (branches && recordBranch(branches, ctx)) return "record";
+  if ("A_Indirection" in node && node.A_Indirection && subscriptKind(node.A_Indirection) &&
+      padShapeOf(node.A_Indirection.arg, ctx) === "record") return "record";
+  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF" &&
+      padShapeOf(node.A_Expr.lexpr, ctx) === "record") return "record";
+  if (isArrayConcat(node) && recordBranch([node.A_Expr.lexpr, node.A_Expr.rexpr], ctx)) return "record";
+  if ("SubLink" in node && node.SubLink && SUBLINK_OUTPUT_SHAPES.has(node.SubLink)) return "record";
+  if ("FuncCall" in node && node.FuncCall?.over && resultRowShape(node.FuncCall, ctx)) return "record";
   if (stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar") return "bpchar";
   return undefined;
 }
 
-/**
- * The row padding shape of CASE / COALESCE branches when every branch that can return a row
- * has the same one. Branches returning rows of other field types (ROW(t) next to ROW(ch)) give
- * none: the result is then held as evaluated, each branch's char(n) fields without padding.
- */
-export function agreedBranchShape(branches: readonly (Node | undefined)[], ctx: EvalContext): PadShape | undefined {
-  let agreed: PadShape | undefined;
-  let key: string | undefined;
-  for (const b of branches) {
-    if (!b || isNullConstant(b)) continue;
-    const shape = padShapeOf(b, ctx);
-    const k = JSON.stringify(typeof shape === "object" ? shape : null);
-    if (key === undefined) {
-      key = k;
-      agreed = typeof shape === "object" ? shape : undefined;
-    } else if (k !== key) {
-      return undefined;
-    }
-  }
-  return agreed;
-}
-
-/** NULL, or NULL cast to a type. */
-function isNullConstant(node: Node): boolean {
-  if ("A_Const" in node && node.A_Const) return node.A_Const.isnull === true;
-  if ("TypeCast" in node && node.TypeCast?.arg) return isNullConstant(node.TypeCast.arg);
-  return false;
-}
-
-/** An integer constant subscript (`[2]`), else undefined. */
-function constantSubscript(n: Node | undefined): number | undefined {
-  if (!n || !("A_Const" in n) || !n.A_Const) return undefined;
-  const v = decodeAConst(n.A_Const);
-  return typeof v === "number" && Number.isInteger(v) ? v : undefined;
-}
-
-/**
- * The padding shape of a subscript of an ARRAY[...] constructor whose items have `items` shapes:
- * the item (or items) named by constant subscripts, else the shape all items share, if any.
- */
-function constructorSubscriptShape(
-  items: readonly (PadShape | undefined)[],
-  ind: A_Indices
-): PadShape | undefined {
-  // A subscript known only at run time can pick any item: a shape only when all items share it
-  // (ARRAY[ROW(ch), ROW(t)][i] has none, so the item picked is held as evaluated).
-  const firstKey = JSON.stringify(items[0] ?? null);
-  const any = items.every((i) => JSON.stringify(i ?? null) === firstKey) ? items[0] : undefined;
-  if (ind.is_slice) {
-    const lo = ind.lidx ? constantSubscript(ind.lidx) : 1;
-    const hi = ind.uidx ? constantSubscript(ind.uidx) : items.length;
-    if (lo !== undefined && hi !== undefined) {
-      const picked = items.slice(Math.max(0, lo - 1), Math.max(0, hi));
-      return picked.some(Boolean) ? { items: picked } : undefined;
-    }
-    return any === undefined ? undefined : { each: any };
-  }
-  const idx = constantSubscript(ind.uidx);
-  if (idx !== undefined) return items[idx - 1];
-  return any;
-}
-
-/** The padding shape of the element `[i][j]...` of an array of padding shape `shape`. */
-function elementShape(shape: PadShape | undefined, indices: readonly A_Indices[]): PadShape | undefined {
-  let s = shape;
-  for (const ind of indices) {
-    if (typeof s !== "object") return undefined;
-    if ("each" in s) s = s.each;
-    else if ("items" in s) s = constructorSubscriptShape(s.items, ind);
-    else return undefined;
-  }
-  return s;
-}
-
-/**
- * The padding shape of the slice `[a:b][c:d]...` of an array of padding shape `shape`. With
- * any slice subscript, Postgres reads `[n]` as `[1:n]`, and the result has every dimension.
- */
-function sliceShape(shape: PadShape | undefined, indices: readonly A_Indices[]): PadShape | undefined {
-  if (indices.length === 0 || typeof shape !== "object") return shape;
-  // The elements of an array of rows are rows: their padding shape does not change.
-  if ("each" in shape) return shape;
-  if (!("items" in shape)) return undefined;
-  const [first, ...rest] = indices as [A_Indices, ...A_Indices[]];
-  const ind: A_Indices = first.is_slice ? first : { ...first, is_slice: true, lidx: undefined };
-  const outer = constructorSubscriptShape(shape.items, ind);
-  if (rest.length === 0 || typeof outer !== "object") return outer;
-  if ("items" in outer) {
-    const items = outer.items.map((item) => sliceShape(item, rest));
-    return items.some(Boolean) ? { items } : undefined;
-  }
-  if ("each" in outer) {
-    const each = sliceShape(outer.each, rest);
-    return each === undefined ? undefined : { each };
-  }
-  return undefined;
-}
-
-function mixedRecordSlot(node: Node | undefined, ctx: EvalContext): boolean {
-  const index = node && ctx.sublinkSlotMap?.get(node);
-  return index !== undefined && ctx.layout.slots[index]?.mixedRows === true;
-}
-
-/** A row-valued CASE, COALESCE or column whose value holds char(n) padding in its fields. */
-function holdsPaddedRow(node: Node, ctx: EvalContext, finalOutput: boolean): boolean {
-  // Final output and JSON can print the chosen branch with its own padding.
-  // A derived column needs a shared shape so later comparisons can undo it.
-  if (finalOutput) {
-    const branches = resultBranches(node);
-    if (branches) return branches.some((b) => typeof padShapeOf(b, ctx) === "object");
-  }
-  const mapped = ctx.sublinkSlotMap?.get(node);
-  if (mapped !== undefined) {
-    const slot = ctx.layout.slots[mapped];
-    if (typeof slot?.padShape === "object" || (finalOutput && slot?.mixedRows)) return true;
-  }
-  if ("A_Indirection" in node && node.A_Indirection) {
-    return subscriptKind(node.A_Indirection) !== undefined &&
-      (typeof padShapeOf(node, ctx) === "object" || (finalOutput && mixedRecordSlot(node.A_Indirection.arg, ctx)));
-  }
-  if (
-    !(
-      ("CaseExpr" in node && node.CaseExpr) ||
-      ("CoalesceExpr" in node && node.CoalesceExpr) ||
-      ("ColumnRef" in node && node.ColumnRef) ||
-      ("MinMaxExpr" in node && node.MinMaxExpr) ||
-      ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") ||
-      isArrayConcat(node) ||
-      ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK")
-    )
-  ) {
-    return false;
-  }
-  return typeof padShapeOf(node, ctx) === "object";
+export function recordBranch(branches: readonly (Node | undefined)[], ctx: EvalContext): PadShape | undefined {
+  return branches.some((b) => padShapeOf(b, ctx) === "record") ? "record" : undefined;
 }
 
 /** `a || b`. */
@@ -2187,18 +1985,6 @@ function isArrayConcat(node: Node): node is Node & { A_Expr: A_Expr } {
     node.A_Expr?.kind === "AEXPR_OP" &&
     extractQualifiedNameLast(node.A_Expr.name ?? []) === "||"
   );
-}
-
-/** The pad shape of one element of an array whose shape is `shape` (`{items}` or `{each}`). */
-function elementPadShape(shape: PadShape | undefined): PadShape | undefined {
-  if (typeof shape !== "object") return undefined;
-  if ("each" in shape) return shape.each;
-  if ("items" in shape) {
-    // The shape all items share (none when the constructor mixes row types).
-    const key = JSON.stringify(shape.items[0] ?? null);
-    return shape.items.every((i) => JSON.stringify(i ?? null) === key) ? shape.items[0] : undefined;
-  }
-  return undefined;
 }
 
 function readResolvedColumnValue(
@@ -2322,7 +2108,7 @@ const SUBLINK_OUTPUT_ARRAY_KINDS = new WeakMap<SubLink, readonly ResolvedStringK
 const SUBLINK_OUTPUT_SHAPES = new WeakMap<SubLink, PadShape>();
 
 export function recordSubLinkOutputShape(subLink: SubLink, shape: PadShape | undefined): void {
-  if (typeof shape === "object") SUBLINK_OUTPUT_SHAPES.set(subLink, shape);
+  if (shape === "record") SUBLINK_OUTPUT_SHAPES.set(subLink, shape);
   else SUBLINK_OUTPUT_SHAPES.delete(subLink);
 }
 
@@ -3415,13 +3201,6 @@ export function valueReturningStringType(fc: FuncCall, ctx: EvalContext): string
   return type === "varchar" && (name === "min" || name === "max") ? undefined : type;
 }
 
-/** Resolve fields before grouping hides the columns of the aggregate argument. */
-export function aggregatePadding(fc: FuncCall, ctx: EvalContext): Pick<ColumnSlot, "padShape" | "mixedRows"> {
-  const shape = resultRowShape(fc, ctx);
-  if (shape === "mixed") return { mixedRows: true };
-  return shape ? { padShape: shape } : {};
-}
-
 /**
  * Whether min/max of `arg` return the winning value with its char(n) padding (they compare
  * without it): char(n) values and arrays, and rows or arrays of rows with char(n) fields.
@@ -3442,23 +3221,11 @@ export function aggregateResultStringType(fc: FuncCall, ctx: EvalContext): strin
   return ak === "bpchar" || ak === "varchar" || ak === "name" ? `${ak}[]` : undefined;
 }
 
-// Window functions and aggregates can select records with different field types.
-// Keep both forms when no single shape can undo the padding.
-type RecordResult = { padded: unknown; value: unknown };
-
-function resultRowShape(fc: FuncCall, ctx: EvalContext): PadShape | "mixed" | undefined {
+export function resultRowShape(fc: FuncCall, ctx: EvalContext): PadShape | undefined {
   const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
   if (name !== "array_agg" && !VALUE_RETURNING_FNS.has(name)) return undefined;
   const args = fc.args ?? [];
-  const branches = (name === "lag" || name === "lead") && args[2] ? [args[0], args[2]] : [args[0]];
-  const shape = branches.length === 1 ? padShapeOf(args[0], ctx) : agreedBranchShape(branches, ctx);
-  if (typeof shape === "object") return name === "array_agg" ? { each: shape } : shape;
-  return branches.some((b) => b && (typeof padShapeOf(b, ctx) === "object" || holdsPaddedRow(b, ctx, true)))
-    ? "mixed" : undefined;
-}
-
-function mixedRecordValue(arg: Node | undefined, tuple: TupleValues, ctx: EvalContext): RecordResult {
-  return { value: evalSqlExpr(arg, tuple, ctx), padded: evalOutputExpr(arg, tuple, ctx) };
+  return recordBranch(name === "lag" || name === "lead" ? [args[0], args[2]] : [args[0]], ctx);
 }
 
 /** Whether a value-returning function returns a char(n) value or array, sent padded. */
@@ -3611,9 +3378,6 @@ export function evaluateAggregateCall(
       }
       // min/max of a char(n) value (or array) compare without the padding and return the
       // value as it is.
-      if (bestTuple && resultRowShape(fc, ctx) === "mixed") {
-        return { value: best, padded: evalOutputExpr(firstArg, bestTuple, ctx) } satisfies RecordResult;
-      }
       if (bestTuple && extremaKeepsPadding(firstArg, ctx)) {
         return evalPaddedText(firstArg, bestTuple, ctx);
       }
@@ -3645,16 +3409,13 @@ export function evaluateAggregateCall(
       if (matchingTuples.length === 0) return null;
       // DISTINCT uses comparison values. Collect the selected records as printed,
       // even when CASE or COALESCE branches disagree on which fields are char(n).
-      const padded = firstArg && (padShapeOf(firstArg, ctx) || holdsPaddedRow(firstArg, ctx, true));
+      const padded = padShapeOf(firstArg, ctx);
       const items = values.map(({ val, tuple }) =>
         padded && val != null ? evalOutputExpr(firstArg, tuple, ctx) : (val ?? null)
       );
       let bytes = 8;
       for (const item of items) bytes += approxValueBytes(item);
       chargeBuiltValue(bytes, `${fnName}()`);
-      if (fnName === "array_agg" && resultRowShape(fc, ctx) === "mixed") {
-        return { padded: items, value: values.map(({ val }) => val) } satisfies RecordResult;
-      }
       return items;
     }
     case "string_agg": {
@@ -3790,8 +3551,7 @@ export function evaluateWindowCallForPartition(
   // lag/lead/first_value/... of a char(n) value return it with its padding (#309), and so
   // do they for a row's char(n) fields (first_value(ROW(ch))).
   const rowShape = resultRowShape(fc, ctx);
-  const valueOf = rowShape === "mixed" ? mixedRecordValue
-    : rowShape || returnsPaddedBpchar(fc, ctx) ? evalPaddedText : evalSqlExpr;
+  const valueOf = rowShape || returnsPaddedBpchar(fc, ctx) ? evalPaddedText : evalSqlExpr;
 
   // Ranking & Offset Window Functions
   switch (fnName) {

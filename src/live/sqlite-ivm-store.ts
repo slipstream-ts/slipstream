@@ -137,7 +137,7 @@ function toTaggedJsonValue(val: unknown): unknown {
     };
   }
   if (val instanceof SqlRowTuple) {
-    return { $ivm: "rt", e: val.elements.map(toTaggedJsonValue) };
+    return { $ivm: "rt", e: val.elements.map(toTaggedJsonValue), fields: val.bpcharFields };
   }
   if (val instanceof Set) {
     const encodedElems = [...val].map((item) => ({
@@ -201,7 +201,8 @@ function fromTaggedJsonValue(raw: unknown): unknown {
         );
       case "rt":
         return new SqlRowTuple(
-          Array.isArray(rec.e) ? rec.e.map(fromTaggedJsonValue) : []
+          Array.isArray(rec.e) ? rec.e.map(fromTaggedJsonValue) : [],
+          rec.fields as number[] | undefined
         );
       case "set":
         return new Set(
@@ -2767,7 +2768,7 @@ export function createSqliteAlgebraicGroupByOperator(options: {
     (ge) =>
       stringKindOf(ge, preGroupCtx) === "bpchar" ||
       arrayStringKind(ge, preGroupCtx) === "bpchar" ||
-      typeof padShapeOf(ge, preGroupCtx) === "object"
+      padShapeOf(ge, preGroupCtx) === "record"
   );
   const hasPaddedGroups = paddedGroups.some(Boolean);
   const aggCount = specs.length;

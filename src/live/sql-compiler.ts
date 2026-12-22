@@ -82,12 +82,12 @@ import {
   isBpcharTypeName,
   applyPadShape,
   padShapeOf,
-  agreedBranchShape,
+  recordBranch,
   type PadShape,
   recordSubLinkCorrelation,
   recordSubLinkOutputKinds,
   recordSubLinkOutputShape,
-  aggregatePadding,
+  resultRowShape,
   aggregateResultStringType,
   evalSqlPredicate,
   evaluateAggregateCall,
@@ -1518,8 +1518,7 @@ function compileSelectFrom(
           next[preWidth + i] = evalOutputExpr(
             target.expr,
             tuple,
-            evalCtxForProjection,
-            isRootQuery
+            evalCtxForProjection
           );
         }
       }
@@ -1850,7 +1849,7 @@ function projectedSlotType(
     target.fromStarSlotIndex !== undefined
       ? layout.slots[target.fromStarSlotIndex]?.padShape
       : padShapeOf(target.expr, { layout, params: [], sublinkSlotMap });
-  const padShape = typeof shape === "object" ? { padShape: shape } : {};
+  const padShape = shape === "record" ? { padShape: shape } : {};
   const typeName = inferProjectedColumnType(target, layout, sublinkSlotMap);
   if (typeName === undefined) return padShape;
   if (correlatedJoin && !STRING_SLOT_TYPES.has(typeName.toLowerCase())) return padShape;
@@ -2334,39 +2333,17 @@ function compileSetOperation(
     const rt = right.outputColumns[i]?.typeName;
     return useRightType[i] && rt !== undefined ? { ...c, typeName: rt } : c;
   });
-  // Rows of different field types in one column (ROW(ch) UNION ALL ROW(t)) have no common
-  // padding shape: each branch's rows are held as compared, their char(n) fields without the
-  // padding, and the column gets no shape (like CASE / COALESCE branches that disagree).
-  const objectShape = (s: PadShape | undefined) => (typeof s === "object" ? s : undefined);
-  const shapeMismatch = left.outputColumns.map((_c, i) => {
-    if (leftUntyped[i] || left.untypedOutputs?.[i] || right.untypedOutputs?.[i]) return false;
-    const ls = objectShape(left.rowPadShapes?.[i]);
-    const rs = objectShape(right.rowPadShapes?.[i]);
-    return (ls !== undefined || rs !== undefined) && JSON.stringify(ls ?? null) !== JSON.stringify(rs ?? null);
-  });
-  const settleBranch = (
-    stream: ScopedStream,
-    shapes: CompiledRelation["rowPadShapes"],
-    toText: readonly boolean[] | undefined
-  ): ScopedStream =>
-    stream.pipe(
+  // Record fields retain their own types. Only scalar and array coercions change the payload.
+  const convertBranch = (stream: ScopedStream, toText: readonly boolean[]): ScopedStream =>
+    !toText.some(Boolean) ? stream : stream.pipe(
       map(([corrKey, tuple]) => {
         const next = [...tuple];
-        for (let i = 0; i < colCount; i++) {
-          if (toText?.[i]) next[i] = trimBpcharValue(next[i]);
-          const shape = shapeMismatch[i] ? objectShape(shapes?.[i]) : undefined;
-          if (shape !== undefined) next[i] = applyPadShape(shape, next[i]);
-        }
+        for (let i = 0; i < colCount; i++) if (toText[i]) next[i] = trimBpcharValue(next[i]);
         return [corrKey, next] as KeyValue<string, TupleValues>;
       })
     );
-  const leftStream: ScopedStream = trimLeft.some(Boolean) || shapeMismatch.some((m, i) => m && objectShape(left.rowPadShapes?.[i]))
-    ? settleBranch(left.stream, left.rowPadShapes, trimLeft)
-    : left.stream;
-  const rightStream: ScopedStream =
-    rightToText.some(Boolean) || shapeMismatch.some((m, i) => m && objectShape(right.rowPadShapes?.[i]))
-      ? settleBranch(right.stream, right.rowPadShapes, rightToText)
-      : right.stream;
+  const leftStream = convertBranch(left.stream, trimLeft);
+  const rightStream = convertBranch(right.stream, rightToText);
   // A row's char(n) fields compare without their padding too, read by each branch's own field
   // types (record equality needs the same field types on both sides).
   const setRowKey = (proj: TupleValues, rowNorm?: CompiledRelation["rowKeyNormalizers"]): string =>
@@ -2453,35 +2430,15 @@ function compileSetOperation(
 
   // The column of an untyped left literal is typed like the right branch's (ORDER BY reads it),
   // and holds the right branch's rows with their char(n) fields' padding (NULL UNION ROW(ch)).
-  const untypedRightShape = (i: number): PadShape | undefined =>
-    i < colCount && leftUntyped[i] ? right.rowPadShapes?.[i] : undefined;
-  const setLayout = useRightType.some(Boolean) || shapeMismatch.some(Boolean)
-    ? new RowLayout(
-        left.layout.slots.map((slot, i) => {
-          let out = slot;
-          if (i < colCount && useRightType[i] && right.outputColumns[i]?.typeName !== undefined) {
-            out = { ...out, typeName: right.outputColumns[i]!.typeName };
-          }
-          const shape = untypedRightShape(i);
-          if (shape !== undefined) out = { ...out, padShape: shape };
-          if (i < colCount && shapeMismatch[i] && typeof out.padShape === "object") {
-            const { padShape: _dropped, ...rest } = out;
-            out = rest;
-          }
-          return out;
-        }),
-        { parent: left.layout.parent }
-      )
-    : left.layout;
-  const setPadShapes = Array.from({ length: colCount }, (_, i) =>
-    shapeMismatch[i] ? undefined : untypedRightShape(i) ?? left.rowPadShapes?.[i]
-  );
-  const setKeyNorms = Array.from({ length: colCount }, (_, i) =>
-    shapeMismatch[i]
-      ? undefined
-      : untypedRightShape(i) !== undefined
-        ? right.rowKeyNormalizers?.[i]
-        : left.rowKeyNormalizers?.[i]
+  const setPadShapes = left.outputColumns.map((_, i) => left.rowPadShapes?.[i] ?? right.rowPadShapes?.[i]);
+  const setKeyNorms = left.outputColumns.map((_, i) => left.rowKeyNormalizers?.[i] ?? right.rowKeyNormalizers?.[i]);
+  const setLayout = new RowLayout(
+    left.layout.slots.map((slot, i) => ({
+      ...slot,
+      ...withTypeName(setOutputColumns[i]?.typeName),
+      ...withPadShape(setPadShapes[i]),
+    })),
+    { parent: left.layout.parent }
   );
   let resultRel: CompiledRelation = {
     stream: combinedStream,
@@ -2610,10 +2567,8 @@ function compileValuesStmt(
   // column holds its cells padded (read without the padding, sent with it); in a varchar or
   // text column a char(n) cell is converted and loses its padding.
   const colTypes = colNames.map((_, i) => commonStringType(rowsNodes.map((row) => row[i]), domainCtx));
-  // ROW(ch) cells keep their char(n) fields' padding too; the slot is read without it. Only
-  // when every non-NULL cell has the same row shape: a ROW(t) cell next to a ROW(ch) cell keeps
-  // its text field as is, so cells of mixed field types are held as evaluated.
-  const colShapes = colNames.map((_, i) => agreedBranchShape(rowsNodes.map((row) => row[i]), domainCtx));
+  // Each VALUES cell retains its own record field types.
+  const colShapes = colNames.map((_, i) => recordBranch(rowsNodes.map((row) => row[i]), domainCtx));
   const paddedCols = colTypes.map((t, i) => t === "bpchar" || t === "bpchar[]" || colShapes[i] !== undefined);
 
   const slots: ColumnSlot[] = colNames.map((name, idx) => ({
@@ -3420,10 +3375,7 @@ function combineStreamsWithJoin(
     typeName?: string;
     /** The merged column holds rows with padded char(n) fields, as its inputs do. */
     padShape?: PadShape;
-    /**
-     * The inputs hold rows of different field types (a FULL JOIN can merge ROW(1, ch) with
-     * ROW(2, t)): each side's value is held as compared, without its padding, under no shape.
-     */
+    /** Only a conversion to a different string type strips scalar padding. */
     leftShape?: PadShape;
     rightShape?: PadShape;
   }> = [];
@@ -3446,16 +3398,17 @@ function combineStreamsWithJoin(
       const rt = rRes.typeName?.toLowerCase();
       const mergedType = promotesToName(lt, rt) ? rt : lt;
       const typeName = mergedType && STRING_SLOT_TYPES.has(mergedType) ? mergedType : undefined;
-      const shapes = usingPadShapes(lRes.padShape, rRes.padShape);
       // A converted char(n) loses its spaces. A name keeps its significant spaces.
-      if ((isBpcharTypeName(lt) || isBpcharArrayTypeName(lt)) && typeName !== lt) shapes.leftShape = "bpchar";
-      if ((isBpcharTypeName(rt) || isBpcharArrayTypeName(rt)) && typeName !== rt) shapes.rightShape = "bpchar";
+      const convert = (type: string | undefined) =>
+        (isBpcharTypeName(type) || isBpcharArrayTypeName(type)) && typeName !== type;
       usingResolved.push({
         name: colName,
         leftIdx: lRes.index,
         rightIdx: rRes.index,
         ...withTypeName(typeName),
-        ...shapes,
+        ...withPadShape(lRes.padShape ?? rRes.padShape),
+        ...(convert(lt) ? { leftShape: "bpchar" as const } : {}),
+        ...(convert(rt) ? { rightShape: "bpchar" as const } : {}),
       });
     }
   }
@@ -4013,7 +3966,7 @@ function readDirectSlot(tuple: TupleValues, idx: number, layout: RowLayout): unk
   // A row column held with its char(n) fields padded (derived table's ROW(ch)) is compared
   // without that padding, like any other read of it (#309).
   const shape = layout.slots[idx]?.padShape;
-  if (typeof shape === "object") return applyPadShape(shape, v);
+  if (shape === "record") return applyPadShape(shape, v);
   return typeof v === "string" && isBpcharTypeName(layout.slots[idx]?.typeName)
     ? trimBpcharText(v)
     : v;
@@ -5438,7 +5391,7 @@ function compileGroupByAndAggregates(
   // ROW(ch) keys keep their char(n) fields' padding too, and are read without it.
   const groupPadShapes = groupExprs.map((ge) => {
     const shape = padShapeOf(ge, preGroupCtx);
-    return typeof shape === "object" ? shape : undefined;
+    return shape === "record" ? shape : undefined;
   });
   const bpcharGroups = groupStringTypes.map(
     (t, g) => t === "bpchar" || t === "bpchar[]" || groupPadShapes[g] !== undefined
@@ -5472,7 +5425,7 @@ function compileGroupByAndAggregates(
       // padded and compared without its padding, a varchar one compares with char(n) as
       // char(n) (#309). array_agg is an array of its argument's type.
       ...withTypeName(aggregateResultStringType(aggCalls[a]!, preGroupCtx)),
-      ...aggregatePadding(aggCalls[a]!, preGroupCtx),
+      ...withPadShape(resultRowShape(aggCalls[a]!, preGroupCtx)),
     });
   }
 
@@ -5820,7 +5773,7 @@ function compileWindowFunctions(
         hiddenFromStar: true,
         internal: true,
         ...withTypeName(aggregateResultStringType(fc, winCtx)),
-        ...aggregatePadding(fc, winCtx),
+        ...withPadShape(resultRowShape(fc, winCtx)),
       },
     ];
     curRel = {
@@ -6043,7 +5996,7 @@ function rowKeyNormalizersOf(
   const shapes = targets.map((t) => {
     const shape =
       t.fromStarSlotIndex !== undefined ? ctx.layout.slots[t.fromStarSlotIndex]?.padShape : padShapeOf(t.expr, ctx);
-    return typeof shape === "object" ? shape : undefined;
+    return shape === "record" ? shape : undefined;
   });
   const norms = shapes.map((shape) => (shape ? (v: unknown) => applyPadShape(shape, v) : undefined));
   return norms.some(Boolean) ? { rowKeyNormalizers: norms, rowPadShapes: shapes } : {};
@@ -6068,7 +6021,7 @@ function projectedRowPadShape(
   ctx: EvalContext
 ): PadShape | undefined {
   const shape = t.fromStarSlotIndex !== undefined ? layout.slots[t.fromStarSlotIndex]?.padShape : padShapeOf(t.expr, ctx);
-  return typeof shape === "object" ? shape : undefined;
+  return shape === "record" ? shape : undefined;
 }
 
 function buildProjectionAwareLayout(
@@ -6195,19 +6148,4 @@ function extractCorrKeyFromTuple(
     return idx !== undefined ? tuple[idx] : null;
   });
   return canonicalTupleKey(vals);
-}
-
-/**
- * The padding shape of a USING column merged from two row columns: theirs when both agree;
- * otherwise none, each side's rows settled with their own shape (`leftShape`, `rightShape`).
- */
-function usingPadShapes(
-  l: PadShape | undefined,
-  r: PadShape | undefined
-): { padShape?: PadShape; leftShape?: PadShape; rightShape?: PadShape } {
-  const ls = typeof l === "object" ? l : undefined;
-  const rs = typeof r === "object" ? r : undefined;
-  if (ls === undefined && rs === undefined) return {};
-  if (JSON.stringify(ls ?? null) === JSON.stringify(rs ?? null)) return { padShape: ls };
-  return { ...(ls ? { leftShape: ls } : {}), ...(rs ? { rightShape: rs } : {}) };
 }

@@ -766,6 +766,9 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // ARRAY[ch] || vc is a char(n)[]: its varchar element loses its padding.
     valueQuery("SELECT id, ((ARRAY[ch] || vc)[2]::text = ch::text)::text AS v FROM {t}"),
     // UNION ALL of rows with other field types keeps each branch's fields as compared.
+    valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, ROW(ch) AS v FROM {t} UNION ALL SELECT id + 100, ROW(t) FROM {t}) s`),
+    valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, CASE WHEN id = 1 THEN ROW(ch) ELSE ROW(t) END AS v FROM {t}) s`),
+    valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (VALUES (1, ROW('a'::char(3))), (2, ROW('a'::text))) s(id, v) CROSS JOIN (SELECT min(id) AS dummy FROM {t}) t`),
     valueQuery("SELECT s.n AS id, (v = ROW(t.t))::text AS v FROM (SELECT 0 AS n, ROW(ch) AS v FROM {t} WHERE false UNION ALL SELECT id, ROW(t) FROM {t}) s JOIN {t} t ON t.id = s.n WHERE t.t IS NOT NULL"),
     valueQuery("SELECT s.n AS id, (v = ROW(t.ch))::text AS v FROM (SELECT 0 AS n, ROW(t) AS v FROM {t} WHERE false UNION ALL SELECT id, ROW(ch) FROM {t}) s JOIN {t} t ON t.id = s.n WHERE t.ch IS NOT NULL"),
     valueQuery("SELECT s.n AS id, (v = ROW(t.ch))::text AS v FROM (SELECT id AS n, ROW(ch) AS v FROM {t} UNION ALL SELECT 0, ROW(t) FROM {t} WHERE false) s JOIN {t} t ON t.id = s.n WHERE t.ch IS NOT NULL"),
