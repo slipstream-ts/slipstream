@@ -21,7 +21,7 @@ import type {
   SnapshotProvider,
   TableSnapshot,
   WalChange,
-} from "../../../src/types.ts";
+} from "slipstream-ts/server";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
