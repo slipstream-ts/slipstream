@@ -866,6 +866,14 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // A char(n)[] tested against a subquery's bpchar[] compares without the elements' padding.
     valueQuery("SELECT id, (chs IN (SELECT ARRAY['a ', 'zz']::bpchar[]))::text AS v FROM {t}"),
     valueQuery("SELECT id, (chs = ANY(SELECT ARRAY['a ', 'zz']::bpchar[]))::text AS v FROM {t}"),
+    // Grouped IN items next to a char(n)[] compare as bpchar[]: the literals' elements lose their padding.
+    valueQuery(`SELECT id, (chs IN ('{"a  ",zz}', '{q}'))::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (chs NOT IN ('{"a ","zz"}', '{q}'))::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (chs IN ('{"a  ",zz}'::char(3)[], '{q}'))::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (ARRAY[ch, 'zz'] IN ('{"a  ","zz "}', '{q}'))::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (vcs IN (ARRAY['a ', 'zz']::varchar[], '{q}'::varchar[]))::text AS v FROM {t}`),
+    shape(`chs IN ('{"a  ",zz}', '{q}')`),
+    shape(`chs NOT IN ('{"a ","zz"}', '{q}')`),
     // A recursive CTE's row column keeps the anchor's row padding: compared without it, sent with it.
     valueQuery("WITH RECURSIVE r(x) AS (SELECT ROW(ch) FROM {t} WHERE id = 10 UNION ALL SELECT x FROM r WHERE false) SELECT t.id, (r.x = ROW(t.ch))::text AS v FROM r CROSS JOIN {t} t WHERE t.ch IS NOT NULL"),
     valueQuery(`WITH RECURSIVE r(x) AS (SELECT ROW(ch) FROM {t} WHERE id = 10 UNION ALL SELECT x FROM r WHERE false) SELECT t.id, (to_json(r.x)::text LIKE '%"a  "%')::text AS v FROM r CROSS JOIN {t} t`),

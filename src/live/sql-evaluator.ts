@@ -1548,6 +1548,11 @@ function comparesAsBpchar(a: Node | undefined, b: Node | undefined, ctx: EvalCon
   return false;
 }
 
+/** An untyped array literal read as the array it spells. */
+function asParsedArray(v: unknown): unknown {
+  return typeof v === "string" ? pgArrayParser(v) : v;
+}
+
 /** The operands' values, without trailing spaces when Postgres compares them as bpchar. */
 function bpcharOperands(
   a: Node | undefined,
@@ -1611,7 +1616,10 @@ function caseBranch(c: CaseExpr, tuple: TupleValues, ctx: EvalContext): Node | u
   return c.defresult;
 }
 
-const inTrimsCache = new WeakMap<object, { layout: RowLayout; trims: Array<boolean | undefined> }>();
+/** How a grouped IN item is compared: as bpchar, as bpchar[] (elements), or as written. */
+type InGroupTrim = "bpchar" | "bpchar[]" | false;
+
+const inTrimsCache = new WeakMap<object, { layout: RowLayout; trims: Array<InGroupTrim | undefined> }>();
 
 /**
  * Per IN item compared in a group, whether it is compared with the tested value as bpchar;
@@ -1626,21 +1634,25 @@ function inItemsCompareAsBpchar(
   lexpr: Node | undefined,
   items: readonly Node[],
   ctx: EvalContext
-): Array<boolean | undefined> {
+): Array<InGroupTrim | undefined> {
   const cached = inTrimsCache.get(inNode);
   if (cached && cached.layout === ctx.layout) return cached.trims;
   // Rows are never grouped: each row item is its own row comparison.
   const isRow = (n: Node | undefined) => n !== undefined && "RowExpr" in n;
   const constant = items.map((item) => !isRow(lexpr) && !isRow(item) && !refsCurrentLevel(item));
   const grouped = constant.filter(Boolean).length > 1;
-  let groupBpchar = false;
+  let groupTrim: InGroupTrim = false;
   if (grouped) {
-    const first = [lexpr, ...items.filter((_item, idx) => constant[idx])]
-      .map((n) => stringKindOf(n, ctx))
-      .find((k) => k !== "unknown");
-    groupBpchar = first === "bpchar";
+    // The first typed one: a char(n) value, or an array whose elements are char(n).
+    for (const n of [lexpr, ...items.filter((_item, idx) => constant[idx])]) {
+      const scalar = stringKindOf(n, ctx);
+      if (scalar === "unknown") continue;
+      if (scalar === "bpchar") groupTrim = "bpchar";
+      else if (scalar === "other" && arrayStringKind(n, ctx) === "bpchar") groupTrim = "bpchar[]";
+      break;
+    }
   }
-  const trims = items.map((_item, idx) => (grouped && constant[idx] ? groupBpchar : undefined));
+  const trims = items.map((_item, idx) => (grouped && constant[idx] ? groupTrim : undefined));
   // A subquery's correlation is known once it is compiled; don't keep a guess made before.
   if (!hasUnrecordedSubLink(items)) inTrimsCache.set(inNode, { layout: ctx.layout, trims });
   return trims;
@@ -2448,9 +2460,11 @@ function evalAExpr(
       const [l, rhs] =
         group === undefined
           ? bpcharOperands(expr.lexpr, item, lhs, rv, ctx)
-          : group
+          : group === "bpchar"
             ? [trimBpcharValue(lhs), trimBpcharValue(rv)]
-            : [lhs, rv];
+            : group === "bpchar[]"
+              ? [trimBpcharValue(asParsedArray(lhs)), trimBpcharValue(asParsedArray(rv))]
+              : [lhs, rv];
       const eq = sqlCompareTriBool("=", l, rhs);
       if (eq === true) return !isNotIn;
       if (eq === null) sawNull = true;
