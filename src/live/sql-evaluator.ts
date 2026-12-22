@@ -22,6 +22,7 @@ import {
   trimSpaces,
 } from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
+import { roundHalfEven } from "../where/numeric.ts";
 import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
 import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
@@ -2474,10 +2475,10 @@ const FRAMEOPTION_START_UNBOUNDED_FOLLOWING = 0x00080;
 const FRAMEOPTION_END_UNBOUNDED_FOLLOWING = 0x00100;
 const FRAMEOPTION_START_CURRENT_ROW = 0x00200;
 const FRAMEOPTION_END_CURRENT_ROW = 0x00400;
-export const FRAMEOPTION_START_OFFSET_PRECEDING = 0x00800;
-export const FRAMEOPTION_END_OFFSET_PRECEDING = 0x01000;
-export const FRAMEOPTION_START_OFFSET_FOLLOWING = 0x02000;
-export const FRAMEOPTION_END_OFFSET_FOLLOWING = 0x04000;
+const FRAMEOPTION_START_OFFSET_PRECEDING = 0x00800;
+const FRAMEOPTION_END_OFFSET_PRECEDING = 0x01000;
+const FRAMEOPTION_START_OFFSET_FOLLOWING = 0x02000;
+const FRAMEOPTION_END_OFFSET_FOLLOWING = 0x04000;
 const FRAMEOPTION_EXCLUDE_CURRENT_ROW = 0x08000;
 const FRAMEOPTION_EXCLUDE_GROUP = 0x10000;
 const FRAMEOPTION_EXCLUDE_TIES = 0x20000;
@@ -2485,7 +2486,7 @@ const FRAMEOPTION_EXCLUDE_TIES = 0x20000;
 /**
  * Evaluates a frame offset (`<expr> PRECEDING` / `FOLLOWING`). The parser already refused
  * column references, so the expression is a constant or a parameter. ROWS and GROUPS offsets
- * are `bigint` in Postgres (rounded half away from zero); RANGE offsets keep their value.
+ * are `bigint` in Postgres; RANGE offsets keep their value.
  */
 function frameOffsetValue(
   expr: Node | undefined,
@@ -2499,12 +2500,19 @@ function frameOffsetValue(
     throw new LiveSqlValidationError(`frame ${which} offset must not be null`);
   }
   if ((frameOpts & (FRAMEOPTION_ROWS | FRAMEOPTION_GROUPS)) !== 0) {
+    if (typeof raw === "string" && !/^[+-]?\d+$/.test(raw.trim())) {
+      throw new LiveSqlValidationError(`invalid input syntax for type bigint: "${raw}"`);
+    }
     const num = typeof raw === "bigint" ? raw : Number(raw);
     if (typeof num === "number" && !Number.isFinite(num)) {
       throw new LiveSqlValidationError(`frame ${which} offset must be a finite integer`);
     }
-    const rounded =
-      typeof num === "bigint" ? num : Math.sign(num) * Math.round(Math.abs(num));
+    // Floating casts round ties to even. Numeric literals round ties away from zero.
+    const cast = expr && "TypeCast" in expr ? expr.TypeCast?.typeName?.names : undefined;
+    const type = cast && extractQualifiedNameLast(cast);
+    const rounded = typeof num === "bigint" ? num
+      : type === "float4" || type === "float8" ? roundHalfEven(num)
+      : Math.sign(num) * Math.round(Math.abs(num));
     if (rounded < 0) {
       throw new LiveSqlValidationError(`frame ${which} offset must not be negative`);
     }
@@ -2692,18 +2700,12 @@ export function evaluateWindowCallForPartition(
   const isGroupsMode = (frameOpts & FRAMEOPTION_GROUPS) !== 0;
   const hasOrder = orderNodes.length > 0;
 
-  // Peer groups numbered in order: `groupOf[i]`, and each group's first/last row index.
-  const groupOf = new Int32Array(n);
+  // Only GROUPS needs random access to peer groups. Skip straight to each next group.
   const groupFirst: number[] = [];
-  const groupLast: number[] = [];
-  for (let i = 0; i < n; i++) {
-    if (i === 0 || peerStart[i] !== peerStart[i - 1]) {
-      groupFirst.push(i);
-      groupLast.push(peerEnd[i]!);
-    }
-    groupOf[i] = groupFirst.length - 1;
+  if (isGroupsMode) {
+    for (let i = 0; i < n; i = peerEnd[i]! + 1) groupFirst.push(i);
   }
-  const groupCount = groupFirst.length;
+  let groupIndex = -1;
 
   const startOffset =
     isNonDefault &&
@@ -2759,13 +2761,8 @@ export function evaluateWindowCallForPartition(
       const kBefore = kNull ? rangeNullsFirst : !rangeNullsFirst;
       return isTail ? kBefore : !kBefore;
     }
-    let sub = preceding;
-    let less = isTail;
-    if (!rangeAsc) {
-      sub = !sub;
-      less = !less;
-    }
-    return pgInRange(kv, iv, offset, sub, less);
+    // Descending order reverses both the offset direction and the comparison.
+    return pgInRange(kv, iv, offset, preceding === rangeAsc, isTail === rangeAsc);
   };
 
   // RANGE offset bounds only move forward as `i` grows (rows are sorted by the key), so, as
@@ -2774,6 +2771,7 @@ export function evaluateWindowCallForPartition(
   let rangeTail = -1;
   const out = new Array<unknown>(n);
   for (let i = 0; i < n; i++) {
+    if (isGroupsMode && peerStart[i] === i) groupIndex++;
     let fStart = 0;
     let fEnd = n - 1;
 
@@ -2795,8 +2793,8 @@ export function evaluateWindowCallForPartition(
         if (isRowsMode) {
           fStart = i + (preceding ? -1 : 1) * Number(startOffset);
         } else if (isGroupsMode) {
-          const g = groupOf[i]! + (preceding ? -1 : 1) * Number(startOffset);
-          fStart = g < 0 ? 0 : g >= groupCount ? n : groupFirst[g]!;
+          const g = groupIndex + (preceding ? -1 : 1) * Number(startOffset);
+          fStart = g < 0 ? 0 : (groupFirst[g] ?? n);
         } else {
           let k = rangeHead;
           while (k < n && !rangeWithin(k, i, startOffset, preceding, false)) k++;
@@ -2818,8 +2816,8 @@ export function evaluateWindowCallForPartition(
         if (isRowsMode) {
           fEnd = i + (preceding ? -1 : 1) * Number(endOffset);
         } else if (isGroupsMode) {
-          const g = groupOf[i]! + (preceding ? -1 : 1) * Number(endOffset);
-          fEnd = g < 0 ? -1 : g >= groupCount ? n - 1 : groupLast[g]!;
+          const g = groupIndex + (preceding ? -1 : 1) * Number(endOffset);
+          fEnd = g < 0 ? -1 : (groupFirst[g + 1] ?? n) - 1;
         } else {
           let k = rangeTail;
           while (k + 1 < n && rangeWithin(k + 1, i, endOffset, preceding, true)) k++;

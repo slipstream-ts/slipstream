@@ -76,13 +76,9 @@ import {
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
-  FRAMEOPTION_END_OFFSET_FOLLOWING,
-  FRAMEOPTION_END_OFFSET_PRECEDING,
   FRAMEOPTION_GROUPS,
   FRAMEOPTION_NONDEFAULT,
   FRAMEOPTION_ROWS,
-  FRAMEOPTION_START_OFFSET_FOLLOWING,
-  FRAMEOPTION_START_OFFSET_PRECEDING,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
@@ -1387,7 +1383,7 @@ function compileSelectFrom(
     ...(stmt.sortClause ?? []),
   ]);
   let precomputedWindowMap = new Map<string, number>();
-  if (windowCalls.length > 0) {
+  if (windowCalls.length > 0 || stmt.windowClause?.length) {
     const windowed = compileWindowFunctions(
       current,
       windowCalls,
@@ -1398,7 +1394,7 @@ function compileSelectFrom(
     current = windowed.rel;
     precomputedWindowMap = windowed.winKeyToSlot;
     // Window outputs may have duplicate/per-row values beyond group keys
-    semanticKeyIndices = undefined;
+    if (windowCalls.length) semanticKeyIndices = undefined;
   }
 
   // 8. Attach any remaining `SubLink`s inside `SELECT` target expressions or `ORDER BY`
@@ -5266,7 +5262,9 @@ function compileWindowFunctions(
           `window "${wn.WindowDef.name}" is already defined`
         );
       }
-      namedWindows.set(key, copyReferencedWindow(wn.WindowDef, namedWindows));
+      const definition = copyReferencedWindow(wn.WindowDef, namedWindows);
+      checkWindowFrame(definition, inputRel.layout);
+      namedWindows.set(key, definition);
     }
   }
 
@@ -5275,7 +5273,7 @@ function compileWindowFunctions(
 
   for (const { fc, key } of windowCalls) {
     const winDef = resolveWindowDef(fc.over!, namedWindows);
-    checkWindowFrame(winDef, curRel.layout);
+    if (!fc.over!.name) checkWindowFrame(winDef, curRel.layout);
     const curWidth = curRel.layout.width;
     const newSlotIdx = curWidth;
 
@@ -5452,7 +5450,7 @@ function copyReferencedWindow(
 
 const NUMBER_TYPE_NAMES = new Set([
   "int2", "int4", "int8", "smallint", "integer", "int", "bigint",
-  "float4", "float8", "real", "double precision", "numeric", "decimal",
+  "float4", "float8", "real", "double precision",
 ]);
 
 /**
@@ -5473,14 +5471,7 @@ function checkWindowFrame(winDef: WindowDef, layout: RowLayout): void {
   if (mode === "GROUPS" && order.length === 0) {
     throw new LiveSqlValidationError("GROUPS mode requires an ORDER BY clause");
   }
-  const hasOffset =
-    (opts &
-      (FRAMEOPTION_START_OFFSET_PRECEDING |
-        FRAMEOPTION_START_OFFSET_FOLLOWING |
-        FRAMEOPTION_END_OFFSET_PRECEDING |
-        FRAMEOPTION_END_OFFSET_FOLLOWING)) !==
-    0;
-  if (!hasOffset) return;
+  if (!winDef.startOffset && !winDef.endOffset) return;
   for (const off of [winDef.startOffset, winDef.endOffset]) {
     if (off && astHasColumnRef(off)) {
       throw new LiveSqlValidationError(
@@ -5498,18 +5489,27 @@ function checkWindowFrame(winDef: WindowDef, layout: RowLayout): void {
   const typeName = sortNode
     ? inferProjectedColumnType({ name: "", expr: sortNode }, layout)
     : undefined;
-  if (typeName !== undefined && !NUMBER_TYPE_NAMES.has(typeName.toLowerCase())) {
+  // Numeric keys have already lost decimal precision by evaluation time. Do not
+  // silently shift frame boundaries (e.g. 0.8 - 0.1), or guess expression types.
+  if (!typeName || !NUMBER_TYPE_NAMES.has(typeName.toLowerCase())) {
     throw new LiveSqlValidationError(
-      `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${typeName} in live queries`
+      `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${typeName ?? "unknown"} in live queries`
     );
   }
   // An integer column takes integer offsets only: Postgres has no in_range for an integer
   // column and a numeric offset, and reads a quoted offset as the column's own type.
-  const intType = typeName ? INTEGER_TYPE_PG_NAMES[typeName.toLowerCase()] : undefined;
+  const intType = INTEGER_TYPE_PG_NAMES[typeName.toLowerCase()];
   if (!intType) return;
   for (const off of [winDef.startOffset, winDef.endOffset]) {
     const c = off && "A_Const" in off ? off.A_Const : undefined;
-    if (!c) continue;
+    if (!off) continue;
+    if (!c) {
+      const offsetType = inferProjectedColumnType({ name: "", expr: off }, layout);
+      if (offsetType && INTEGER_TYPE_PG_NAMES[offsetType]) continue;
+      throw new LiveSqlValidationError(
+        `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${intType} and offset type ${offsetType ?? "unknown"}`
+      );
+    }
     // Integers past int32 come as `fval` too.
     if (c.fval && !/^[+-]?\d+$/.test(c.fval.fval ?? "")) {
       throw new LiveSqlValidationError(
@@ -5538,21 +5538,13 @@ function usesWindowSemanticsFixedIn316(node: unknown): boolean {
   if ("WindowDef" in rec && rec.WindowDef) {
     const wd = rec.WindowDef as WindowDef;
     const opts = wd.frameOptions ?? 0;
-    const offsets =
-      FRAMEOPTION_START_OFFSET_PRECEDING |
-      FRAMEOPTION_START_OFFSET_FOLLOWING |
-      FRAMEOPTION_END_OFFSET_PRECEDING |
-      FRAMEOPTION_END_OFFSET_FOLLOWING;
+    const rows = (opts & FRAMEOPTION_ROWS) !== 0;
+    // Only a plain non-negative ROWS count retains its earlier meaning.
     if (
       wd.name ||
       wd.refname ||
       (opts & FRAMEOPTION_GROUPS) !== 0 ||
-      ((opts & FRAMEOPTION_ROWS) === 0 && (opts & offsets) !== 0) ||
-      // ROWS offsets are now rounded to integers (and a negative one is refused): only a
-      // plain non-negative integer literal means what it meant before.
-      ((opts & FRAMEOPTION_ROWS) !== 0 &&
-        (opts & offsets) !== 0 &&
-        [wd.startOffset, wd.endOffset].some((o) => o !== undefined && !isPlainRowCount(o)))
+      [wd.startOffset, wd.endOffset].some((o) => o && (!rows || !isPlainRowCount(o)))
     ) {
       return true;
     }

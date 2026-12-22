@@ -16,8 +16,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import {
   PostgresWireClient,
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/index.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
@@ -32,7 +32,7 @@ describe(
     const slotName = `ets_struct_slot_${runTag}`;
     const pubName = `ets_struct_pub_${runTag}`;
     let admin: PostgresWireClient;
-    let electric: RunningElectricServer;
+    let electric: RunningSlipstreamServer;
 
     // `{p}`, `{c}`, `{w}`, `{e}` and `{x}` stand for the tables of this run's schema.
     const sqlFor = (sql: string): string =>
@@ -118,12 +118,12 @@ describe(
           (1, 1, 10, 1), (2, 1, 20, 1), (3, 2, 30, 2), (4, 2, 40, 2), (5, 3, 50, 1),
           (6, 1, 60, 2), (7, NULL, 70, 1), (8, 2, NULL, 2), (9, 3, 20, 3), (10, 1, 22, 3);
         INSERT INTO "${schema}".w VALUES
-          (1, 1.5, 10, 1.5, '2024-01-01'), (2, 2.5, 20, 2.5, '2024-01-03'),
+          (1, 1.5, 10, 0.7, '2024-01-01'), (2, 2.5, 20, 0.8, '2024-01-03'),
           (3, 'NaN', 30, 'NaN', '2024-01-05'), (4, NULL, NULL, NULL, NULL),
           (5, -1, 5, -1, '2024-01-02'), (6, 'Infinity', 9000000000, 100, '2024-02-01'),
           (7, 2.5, 21, 2.5, '2024-01-03'), (8, '-Infinity', -3, -3, '2023-01-01');
       `);
-      electric = await startElectricServer({
+      electric = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: LIVE_PG_URL,
@@ -163,6 +163,8 @@ describe(
       `SELECT id, count(*) OVER "w" AS a, sum(v) OVER "W" AS b FROM {c} WINDOW "w" AS (PARTITION BY pid), "W" AS (PARTITION BY g)`,
       "SELECT g, rank() OVER w AS r FROM {c} GROUP BY g WINDOW w AS (ORDER BY count(*), g)",
       "SELECT 1 AS x FROM {c} WINDOW w AS (ORDER BY count(*))",
+      "SELECT id, count(*) OVER (ORDER BY id ROWS 2.5::float8 PRECEDING) AS n FROM {c}",
+      "SELECT id, count(*) OVER (ORDER BY g GROUPS 0.5::float8 PRECEDING) AS n FROM {c}",
       "SELECT id, count(*) OVER (ORDER BY id ROWS 1.5 PRECEDING) AS n FROM {c}",
       // 3. RANGE with an offset and GROUPS frames
       "SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN 15 PRECEDING AND 15 FOLLOWING) AS s FROM {c}",
@@ -176,7 +178,6 @@ describe(
       "SELECT id, count(*) OVER (ORDER BY f RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS n FROM {w}",
       "SELECT id, count(*) OVER (ORDER BY f DESC RANGE BETWEEN 'Infinity' PRECEDING AND 0.5 FOLLOWING) AS n FROM {w}",
       "SELECT id, sum(id) OVER (ORDER BY b RANGE BETWEEN 4 PRECEDING AND 9000000000 FOLLOWING) AS s FROM {w}",
-      "SELECT id, count(*) OVER (ORDER BY n DESC RANGE BETWEEN 1 PRECEDING AND 1.5 FOLLOWING) AS n FROM {w}",
       "SELECT id, count(*) OVER (ORDER BY b GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS n FROM {w}",
       // bigint keys past 2^53 are compared exactly
       "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING) AS n FROM {x}",
@@ -185,7 +186,7 @@ describe(
       "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN '18014398509481985' PRECEDING AND CURRENT ROW) AS n FROM {x}",
     ];
 
-    // Postgres' own errors, and RANGE offsets on dates and times, which live queries refuse.
+    // Postgres errors and unsupported live frame types.
     const refused: Array<[string, RegExp]> = [
       ["SELECT id, sum(v) OVER x FROM {c} WINDOW w AS (PARTITION BY g)", /window "x" does not exist/],
       ["SELECT id, sum(v) OVER (w ORDER BY v) FROM {c} WINDOW w AS (PARTITION BY g ORDER BY id)", /cannot override ORDER BY clause of window "w"/],
@@ -197,6 +198,11 @@ describe(
       ["SELECT id, sum(v) OVER (ORDER BY v ROWS BETWEEN id PRECEDING AND CURRENT ROW) FROM {c}", /argument of ROWS must not contain variables/],
       ["SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM {c}", /invalid preceding or following size in window function/],
       ["SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM {c}", /frame starting offset must not be negative/],
+      ["SELECT id FROM {c} WINDOW w AS (GROUPS 1 PRECEDING)", /GROUPS mode requires/],
+      ["SELECT id, count(*) OVER (ORDER BY id ROWS '1.5' PRECEDING) FROM {c}", /invalid input syntax for type bigint/],
+      ["SELECT id, count(*) OVER (ORDER BY n RANGE 0.1 PRECEDING) FROM {w}", /not supported for column type numeric/],
+      ["SELECT id, count(*) OVER (ORDER BY v + 0 RANGE 1.5 PRECEDING) FROM {c}", /not supported for column type unknown/],
+      ["SELECT id, count(*) OVER (ORDER BY v RANGE 1.5::numeric PRECEDING) FROM {c}", /offset type numeric/],
       ["SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN '1 day' PRECEDING AND CURRENT ROW) FROM {w}", /not supported for column type date/],
       ["SELECT id, count(*) OVER (ORDER BY id RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM {c}", /not supported for column type integer and offset type numeric/],
       ["SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 'Infinity' PRECEDING AND CURRENT ROW) FROM {x}", /invalid input syntax for type bigint: "Infinity"/],
