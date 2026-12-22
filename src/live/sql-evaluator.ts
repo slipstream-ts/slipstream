@@ -23,10 +23,13 @@ import { JSON_NULL, pgArrayParser } from "../pg/oids.ts";
 import { getOwn, setOwn } from "../own-keys.ts";
 import {
   codePointLength,
+  padBpcharText,
+  toBpchar,
   matchSqlLike,
   trimChars,
   trimSpaces,
 } from "../where/evaluator.ts";
+import { trimBpcharText, trimBpcharValue } from "../where/typing.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
 import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
 import { regexReplace, regexTest } from "./safe-regex.ts";
@@ -940,18 +943,7 @@ function castBpcharHeld(val: unknown, n: number | undefined): unknown {
   if (val === null || val === undefined) return null;
   const text = castScalarType(val, "bpchar");
   if (typeof text !== "string") return text;
-  const cut = n !== undefined && codePointLength(text) > n ? Array.from(text).slice(0, n).join("") : text;
-  return trimBpcharText(cut);
-}
-
-/** The text of char(n) as Postgres prints it: cut or padded to n (bpchar without a length keeps it). */
-function padBpcharText(text: string, n: number | undefined): string {
-  if (n === undefined) return text;
-  const chars = Array.from(text);
-  if (chars.length > n) return chars.slice(0, n).join("");
-  // char(10485760) pads every value to 10 MB: charge it like repeat() and lpad().
-  chargeBuiltValue(text.length + (n - chars.length), "a cast to char(n)");
-  return text + " ".repeat(n - chars.length);
+  return toBpchar(text, n);
 }
 
 function castScalarType(val: unknown, baseType: string): unknown {
@@ -1401,13 +1393,6 @@ function applyIndirection(
 // the stored text. A plain bpchar column in the output keeps the stored text.
 // ----------------------------------------------------------------------------
 
-/** Removes trailing spaces (only U+0020, as bpchar does). */
-export function trimBpcharText(s: string): string {
-  let end = s.length;
-  while (end > 0 && s.charCodeAt(end - 1) === 32) end--;
-  return end === s.length ? s : s.slice(0, end);
-}
-
 /**
  * A value COALESCE, CASE, GREATEST or LEAST picks, as compared: in char(n) without its padding;
  * in char(n)[] an untyped array literal ('{"a  "}') is parsed first, then its elements trimmed.
@@ -1416,12 +1401,6 @@ function heldBpcharPick(node: Node, v: unknown, ctx: EvalContext): unknown {
   if (stringKindOf(node, ctx) === "bpchar") return trimBpcharValue(v);
   if (arrayStringKind(node, ctx) !== "bpchar") return v;
   return trimBpcharValue(typeof v === "string" ? pgArrayParser(v) : v);
-}
-
-export function trimBpcharValue(v: unknown): unknown {
-  if (typeof v === "string") return trimBpcharText(v);
-  if (Array.isArray(v)) return v.map(trimBpcharValue);
-  return v;
 }
 
 export function isBpcharTypeName(typeName: string | undefined): boolean {

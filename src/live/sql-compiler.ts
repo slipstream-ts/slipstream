@@ -85,13 +85,11 @@ import {
   recordSubLinkCorrelation,
   recordSubLinkOutputKinds,
   recordSubLinkOutputShape,
-  trimBpcharText,
-  trimBpcharValue,
+  aggregateResultPadShape,
+  aggregateResultStringType,
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
-  aggregateResultPadShape,
-  aggregateResultStringType,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
@@ -103,6 +101,7 @@ import {
   type TupleValues,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
+import { trimBpcharText, trimBpcharValue } from "../where/typing.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
 import {
   createBoundedInMemoryJoinOperator,
