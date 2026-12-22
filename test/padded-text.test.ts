@@ -15,6 +15,7 @@ import {
   type RunningSlipstreamServer,
 } from "../src/index.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
+import { runWithEvalLimits } from "../src/live/eval-limits.ts";
 import type { RelationInfo } from "../src/types.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
@@ -146,6 +147,19 @@ describe("char(n) in shape filters, without Postgres", () => {
     assert.equal(holds("'abc'::char(2) = 'ab'"), true);
     assert.equal(holds("'abc'::char = 'a'"), true);
     assert.equal(holds("'abc'::bpchar = 'abc  '"), true);
+  });
+
+  it("refuses or charges the padding a cast to char(n) builds", () => {
+    // Postgres refuses char(n) over 10485760; a padded value over the value limit is refused.
+    assert.throws(() => compileWhereClause("ch::char(10485761) = 'a'"), /cannot exceed 10485760/);
+    assert.throws(() => compileWhereClause("concat(ch::char(2000000), '|') LIKE 'a%'"), /cast to char\(n\)/);
+    // Inside an evaluation slice the padding counts against the byte limits.
+    const tight = { maxEvalMs: 0, maxValueBytes: 8, maxBuiltBytes: 8 };
+    for (const where of ["concat(ch::char(32), '|') LIKE 'a%'", "ARRAY[ch]::char(32)[]::text LIKE '%a%'"]) {
+      const filter = compileWhereClause(where);
+      assert.equal(filter.evaluate(row, rel), true);
+      assert.throws(() => runWithEvalLimits(tight, () => filter.evaluate(row, rel)), /cast to char\(n\)/);
+    }
   });
 });
 

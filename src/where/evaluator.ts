@@ -6,6 +6,7 @@
 import { JSON_NULL, coerceTypedValue, parsePgArrayLiteral } from "../pg/oids.ts";
 import type { RelationColumn, RelationInfo, RowData } from "../types.ts";
 import { SqlSyntaxError } from "./lexer.ts";
+import { chargeBuiltValue, checkValueSize } from "../live/eval-limits.ts";
 import { getOwn, hasOwn } from "../own-keys.ts";
 import { pgJsonbContains } from "./jsonb.ts";
 import { PgNumeric, asciiLower, compareCodePoints, compareFloat } from "./numeric.ts";
@@ -368,7 +369,44 @@ export function compileWhereClause(
     // silently create a shape that never matches anything.
     throw new SqlSyntaxError("parameter $" + Math.min(...missing) + " was not provided", 0);
   }
+  checkCharLengths(ast);
   return buildWhereFilter(whereSql, ast, subqueries, params);
+}
+
+/** Largest n of char(n) Postgres accepts. */
+const MAX_BPCHAR_LENGTH = 10485760;
+
+/**
+ * Refuses casts to char(n) whose padded value would be over the value size limit: each
+ * evaluated row builds the padding, and shape filters run on the shared event loop.
+ */
+function checkCharLengths(ast: WhereAst): void {
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const n of node) visit(n);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    const cast = node as { kind?: unknown; charLength?: unknown };
+    if (cast.kind === "cast" && typeof cast.charLength === "number") {
+      if (cast.charLength > MAX_BPCHAR_LENGTH) {
+        throw new SqlSyntaxError(`length for type character cannot exceed ${MAX_BPCHAR_LENGTH}`, 0);
+      }
+      checkValueSize(cast.charLength, "a cast to char(n)");
+    }
+    for (const v of Object.values(node)) {
+      if (v && typeof v === "object") visit(v);
+    }
+  };
+  visit(ast);
+}
+
+/** `text` cut or padded with spaces to n characters, charged against the evaluation limits. */
+function padBpcharText(text: string, n: number): string {
+  const chars = Array.from(text);
+  if (chars.length > n) return chars.slice(0, n).join("");
+  chargeBuiltValue(text.length + (n - chars.length), "a cast to char(n)");
+  return text + " ".repeat(n - chars.length);
 }
 
 /** The same filter over a rewritten AST (constants replaced by their canonical form). */
@@ -967,8 +1005,7 @@ function paddedText(
     const text = typeof inner === "string" ? inner : evalExpr(node, row, params, colMap, subqueryValues, precompiled);
     const n = node.charLength;
     if (typeof text !== "string" || n === undefined) return text;
-    const chars = Array.from(text);
-    return chars.length > n ? chars.slice(0, n).join("") : text + " ".repeat(n - chars.length);
+    return padBpcharText(text, n);
   }
   if (node.kind === "call" && nodeInfo(node, colMap).bpchar) {
     // COALESCE and NULLIF in bpchar give the padded text of the argument they return.
@@ -1060,8 +1097,7 @@ function paddedArray(
     const each = (e: unknown): unknown => {
       if (Array.isArray(e)) return e.map(each);
       if (typeof e !== "string" || n === undefined) return e;
-      const chars = Array.from(e);
-      return chars.length > n ? chars.slice(0, n).join("") : e + " ".repeat(n - chars.length);
+      return padBpcharText(e, n);
     };
     return inner.map(each);
   }
