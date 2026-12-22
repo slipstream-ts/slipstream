@@ -5277,7 +5277,7 @@ function compileWindowFunctions(
 
   for (const { fc, key } of windowCalls) {
     const winDef = resolveWindowDef(fc.over!, namedWindows);
-    if (!fc.over!.name) checkWindowFrame(winDef, curRel.layout);
+    const integerRange = checkWindowFrame(winDef, curRel.layout);
     const curWidth = curRel.layout.width;
     const newSlotIdx = curWidth;
 
@@ -5343,7 +5343,8 @@ function compileWindowFunctions(
           fc,
           winDef,
           orderedTuples,
-          winCtx
+          winCtx,
+          integerRange
         );
 
         const counts = new Map<
@@ -5460,11 +5461,11 @@ const NUMBER_TYPE_NAMES = new Set([
 /**
  * Frame checks Postgres makes when it plans the window, so that a bad frame is a 400 up front
  * instead of a wrong answer: GROUPS needs ORDER BY, a RANGE offset needs exactly one ORDER BY
- * column, and offsets cannot read columns. RANGE offsets are computed for number columns only.
+ * column, and offsets cannot read columns. Returns true for integer RANGE arithmetic.
  */
-function checkWindowFrame(winDef: WindowDef, layout: RowLayout): void {
+function checkWindowFrame(winDef: WindowDef, layout: RowLayout): boolean {
   const opts = winDef.frameOptions ?? 0;
-  if ((opts & FRAMEOPTION_NONDEFAULT) === 0) return;
+  if ((opts & FRAMEOPTION_NONDEFAULT) === 0) return false;
   const order = winDef.orderClause ?? [];
   const mode =
     (opts & FRAMEOPTION_ROWS) !== 0
@@ -5475,7 +5476,7 @@ function checkWindowFrame(winDef: WindowDef, layout: RowLayout): void {
   if (mode === "GROUPS" && order.length === 0) {
     throw new LiveSqlValidationError("GROUPS mode requires an ORDER BY clause");
   }
-  if (!winDef.startOffset && !winDef.endOffset) return;
+  if (!winDef.startOffset && !winDef.endOffset) return false;
   for (const off of [winDef.startOffset, winDef.endOffset]) {
     if (off && astHasColumnRef(off)) {
       throw new LiveSqlValidationError(
@@ -5483,7 +5484,7 @@ function checkWindowFrame(winDef: WindowDef, layout: RowLayout): void {
       );
     }
   }
-  if (mode !== "RANGE") return;
+  if (mode !== "RANGE") return false;
   if (order.length !== 1) {
     throw new LiveSqlValidationError(
       "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
@@ -5503,7 +5504,7 @@ function checkWindowFrame(winDef: WindowDef, layout: RowLayout): void {
   // An integer column takes integer offsets only: Postgres has no in_range for an integer
   // column and a numeric offset, and reads a quoted offset as the column's own type.
   const intType = INTEGER_TYPE_PG_NAMES[typeName.toLowerCase()];
-  if (!intType) return;
+  if (!intType) return false;
   for (const off of [winDef.startOffset, winDef.endOffset]) {
     const c = off && "A_Const" in off ? off.A_Const : undefined;
     if (!off) continue;
@@ -5527,6 +5528,7 @@ function checkWindowFrame(winDef: WindowDef, layout: RowLayout): void {
       );
     }
   }
+  return true;
 }
 
 const INTEGER_TYPE_PG_NAMES: Record<string, string> = {

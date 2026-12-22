@@ -2568,7 +2568,8 @@ function pgInRange(
   base: unknown,
   offset: number | bigint,
   sub: boolean,
-  less: boolean
+  less: boolean,
+  integerRange: boolean
 ): boolean {
   if (
     (typeof val !== "number" && typeof val !== "bigint") ||
@@ -2582,23 +2583,11 @@ function pgInRange(
     return typeof base === "number" && Number.isNaN(base) ? true : !less;
   }
   if (typeof base === "number" && Number.isNaN(base)) return less;
-  // A bigint (int8) key past 2^53 must not go through doubles: with an integer offset, compare
-  // exactly. Postgres refuses a non-integer offset for an integer column.
-  if (typeof val === "bigint" || typeof base === "bigint") {
-    const asInt = (x: number | bigint): bigint | null =>
-      typeof x === "bigint" ? x : Number.isInteger(x) ? BigInt(x) : null;
-    const v = asInt(val);
-    const b = asInt(base);
-    const o = asInt(offset);
-    if (o === null) {
-      throw new LiveSqlValidationError(
-        "RANGE with offset PRECEDING/FOLLOWING is not supported for column type bigint and offset type numeric"
-      );
-    }
-    if (v !== null && b !== null) {
-      const sum = sub ? b - o : b + o;
-      return less ? v <= sum : v >= sum;
-    }
+  // A text-to-bigint cast may produce a safe JS number, but its frame bound
+  // can still cross 2^53. Use the SQL key type for the entire partition.
+  if (integerRange) {
+    const bound = sub ? BigInt(base) - BigInt(offset) : BigInt(base) + BigInt(offset);
+    return less ? val <= bound : val >= bound;
   }
   const b = Number(base);
   const o = Number(offset);
@@ -2617,7 +2606,8 @@ export function evaluateWindowCallForPartition(
   fc: FuncCall,
   winDef: WindowDef,
   orderedTuples: readonly TupleValues[],
-  ctx: EvalContext
+  ctx: EvalContext,
+  integerRange: boolean
 ): unknown[] {
   const n = orderedTuples.length;
   if (n === 0) return [];
@@ -2777,7 +2767,7 @@ export function evaluateWindowCallForPartition(
       return isTail ? kBefore : !kBefore;
     }
     // Descending order reverses both the offset direction and the comparison.
-    return pgInRange(kv, iv, offset, preceding === rangeAsc, isTail === rangeAsc);
+    return pgInRange(kv, iv, offset, preceding === rangeAsc, isTail === rangeAsc, integerRange);
   };
 
   // RANGE offset bounds only move forward as `i` grows (rows are sorted by the key), so, as

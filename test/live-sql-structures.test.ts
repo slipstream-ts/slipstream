@@ -112,7 +112,8 @@ describe(
         CREATE TABLE "${schema}".e (id int PRIMARY KEY);
         CREATE TABLE "${schema}".x (id int PRIMARY KEY, b bigint);
         INSERT INTO "${schema}".x VALUES (1, 9007199254740992), (2, 9007199254740993),
-          (3, 9007199254740994), (4, NULL), (5, -9007199254740993), (6, 9007199254740993);
+          (3, 9007199254740994), (4, NULL), (5, -9007199254740993), (6, 9007199254740993),
+          (7, -2), (8, 9007199254740991);
         INSERT INTO "${schema}".p VALUES (1, 'a'), (2, 'b'), (3, 'c');
         INSERT INTO "${schema}".c VALUES
           (1, 1, 10, 1), (2, 1, 20, 1), (3, 2, 30, 2), (4, 2, 40, 2), (5, 3, 50, 1),
@@ -165,6 +166,7 @@ describe(
       `SELECT id, count(*) OVER "w" AS a, sum(v) OVER "W" AS b FROM {c} WINDOW "w" AS (PARTITION BY pid), "W" AS (PARTITION BY g)`,
       "SELECT g, rank() OVER w AS r FROM {c} GROUP BY g WINDOW w AS (ORDER BY count(*), g)",
       "SELECT 1 AS x FROM {c} WINDOW w AS (ORDER BY count(*))",
+      "SELECT id, count(*) OVER (ORDER BY b::text::bigint RANGE 9007199254740993 PRECEDING) AS n FROM {x}",
       "SELECT id, count(*) OVER (ORDER BY r RANGE 0.1 PRECEDING) AS n FROM {w}",
       "SELECT id, count(*) OVER (ORDER BY id ROWS (2.5::float8 + 0) PRECEDING) AS n FROM {c}",
       "SELECT id, count(*) OVER (ORDER BY id ROWS 0.49999999999999999999 PRECEDING) AS n FROM {c}",
