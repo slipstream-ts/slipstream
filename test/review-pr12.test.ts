@@ -502,7 +502,7 @@ describe("Auth hook: CORS and startup", () => {
       listenHttp: true,
       port: 0,
       hostname: "127.0.0.1",
-      corsOrigin: "https://app.example.com",
+      cors: { origins: ["https://app.example.com"] },
     });
     try {
       const res = await fetch(shapeUrl(server.url, {}), {
@@ -619,11 +619,12 @@ describe("Auth hook: CORS and startup", () => {
     }
   });
 
-  it("preserves multiple Set-Cookie headers on custom auth Responses under wildcard and restricted CORS", async () => {
-    for (const corsOrigin of [undefined, "https://app.example.com"]) {
+  it("preserves multiple Set-Cookie headers on custom auth Responses under closed, wildcard and restricted CORS", async () => {
+    for (const origins of [[], ["*"], ["https://app.example.com"]]) {
       const server = await startMockServer(
         defineConfig(async () => {
           const headers = new Headers({ "content-type": "application/json" });
+          headers.set("access-control-allow-origin", "*");
           headers.append("set-cookie", "s1=a; Path=/; HttpOnly");
           headers.append("set-cookie", "s2=b; Path=/; HttpOnly");
           return new Response(JSON.stringify({ error: "reauth" }), {
@@ -631,7 +632,7 @@ describe("Auth hook: CORS and startup", () => {
             headers,
           });
         }),
-        { listenHttp: true, port: 0, hostname: "127.0.0.1", corsOrigin }
+        { listenHttp: true, port: 0, hostname: "127.0.0.1", cors: { origins } }
       );
       try {
         const res = await fetch(shapeUrl(server.url, {}), {
@@ -644,7 +645,7 @@ describe("Auth hook: CORS and startup", () => {
         ]);
         assert.equal(
           res.headers.get("access-control-allow-origin"),
-          corsOrigin ?? "*"
+          origins[0] ?? null
         );
       } finally {
         await server.stop();

@@ -83,13 +83,13 @@ import {
   baseCorsHeaders,
   buildShapeResponseHeadersRecord,
   computeNextLiveCursor,
-  parseCorsOrigins,
+  normalizeCors,
+  type CorsConfig,
   SHAPE_HANDLE_HEADER,
   withContentTypeOptions,
 } from "./headers.ts";
 import {
   applyAuthTransformToDefinition,
-  ensureAuthResponseCors,
   invalidAuthTransformReason,
   isPrevalidatedAuthTransform,
   normalizeSlipstreamAuth,
@@ -123,7 +123,7 @@ export interface SlipstreamHttpHandlerOptions {
   /** False before the initial replication slot check completes on boot, answering `/v1/shape` with 503 Retry-After: 1. */
   isReady?: () => boolean;
   auth?: SlipstreamAuthConfig | NormalizedSlipstreamAuth;
-  corsOrigin?: string | readonly string[];
+  cors?: CorsConfig;
   authorizeRequest?: (
     req: Request,
     def: ShapeDefinition
@@ -156,7 +156,7 @@ export function createSlipstreamCoreHandler(
     : undefined;
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
   const defaultSendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
-  const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
+  const cors = normalizeCors(options.cors ?? normalizedAuth?.cors);
   const subsetAnswerOffsets = new SubsetAnswerOffsets();
   const shapeManager: ShapeBackend = options.liveQueryManager
     ? createLiveQueryShapeBackend(options.liveQueryManager)
@@ -205,7 +205,7 @@ export function createSlipstreamCoreHandler(
   ): Promise<SlipstreamResponsePlan> {
     const requestOrigin = req.getHeader("origin");
     const plan = await handleCoreRequestInner(req, requestOrigin);
-    return applyCorsToPlan(plan, requestOrigin, allowedCorsOrigins);
+    return applyCorsToPlan(plan, requestOrigin, cors);
   };
 
   async function handleCoreRequestInner(
@@ -218,7 +218,7 @@ export function createSlipstreamCoreHandler(
     if (method === "OPTIONS") {
       return {
         status: 204,
-        headers: baseCorsHeaders(requestOrigin, allowedCorsOrigins),
+        headers: baseCorsHeaders(requestOrigin, cors),
         body: { kind: "empty" },
       };
     }

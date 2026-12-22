@@ -344,7 +344,7 @@ it("streams large subsets as ordinary JSON and decodes batches across arbitrary 
   }));
   const server = await startServer({
     listenHttp: false,
-    corsOrigin: "https://example.org",
+    cors: { origins: ["https://example.org"] },
     snapshotProvider: {
       async queryTableSnapshot() { return { ...meta, rows: [] }; },
       async querySubsetSnapshot() { return { ...meta, rows }; },

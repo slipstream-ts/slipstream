@@ -15,7 +15,6 @@ import {
   baseCorsHeaders,
   CONTENT_TYPE_OPTIONS_HEADER,
   CONTENT_TYPE_OPTIONS_VALUE,
-  parseCorsOrigins,
 } from "./headers.ts";
 import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken, prepareJsonBody } from "./sync-protocol.ts";
 import {
@@ -67,6 +66,8 @@ import {
 import {
   loadSlipstreamConfigFile,
   normalizeSlipstreamAuth,
+  normalizeServerSettings,
+  type ServerSettings,
   type SlipstreamAuthConfig,
   type NormalizedSlipstreamAuth,
 } from "./auth.ts";
@@ -99,7 +100,7 @@ export interface SlipstreamTlsConfig {
   key: string | Buffer;
 }
 
-export interface SlipstreamServerConfig {
+export interface SlipstreamServerConfig extends ServerSettings {
   port?: number;
   hostname?: string;
   listenHttp?: boolean;
@@ -158,15 +159,6 @@ export interface SlipstreamServerConfig {
   onShapeError?: (handle: string, error: Error) => void;
   onQueryError?: (handle: string, error: Error) => void;
   secret?: string;
-  /**
-   * Built-in observability status dashboard at `/dashboard` (or custom `{ path }`).
-   * Enabled by default with a password. Uses `dashboard.secret`, then
-   * `auth.dashboardPassword`, then `secret`. Without a password the API returns
-   * 401 unless `allowUnauthenticated` is set (local development only).
-   */
-  dashboard?:
-    | boolean
-    | { path?: string; secret?: string; allowUnauthenticated?: boolean };
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
   chunkBytesThreshold?: number;
@@ -192,7 +184,6 @@ export interface SlipstreamServerConfig {
    * Does not bypass configured policies, server secrets or dashboard passwords. */
   allowUnauthenticatedSync?: boolean;
   configFile?: string;
-  corsOrigin?: string | readonly string[];
   authorizeRequest?: SlipstreamHttpHandlerOptions["authorizeRequest"];
   authorizeQuery?: SlipstreamLiveQueryAuthFn;
   authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"];
@@ -265,17 +256,33 @@ export async function startServer(
     (config.pgStreamFactory ? 0 : 5_000);
   const workerPoolSize = config.snapshotWorkerPoolSize ?? readEnvNumber("SLIPSTREAM_SNAPSHOT_WORKERS");
 
+  const resolvedAuth: NormalizedSlipstreamAuth | undefined = config.auth
+    ? normalizeSlipstreamAuth(config.auth)
+    : config.configFile
+      ? await loadSlipstreamConfigFile(config.configFile)
+      : undefined;
+
+  const direct = normalizeServerSettings(config);
+  const cors = direct.cors ?? resolvedAuth?.cors;
+  const dashboardConfig = direct.dashboard ?? resolvedAuth?.dashboard;
+  const limits = { ...resolvedAuth?.limits, ...direct.limits };
+
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
-    idleQueryTtlMs: config.idleQueryTtlMs ?? envInteger("SLIPSTREAM_LIVE_IDLE_MS"),
-    abandonedQueryTtlMs: config.abandonedQueryTtlMs ?? envInteger("SLIPSTREAM_LIVE_EXPIRE_MS"),
+    evalLimits: {
+      maxEvalMs: limits.maxEvaluationMs,
+      maxValueBytes: limits.maxValueBytes,
+      maxBuiltBytes: limits.maxBuiltBytes,
+    },
+    idleQueryTtlMs: config.idleQueryTtlMs ?? limits.idleMs ?? envInteger("SLIPSTREAM_LIVE_IDLE_MS"),
+    abandonedQueryTtlMs: config.abandonedQueryTtlMs ?? limits.expireMs ?? envInteger("SLIPSTREAM_LIVE_EXPIRE_MS"),
     maxPersistedQueries:
-      config.maxPersistedQueries ?? envInteger("SLIPSTREAM_LIVE_MAX_QUERIES"),
+      config.maxPersistedQueries ?? limits.maxQueries ?? envInteger("SLIPSTREAM_LIVE_MAX_QUERIES"),
     maxPersistedQueriesPerPrincipal:
-      config.maxPersistedQueriesPerPrincipal ??
+      config.maxPersistedQueriesPerPrincipal ?? limits.queriesPerIdentity ??
       envInteger("SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY"),
     queryInUseGraceMs:
-      config.queryInUseGraceMs ?? envInteger("SLIPSTREAM_LIVE_QUERY_GRACE_MS"),
+      config.queryInUseGraceMs ?? limits.queryGraceMs ?? envInteger("SLIPSTREAM_LIVE_QUERY_GRACE_MS"),
   };
   const snapshotBatchSize = config.snapshotBatchSize ?? envInteger("SLIPSTREAM_SNAPSHOT_BATCH_SIZE");
   // A portal Execute uses a signed 32-bit row count. Zero also prevents
@@ -284,11 +291,6 @@ export async function startServer(
       (!Number.isInteger(snapshotBatchSize) || snapshotBatchSize < 1 || snapshotBatchSize > 0x7fffffff)) {
     throw new StartupSettingError("snapshotBatchSize (SLIPSTREAM_SNAPSHOT_BATCH_SIZE) must be an integer from 1 to 2147483647");
   }
-  const resolvedAuth: NormalizedSlipstreamAuth | undefined = config.auth
-    ? normalizeSlipstreamAuth(config.auth)
-    : config.configFile
-      ? await loadSlipstreamConfigFile(config.configFile)
-      : undefined;
 
   // Server options alone must neither grant sync access nor change HTTP caching.
   const hasRequestHooks = resolvedAuth && (
@@ -297,7 +299,7 @@ export async function startServer(
   );
   if (resolvedAuth && !hasRequestHooks && !config.secret && config.allowUnauthenticatedSync !== true &&
       !config.authorizeRequest && !config.authorizeQuery) {
-    throw new Error("dashboardPassword and onEvent do not authorize sync requests. Configure a server secret or an auth policy.");
+    throw new Error("Server settings do not authorize sync requests. Configure a server secret or an auth policy.");
   }
 
   const store =
@@ -619,7 +621,7 @@ export async function startServer(
     isDraining: () => healthDraining,
     isReady: () => initialSlotReady,
     auth: effectiveShapeAuth,
-    corsOrigin: config.corsOrigin,
+    cors,
     authorizeRequest: config.authorizeRequest,
   });
   const shapeHandler = webHandlerFromCore(coreHandler);
@@ -637,7 +639,7 @@ export async function startServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isReady: () => initialSlotReady,
-    corsOrigin: config.corsOrigin,
+    cors,
     onRequest: resolvedAuth?.onRequest,
     authorizeQuery:
       config.authorizeQuery ??
@@ -651,20 +653,12 @@ export async function startServer(
   let inFlightHandlerCalls = 0;
   let onHandlerCallDone: (() => void) | null = null;
   let getOpenConnections: (() => number) | undefined;
-  const dashboardConfig =
-    typeof config.dashboard === "object" ? config.dashboard : undefined;
-  const dashboardSecret = dashboardConfig?.secret || resolvedAuth?.dashboardPassword || config.secret || undefined;
-  const dashboardEnabled =
-    config.dashboard !== undefined
-      ? Boolean(config.dashboard)
-      : Boolean(dashboardSecret);
-  const dashboard: SlipstreamDashboard | null = dashboardEnabled
+  const dashboard: SlipstreamDashboard | null = dashboardConfig?.enabled
     ? createDashboard({
         liveQueryManager,
         store,
-        secret: dashboardSecret,
-        allowUnauthenticated: dashboardConfig?.allowUnauthenticated === true,
-        basePath: dashboardConfig?.path,
+        secret: dashboardConfig.password!,
+        basePath: dashboardConfig.path,
         sqlitePath: config.store ? config.sqlitePath : (config.sqlitePath ?? ":memory:"),
         databaseUrl: config.databaseUrl,
         pgStreamFactory: config.pgStreamFactory,
@@ -761,17 +755,11 @@ export async function startServer(
   const gzipAsync = promisify(zlib.gzip);
   const compressPage = (raw: Buffer) => gzipAsync(raw, { level: 4 });
   const utf8BodyDecoder = new TextDecoder();
-  const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
   let defaultOrigin = `${scheme}://${hostname}:${requestedPort}`;
   const corsHeadersFor = (
     req: HttpNodeRequest
   ): Readonly<Record<string, string>> =>
-    allowedCorsOrigins
-      ? baseCorsHeaders(
-          headerToSingleString(req.headers.origin) ?? null,
-          allowedCorsOrigins
-        )
-      : BASE_CORS_HEADERS;
+    cors ? baseCorsHeaders(headerToSingleString(req.headers.origin), cors) : BASE_CORS_HEADERS;
 
   const keepAliveTimeoutMs = config.keepAliveTimeoutMs ?? 65_000;
   const headersTimeoutMs = config.headersTimeoutMs ?? 66_000;

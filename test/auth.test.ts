@@ -144,13 +144,13 @@ describe("In-Process Auth & Row Scoping (`slipstream.config.ts`)", () => {
       // 1. Custom `onRequest` route works
       const whoami = await doFetch(`${server.url}/v1/whoami`);
       assert.equal(whoami.status, 200);
-      assert.equal(whoami.headers.get("access-control-allow-origin"), "*");
+      assert.equal(whoami.headers.get("access-control-allow-origin"), null);
       assert.deepEqual(await whoami.json(), { ok: true });
 
-      // 2. Missing / invalid Clerk token returns 401 with CORS headers intact
+      // 2. Missing / invalid Clerk token returns 401 without a cross-origin grant
       const unauth = await doFetch(`${server.url}/v1/shape?table=todos&offset=-1`);
       assert.equal(unauth.status, 401);
-      assert.equal(unauth.headers.get("access-control-allow-origin"), "*");
+      assert.equal(unauth.headers.get("access-control-allow-origin"), null);
 
       const badTok = await doFetch(`${server.url}/v1/shape?table=todos&offset=-1`, {
         headers: { authorization: "Bearer invalid_jwt" },
@@ -273,6 +273,7 @@ export default defineConfig(async ({ request }) => {
   const userId = request.headers.get("x-user-id");
   return userId ? { userId } : null;
 }
+export const cors = { origins: ["https://app.example.com"] };
 export const tables = {
   todos: {
     where: (user) => ({ user_id: user.userId }),
@@ -338,10 +339,12 @@ export const tables = {
         const aliceRes = await policyServer.handler(
           new Request(
             `${policyServer.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("done = false")}`,
-            { headers: { "x-user-id": "user_alice" } }
+            { headers: { "x-user-id": "user_alice", origin: "https://app.example.com" } }
           )
         );
         assert.equal(aliceRes.status, 200);
+        assert.equal(aliceRes.headers.get("access-control-allow-origin"), "https://app.example.com");
+        assert.equal(aliceRes.headers.get("access-control-allow-credentials"), null);
         const rows = ((await aliceRes.json()) as ShapeLogMessage[])
           .filter(isChangeMessage)
           .map((m) => m.value);
@@ -356,11 +359,13 @@ export const tables = {
     }
   });
 
-  it("restricts CORS origins and enables credentials when corsOrigin is configured", async () => {
+  it("allows credentials only for explicitly trusted origins", async () => {
     const server = await startServer({
       listenHttp: false,
-      corsOrigin: "https://app.example.com, http://localhost:3000",
-      auth: defineConfig(async () => ({})),
+      auth: defineConfig({
+        cors: { origins: ["https://app.example.com", "http://localhost:3000"], credentials: true },
+        shape: () => ({}),
+      }),
       snapshotProvider: {
         async queryTableSnapshot() {
           return {
@@ -768,7 +773,7 @@ export const tables = {
       // 2. Non-public table without token returns 401
       const unauth = await doFetch("/v1/shape?table=todos&offset=-1");
       assert.equal(unauth.status, 401);
-      assert.equal(unauth.headers.get("access-control-allow-origin"), "*");
+      assert.equal(unauth.headers.get("access-control-allow-origin"), null);
 
       // 3. Unlisted table AND same-named table in another schema (`other.todos`) fail closed with 403
       const beforeForbiddenCount = snapshotQueryCount;

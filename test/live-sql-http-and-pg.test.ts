@@ -257,7 +257,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      corsOrigin: origin,
+      cors: { origins: [origin] },
       auth: {
         onRequest: async (request) => {
           bodies.push(await request.text());
@@ -278,6 +278,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
         assert.equal(response.status, 200);
         assert.equal(response.headers.get("x-query"), "users");
         assert.equal(response.headers.get("access-control-allow-origin"), origin);
+        assert.equal(response.headers.get("access-control-allow-credentials"), null);
         assert.match(response.headers.get("vary") ?? "", /Origin/i);
         assert.match(response.headers.get("vary") ?? "", /Authorization/i);
       }
@@ -482,7 +483,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       // 1. Missing token -> 401 with CORS headers intact!
       const unauthRes = await fetch(`${baseUrl}?name=orgSummary&format=rows`);
       assert.equal(unauthRes.status, 401);
-      assert.equal(unauthRes.headers.get("access-control-allow-origin"), "*");
+      assert.equal(unauthRes.headers.get("access-control-allow-origin"), null);
 
       // 2. Bad token -> 403
       const forbiddenRes = await fetch(`${baseUrl}?name=orgSummary&format=rows`, {
@@ -1042,7 +1043,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     }
   });
 
-  it("integrates with defineConfig (tables, shape, query, onRequest, corsOrigin) and fails closed symmetrically across /v1/shape and /v1/query", async () => {
+  it("integrates with defineConfig (tables, shape, query, onRequest, cors) and fails closed symmetrically across /v1/shape and /v1/query", async () => {
     const { snapshotProvider } = createInMemoryTables();
 
     // 1a. `defineConfig({ tables })` enforces table allowlist + RLS symmetrically across `/v1/shape` and `/v1/query`
@@ -1110,8 +1111,8 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      corsOrigin: "https://app.example.com",
       auth: defineConfig({
+        cors: { origins: ["https://app.example.com"], credentials: true },
         async onRequest(req) {
           if (req.headers.get("x-block") === "1") {
             return Response.json({ blocked: true }, { status: 429 });

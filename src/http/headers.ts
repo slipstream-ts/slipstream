@@ -52,7 +52,6 @@ export function withContentTypeOptions(response: Response): Response {
 
 export const BASE_CORS_HEADERS: Readonly<Record<string, string>> = Object.freeze(
   {
-    "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
     "access-control-allow-headers":
       "Content-Type, Authorization, If-None-Match",
@@ -60,37 +59,49 @@ export const BASE_CORS_HEADERS: Readonly<Record<string, string>> = Object.freeze
   }
 );
 
-export function parseCorsOrigins(
-  input?: string | readonly string[]
-): string[] | undefined {
-  if (!input) return undefined;
-  const list = (typeof input === "string" ? input.split(",") : input)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (list.length === 0 || list.includes("*")) return undefined;
-  return list;
+export interface CorsConfig {
+  /** Exact browser origins. Only an explicit ["*"] permits all origins. */
+  origins?: readonly string[];
+  credentials?: boolean;
+}
+
+export function normalizeCors(cors?: CorsConfig): CorsConfig | undefined {
+  if (cors === undefined) return undefined;
+  if (!cors || typeof cors !== "object" || Array.isArray(cors) ||
+      Object.keys(cors).some(k => k !== "origins" && k !== "credentials")) {
+    throw new Error("Expected cors: { origins, credentials }");
+  }
+  const { origins = [], credentials = false } = cors;
+  if (!Array.isArray(origins) || typeof credentials !== "boolean") {
+    throw new Error("cors.origins must be an array and cors.credentials must be a boolean");
+  }
+  for (const origin of origins) {
+    if (origin === "*") {
+      if (credentials || origins.length !== 1) {
+        throw new Error("cors.origins wildcard requires one entry and no credentials");
+      }
+    } else if (typeof origin !== "string" || !/^https?:\/\//.test(origin) || URL.parse(origin)?.origin !== origin) {
+      throw new Error("cors.origins entries must be exact HTTP(S) origins without a path or trailing slash");
+    }
+  }
+  return { origins: [...origins], credentials };
 }
 
 export function baseCorsHeaders(
   requestOrigin?: string | null,
-  allowedOrigins?: readonly string[]
+  cors?: CorsConfig
 ): Record<string, string> {
-  if (!allowedOrigins || allowedOrigins.length === 0) {
-    return { ...BASE_CORS_HEADERS };
+  const headers = { ...BASE_CORS_HEADERS };
+  if (cors?.origins?.[0] === "*") {
+    headers["access-control-allow-origin"] = "*";
+  } else if (cors?.origins?.length) {
+    headers.vary = "Origin";
+    if (requestOrigin && cors.origins.includes(requestOrigin)) {
+      headers["access-control-allow-origin"] = requestOrigin;
+      if (cors.credentials) headers["access-control-allow-credentials"] = "true";
+    }
   }
-
-  const base: Record<string, string> = {
-    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-    "access-control-allow-headers":
-      "Content-Type, Authorization, If-None-Match",
-    "access-control-expose-headers": EXPOSED_ELECTRIC_HEADERS,
-    vary: "Origin",
-  };
-  if (requestOrigin && allowedOrigins.includes(requestOrigin)) {
-    base["access-control-allow-origin"] = requestOrigin;
-    base["access-control-allow-credentials"] = "true";
-  }
-  return base;
+  return headers;
 }
 
 /**

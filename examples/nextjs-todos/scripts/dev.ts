@@ -58,7 +58,6 @@ async function main() {
       ...process.env,
       DATABASE_URL: stack.databaseUrl,
       SLIPSTREAM_URL: stack.slipstreamUrl,
-      NEXT_PUBLIC_SLIPSTREAM_URL: stack.slipstreamUrl,
     },
   });
 
