@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { defineAuth } from "../src/http/auth.ts";
+import { defineConfig } from "../src/http/auth.ts";
 import {
   startServer,
   type RunningSlipstreamServer,
@@ -209,7 +209,7 @@ describe("Cache-Control for secret-authorised shape responses (#73)", () => {
         port: 0,
         secret: SECRET,
         snapshotProvider,
-        auth: defineAuth({
+        auth: defineConfig({
           async authenticate() {
             return null;
           },

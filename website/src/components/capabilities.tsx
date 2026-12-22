@@ -7,7 +7,7 @@ const CAPABILITIES = [
   {
     code: "02",
     title: "Built-In Auth & Row Policies",
-    body: "Verify Clerk, JWT, or Better Auth tokens inside slipstream.auth.ts with fail-closed per-table row filters and allowed columns. No extra API proxy required.",
+    body: "Verify Clerk, JWT, or Better Auth tokens inside slipstream.config.ts with fail-closed per-table row filters and allowed columns. No extra API proxy required.",
   },
   {
     code: "03",

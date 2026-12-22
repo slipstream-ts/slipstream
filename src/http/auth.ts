@@ -1,5 +1,5 @@
 /**
- * Optional in-process Auth & Declarative Row-Level Table Policies (`slipstream.auth.ts`).
+ * Optional in-process Auth & Declarative Row-Level Table Policies (`slipstream.config.ts`).
  *
  * Eliminates the need to deploy a separate backend proxy in front of `Slipstream`:
  * users verify Clerk / JWT / session tokens directly in-process and declare
@@ -103,7 +103,7 @@ export interface SlipstreamShapeAuthTransform {
   replica?: ReplicaMode;
   /**
    * Override `Cache-Control` visibility for this shape response:
-   * - `"private"` (default when `slipstream.auth.ts` is active): prevents cross-user CDN caching
+   * - `"private"` (default when `slipstream.config.ts` is active): prevents cross-user CDN caching
    * - `"public"`: emits upstream Electric's CDN-friendly `public, max-age=..., stale-while-revalidate=...` headers
    */
   cache?: "private" | "public";
@@ -174,7 +174,7 @@ export interface SlipstreamAuthConfigObject extends ServerHooks {
 }
 
 // ============================================================================
-// Declarative RLS-Style Table Policies (`defineAuth({ authenticate, tables })`)
+// Declarative RLS-Style Table Policies (`defineConfig({ authenticate, tables })`)
 // ============================================================================
 
 export type SlipstreamWhereScalar = string | number | boolean | bigint;
@@ -358,28 +358,28 @@ export interface NormalizedSlipstreamAuth extends ServerHooks {
   onDeleteQuery?: SlipstreamAuthConfigObject["onDeleteQuery"];
 }
 
-export const DEFAULT_AUTH_FILENAMES = [
-  "slipstream.auth.ts",
-  "slipstream.auth.mts",
-  "slipstream.auth.js",
-  "slipstream.auth.mjs",
+export const DEFAULT_CONFIG_FILENAMES = [
+  "slipstream.config.ts",
+  "slipstream.config.mts",
+  "slipstream.config.js",
+  "slipstream.config.mjs",
 ] as const;
 
 /**
- * Type-safe helper for authoring a `slipstream.auth.ts` module.
+ * Type-safe helper for authoring a `slipstream.config.ts` module.
  */
-export function defineAuth(auth: SlipstreamAuthFn): SlipstreamAuthFn;
-export function defineAuth<TAuthReturn>(
-  auth: SlipstreamPolicyAuthConfigWithAuth<TAuthReturn>
+export function defineConfig(config: SlipstreamAuthFn): SlipstreamAuthFn;
+export function defineConfig<TAuthReturn>(
+  config: SlipstreamPolicyAuthConfigWithAuth<TAuthReturn>
 ): SlipstreamPolicyAuthConfigWithAuth<TAuthReturn>;
-export function defineAuth(
-  auth: SlipstreamPolicyAuthConfigWithoutAuth
+export function defineConfig(
+  config: SlipstreamPolicyAuthConfigWithoutAuth
 ): SlipstreamPolicyAuthConfigWithoutAuth;
-export function defineAuth(
-  auth: SlipstreamAuthConfigObject
+export function defineConfig(
+  config: SlipstreamAuthConfigObject
 ): SlipstreamAuthConfigObject;
-export function defineAuth(auth: SlipstreamAuthConfig): SlipstreamAuthConfig {
-  return auth;
+export function defineConfig(config: SlipstreamAuthConfig): SlipstreamAuthConfig {
+  return config;
 }
 
 const ALLOWED_POLICY_TOP_KEYS: ReadonlySet<string> = new Set([
@@ -1295,12 +1295,12 @@ function compileTablePoliciesAuth(
     typeof config.authenticate !== "function"
   ) {
     throw new Error(
-      "Invalid Slipstream auth configuration: `authenticate` must be a function."
+      "Invalid Slipstream configuration: `authenticate` must be a function."
     );
   }
   if (!isPlainObject(config.tables)) {
     throw new Error(
-      "Invalid Slipstream auth configuration: `tables` must be a plain object mapping table names to policies."
+      "Invalid Slipstream configuration: `tables` must be a plain object mapping table names to policies."
     );
   }
 
@@ -1324,7 +1324,7 @@ function compileTablePoliciesAuth(
     const mapKey = `${schema}\0${table}`;
     if (compiledTables.has(mapKey)) {
       throw new Error(
-        `Duplicate table policy for "${schema}"."${table}" in Slipstream auth configuration.`
+        `Duplicate table policy for "${schema}"."${table}" in Slipstream configuration.`
       );
     }
 
@@ -2224,7 +2224,7 @@ export function normalizeSlipstreamAuth(
     if (onEvent) hooks.onEvent = onEvent;
     if ("tables" in config && "shape" in config) {
       throw new Error(
-        "Invalid Slipstream auth configuration: specify either declarative `tables` policies or a low-level `shape` hook, not both."
+        "Invalid Slipstream configuration: specify either declarative `tables` policies or a low-level `shape` hook, not both."
       );
     }
 
@@ -2232,7 +2232,7 @@ export function normalizeSlipstreamAuth(
       for (const key of Object.keys(config)) {
         if (!ALLOWED_POLICY_TOP_KEYS.has(key)) {
           throw new Error(
-            `Invalid Slipstream auth configuration: unknown option "${key}".`
+            `Invalid Slipstream configuration: unknown option "${key}".`
           );
         }
       }
@@ -2245,7 +2245,7 @@ export function normalizeSlipstreamAuth(
     for (const key of Object.keys(config)) {
       if (!ALLOWED_HOOK_TOP_KEYS.has(key)) {
         throw new Error(
-          `Invalid Slipstream auth configuration: unknown option "${key}".`
+          `Invalid Slipstream configuration: unknown option "${key}".`
         );
       }
     }
@@ -2269,7 +2269,7 @@ export function normalizeSlipstreamAuth(
     }
   }
   throw new Error(
-    "Invalid Slipstream auth configuration: expected `defineAuth({ authenticate, tables })`, a function, or an object with `shape`, `query`, `onRequest`, `onDelete`, or `onDeleteQuery`."
+    "Invalid Slipstream configuration: expected `defineConfig({ authenticate, tables })`, a function, or an object with `shape`, `query`, `onRequest`, `onDelete`, or `onDeleteQuery`."
   );
 }
 
@@ -2478,19 +2478,19 @@ export function ensureAuthResponseCors(response: Response): Response {
   });
 }
 
-export function discoverAuthFilePath(
+export function discoverConfigFilePath(
   explicitPath?: string,
   cwd = process.cwd()
 ): string | null {
   if (explicitPath) {
     const resolved = path.resolve(cwd, explicitPath);
     if (!existsSync(resolved)) {
-      throw new Error(`Slipstream auth file not found at: ${resolved}`);
+      throw new Error(`Slipstream config file not found at: ${resolved}`);
     }
     return resolved;
   }
 
-  for (const filename of DEFAULT_AUTH_FILENAMES) {
+  for (const filename of DEFAULT_CONFIG_FILENAMES) {
     const candidate = path.resolve(cwd, filename);
     if (existsSync(candidate)) {
       return candidate;
@@ -2499,12 +2499,12 @@ export function discoverAuthFilePath(
   return null;
 }
 
-export async function loadSlipstreamAuthFile(
+export async function loadSlipstreamConfigFile(
   filePath: string
 ): Promise<NormalizedSlipstreamAuth> {
   const resolved = path.resolve(filePath);
   if (!existsSync(resolved)) {
-    throw new Error(`Slipstream auth file not found at: ${resolved}`);
+    throw new Error(`Slipstream config file not found at: ${resolved}`);
   }
 
   const mod = (await import(pathToFileURL(resolved).href)) as Record<
@@ -2514,9 +2514,9 @@ export async function loadSlipstreamAuthFile(
 
   const candidate =
     mod.default ??
-    (typeof mod.auth === "function" ||
-    (mod.auth && typeof mod.auth === "object")
-      ? mod.auth
+    (typeof mod.config === "function" ||
+    (mod.config && typeof mod.config === "object")
+      ? mod.config
       : undefined);
 
   if (candidate !== undefined) {
@@ -2556,6 +2556,6 @@ export async function loadSlipstreamAuthFile(
   }
 
   throw new Error(
-    `Auth module "${resolved}" must default-export \`defineAuth(...)\` or an auth function.`
+    `Configuration file "${resolved}" must default-export \`defineConfig(...)\` or an auth function.`
   );
 }

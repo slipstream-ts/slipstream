@@ -61,7 +61,7 @@ export const GETTING_STARTED_GROUP: DocGroup = {
                 {
                   title: "Integrated Auth",
                   pill: { text: "Recommended", variant: "recommended" },
-                  description: "Verify sessions & scope tables in slipstream.auth.ts",
+                  description: "Verify sessions & scope tables in slipstream.config.ts",
                   href: "/docs/integrated-auth",
                 },
                 {
@@ -268,7 +268,7 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railw
           type: "list",
           ordered: true,
           items: [
-            "Push your repository (including `slipstream.auth.ts` if used) to GitHub.",
+            "Push your repository (including `slipstream.config.ts` if used) to GitHub.",
             "Open **Render Dashboard → Blueprints → New Blueprint Instance** and select the repo.",
             "`render.yaml` automatically provisions the `/data` persistent disk and generates `SLIPSTREAM_SECRET` — just paste `DATABASE_URL`.",
           ],
@@ -328,7 +328,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now slipstream-ts`,
         },
         {
           type: "paragraph",
-          text: "If your browser connects directly to Slipstream (for example with `slipstream.auth.ts` in-process auth), generate a locally trusted certificate once with [mkcert](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` or `SLIPSTREAM_HTTPS=true`:",
+          text: "If your browser connects directly to Slipstream (for example with `slipstream.config.ts` in-process auth), generate a locally trusted certificate once with [mkcert](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` or `SLIPSTREAM_HTTPS=true`:",
         },
         {
           type: "code",
