@@ -1450,7 +1450,7 @@ export function stringKindOf(node: Node | undefined, ctx: EvalContext): StringKi
   return kind === "name" ? "other" : kind;
 }
 
-export function resolvedStringKind(node: Node | undefined, ctx: EvalContext): ResolvedStringKind {
+function resolvedStringKind(node: Node | undefined, ctx: EvalContext): ResolvedStringKind {
   if (!node) return "other";
   const cached = stringKindCache.get(node);
   // Aggregate, window and subquery results resolve through sublinkSlotMap, so it is part of
@@ -1513,7 +1513,7 @@ function computeStringKind(node: Node, ctx: EvalContext): ResolvedStringKind {
   }
   // chs[1] is an element of a char(n)[]: a bpchar value.
   if ("A_Indirection" in node && node.A_Indirection && subscriptKind(node.A_Indirection) === "element") {
-    const k = arrayStringKind(node.A_Indirection.arg, ctx);
+    const k = resolvedArrayStringKind(node.A_Indirection.arg, ctx);
     return k === "unknown" ? "other" : k;
   }
   return "other";
@@ -2594,10 +2594,10 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
 function commonKind(kinds: readonly ResolvedStringKind[]): ResolvedStringKind {
   const first = kinds.find((k) => k !== "unknown");
   if (first === undefined) return "other";
-  return (first === "bpchar" || first === "varchar") && kinds.includes("name") ? "name" : first;
+  return promotesToName(first, "name") && kinds.includes("name") ? "name" : first;
 }
 
-function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): ResolvedStringKind {
+export function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): ResolvedStringKind {
   if (!node) return "other";
   if ("A_Const" in node && node.A_Const) return node.A_Const.sval !== undefined ? "unknown" : "other";
   if ("ParamRef" in node && node.ParamRef) return "unknown";
@@ -3383,6 +3383,21 @@ const VALUE_RETURNING_FNS = new Set([
  * keeps its padding (min, max, lag, first_value, ...). Its slot is typed bpchar so later reads
  * compare it without the padding.
  */
+/** String metadata that must survive the move from expressions to a result slot. */
+export function commonStringType(nodes: readonly (Node | undefined)[], ctx: EvalContext): string | undefined {
+  const scalar = commonStringKind(nodes, ctx);
+  if (scalar !== "other") return scalar;
+  const element = commonKind(nodes.map((node) => resolvedArrayStringKind(node, ctx)));
+  return element === "other" ? undefined : `${element}[]`;
+}
+
+/** A name column can absorb char(n) and varchar values, including their array forms. */
+export function promotesToName(left: string | undefined, right: string | undefined): boolean {
+  if (right === "name") return left === "bpchar" || left === "varchar" || left === "character varying";
+  return (right === "name[]" || right === "_name") &&
+    (left === "bpchar[]" || left === "_bpchar" || left === "varchar[]" || left === "_varchar");
+}
+
 /**
  * The string type a value-returning function (min/max, lag/lead, first/last/nth_value)
  * returns: its argument's, "bpchar", "varchar", "bpchar[]" or "varchar[]"; else undefined.
@@ -3393,11 +3408,8 @@ export function valueReturningStringType(fc: FuncCall, ctx: EvalContext): string
   const args = fc.args ?? [];
   // LAG and LEAD choose one result type for both the value and the default.
   const candidates = (name === "lag" || name === "lead") && args[2] ? [args[0], args[2]] : [args[0]];
-  const kind = commonStringKind(candidates, ctx);
-  if (kind === "bpchar" || kind === "name") return kind;
-  if (kind === "varchar") return name === "min" || name === "max" ? undefined : kind;
-  const element = commonKind(candidates.map((a) => resolvedArrayStringKind(a, ctx)));
-  return element === "other" ? undefined : `${element}[]`;
+  const type = commonStringType(candidates, ctx);
+  return type === "varchar" && (name === "min" || name === "max") ? undefined : type;
 }
 
 /**

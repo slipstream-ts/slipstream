@@ -73,7 +73,9 @@ import {
   EMPTY_SET_SUBLINK,
   evalOutputExpr,
   arrayStringKind,
-  resolvedStringKind,
+  commonStringType,
+  promotesToName,
+  resolvedArrayStringKind,
   stringKindOf,
   type StringKind,
   evalSqlExpr,
@@ -1834,10 +1836,8 @@ function compileSelectFrom(
   };
 }
 
-// A correlated join output keeps only a char(n) type: its values are padded
-// on output and must be compared without the padding by the summary.
-/** Types a correlated join's output slots keep: the string types char(n) comparisons need. */
-const CORRELATED_KEPT_TYPES = new Set(["bpchar", "varchar", "bpchar[]", "varchar[]", "_bpchar", "_varchar"]);
+/** String types needed to compare character values after a join or projection. */
+const STRING_SLOT_TYPES = new Set(["bpchar", "varchar", "name", "bpchar[]", "varchar[]", "name[]", "_bpchar", "_varchar", "_name"]);
 
 function projectedSlotType(
   correlatedJoin: boolean,
@@ -1853,7 +1853,7 @@ function projectedSlotType(
   const padShape = typeof shape === "object" ? { padShape: shape } : {};
   const typeName = inferProjectedColumnType(target, layout, sublinkSlotMap);
   if (typeName === undefined) return padShape;
-  if (correlatedJoin && !CORRELATED_KEPT_TYPES.has(typeName.toLowerCase())) return padShape;
+  if (correlatedJoin && !STRING_SLOT_TYPES.has(typeName.toLowerCase())) return padShape;
   return { typeName, ...padShape };
 }
 
@@ -1904,11 +1904,7 @@ function inferProjectedColumnType(
   // A computed varchar keeps its type too: next to char(n) it compares as char(n), so
   // `ch = v` over `coalesce(vc, vc) AS v` ignores v's trailing spaces. Arrays alike.
   const kindCtx = { layout, params: [], sublinkSlotMap };
-  const kind = resolvedStringKind(expr, kindCtx);
-  if (kind === "bpchar" || kind === "varchar" || kind === "name") return kind;
-  const arrayKind = arrayStringKind(expr, kindCtx);
-  if (arrayKind === "bpchar" || arrayKind === "varchar") return `${arrayKind}[]`;
-  return undefined;
+  return commonStringType([expr], kindCtx);
 }
 
 // ============================================================================
@@ -1982,7 +1978,7 @@ function compileRecursiveCte(
   // The anchor's char(n) / varchar (and array) column types: a char(n) value is held padded
   // and read without its padding (#309). Other columns stay untyped as before.
   const outColTypes = anchorRel.outputColumns.map((c) =>
-    CORRELATED_KEPT_TYPES.has(c.typeName.toLowerCase()) ? c.typeName : undefined
+    STRING_SLOT_TYPES.has(c.typeName.toLowerCase()) ? c.typeName : undefined
   );
   // Row columns of the anchor (ROW(ch)) are held with their char(n) fields padded: their slots
   // carry the shape so comparison reads trim the fields and outputs keep them.
@@ -2311,7 +2307,7 @@ function compileSetOperation(
   // Arrays alike: text[] UNION char(n)[] is text[], char(n)[] UNION char(m)[] compares the
   // elements without their padding.
   const TEXTLIKE = new Set(["text", "varchar", "character varying", "name"]);
-  const TEXTLIKE_ARRAYS = new Set(["text[]", "varchar[]", "_text", "_varchar", "name[]"]);
+  const TEXTLIKE_ARRAYS = new Set(["text[]", "varchar[]", "_text", "_varchar", "name[]", "_name"]);
   const isBpcharOrArray = (t: string | undefined) => isBpcharTypeName(t) || isBpcharArrayTypeName(t);
   // An untyped literal (or NULL) on the left takes the right branch's type, unless the right
   // one is untyped too (then both are text).
@@ -2319,9 +2315,10 @@ function compileSetOperation(
     (_c, i) => Boolean(left.untypedOutputs?.[i]) && !right.untypedOutputs?.[i]
   );
   const leftToName = left.outputColumns.map(
-    (c, i) => isBpcharTypeName(c.typeName) && right.outputColumns[i]?.typeName === "name"
+    (c, i) => promotesToName(c.typeName, right.outputColumns[i]?.typeName)
   );
   const useRightType = leftUntyped.map((untyped, i) => untyped || leftToName[i]);
+  const trimLeft = leftToName.map((promoted, i) => promoted && isBpcharOrArray(left.outputColumns[i]?.typeName));
   const rightToText = left.outputColumns.map((c, i) => {
     if (leftUntyped[i]) return false;
     const lt = c.typeName?.toLowerCase() ?? "";
@@ -2363,8 +2360,8 @@ function compileSetOperation(
         return [corrKey, next] as KeyValue<string, TupleValues>;
       })
     );
-  const leftStream: ScopedStream = leftToName.some(Boolean) || shapeMismatch.some((m, i) => m && objectShape(left.rowPadShapes?.[i]))
-    ? settleBranch(left.stream, left.rowPadShapes, leftToName)
+  const leftStream: ScopedStream = trimLeft.some(Boolean) || shapeMismatch.some((m, i) => m && objectShape(left.rowPadShapes?.[i]))
+    ? settleBranch(left.stream, left.rowPadShapes, trimLeft)
     : left.stream;
   const rightStream: ScopedStream =
     rightToText.some(Boolean) || shapeMismatch.some((m, i) => m && objectShape(right.rowPadShapes?.[i]))
@@ -2547,25 +2544,6 @@ function isBpcharArrayTypeName(t: string | undefined): boolean {
   return n === "bpchar[]" || n === "_bpchar";
 }
 
-/** The char(n) or varchar (array) type of a VALUES column: its first typed cell's. */
-function valuesColumnStringType(
-  rowsNodes: readonly (readonly Node[])[],
-  col: number,
-  ctx: EvalContext
-): string | undefined {
-  for (const row of rowsNodes) {
-    const cell = row[col];
-    if (!cell) continue;
-    const kind = stringKindOf(cell, ctx);
-    if (kind === "bpchar" || kind === "varchar") return kind;
-    const arrayKind = arrayStringKind(cell, ctx);
-    if (arrayKind === "bpchar" || arrayKind === "varchar") return `${arrayKind}[]`;
-    if (kind === "unknown") continue;
-    return undefined;
-  }
-  return undefined;
-}
-
 /** The `headers.sort_key` counterpart of `buildTupleSortComparator`: same expressions, same order. */
 function buildTupleSortKeyEncoder(
   sortClause: readonly Node[],
@@ -2628,10 +2606,10 @@ function compileValuesStmt(
     outerSlotMap: domainSlotMap,
   };
 
-  // A column takes the type of its first typed cell, as Postgres resolves it. A char(n)
+  // Resolve each VALUES column across all its cells. A char(n)
   // column holds its cells padded (read without the padding, sent with it); in a varchar or
   // text column a char(n) cell is converted and loses its padding.
-  const colTypes = colNames.map((_, i) => valuesColumnStringType(rowsNodes, i, domainCtx));
+  const colTypes = colNames.map((_, i) => commonStringType(rowsNodes.map((row) => row[i]), domainCtx));
   // ROW(ch) cells keep their char(n) fields' padding too; the slot is read without it. Only
   // when every non-NULL cell has the same row shape: a ROW(t) cell next to a ROW(ch) cell keeps
   // its text field as is, so cells of mixed field types are held as evaluated.
@@ -3037,9 +3015,8 @@ function compileRangeFunction(
   // unnest(char(n)[]) gives char(n) values: read with their padding into a bpchar slot (#309).
   // unnest(varchar[]) gives varchar values, which compare with char(n) as char(n).
   const unnestElementKind =
-    fnName === "unnest" && fc.args?.length === 1 ? arrayStringKind(fc.args[0], domainCtx) : "other";
+    fnName === "unnest" && fc.args?.length === 1 ? resolvedArrayStringKind(fc.args[0], domainCtx) : "other";
   const bpcharElements = unnestElementKind === "bpchar";
-  const varcharElements = unnestElementKind === "varchar";
   const stream: ScopedStream = env.domain.stream.pipe(
     flatMapLinearStream(([corrKey, corrTuple]) => {
       const args = (fc.args ?? []).map((a) =>
@@ -3070,8 +3047,7 @@ function compileRangeFunction(
       tableAlias: aliasName || fnName,
       name: outColName,
       index: 0,
-      ...(bpcharElements ? { typeName: "bpchar" } : {}),
-      ...(varcharElements ? { typeName: "varchar" } : {}),
+      ...(unnestElementKind !== "other" && unnestElementKind !== "unknown" ? { typeName: unnestElementKind } : {}),
     },
   ];
   const outerSlotMap = new Map<string, number>();
@@ -3441,18 +3417,7 @@ function combineStreamsWithJoin(
     name: string;
     leftIdx: number;
     rightIdx: number;
-    /** The merged column is char(n): the left one is and the right is a string type (#309). */
-    bpchar?: boolean;
-    /** The right column is char(n) but the merged one is not: its value loses the padding. */
-    trimRight?: boolean;
-    /** The left column is char(n) but the merged one is a name: its value loses the padding. */
-    trimLeft?: boolean;
-    /** The merged column is varchar: the left one is and the right is a string type. */
-    varchar?: boolean;
-    /** The merged column is name: char(n) and varchar convert to name but not back. */
-    pgName?: boolean;
-    /** The merged column is a char(n)[] or varchar[] (both sides are, other pairs have no `=`). */
-    arrayType?: string;
+    typeName?: string;
     /** The merged column holds rows with padded char(n) fields, as its inputs do. */
     padShape?: PadShape;
     /**
@@ -3477,39 +3442,20 @@ function combineStreamsWithJoin(
           `column "${colName}" specified in USING clause does not exist in right table`
         );
       }
-      // The merged column takes the first input's type among string types (char(n) USING
-      // varchar is char(n); varchar USING char(n) is varchar).
       const lt = lRes.typeName?.toLowerCase();
       const rt = rRes.typeName?.toLowerCase();
-      const STRINGISH = new Set(["bpchar", "varchar", "character varying", "text", "name"]);
-      // char(n) and varchar give way to name (implicit casts to name, none back), so char(n)
-      // USING name is a name and the name side keeps its trailing spaces.
-      const NAME_PROMOTED = new Set(["bpchar", "varchar", "character varying", "name"]);
-      const pgName =
-        (lt === "name" || rt === "name") && lt !== undefined && rt !== undefined &&
-        NAME_PROMOTED.has(lt) && NAME_PROMOTED.has(rt);
-      const bpchar = !pgName && lt === "bpchar" && rt !== undefined && STRINGISH.has(rt);
-      const trimRight = rt === "bpchar" && lt !== undefined && lt !== "bpchar" && STRINGISH.has(lt);
-      // A varchar merged column compares as char(n) next to char(n) (`l.ch = vc`).
-      const varchar =
-        !pgName && (lt === "varchar" || lt === "character varying") && rt !== undefined && STRINGISH.has(rt);
-      const arrayType =
-        isBpcharArrayTypeName(lt) && isBpcharArrayTypeName(rt)
-          ? "bpchar[]"
-          : lt === "varchar[]" && rt === "varchar[]"
-            ? "varchar[]"
-            : undefined;
+      const mergedType = promotesToName(lt, rt) ? rt : lt;
+      const typeName = mergedType && STRING_SLOT_TYPES.has(mergedType) ? mergedType : undefined;
+      const shapes = usingPadShapes(lRes.padShape, rRes.padShape);
+      // A converted char(n) loses its spaces. A name keeps its significant spaces.
+      if ((isBpcharTypeName(lt) || isBpcharArrayTypeName(lt)) && typeName !== lt) shapes.leftShape = "bpchar";
+      if ((isBpcharTypeName(rt) || isBpcharArrayTypeName(rt)) && typeName !== rt) shapes.rightShape = "bpchar";
       usingResolved.push({
         name: colName,
         leftIdx: lRes.index,
         rightIdx: rRes.index,
-        ...(bpchar ? { bpchar } : {}),
-        ...(varchar ? { varchar } : {}),
-        ...(pgName ? { pgName } : {}),
-        ...(trimRight ? { trimRight } : {}),
-        ...(pgName && lt === "bpchar" ? { trimLeft: true } : {}),
-        ...(arrayType ? { arrayType } : {}),
-        ...usingPadShapes(lRes.padShape, rRes.padShape),
+        ...withTypeName(typeName),
+        ...shapes,
       });
     }
   }
@@ -3527,10 +3473,7 @@ function combineStreamsWithJoin(
       tableAlias: "",
       name: usingResolved[u]!.name,
       index: u,
-      ...(usingResolved[u]!.bpchar ? { typeName: "bpchar" } : {}),
-      ...(usingResolved[u]!.varchar ? { typeName: "varchar" } : {}),
-      ...(usingResolved[u]!.pgName ? { typeName: "name" } : {}),
-      ...(usingResolved[u]!.arrayType ? { typeName: usingResolved[u]!.arrayType } : {}),
+      ...withTypeName(usingResolved[u]!.typeName),
       ...withPadShape(usingResolved[u]!.padShape),
     });
     mergedUsingMap.set(usingResolved[u]!.name, u);
@@ -3595,16 +3538,7 @@ function combineStreamsWithJoin(
       const spec = usingResolved[u]!;
       const lv = joinType === "JOIN_RIGHT" ? null : lTup?.[spec.leftIdx];
       const rv = rTup ? rTup[spec.rightIdx] : null;
-      out[u] =
-        lv !== null && lv !== undefined
-          ? spec.leftShape !== undefined
-            ? applyPadShape(spec.leftShape, lv)
-            : spec.trimLeft ? trimBpcharValue(lv) : lv
-          : spec.trimRight
-            ? trimBpcharValue(rv ?? null)
-            : spec.rightShape !== undefined
-              ? applyPadShape(spec.rightShape, rv ?? null)
-              : (rv ?? null);
+      out[u] = lv != null ? applyPadShape(spec.leftShape, lv) : applyPadShape(spec.rightShape, rv ?? null);
     }
     for (let i = 0; i < leftNonInternalSlots.length; i++) {
       const origIdx = leftNonInternalSlots[i]!.index;
@@ -5499,13 +5433,7 @@ function compileGroupByAndAggregates(
   const postSlots: ColumnSlot[] = [];
   // A group key keeps its string type: char(n) keys are held padded and read without the
   // padding, and varchar ones keep `ch = vc` in HAVING comparing as char(n) (#309).
-  const groupStringTypes = groupExprs.map((ge): string | undefined => {
-    // A name key stays name, so ARRAY[ch, nm] after GROUP BY is still a name[].
-    const k = resolvedStringKind(ge, preGroupCtx);
-    if (k === "bpchar" || k === "varchar" || k === "name") return k;
-    const ak = arrayStringKind(ge, preGroupCtx);
-    return ak === "bpchar" || ak === "varchar" ? `${ak}[]` : undefined;
-  });
+  const groupStringTypes = groupExprs.map((ge) => commonStringType([ge], preGroupCtx));
   // char(n) and char(n)[] keys are sent as Postgres prints them, with their padding.
   // ROW(ch) keys keep their char(n) fields' padding too, and are read without it.
   const groupPadShapes = groupExprs.map((ge) => {
