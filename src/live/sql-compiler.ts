@@ -1516,7 +1516,8 @@ function compileSelectFrom(
           next[preWidth + i] = evalOutputExpr(
             target.expr,
             tuple,
-            evalCtxForProjection
+            evalCtxForProjection,
+            isRootQuery
           );
         }
       }

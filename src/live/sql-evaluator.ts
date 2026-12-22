@@ -1480,6 +1480,18 @@ function commonStringKind(nodes: readonly (Node | undefined)[], ctx: EvalContext
   return first ?? "other";
 }
 
+/** CASE considers ELSE first when choosing a common type. */
+function resultBranches(node: Node): readonly (Node | undefined)[] | undefined {
+  if ("CoalesceExpr" in node) return node.CoalesceExpr?.args;
+  if ("MinMaxExpr" in node) return node.MinMaxExpr?.args;
+  if ("CaseExpr" in node && node.CaseExpr) {
+    return [node.CaseExpr.defresult, ...(node.CaseExpr.args ?? []).map((w) =>
+      "CaseWhen" in w ? w.CaseWhen?.result : undefined
+    )];
+  }
+  return undefined;
+}
+
 function computeStringKind(node: Node, ctx: EvalContext): ResolvedStringKind {
   // A scalar subquery has the type of its output column.
   if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
@@ -1499,20 +1511,7 @@ function computeStringKind(node: Node, ctx: EvalContext): ResolvedStringKind {
     return kindOfTypeName(res.typeName);
   }
   if ("TypeCast" in node && node.TypeCast) return kindOfTypeName(typeNameLast(node.TypeCast.typeName));
-  // CASE considers its ELSE first when selecting a common type.
-  const branches: Array<Node | undefined> | undefined =
-    "CoalesceExpr" in node && node.CoalesceExpr
-      ? node.CoalesceExpr.args
-      : "MinMaxExpr" in node && node.MinMaxExpr
-        ? node.MinMaxExpr.args
-        : "CaseExpr" in node && node.CaseExpr
-          ? [
-              node.CaseExpr.defresult,
-              ...(node.CaseExpr.args ?? []).map((w) =>
-                "CaseWhen" in w && w.CaseWhen ? w.CaseWhen.result : undefined
-              ),
-            ]
-          : undefined;
+  const branches = resultBranches(node);
   if (branches) return commonStringKind(branches, ctx);
   // NULLIF returns the first argument of its implied `=`, converted to the type that compares
   // in: NULLIF(ch, 'z'::text) is text, NULLIF(vc, ch) bpchar.
@@ -1772,7 +1771,7 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     if (l === null || l === undefined || r === null || r === undefined) return evalSqlExpr(node, tuple, ctx);
     return evalBinaryOperator("||", l, r);
   }
-  if (node && holdsPaddedRow(node, ctx)) {
+  if (node && holdsPaddedRow(node, ctx, true)) {
     if ("MinMaxExpr" in node && node.MinMaxExpr) {
       // The row GREATEST / LEAST picks (compared without the padding), as it is.
       const isLeast = node.MinMaxExpr.op === "IS_LEAST";
@@ -1887,11 +1886,6 @@ function bpcharTypmod(tn: TypeName | undefined): number | undefined {
 }
 
 /**
- * The value of an output column: a plain bpchar column is sent as Postgres prints it, with
- * its padding (the engine reads it without, see above).
- */
-/** ARRAY[...] (or nested ARRAY[ARRAY[...]]) with a ROW(...) among its elements. */
-/**
  * ARRAY[...] whose elements are rows holding padded char(n) fields: ROW(ch), CASE or COALESCE
  * picking one, a derived table's row column, or nested arrays of those.
  */
@@ -1902,7 +1896,9 @@ function arrayHoldsRowExprs(node: Node, ctx: EvalContext): boolean {
   );
 }
 
-export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: EvalContext): unknown {
+export function evalOutputExpr(
+  node: Node | undefined, tuple: TupleValues, ctx: EvalContext, finalOutput = true
+): unknown {
   if (node && stringKindOf(node, ctx) === "bpchar") {
     return evalPaddedText(node, tuple, ctx);
   }
@@ -1911,7 +1907,7 @@ export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: 
   if (node && "RowExpr" in node && node.RowExpr) return evalPaddedText(node, tuple, ctx);
   if (node && arrayHoldsRowExprs(node, ctx)) return evalPaddedText(node, tuple, ctx);
   // A derived table's row column, and CASE / COALESCE picking a row, keep its fields' padding.
-  if (node && holdsPaddedRow(node, ctx)) return evalPaddedText(node, tuple, ctx);
+  if (node && holdsPaddedRow(node, ctx, finalOutput)) return evalPaddedText(node, tuple, ctx);
   // A row picked by a window value function, or returned by a scalar subquery, keeps the
   // padding of its char(n) fields.
   if (node && "FuncCall" in node && node.FuncCall && windowValueRowExpr(node.FuncCall, ctx)) {
@@ -1995,14 +1991,10 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
     const res = columnRefResolution(node.ColumnRef, ctx.layout);
     if (res && (res.kind === "local" || res.kind === "outer") && typeof res.padShape === "object") return res.padShape;
   }
-  if ("CaseExpr" in node && node.CaseExpr) {
-    const branches = [node.CaseExpr.defresult, ...(node.CaseExpr.args ?? []).map((w) => ("CaseWhen" in w ? w.CaseWhen?.result : undefined))];
+  const branches = resultBranches(node);
+  if (branches) {
     const shape = agreedBranchShape(branches, ctx);
-    if (shape !== undefined) return shape;
-  }
-  if ("CoalesceExpr" in node && node.CoalesceExpr) {
-    const shape = agreedBranchShape(node.CoalesceExpr.args ?? [], ctx);
-    if (shape !== undefined) return shape;
+    if (shape) return shape;
   }
   if ("A_Indirection" in node && node.A_Indirection) {
     // (array_agg(ROW(ch)))[1] is one of the rows, [1:2] an array of them.
@@ -2018,12 +2010,6 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
     // NULLIF(ROW(ch), ...) returns its first argument, row padding included.
     const shape = padShapeOf(node.A_Expr.lexpr, ctx);
-    if (typeof shape === "object") return shape;
-  }
-  if ("MinMaxExpr" in node && node.MinMaxExpr) {
-    // GREATEST / LEAST of rows return the winning row with its fields' padding, when every
-    // non-NULL argument agrees on it: greatest(ROW(1, ch), ROW(2, t)) can return the text row.
-    const shape = agreedBranchShape(node.MinMaxExpr.args ?? [], ctx);
     if (typeof shape === "object") return shape;
   }
   if (isArrayConcat(node)) {
@@ -2170,7 +2156,13 @@ function sliceShape(shape: PadShape | undefined, indices: readonly A_Indices[]):
 }
 
 /** A row-valued CASE, COALESCE or column whose value holds char(n) padding in its fields. */
-function holdsPaddedRow(node: Node, ctx: EvalContext): boolean {
+function holdsPaddedRow(node: Node, ctx: EvalContext, finalOutput: boolean): boolean {
+  // Final output and JSON can print the chosen branch with its own padding.
+  // A derived column needs a shared shape so later comparisons can undo it.
+  if (finalOutput) {
+    const branches = resultBranches(node);
+    if (branches) return branches.some((b) => typeof padShapeOf(b, ctx) === "object");
+  }
   const mapped = ctx.sublinkSlotMap?.get(node);
   if (mapped !== undefined && typeof ctx.layout.slots[mapped]?.padShape === "object") return true;
   if ("A_Indirection" in node && node.A_Indirection) {
@@ -2664,19 +2656,7 @@ function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): Reso
   }
   // COALESCE, GREATEST/LEAST and CASE (ELSE first) take their first typed branch's type, as
   // for scalars; NULLIF its first argument's. coalesce(chs, chs) is a bpchar[].
-  const branches: Array<Node | undefined> | undefined =
-    "CoalesceExpr" in node && node.CoalesceExpr
-      ? node.CoalesceExpr.args
-      : "MinMaxExpr" in node && node.MinMaxExpr
-        ? node.MinMaxExpr.args
-        : "CaseExpr" in node && node.CaseExpr
-          ? [
-              node.CaseExpr.defresult,
-              ...(node.CaseExpr.args ?? []).map((w) =>
-                "CaseWhen" in w && w.CaseWhen ? w.CaseWhen.result : undefined
-              ),
-            ]
-          : undefined;
+  const branches = resultBranches(node);
   if (branches) {
     const kinds: ResolvedStringKind[] = [];
     for (const b of branches) {

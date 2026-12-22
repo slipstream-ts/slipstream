@@ -283,6 +283,8 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
   });
 
   const CHECKS: Check[] = [
+    valueOf(`(to_json(CASE WHEN id = 10 THEN ROW(ch) ELSE ROW(t) END)::text LIKE '%"a  "%')::text`),
+    valueOf(`(to_json(COALESCE(ROW(ch), ROW(t)))::text LIKE '%"a  "%')::text`),
     shape("ARRAY[ch, 'z '::name] @> ARRAY['z '::name]"),
     rowsWhere("ARRAY[ch, 'z '::name] @> ARRAY['z '::name]"),
     valueOf("coalesce(ch, 'x'::name)", true),
