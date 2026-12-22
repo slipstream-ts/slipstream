@@ -307,6 +307,12 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueOf("ARRAY[ch, 'z '::name]::text"),
     // NULLIF of a name is a name, so the array is still name[] in live queries too.
     valueOf("(ARRAY[ch, nullif('z '::name, 'x')] @> ARRAY['z '::name])::text"),
+    // A name group key stays name after GROUP BY, and char(n) USING name merges as name.
+    valueQuery("SELECT min(id) AS id, (ARRAY[ch, 'z '::name] @> ARRAY['z '::name])::text AS v FROM {t} GROUP BY ch"),
+    valueQuery("SELECT min(id) AS id, (ARRAY[ch, nm] @> ARRAY[nm])::text AS v FROM (SELECT id, ch, 'z '::name AS nm FROM {t}) s GROUP BY ch, nm"),
+    valueQuery("SELECT r.id, (v = 'z '::name)::text AS v FROM (SELECT ch AS v FROM {t} WHERE id = 10) l RIGHT JOIN (SELECT id, 'z '::name AS v FROM {t}) r USING (v)"),
+    valueQuery("SELECT r.id, (v = 'a'::name)::text AS v FROM (SELECT ch AS v FROM {t} WHERE id = 10) l FULL JOIN (SELECT id, ch::name AS v FROM {t}) r USING (v)"),
+    valueQuery("SELECT r.id, v AS v FROM (SELECT ch AS v FROM {t} WHERE id = 10) l FULL JOIN (SELECT id, ch::name AS v FROM {t}) r USING (v)", true),
     // lag/lead of char(n) with a name default return a name: the default keeps its space and a
     // returned char(n) value loses its padding.
     valueQuery("SELECT id, (lag(ch, 1, 'z '::name) OVER (ORDER BY id) = 'z '::name)::text AS v FROM {t}"),

@@ -3445,8 +3445,12 @@ function combineStreamsWithJoin(
     bpchar?: boolean;
     /** The right column is char(n) but the merged one is not: its value loses the padding. */
     trimRight?: boolean;
+    /** The left column is char(n) but the merged one is a name: its value loses the padding. */
+    trimLeft?: boolean;
     /** The merged column is varchar: the left one is and the right is a string type. */
     varchar?: boolean;
+    /** The merged column is name: char(n) and varchar convert to name but not back. */
+    pgName?: boolean;
     /** The merged column is a char(n)[] or varchar[] (both sides are, other pairs have no `=`). */
     arrayType?: string;
     /** The merged column holds rows with padded char(n) fields, as its inputs do. */
@@ -3478,10 +3482,17 @@ function combineStreamsWithJoin(
       const lt = lRes.typeName?.toLowerCase();
       const rt = rRes.typeName?.toLowerCase();
       const STRINGISH = new Set(["bpchar", "varchar", "character varying", "text", "name"]);
-      const bpchar = lt === "bpchar" && rt !== undefined && STRINGISH.has(rt);
+      // char(n) and varchar give way to name (implicit casts to name, none back), so char(n)
+      // USING name is a name and the name side keeps its trailing spaces.
+      const NAME_PROMOTED = new Set(["bpchar", "varchar", "character varying", "name"]);
+      const pgName =
+        (lt === "name" || rt === "name") && lt !== undefined && rt !== undefined &&
+        NAME_PROMOTED.has(lt) && NAME_PROMOTED.has(rt);
+      const bpchar = !pgName && lt === "bpchar" && rt !== undefined && STRINGISH.has(rt);
       const trimRight = rt === "bpchar" && lt !== undefined && lt !== "bpchar" && STRINGISH.has(lt);
       // A varchar merged column compares as char(n) next to char(n) (`l.ch = vc`).
-      const varchar = (lt === "varchar" || lt === "character varying") && rt !== undefined && STRINGISH.has(rt);
+      const varchar =
+        !pgName && (lt === "varchar" || lt === "character varying") && rt !== undefined && STRINGISH.has(rt);
       const arrayType =
         isBpcharArrayTypeName(lt) && isBpcharArrayTypeName(rt)
           ? "bpchar[]"
@@ -3494,7 +3505,9 @@ function combineStreamsWithJoin(
         rightIdx: rRes.index,
         ...(bpchar ? { bpchar } : {}),
         ...(varchar ? { varchar } : {}),
+        ...(pgName ? { pgName } : {}),
         ...(trimRight ? { trimRight } : {}),
+        ...(pgName && lt === "bpchar" ? { trimLeft: true } : {}),
         ...(arrayType ? { arrayType } : {}),
         ...usingPadShapes(lRes.padShape, rRes.padShape),
       });
@@ -3516,6 +3529,7 @@ function combineStreamsWithJoin(
       index: u,
       ...(usingResolved[u]!.bpchar ? { typeName: "bpchar" } : {}),
       ...(usingResolved[u]!.varchar ? { typeName: "varchar" } : {}),
+      ...(usingResolved[u]!.pgName ? { typeName: "name" } : {}),
       ...(usingResolved[u]!.arrayType ? { typeName: usingResolved[u]!.arrayType } : {}),
       ...withPadShape(usingResolved[u]!.padShape),
     });
@@ -3583,7 +3597,9 @@ function combineStreamsWithJoin(
       const rv = rTup ? rTup[spec.rightIdx] : null;
       out[u] =
         lv !== null && lv !== undefined
-          ? spec.leftShape !== undefined ? applyPadShape(spec.leftShape, lv) : lv
+          ? spec.leftShape !== undefined
+            ? applyPadShape(spec.leftShape, lv)
+            : spec.trimLeft ? trimBpcharValue(lv) : lv
           : spec.trimRight
             ? trimBpcharValue(rv ?? null)
             : spec.rightShape !== undefined
@@ -5484,8 +5500,9 @@ function compileGroupByAndAggregates(
   // A group key keeps its string type: char(n) keys are held padded and read without the
   // padding, and varchar ones keep `ch = vc` in HAVING comparing as char(n) (#309).
   const groupStringTypes = groupExprs.map((ge): string | undefined => {
-    const k = stringKindOf(ge, preGroupCtx);
-    if (k === "bpchar" || k === "varchar") return k;
+    // A name key stays name, so ARRAY[ch, nm] after GROUP BY is still a name[].
+    const k = resolvedStringKind(ge, preGroupCtx);
+    if (k === "bpchar" || k === "varchar" || k === "name") return k;
     const ak = arrayStringKind(ge, preGroupCtx);
     return ak === "bpchar" || ak === "varchar" ? `${ak}[]` : undefined;
   });
