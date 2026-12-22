@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Prepares a local PostgreSQL server (and optionally the upstream client suite)
- * for the `electric-ts` tests. Safe to run more than once.
+ * for the `slipstream-ts` tests. Safe to run more than once.
  *
  *   npm run test:setup                  # database + test role
  *   npm run test:setup -- --upstream    # also fetch the upstream client suite

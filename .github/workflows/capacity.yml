@@ -37,9 +37,9 @@ jobs:
       - name: Start capped server and Postgres 17
         run: |
           mkdir -p bench-results
-          docker compose up -d --build electric-ts
+          docker compose up -d --build slipstream-ts
           curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:3001/v1/health
-          id=$(docker compose ps -q electric-ts)
+          id=$(docker compose ps -q slipstream-ts)
           docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.NanoCpus}}' "$id" | tee bench-results/limits.txt
           bytes=$((CAPACITY_MIB * 1024 * 1024))
           grep -Fx "$bytes $bytes 1000000000" bench-results/limits.txt
@@ -50,8 +50,8 @@ jobs:
       - name: Check server state
         if: always()
         run: |
-          docker compose logs --tail 80 electric-ts
-          id=$(docker compose ps -aq electric-ts)
+          docker compose logs --tail 80 slipstream-ts
+          id=$(docker compose ps -aq slipstream-ts)
           docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$id" | tee bench-results/state.txt
           grep -Fx 'true false 0' bench-results/state.txt
           # Read the kernel high-water mark after the load, before teardown.

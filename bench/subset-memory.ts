@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { LiveQueryStream } from "../src/client/live-query-stream.ts";
 import { ShapeStream } from "../src/client/shape-stream.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { parsePgSnapshot } from "../src/pg/xid.ts";
 
 const count = 715;
@@ -82,7 +82,7 @@ if (url) {
   const rows = Array.from({ length: count }, (_, id) => ({
     id: String(id), body: Buffer.from(String(id).padEnd(size, "x")).toString(),
   }));
-  const server = await startElectricServer({
+  const server = await startServer({
     port: 0, hostname: "127.0.0.1",
     // Exercise a single large page even for normally paginated streams.
     chunkBytesThreshold: 1024 ** 3, defaultPageSize: 1000,

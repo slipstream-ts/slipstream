@@ -20,8 +20,8 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { formatLsn, parseLsn } from "../src/offset.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import type { PgOutputMessage } from "../src/pg/pgoutput.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
@@ -325,7 +325,7 @@ describe("idle position on a real Postgres", { skip: !pgAvailable }, () => {
     async () => {
       const sqlitePath = path.join(dir, "store.sqlite");
       const start = () =>
-        startElectricServer({
+        startServer({
           port: 0,
           hostname: "127.0.0.1",
           databaseUrl: LIVE_PG_URL,
@@ -334,7 +334,7 @@ describe("idle position on a real Postgres", { skip: !pgAvailable }, () => {
           publicationName: pubName,
           livePollTimeoutMs: 500,
         });
-      let server: RunningElectricServer = await start();
+      let server: RunningSlipstreamServer = await start();
       try {
         const shapeUrl = (params: string) =>
           `${server.url.replace(/\/$/, "")}/v1/shape?table=${synced}&${params}`;

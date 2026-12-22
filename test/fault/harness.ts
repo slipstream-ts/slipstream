@@ -1,6 +1,6 @@
 /**
  * Fault-injection harness: a TCP chaos proxy in front of Postgres, a tolerant shape follower
- * that tracks protocol anomalies, a random Postgres writer, and helpers to run electric-ts as a
+ * that tracks protocol anomalies, a random Postgres writer, and helpers to run slipstream-ts as a
  * killable child process.
  */
 
@@ -559,7 +559,7 @@ export class RandomWriter {
 }
 
 // ---------------------------------------------------------------------------------------------
-// electric-ts as a child process (for crash / restart tests)
+// slipstream-ts as a child process (for crash / restart tests)
 // ---------------------------------------------------------------------------------------------
 
 export interface ChildServerOptions {
@@ -596,9 +596,9 @@ export class ChildServer {
         SQLITE_PATH: this.opts.sqlitePath,
         PORT: String(this.opts.port),
         HOST: "127.0.0.1",
-        ELECTRIC_INSECURE: "true",
-        ELECTRIC_REPLICATION_SLOT: this.opts.slotName,
-        ELECTRIC_PUBLICATION_NAME: this.opts.publicationName,
+        SLIPSTREAM_INSECURE: "true",
+        SLIPSTREAM_REPLICATION_SLOT: this.opts.slotName,
+        SLIPSTREAM_PUBLICATION_NAME: this.opts.publicationName,
         ...this.opts.env,
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -611,9 +611,9 @@ export class ChildServer {
     this.proc.stdout?.on("data", capture);
     this.proc.stderr?.on("data", capture);
     await waitUntil(
-      "child electric-ts to become healthy",
+      "child slipstream-ts to become healthy",
       async () => {
-        if (this.proc?.exitCode !== null) throw new Error(`electric-ts exited early:\n${this.output}`);
+        if (this.proc?.exitCode !== null) throw new Error(`slipstream-ts exited early:\n${this.output}`);
         try {
           const r = await fetch(`${this.url}/v1/health`);
           return r.status === 200;

@@ -393,7 +393,7 @@ export interface ShapeBackend {
 
 /**
  * Compatibility facade over a single `LiveQueryManager` exposing the `/v1/shape`
- * control methods used by `RunningElectricServer.shapeManager` and callers.
+ * control methods used by `RunningSlipstreamServer.shapeManager` and callers.
  */
 export interface LiveQueryShapeFacade extends ShapeBackend {
   applyTransaction(tx: CommittedTransaction): void;

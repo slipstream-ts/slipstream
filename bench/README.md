@@ -42,10 +42,10 @@ Long-running load / soak tests with many shapes and clients live in `load.ts` (s
 npm run load                                    # 60s: 200 shapes, 400 clients, 100 tx/s × 3 rows
 npm run load -- --duration 1800 --check         # 30-minute soak; exit 1 on leaks / errors
 npm run load -- --shapes 2000 --clients 1000 --rate 300 --transport sse --out bench-results/load.json
-npm run load -- --target-url http://10.0.0.2:3000 --slot electric_ts_slot_default --transport h2
+npm run load -- --target-url http://10.0.0.2:3000 --slot slipstream_slot_default --transport h2
 ```
 
-Runs against either a locally spawned `electric-ts` child process or any external `--target-url`
+Runs against either a locally spawned `slipstream-ts` child process or any external `--target-url`
 (separate 512 MB VM, upstream Elixir Electric, or a CDN URL). Uses an **open-loop multi-connection
 writer pool** (eliminates Coordinated Omission), separates Postgres commit time from commit-to-client
 sync latency, samples Postgres `pg_replication_slots` WAL lag every second, supports `h1`, `h2`,
@@ -70,7 +70,7 @@ npm run bench:cliff -- --axis write --target-url http://127.0.0.1:3002 --label e
 
 ## Head-to-head 512 MB Parity Shootout vs. Elixir Electric (`parity.ts`)
 
-Runs the identical workload against `electric-ts` and `electricsql/electric:latest` under identical
+Runs the identical workload against `slipstream-ts` and `electricsql/electric:latest` under identical
 `512 MB / 1 vCPU` (swap disabled) Docker cgroup caps:
 
 ```bash
@@ -85,7 +85,7 @@ docker compose -f bench/docker-compose.parity.yml down -v
 ## Ephemeral 2-VM Hetzner Performance Lab (`hetzner-lab.ts`)
 
 Spins up two Hetzner VMs in a private VPC (`10.10.0.0/16`) — a tiny SUT VM running 512 MB / 1 vCPU
-`electric-ts` + `electricsql/electric:latest` containers and a beefy 8-vCPU LoadGen/Postgres 17 VM —
+`slipstream-ts` + `electricsql/electric:latest` containers and a beefy 8-vCPU LoadGen/Postgres 17 VM —
 runs the suite, downloads results to `bench-results/hetzner`, and auto-destroys both VMs in `finally`:
 
 ```bash
@@ -112,7 +112,7 @@ Use a disposable Postgres database with logical replication and the same DATABAS
 npm run --silent bench:churn -- --seconds 86400 > churn.jsonl
 npm run --silent bench:churn -- --seconds 259200 --restart 21600 > churn-72h.jsonl
 # Quick local smoke, with a shorter grace window and deliberately small quota
-ELECTRIC_LIVE_QUERY_GRACE_MS=2000 npm run --silent bench:churn -- --seconds 60 --restart 25 --interval 500 --wave 4 --cap 40
+SLIPSTREAM_LIVE_QUERY_GRACE_MS=2000 npm run --silent bench:churn -- --seconds 60 --restart 25 --interval 500 --wave 4 --cap 40
 ```
 
 One persistent SSE follower and eight new filtered shapes every five seconds by default. One committed update per wave changes both fixture rows. The generator waits for all followers to converge before disconnecting the new clients. The default cap is 512 queries with a five-second grace period. Every six hours the server restarts on the same port and database. Use `--src /path/to/checkout/src` to exercise a different build. Stop with SIGINT or SIGTERM to finish the current wave and clean up.

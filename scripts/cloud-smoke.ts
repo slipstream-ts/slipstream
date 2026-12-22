@@ -126,15 +126,15 @@ function startService(
     env: {
       ...process.env,
       DATABASE_URL: url,
-      ELECTRIC_INSECURE: "true",
+      SLIPSTREAM_INSECURE: "true",
       HOST: "127.0.0.1",
       PORT: String(port),
-      ELECTRIC_PORT: String(port),
-      ELECTRIC_STORAGE_DIR: dir,
-      // SQLITE_PATH wins over ELECTRIC_STORAGE_DIR; never touch an inherited store.
+      SLIPSTREAM_PORT: String(port),
+      SLIPSTREAM_STORAGE_DIR: dir,
+      // SQLITE_PATH wins over SLIPSTREAM_STORAGE_DIR; never touch an inherited store.
       SQLITE_PATH: path.join(dir, "shapes.sqlite"),
-      ELECTRIC_REPLICATION_SLOT: names.slot,
-      ELECTRIC_PUBLICATION_NAME: names.publication,
+      SLIPSTREAM_REPLICATION_SLOT: names.slot,
+      SLIPSTREAM_PUBLICATION_NAME: names.publication,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

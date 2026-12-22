@@ -7,7 +7,7 @@ import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 
 describe("SQLite file ownership", () => {
   it("releases the file even while a shared caller retains an idle statement", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "electric-ts-retained-"));
+    const dir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-retained-"));
     const file = path.join(dir, "shapes.sqlite");
     try {
       const retained = [];
@@ -38,7 +38,7 @@ describe("SQLite file ownership", () => {
   });
 
   it("lets only one store open an on-disk file, and the next one waits for close()", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "electric-ts-lock-"));
+    const dir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-lock-"));
     const file = path.join(dir, "shapes.sqlite");
     try {
       const first = new SqliteShapeLogStore(file);
@@ -46,7 +46,7 @@ describe("SQLite file ownership", () => {
 
       assert.throws(
         () => new SqliteShapeLogStore(file, { lockTimeoutMs: 100 }),
-        /still in use by another electric-ts process/
+        /still in use by another slipstream-ts process/
       );
 
       first.close();

@@ -1,6 +1,6 @@
 /**
  * Benchmark scenarios. Each `run()` executes ONE sample in a fresh process and returns metrics.
- * Scenarios only use electric-ts's public exports (src/index.ts) so they can be pointed at
+ * Scenarios only use slipstream-ts's public exports (src/index.ts) so they can be pointed at
  * older/newer checkouts with --src for A/B comparisons.
  *
  * Add a scenario: append to SCENARIOS, keep it deterministic (no Math.random without a seed),
@@ -303,7 +303,7 @@ export const SCENARIOS: Scenario[] = [
       const nRows = ctx.quick ? 5000 : 20000;
       const rows = Array.from({ length: nRows }, (_, i) => ({ id: String(i), tenant: `t${i % 50}`, payload: PAYLOAD }));
       const { file, cleanup } = tmpStorePath();
-      const server = await ctx.electric.startElectricServer({
+      const server = await ctx.electric.startServer({
         listenHttp: false,
         sqlitePath: file,
         snapshotProvider: staticProvider([items], () => rows),

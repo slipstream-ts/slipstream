@@ -17,7 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import type { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import type {
@@ -116,7 +116,7 @@ interface Engine {
 /** The whole request path and the engine, with canned tables in place of Postgres. */
 async function startEngine(): Promise<Engine> {
   const errors: Engine["errors"] = [];
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false,
     snapshotProvider: mockSnapshotProvider({
       "public.t": { relation: tRel, rows: [tRow(1, 5), tRow(2, 5)] },
@@ -500,7 +500,7 @@ describe("issue 321: replication keeps running (live PostgreSQL)", { skip: !hasL
     sqlitePath: path.join(dir, "shapes.db"),
   };
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let replicationFailures = 0;
   const originalConsoleError = console.error;
 
@@ -578,7 +578,7 @@ describe("issue 321: replication keeps running (live PostgreSQL)", { skip: !hasL
       CREATE TABLE ${S}.c (id int primary key, v int);
       INSERT INTO ${S}.c VALUES (1, 0);
     `);
-    server = await startElectricServer(options);
+    server = await startServer(options);
   });
 
   after(async () => {
@@ -751,7 +751,7 @@ describe("issue 321: replication keeps running (live PostgreSQL)", { skip: !hasL
     await server.stop();
     await admin.query(`UPDATE ${S}.w SET i = 0 WHERE id = 1`);
     await admin.query(`UPDATE ${S}.c SET v = 4`);
-    server = await startElectricServer(options);
+    server = await startServer(options);
 
     await healthy();
     // The control shape was restored with its handle and gets the change it missed.

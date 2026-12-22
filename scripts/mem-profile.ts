@@ -201,5 +201,5 @@ if (process.env.MEMPROF_SMAPS) {
 }
 console.table(results);
 child.send({ type: "stop" });
-await sql(`DROP TABLE IF EXISTS memprof_items; SELECT pg_drop_replication_slot('electric_ts_memprof_slot') FROM pg_replication_slots WHERE slot_name = 'electric_ts_memprof_slot'; DROP PUBLICATION IF EXISTS electric_ts_memprof_pub;`).catch(() => {});
+await sql(`DROP TABLE IF EXISTS memprof_items; SELECT pg_drop_replication_slot('slipstream_memprof_slot') FROM pg_replication_slots WHERE slot_name = 'slipstream_memprof_slot'; DROP PUBLICATION IF EXISTS slipstream_memprof_pub;`).catch(() => {});
 process.exit(0);

@@ -23,7 +23,7 @@ import {
   PostgresSnapshotProvider,
   PostgresWireClient,
 } from "../src/pg/wire.ts";
-import { startElectricServer, type RunningElectricServer } from "../src/index.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/index.ts";
 import type { RelationInfo } from "../src/types.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
@@ -64,7 +64,7 @@ describe("live Postgres: tables that cannot be published are refused with 400 (#
   const slotName = `tk_slot_${tag}`;
   const pubName = `tk_pub_${tag}`;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
 
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -75,7 +75,7 @@ describe("live Postgres: tables that cannot be published are refused with 400 (#
        CREATE TABLE "${plain}" (id int PRIMARY KEY, val text);
        INSERT INTO "${plain}" VALUES (1, 'a')`
     );
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
@@ -155,10 +155,10 @@ describe("live Postgres: a table without a key keeps a row while Postgres has a 
   const pubName = `tk_nk_pub_${tag}`;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "table-kinds-"));
   let admin: PostgresWireClient;
-  let server: RunningElectricServer | undefined;
+  let server: RunningSlipstreamServer | undefined;
 
   const start = async () => {
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
