@@ -305,6 +305,13 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT id, ((chs || 'z '::name) @> ARRAY['z '::name])::text AS v FROM {t} WHERE chs IS NOT NULL"),
     valueOf("(coalesce(chs, ARRAY['z '::name]) @> ARRAY['z '::name])::text"),
     valueOf("ARRAY[ch, 'z '::name]::text"),
+    // NULLIF of a name is a name, so the array is still name[] in live queries too.
+    valueOf("(ARRAY[ch, nullif('z '::name, 'x')] @> ARRAY['z '::name])::text"),
+    // lag/lead of char(n) with a name default return a name: the default keeps its space and a
+    // returned char(n) value loses its padding.
+    valueQuery("SELECT id, (lag(ch, 1, 'z '::name) OVER (ORDER BY id) = 'z '::name)::text AS v FROM {t}"),
+    valueQuery("SELECT id, lag(ch, 1, 'z '::name) OVER (ORDER BY id) AS v FROM {t}", true),
+    query("SELECT id FROM (SELECT id, lead(ch, 1, 'z '::name) OVER (ORDER BY id) AS l FROM {t}) s WHERE l = 'z '::name"),
     valueOf("CASE 'a  ' WHEN ch THEN 'yes' ELSE 'no' END"),
     valueOf("ARRAY['a'::char(3)]::char(3)", true),
     shape(`chs::char(3) = '{"a'`),
