@@ -662,6 +662,13 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT id, (to_json(lag(ROW(ch), 1, ROW(t)) OVER (ORDER BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(lead(ROW(t), 1, ROW(ch)) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery("SELECT id, (lag(ROW(ch), 0, ROW(t)) OVER (ORDER BY id) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    // Aggregates of CASE picking records of different field types keep the picked one's padding.
+    valueQuery(`SELECT min(id) AS id, (json_agg(CASE WHEN id % 2 = 0 THEN ROW(ch) ELSE ROW(t) END)::text LIKE '%  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT min(id) AS id, (jsonb_agg(COALESCE(CASE WHEN id % 2 = 0 THEN ROW(ch) END, ROW(t)))::text LIKE '%  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT min(id) AS id, ((array_agg(CASE WHEN id % 2 = 0 THEN ROW(ch) ELSE ROW(t) END))::text LIKE '%a  %')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, ((CASE WHEN id % 2 = 0 THEN ROW(ch) ELSE ROW(t) END)::text LIKE '%  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, ((lag(ROW(ch), 1, ROW(t)) OVER (ORDER BY id))::text LIKE '%  "%')::text AS v FROM {t}`),
+    valueQuery("SELECT min(id) AS id, (array_agg(CASE WHEN id > 0 THEN ROW(ch) ELSE ROW(t) END) = ARRAY[ROW(min(ch))])::text AS v FROM {t} WHERE ch = 'a'"),
     valueQuery(`SELECT id, (to_json(lag(ROW(ch), 0) OVER (ORDER BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery("SELECT id, (first_value(ROW(ch)) OVER (PARTITION BY id) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
     {
