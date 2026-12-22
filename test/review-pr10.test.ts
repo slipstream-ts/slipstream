@@ -1,5 +1,5 @@
 /**
- * Regression tests for the direct `node:http` path (`startElectricServer` with a
+ * Regression tests for the direct `node:http` path (`startServer` with a
  * listening socket). The other HTTP suites call the Web `handler` in-process, so
  * these use raw sockets to cover what only the `node:http` dispatch does:
  * request-target parsing, header serialisation and streamed gzip bodies.
@@ -11,8 +11,8 @@ import { Transform } from "node:stream";
 import { after, before, describe, it } from "node:test";
 import zlib from "node:zlib";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
 
@@ -101,12 +101,12 @@ function sendRaw(
 }
 
 describe("node:http direct dispatch (PR #10 review)", () => {
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let port: number;
   const authorizeCalls: string[] = [];
 
   before(async () => {
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       authorizeRequest: (req) => {
@@ -326,7 +326,7 @@ describe("node:http direct dispatch (PR #10 review)", () => {
   });
 
   it("gives pending writes time to drain after 413, then closes an unfinished upload", async () => {
-    const short = await startElectricServer({
+    const short = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       requestTimeoutMs: 140,

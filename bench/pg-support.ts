@@ -1,5 +1,5 @@
 /**
- * Postgres-backed benchmark helpers: run electric-ts (any checkout's src/) as a child process,
+ * Postgres-backed benchmark helpers: run slipstream-ts (any checkout's src/) as a child process,
  * a shared admin connection, and a pool of live long-poll followers that record delivery latency.
  */
 
@@ -115,9 +115,9 @@ export async function spawnServer(
       SQLITE_PATH: sqlitePath,
       PORT: String(port),
       HOST: "127.0.0.1",
-      ELECTRIC_INSECURE: "true",
-      ELECTRIC_REPLICATION_SLOT: slot,
-      ELECTRIC_PUBLICATION_NAME: pub,
+      SLIPSTREAM_INSECURE: "true",
+      SLIPSTREAM_REPLICATION_SLOT: slot,
+      SLIPSTREAM_PUBLICATION_NAME: pub,
       ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -128,7 +128,7 @@ export async function spawnServer(
   const url = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 20_000;
   for (;;) {
-    if (proc.exitCode !== null) throw new Error(`electric-ts exited during startup:\n${output}`);
+    if (proc.exitCode !== null) throw new Error(`slipstream-ts exited during startup:\n${output}`);
     try {
       if ((await fetch(`${url}/v1/health`)).status === 200) break;
     } catch {
@@ -136,7 +136,7 @@ export async function spawnServer(
     }
     if (Date.now() > deadline) {
       proc.kill("SIGKILL");
-      throw new Error(`electric-ts did not become healthy:\n${output}`);
+      throw new Error(`slipstream-ts did not become healthy:\n${output}`);
     }
     await new Promise((r) => setTimeout(r, 50));
   }

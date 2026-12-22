@@ -201,7 +201,7 @@ export interface LiveQueryManagerOptions {
   store: ShapeLogStore;
   snapshotProvider: SnapshotProvider;
   publicationManager?: PublicationManager;
-  /** Defer `restorePublication()` during startup so `startElectricServer` can coordinate with `ShapeManager`. */
+  /** Defer `restorePublication()` during startup so `startServer` can coordinate with `ShapeManager`. */
   deferPublicationRestore?: boolean;
   /** Optional explicit `SqliteIvmStateStore` instance for DBSP operator B-trees. */
   ivmStore?: SqliteIvmStateStore;
@@ -271,7 +271,7 @@ export interface LiveQueryManagerOptions {
   maxPersistedQueries?: number;
   /**
    * Hard per-tenant/principal cap on persisted live query handles (`principalId`), preventing one tenant from filling shared memory/disk or evicting other tenants (default: `512`; `0` disables).
-   * Requests without a `principalId` (the HTTP handler leaves it out for a shared `ELECTRIC_SECRET` and for servers without auth) only count towards `maxPersistedQueries`.
+   * Requests without a `principalId` (the HTTP handler leaves it out for a shared `SLIPSTREAM_SECRET` and for servers without auth) only count towards `maxPersistedQueries`.
    */
   maxPersistedQueriesPerPrincipal?: number;
   /**
@@ -286,8 +286,8 @@ export interface LiveQueryManagerOptions {
   maxQueryWorkBudget?: number;
   /**
    * Time and size limits for evaluating one query (#70). Fields left out come from
-   * `ELECTRIC_LIVE_MAX_EVAL_MS`, `ELECTRIC_LIVE_MAX_VALUE_BYTES` and
-   * `ELECTRIC_LIVE_MAX_BUILT_BYTES` (defaults 500 ms, 1 MiB, 64 MiB).
+   * `SLIPSTREAM_LIVE_MAX_EVAL_MS`, `SLIPSTREAM_LIVE_MAX_VALUE_BYTES` and
+   * `SLIPSTREAM_LIVE_MAX_BUILT_BYTES` (defaults 500 ms, 1 MiB, 64 MiB).
    */
   evalLimits?: Partial<LiveEvalLimits>;
   defaultSchema?: string;
@@ -3151,15 +3151,15 @@ export class LiveQueryManager {
         }
         if (!oldestVictim) {
           this.logQueryLimitEvent("refused", {
-            limit: "ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY",
+            limit: "SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY",
             maxPersistedQueriesPerPrincipal: this.maxPersistedQueriesPerPrincipal,
           });
           throw new LiveQueryQuotaExceededError(
-            `Live query limit reached: this caller already has ${this.maxPersistedQueriesPerPrincipal} live queries in use (maxPersistedQueriesPerPrincipal, ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY). Retry later.`
+            `Live query limit reached: this caller already has ${this.maxPersistedQueriesPerPrincipal} live queries in use (maxPersistedQueriesPerPrincipal, SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY). Retry later.`
           );
         }
         this.logQueryLimitEvent("evicted", {
-          limit: "ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY",
+          limit: "SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY",
           maxPersistedQueriesPerPrincipal: this.maxPersistedQueriesPerPrincipal,
           idleForMs: nowMs - oldestVictim.getLastAccessedAtMs(),
         });
@@ -3202,15 +3202,15 @@ export class LiveQueryManager {
         const victim = oldestSelfVictim ?? oldestGlobalVictim;
         if (!victim) {
           this.logQueryLimitEvent("refused", {
-            limit: "ELECTRIC_LIVE_MAX_QUERIES",
+            limit: "SLIPSTREAM_LIVE_MAX_QUERIES",
             maxPersistedQueries: this.maxPersistedQueries,
           });
           throw new LiveQueryQuotaExceededError(
-            `Live query limit reached: all ${this.maxPersistedQueries} live queries are in use (maxPersistedQueries, ELECTRIC_LIVE_MAX_QUERIES). Retry later.`
+            `Live query limit reached: all ${this.maxPersistedQueries} live queries are in use (maxPersistedQueries, SLIPSTREAM_LIVE_MAX_QUERIES). Retry later.`
           );
         }
         this.logQueryLimitEvent("evicted", {
-          limit: "ELECTRIC_LIVE_MAX_QUERIES",
+          limit: "SLIPSTREAM_LIVE_MAX_QUERIES",
           maxPersistedQueries: this.maxPersistedQueries,
           idleForMs: nowMs - victim.getLastAccessedAtMs(),
         });

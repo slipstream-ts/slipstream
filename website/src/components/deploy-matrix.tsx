@@ -50,7 +50,7 @@ export function DeployMatrix() {
             <div className="space-y-2.5">
               <div className="text-white/60">LINKS</div>
               <a
-                href="https://electric-ts-demo.vercel.app"
+                href="https://slipstream-ts-demo.vercel.app"
                 target="_blank"
                 rel="noreferrer"
                 className="block hover:underline"

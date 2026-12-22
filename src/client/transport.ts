@@ -65,7 +65,7 @@ export const DEFAULT_LIVE_REQUEST_TIMEOUT_MS = 45_000;
 export const EXPIRED_HANDLE_QUERY_PARAM = "expired_handle";
 export const CACHE_BUSTER_QUERY_PARAM = "cache-buster";
 
-const EXPIRED_HANDLES_STORAGE_KEY = "electric_expired_handles_v1";
+const EXPIRED_HANDLES_STORAGE_KEY = "slipstream_expired_handles_v1";
 const MAX_EXPIRED_HANDLES_ENTRIES = 250;
 
 const TRANSIENT_PROTOCOL_PARAMS = new Set([
@@ -270,13 +270,13 @@ const RESET_BACKOFF_MAX_MS = 5_000;
 
 export class LiveRequestWatchdogTimeoutError extends Error {
   constructor(timeoutMs: number) {
-    super(`Electric live request timed out after ${timeoutMs}ms of silence`);
+    super(`Slipstream live request timed out after ${timeoutMs}ms of silence`);
     this.name = "LiveRequestWatchdogTimeoutError";
   }
 }
 
 /**
- * Resolves relative URLs (e.g. `"/v1/query"` or `"/api/electric/v1/shape"`) safely in browsers,
+ * Resolves relative URLs (e.g. `"/v1/query"` or `"/api/slipstream/v1/shape"`) safely in browsers,
  * sandboxed iframes (`location.origin === "null"`), Workers, and Node/Bun.
  */
 export function resolveClientUrl(rawUrl: string): URL {
@@ -1170,7 +1170,7 @@ export interface SyncEngineBuildRequestArgs {
   readonly forceCacheBuster?: boolean;
 }
 
-export interface ElectricSyncEngineConfig {
+export interface SlipstreamSyncEngineConfig {
   readonly errorPrefix: string;
   readonly initialOffset?: ShapeOffset;
   readonly initialHandle?: string;
@@ -1204,8 +1204,8 @@ export interface ElectricSyncEngineConfig {
   readonly onClose?: () => void;
 }
 
-export class ElectricSyncEngine {
-  private readonly cfg: ElectricSyncEngineConfig;
+export class SlipstreamSyncEngine {
+  private readonly cfg: SlipstreamSyncEngineConfig;
   public activeHeaders: Record<string, ClientHeaderValueProvider> | undefined;
   public readonly messageParser: MessageParser;
   public readonly lifecycleAbort = new AbortController();
@@ -1230,7 +1230,7 @@ export class ElectricSyncEngine {
   private readonly disposeVisibility: () => void;
   private readonly onExternalAbort = () => this.close();
 
-  constructor(cfg: ElectricSyncEngineConfig) {
+  constructor(cfg: SlipstreamSyncEngineConfig) {
     this.cfg = cfg;
     this.activeHeaders = cfg.headers;
     this.messageParser = new MessageParser(cfg.parser);

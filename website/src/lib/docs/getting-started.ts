@@ -61,7 +61,7 @@ export const GETTING_STARTED_GROUP: DocGroup = {
                 {
                   title: "Integrated Auth",
                   pill: { text: "Recommended", variant: "recommended" },
-                  description: "Verify sessions & scope tables in electric.auth.ts",
+                  description: "Verify sessions & scope tables in slipstream.auth.ts",
                   href: "/docs/integrated-auth",
                 },
                 {
@@ -157,9 +157,9 @@ export const GETTING_STARTED_GROUP: DocGroup = {
           type: "code",
           language: "sql",
           filename: "setup-role.sql",
-          code: `CREATE ROLE electric_sync WITH LOGIN REPLICATION PASSWORD 'strong-password';
-GRANT USAGE ON SCHEMA public TO electric_sync;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO electric_sync;`,
+          code: `CREATE ROLE slipstream_sync WITH LOGIN REPLICATION PASSWORD 'strong-password';
+GRANT USAGE ON SCHEMA public TO slipstream_sync;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO slipstream_sync;`,
         },
         {
           type: "callout",
@@ -192,7 +192,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO electric_sync;`,
           language: "bash",
           filename: "terminal",
           code: `DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \\
-HOST=127.0.0.1 ELECTRIC_INSECURE="true" \\
+HOST=127.0.0.1 SLIPSTREAM_INSECURE="true" \\
 npx slipstream-ts`,
         },
         {
@@ -239,7 +239,7 @@ npm run deploy -- --db-region us-east-1 --region iad`,
           type: "code",
           language: "bash",
           filename: "terminal",
-          code: `npx @railway/cli init --name electric-ts
+          code: `npx @railway/cli init --name slipstream-ts
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railway`,
         },
         {
@@ -268,9 +268,9 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railw
           type: "list",
           ordered: true,
           items: [
-            "Push your repository (including `electric.auth.ts` if used) to GitHub.",
+            "Push your repository (including `slipstream.auth.ts` if used) to GitHub.",
             "Open **Render Dashboard → Blueprints → New Blueprint Instance** and select the repo.",
-            "`render.yaml` automatically provisions the `/data` persistent disk and generates `ELECTRIC_SECRET` — just paste `DATABASE_URL`.",
+            "`render.yaml` automatically provisions the `/data` persistent disk and generates `SLIPSTREAM_SECRET` — just paste `DATABASE_URL`.",
           ],
         },
         {
@@ -281,20 +281,20 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railw
         },
         {
           type: "paragraph",
-          text: "Install Node.js 24+ and run Slipstream as a `systemd` unit using the included `deploy/electric-ts.service`:",
+          text: "Install Node.js 24+ and run Slipstream as a `systemd` unit using the included `deploy/slipstream-ts.service`:",
         },
         {
           type: "code",
           language: "bash",
           filename: "terminal",
-          code: `sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/electric-ts
-sudo mkdir -p /var/lib/electric-ts
-sudo tee /etc/electric-ts.env >/dev/null <<EOF
+          code: `sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/slipstream-ts
+sudo mkdir -p /var/lib/slipstream-ts
+sudo tee /etc/slipstream-ts.env >/dev/null <<EOF
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require"
-ELECTRIC_SECRET="$(openssl rand -hex 32)"
+SLIPSTREAM_SECRET="$(openssl rand -hex 32)"
 EOF
-sudo cp /opt/electric-ts/deploy/electric-ts.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts`,
+sudo cp /opt/slipstream-ts/deploy/slipstream-ts.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now slipstream-ts`,
         },
       ],
     },
@@ -328,7 +328,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts`,
         },
         {
           type: "paragraph",
-          text: "If your browser connects directly to Slipstream (for example with `electric.auth.ts` in-process auth), generate a locally trusted certificate once with [mkcert](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` or `ELECTRIC_HTTPS=true`:",
+          text: "If your browser connects directly to Slipstream (for example with `slipstream.auth.ts` in-process auth), generate a locally trusted certificate once with [mkcert](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` or `SLIPSTREAM_HTTPS=true`:",
         },
         {
           type: "code",
@@ -339,12 +339,12 @@ mkcert -install && mkcert localhost
 
 # Auto-discovers localhost*.pem in ".", ".certs/", or "certs/"
 DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \\
-ELECTRIC_HTTPS="true" \\
+SLIPSTREAM_HTTPS="true" \\
 npm start`,
         },
         {
           type: "paragraph",
-          text: "You can also pass explicit certificate paths via `--tls-cert` / `--tls-key` or `ELECTRIC_TLS_CERT` / `ELECTRIC_TLS_KEY`. When TLS is enabled, Slipstream negotiates ALPN `h2` automatically with `http/1.1` fallback.",
+          text: "You can also pass explicit certificate paths via `--tls-cert` / `--tls-key` or `SLIPSTREAM_TLS_CERT` / `SLIPSTREAM_TLS_KEY`. When TLS is enabled, Slipstream negotiates ALPN `h2` automatically with `http/1.1` fallback.",
         },
         {
           type: "heading",

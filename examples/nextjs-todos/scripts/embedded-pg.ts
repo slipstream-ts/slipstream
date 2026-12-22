@@ -8,7 +8,7 @@
  * Speaks standard PostgreSQL v3 TCP wire protocol (`Simple` + `Extended` queries, transactions,
  * `RETURNING`, and `pg_current_xact_id()`) so Prisma (`@prisma/adapter-pg`) runs unmodified
  * while every committed transaction emits a `CommittedTransaction` (with matching `xid`) into
- * `electric-ts`'s `ShapeManager`.
+ * `slipstream-ts`'s `ShapeManager`.
  */
 
 import net from "node:net";

@@ -16,7 +16,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import {
   postgresSqlState,
   rowSecurityRefusalMessage,
@@ -148,7 +148,7 @@ describe("a server whose database role is subject to row-level security (#114)",
   const pubName = `ets_rls_pub_${tag}`;
   const dir = mkdtempSync(path.join(tmpdir(), "ets-rls-"));
   let admin: PostgresWireClient;
-  let server: RunningElectricServer | undefined;
+  let server: RunningSlipstreamServer | undefined;
 
   const roleUrl = (() => {
     const url = new URL(LIVE_PG_URL);
@@ -158,7 +158,7 @@ describe("a server whose database role is subject to row-level security (#114)",
   })();
 
   const start = async () => {
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: roleUrl,

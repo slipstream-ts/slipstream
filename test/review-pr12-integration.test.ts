@@ -1,5 +1,5 @@
 /**
- * Auth hook (`electric.auth.ts`) checks that only exist on the integration branch,
+ * Auth hook (`slipstream.auth.ts`) checks that only exist on the integration branch,
  * where the hook runs inside one request handler shared by the Web `Request`
  * handler, HTTP/1.1 and HTTP/2:
  *
@@ -11,10 +11,10 @@
 import assert from "node:assert/strict";
 import http2 from "node:http2";
 import { describe, it } from "node:test";
-import { defineAuth, type ElectricAuthConfig } from "../src/http/auth.ts";
+import { defineAuth, type SlipstreamAuthConfig } from "../src/http/auth.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer as startSlipstreamServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import {
   isChangeMessage,
@@ -45,10 +45,10 @@ const seedRows = [
 const SHAPE_PATH = "/v1/shape?table=todos&offset=-1";
 
 async function startServer(
-  auth: ElectricAuthConfig,
+  auth: SlipstreamAuthConfig,
   listenHttp: boolean
-): Promise<RunningElectricServer> {
-  return startElectricServer({
+): Promise<RunningSlipstreamServer> {
+  return startSlipstreamServer({
     listenHttp,
     port: 0,
     hostname: "127.0.0.1",
@@ -98,7 +98,7 @@ const TRANSPORTS: Transport[] = ["web handler", "HTTP/1.1", "HTTP/2"];
 /** Sends the same request through one of the three transports. */
 async function withTransport(
   transport: Transport,
-  auth: ElectricAuthConfig,
+  auth: SlipstreamAuthConfig,
   fn: (
     send: (method: string, path: string, body?: string) => Promise<SimpleResponse>
   ) => Promise<void>

@@ -8,8 +8,8 @@
 /** Postgres cuts identifiers to 63 bytes (NAMEDATALEN - 1), and only says so in a notice. */
 export const PG_MAX_IDENTIFIER_BYTES = 63;
 
-export const DEFAULT_SLOT_PREFIX = "electric_ts_slot_";
-export const DEFAULT_PUBLICATION_PREFIX = "electric_ts_publication_";
+export const DEFAULT_SLOT_PREFIX = "slipstream_slot_";
+export const DEFAULT_PUBLICATION_PREFIX = "slipstream_publication_";
 
 /** The longest delta-seconds value RFC 9111 asks caches to accept (2^31). */
 const MAX_CACHE_SECONDS = 2 ** 31;
@@ -83,7 +83,7 @@ export const CHUNK_BYTES_RULE: NumberRule = {
 
 /** Zero historically selects the default shutdown grace period. */
 export function readShutdownTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
-  return Math.max(1_000, readEnvNumber("ELECTRIC_SHUTDOWN_TIMEOUT_MS", {}, env) || 20_000);
+  return Math.max(1_000, readEnvNumber("SLIPSTREAM_SHUTDOWN_TIMEOUT_MS", {}, env) || 20_000);
 }
 
 const SLOT_NAME = /^[a-z0-9_]+$/;
@@ -144,8 +144,8 @@ export function checkPublicationName(publicationName: string, setting = "publica
 }
 
 /**
- * The replication slot and publication names from ELECTRIC_REPLICATION_SLOT,
- * ELECTRIC_PUBLICATION_NAME and ELECTRIC_REPLICATION_STREAM_ID, checked. A name derived
+ * The replication slot and publication names from SLIPSTREAM_REPLICATION_SLOT,
+ * SLIPSTREAM_PUBLICATION_NAME and SLIPSTREAM_REPLICATION_STREAM_ID, checked. A name derived
  * from the stream id is reported against the stream id, with how long it may be.
  */
 export function resolveReplicationNames(env: NodeJS.ProcessEnv = process.env): {
@@ -153,20 +153,20 @@ export function resolveReplicationNames(env: NodeJS.ProcessEnv = process.env): {
   slotName: string;
   publicationName: string;
 } {
-  const streamId = env.ELECTRIC_REPLICATION_STREAM_ID ?? "default";
-  const explicitSlot = env.ELECTRIC_REPLICATION_SLOT;
-  const explicitPublication = env.ELECTRIC_PUBLICATION_NAME;
+  const streamId = env.SLIPSTREAM_REPLICATION_STREAM_ID ?? "default";
+  const explicitSlot = env.SLIPSTREAM_REPLICATION_SLOT;
+  const explicitPublication = env.SLIPSTREAM_PUBLICATION_NAME;
 
   const slotName = explicitSlot ?? DEFAULT_SLOT_PREFIX + streamId;
   const publicationName = explicitPublication ?? DEFAULT_PUBLICATION_PREFIX + streamId;
 
   if (explicitPublication === undefined && streamId.includes("\0")) {
-    throw new StartupSettingError("ELECTRIC_REPLICATION_STREAM_ID contains a NUL");
+    throw new StartupSettingError("SLIPSTREAM_REPLICATION_STREAM_ID contains a NUL");
   }
   // Check characters before suggesting any shortened name.
-  if (explicitSlot === undefined) checkSlotCharacters(slotName, "ELECTRIC_REPLICATION_STREAM_ID");
-  else checkSlotName(slotName, "ELECTRIC_REPLICATION_SLOT");
-  if (explicitPublication !== undefined) checkPublicationName(publicationName, "ELECTRIC_PUBLICATION_NAME");
+  if (explicitSlot === undefined) checkSlotCharacters(slotName, "SLIPSTREAM_REPLICATION_STREAM_ID");
+  else checkSlotName(slotName, "SLIPSTREAM_REPLICATION_SLOT");
+  if (explicitPublication !== undefined) checkPublicationName(publicationName, "SLIPSTREAM_PUBLICATION_NAME");
 
   const prefixBytes = Math.max(
     explicitSlot === undefined ? DEFAULT_SLOT_PREFIX.length : 0,
@@ -175,10 +175,10 @@ export function resolveReplicationNames(env: NodeJS.ProcessEnv = process.env): {
   const maxBytes = PG_MAX_IDENTIFIER_BYTES - prefixBytes;
   if (prefixBytes && byteLength(streamId) > maxBytes) {
     const keep: Record<string, string> = {};
-    if (explicitSlot === undefined) keep.ELECTRIC_REPLICATION_SLOT = cutIdentifier(slotName);
-    if (explicitPublication === undefined) keep.ELECTRIC_PUBLICATION_NAME = cutIdentifier(publicationName);
+    if (explicitSlot === undefined) keep.SLIPSTREAM_REPLICATION_SLOT = cutIdentifier(slotName);
+    if (explicitPublication === undefined) keep.SLIPSTREAM_PUBLICATION_NAME = cutIdentifier(publicationName);
     throw new StartupSettingError(
-      `ELECTRIC_REPLICATION_STREAM_ID ${JSON.stringify(streamId)} may be at most ${maxBytes} bytes. ` +
+      `SLIPSTREAM_REPLICATION_STREAM_ID ${JSON.stringify(streamId)} may be at most ${maxBytes} bytes. ` +
       recoveryHint(keep)
     );
   }

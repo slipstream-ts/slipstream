@@ -106,10 +106,10 @@ function formatRelativeTime(date: Date | string): string {
 
 export function TodosApp({
   initialTodos,
-  electricUrl,
+  slipstreamUrl,
 }: {
   initialTodos: Todo[];
-  electricUrl?: string;
+  slipstreamUrl?: string;
 }) {
   const [collection, setCollection] = React.useState<TodosCollection | null>(
     null
@@ -121,7 +121,7 @@ export function TodosApp({
 
   React.useEffect(() => {
     const resolvedUrl =
-      electricUrl ?? `${window.location.origin}/api/shape`;
+      slipstreamUrl ?? `${window.location.origin}/api/shape`;
     const col = createTodosCollection({
       shapeUrl: resolvedUrl,
       onSyncActivity: (patch) => {
@@ -136,7 +136,7 @@ export function TodosApp({
     return () => {
       void col.cleanup();
     };
-  }, [electricUrl]);
+  }, [slipstreamUrl]);
 
   if (!collection) {
     return (
@@ -158,7 +158,7 @@ export function TodosApp({
 
   return (
     <LiveTodosBridge
-      key={electricUrl ?? "default"}
+      key={slipstreamUrl ?? "default"}
       collection={collection}
       initialTodos={initialTodos}
       sync={sync}
@@ -316,7 +316,7 @@ function TodosSurface({
     setIsDark(next);
     document.documentElement.classList.toggle("dark", next);
     try {
-      localStorage.setItem("electric-todos-theme", next ? "dark" : "light");
+      localStorage.setItem("slipstream-todos-theme", next ? "dark" : "light");
     } catch {
       // ignore storage restrictions
     }

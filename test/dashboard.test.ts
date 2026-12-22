@@ -6,7 +6,7 @@ import path from "node:path";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
 import { parseDashboardSwitch } from "../src/cli.ts";
-import { defineAuth, normalizeElectricAuth, startElectricServer, type DashboardStats, type SlipstreamEvent } from "../src/index.ts";
+import { defineAuth, normalizeSlipstreamAuth, startServer, type DashboardStats, type SlipstreamEvent } from "../src/index.ts";
 import type { RelationInfo, SnapshotProvider, TableSnapshot } from "../src/types.ts";
 
 const ITEMS_RELATION: RelationInfo = {
@@ -59,7 +59,7 @@ function rawRequest(port: number, payload: string): Promise<{ status: number; bo
 
 describe("Built-in /dashboard status page", () => {
   it("is enabled by default when secret is configured, gates API routes, and serves strict-CSP HTML", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       secret: "top-secret-token",
       snapshotProvider: makeFakeSnapshotProvider([
@@ -130,7 +130,7 @@ describe("Built-in /dashboard status page", () => {
   });
 
   it("is disabled by default when no secret is set, and can be opted in or out explicitly", async () => {
-    const serverOff = await startElectricServer({
+    const serverOff = await startServer({
       port: 0,
       snapshotProvider: makeFakeSnapshotProvider([]),
     });
@@ -141,7 +141,7 @@ describe("Built-in /dashboard status page", () => {
       await serverOff.stop();
     }
 
-    const serverExplicitOff = await startElectricServer({
+    const serverExplicitOff = await startServer({
       port: 0,
       secret: "s3cr3t",
       dashboard: false,
@@ -155,7 +155,7 @@ describe("Built-in /dashboard status page", () => {
     }
 
     // Turned on with no secret (a policy-file deployment): the API stays closed (issue 298).
-    const serverNoSecret = await startElectricServer({
+    const serverNoSecret = await startServer({
       port: 0,
       dashboard: true,
       snapshotProvider: makeFakeSnapshotProvider([]),
@@ -173,7 +173,7 @@ describe("Built-in /dashboard status page", () => {
         const res = await fetch(`${serverNoSecret.url}/dashboard/api/${route}`, { method });
         assert.equal(res.status, 401, `${method} ${route}`);
         const body = (await res.json()) as { error: string };
-        assert.match(body.error, /ELECTRIC_DASHBOARD_SECRET/);
+        assert.match(body.error, /SLIPSTREAM_DASHBOARD_SECRET/);
       }
       // An empty bearer or ?secret= must not match the missing secret.
       const empty = await fetch(`${serverNoSecret.url}/dashboard/api/stats?secret=`, {
@@ -185,7 +185,7 @@ describe("Built-in /dashboard status page", () => {
     }
 
     // Local development can open it explicitly.
-    const serverLocalOn = await startElectricServer({
+    const serverLocalOn = await startServer({
       port: 0,
       dashboard: { allowUnauthenticated: true },
       snapshotProvider: makeFakeSnapshotProvider([]),
@@ -200,7 +200,7 @@ describe("Built-in /dashboard status page", () => {
 
 
   it("uses defineAuth's dashboard password separately from the API secret", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0, secret: "api-only",
       auth: defineAuth({ dashboardPassword: "operator-only" }),
       snapshotProvider: makeFakeSnapshotProvider([]),
@@ -224,7 +224,7 @@ describe("Built-in /dashboard status page", () => {
 
   it("sends pressure transitions and recovery once, independently of hook failures", async () => {
     const events: Extract<SlipstreamEvent, { type: "memory_pressure" | "disk_pressure" }>[] = [];
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       auth: defineAuth({
         tables: { items: { public: true } },
@@ -273,7 +273,7 @@ describe("Built-in /dashboard status page", () => {
     let calls = 0;
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => { release = resolve; });
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0, secret: "api-only",
       auth: defineAuth({ onEvent() { calls++; return blocked; } }),
       snapshotProvider: makeFakeSnapshotProvider([]),
@@ -298,7 +298,7 @@ describe("Built-in /dashboard status page", () => {
   });
 
   it("allows explicitly open development sync while protecting the dashboard", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       allowUnauthenticatedSync: true,
       dashboard: { allowUnauthenticated: true },
@@ -320,16 +320,16 @@ describe("Built-in /dashboard status page", () => {
   });
 
   it("rejects invalid options and requires independent sync authorization", async () => {
-    assert.throws(() => normalizeElectricAuth({ tables: {}, dashboardPassword: "  " }), /dashboardPassword/);
-    assert.throws(() => normalizeElectricAuth({ onEvent: 1 as never }), /onEvent/);
-    await assert.rejects(startElectricServer({
+    assert.throws(() => normalizeSlipstreamAuth({ tables: {}, dashboardPassword: "  " }), /dashboardPassword/);
+    assert.throws(() => normalizeSlipstreamAuth({ onEvent: 1 as never }), /onEvent/);
+    await assert.rejects(startServer({
       auth: defineAuth({ onEvent: () => {} }),
       snapshotProvider: makeFakeSnapshotProvider([]),
     }), /do not authorize sync/);
   });
 
   it("uses a separate dashboard secret when one is given", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       secret: "shape-secret",
       dashboard: { secret: "dash-only-secret", allowUnauthenticated: true },
@@ -357,7 +357,7 @@ describe("Built-in /dashboard status page", () => {
   });
 
   it("answers 400/405, not 500, for a malformed Host, TRACE or a bad handle on dashboard paths", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       secret: "s3cr3t",
       snapshotProvider: makeFakeSnapshotProvider([]),
@@ -392,36 +392,36 @@ describe("Built-in /dashboard status page", () => {
     }
   });
 
-  it("parses ELECTRIC_DASHBOARD as on/off and refuses anything else", () => {
+  it("parses SLIPSTREAM_DASHBOARD as on/off and refuses anything else", () => {
     for (const v of ["true", "1", "yes", "on", " ON "]) assert.equal(parseDashboardSwitch(v), true, v);
     for (const v of ["false", "0", "no", "off", "Off"]) assert.equal(parseDashboardSwitch(v), false, v);
     for (const v of [undefined, "", "  "]) assert.equal(parseDashboardSwitch(v), undefined);
     for (const v of ["disabled", "enable", "of", "2"]) {
-      assert.throws(() => parseDashboardSwitch(v), /Invalid ELECTRIC_DASHBOARD/, v);
+      assert.throws(() => parseDashboardSwitch(v), /Invalid SLIPSTREAM_DASHBOARD/, v);
     }
   });
 
-  it("CLI exits with an error for an unrecognised ELECTRIC_DASHBOARD value", () => {
+  it("CLI exits with an error for an unrecognised SLIPSTREAM_DASHBOARD value", () => {
     const result = spawnSync(process.execPath, [path.join(import.meta.dirname, "../src/cli.ts")], {
       env: {
         ...process.env,
         DATABASE_URL: "postgres://nobody@127.0.0.1:1/none",
-        ELECTRIC_SECRET: "s3cr3t",
-        ELECTRIC_DASHBOARD: "disabled",
-        ELECTRIC_AUTH: "",
+        SLIPSTREAM_SECRET: "s3cr3t",
+        SLIPSTREAM_DASHBOARD: "disabled",
+        SLIPSTREAM_AUTH: "",
       },
       cwd: os.tmpdir(),
       encoding: "utf8",
       timeout: 30_000,
     });
     assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, /Invalid ELECTRIC_DASHBOARD value "disabled"/);
+    assert.match(result.stderr, /Invalid SLIPSTREAM_DASHBOARD value "disabled"/);
   });
 
   it("lists both shapes and live SQL queries, reports SQLite file sizes, compacts, and deletes with 409", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-dash-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "slipstream-ts-dash-"));
     const sqlitePath = path.join(tmpDir, "shapes.sqlite");
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       secret: "dash-secret",
       sqlitePath,

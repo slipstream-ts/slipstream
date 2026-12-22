@@ -9,7 +9,7 @@
  *   npm run bench -- --list
  *
  * Each sample runs in a fresh process. Scenarios that need Postgres are skipped (with a
- * warning) unless it is reachable; set ELECTRIC_TEST_REQUIRE_PG=1 to fail instead.
+ * warning) unless it is reachable; set SLIPSTREAM_TEST_REQUIRE_PG=1 to fail instead.
  * Writes JSON (--out) and prints a markdown table; compare reports with bench/compare.ts.
  */
 
@@ -57,7 +57,7 @@ async function main(): Promise<void> {
   await closePg();
   if (!pg && selected.some((s) => s.needsPg)) {
     const msg = "Postgres is not reachable; Postgres scenarios will be SKIPPED (set DATABASE_URL / run `npm run test:setup`).";
-    if (process.env.ELECTRIC_TEST_REQUIRE_PG === "1" || process.env.ELECTRIC_TEST_REQUIRE_PG === "true") throw new Error(msg);
+    if (process.env.SLIPSTREAM_TEST_REQUIRE_PG === "1" || process.env.SLIPSTREAM_TEST_REQUIRE_PG === "true") throw new Error(msg);
     console.warn(`⚠️  ${msg}`);
   }
 

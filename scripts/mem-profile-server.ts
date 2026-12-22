@@ -1,18 +1,18 @@
 /**
- * Child process for scripts/mem-profile.ts: runs an electric-ts server and
+ * Child process for scripts/mem-profile.ts: runs a slipstream-ts server and
  * answers memory probes over IPC. Not a production entrypoint.
  */
 import { writeHeapSnapshot } from "node:v8";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 
-const server = await startElectricServer({
+const server = await startServer({
   port: 0,
   hostname: "127.0.0.1",
   databaseUrl: process.env.DATABASE_URL!,
   sqlitePath: process.env.SQLITE_PATH!,
   secret: undefined,
-  slotName: process.env.SLOT ?? "electric_ts_memprof_slot",
-  publicationName: process.env.PUBLICATION ?? "electric_ts_memprof_pub",
+  slotName: process.env.SLOT ?? "slipstream_memprof_slot",
+  publicationName: process.env.PUBLICATION ?? "slipstream_memprof_pub",
   createSlotIfMissing: true,
   ...(process.env.MEMPROF_AUTOCOMPACT ? { autoCompactThreshold: Number(process.env.MEMPROF_AUTOCOMPACT) } : {}),
   ...(process.env.MEMPROF_NO_WORKERS ? { useSnapshotWorkerPool: false } : {}),

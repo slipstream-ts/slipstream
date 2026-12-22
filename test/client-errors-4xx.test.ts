@@ -19,9 +19,9 @@ import { after, before, describe, it } from "node:test";
 import {
   defineAuth,
   PostgresWireClient,
-  startElectricServer,
+  startServer,
   type RelationInfo,
-  type RunningElectricServer,
+  type RunningSlipstreamServer,
   type SnapshotProvider,
 } from "../src/index.ts";
 import { parseTableIdentifier, ShapeValidationError } from "../src/engine/key.ts";
@@ -90,7 +90,7 @@ function rawRequest(
 }
 
 function postQuery(
-  server: RunningElectricServer,
+  server: RunningSlipstreamServer,
   sql: string,
   headers: Record<string, string> = {}
 ): Promise<Response> {
@@ -225,17 +225,17 @@ describe("HTTP answers client mistakes with a 4xx", () => {
     }),
   };
 
-  let withSecret: RunningElectricServer;
-  let withPolicy: RunningElectricServer;
+  let withSecret: RunningSlipstreamServer;
+  let withPolicy: RunningSlipstreamServer;
 
   before(async () => {
-    withSecret = await startElectricServer({
+    withSecret = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
       secret: "s3cret",
     });
-    withPolicy = await startElectricServer({
+    withPolicy = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -304,7 +304,7 @@ describe("live Postgres: malformed shape requests get 400, not 503", { skip: !pg
   const slotName = `c4xx_slot_${tag}`;
   const pubName = `c4xx_pub_${tag}`;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
 
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -313,7 +313,7 @@ describe("live Postgres: malformed shape requests get 400, not 503", { skip: !pg
       `CREATE TABLE "${table}" (id int PRIMARY KEY, owner int NOT NULL);
        INSERT INTO "${table}" VALUES (1, 1), (2, 2)`
     );
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

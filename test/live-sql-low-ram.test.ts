@@ -18,7 +18,7 @@ import {
   LiveQueryStream,
   SHAPE_HANDLE_HEADER,
   SqliteShapeLogStore,
-  startElectricServer,
+  startServer,
   type CommittedTransaction,
   type RelationInfo,
   type RowData,
@@ -516,7 +516,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
       },
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -854,7 +854,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
 
   it("shares parameter-free right-hand equijoin B-trees across tenants (1 right-table snapshot, simultaneous ΔA⋈ΔB, TRUNCATE, and 0-resnapshot disk restart)", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-ts-shared-join-")
+      path.join(os.tmpdir(), "slipstream-ts-shared-join-")
     );
     const dbPath = path.join(tmpDir, "shapes.db");
 
@@ -1080,7 +1080,7 @@ it("keeps a persisted shape current past the XID half-range without replaying sn
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xid-fence-"));
   const db = path.join(dir, "state.db");
   let snapshots = 0;
-  const start = () => startElectricServer({
+  const start = () => startServer({
     listenHttp: false,
     sqlitePath: db,
     liveQueryRehydrateMode: "persisted",
@@ -1126,7 +1126,7 @@ for (const distance of [0x7fffffffn, 0x80000000n]) {
     const retry = distance === 0x7fffffffn;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-fence-"));
     let snapshots = 0;
-    const start = () => startElectricServer({
+    const start = () => startServer({
       listenHttp: false, sqlitePath: path.join(dir, "state.db"), liveQueryRehydrateMode: "persisted",
       snapshotProvider: {
         async getRestoreHorizon() {

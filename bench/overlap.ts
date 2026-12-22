@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { SqliteShapeLogStore, startElectricServer, type RelationInfo } from "../src/index.ts";
+import { SqliteShapeLogStore, startServer, type RelationInfo } from "../src/index.ts";
 
 const [percent = 50, width = 1024, count = 1000, groups = 6] = process.argv.slice(2).map(Number);
 for (const n of [percent, width, count, groups]) assert.ok(Number.isSafeInteger(n) && n >= 0);
@@ -23,7 +23,7 @@ const rows = Array.from({ length: common + groups * (count - common) }, (_, i) =
 
 async function populate(file: string) {
   const store = new SqliteShapeLogStore(file);
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false, store,
     snapshotProvider: {
       async getRelationInfo() { return relation; },

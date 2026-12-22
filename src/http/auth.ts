@@ -1,5 +1,5 @@
 /**
- * Optional in-process Auth & Declarative Row-Level Table Policies (`electric.auth.ts`).
+ * Optional in-process Auth & Declarative Row-Level Table Policies (`slipstream.auth.ts`).
  *
  * Eliminates the need to deploy a separate backend proxy in front of `Slipstream`:
  * users verify Clerk / JWT / session tokens directly in-process and declare
@@ -37,8 +37,8 @@ import { baseCorsHeaders } from "./headers.ts";
 import {
   invalidLiveQueryAuthTransformReason,
   normalizeLiveAuthParams,
-  type ElectricLiveQueryAuthFn,
-  type ElectricLiveQueryAuthTransform,
+  type SlipstreamLiveQueryAuthFn,
+  type SlipstreamLiveQueryAuthTransform,
   type LiveQueryHttpHandlerOptions,
   type LiveQueryTableSecurityPolicy,
 } from "../live/http-handler.ts";
@@ -50,12 +50,12 @@ import {
 } from "../live/pg-ast.ts";
 
 export const PREVALIDATED_AUTH_TRANSFORM = Symbol.for(
-  "electric-ts.prevalidatedAuthTransform"
+  "slipstream-ts.prevalidatedAuthTransform"
 );
 
 export type AuthParamsInput = Record<string, unknown> | readonly unknown[];
 
-export interface ElectricAuthContext {
+export interface SlipstreamAuthContext {
   /** Incoming Web-standard Request (compatible with `@clerk/backend` `authenticateRequest(request)`) */
   readonly request: Request;
   /** Parsed request URL */
@@ -66,11 +66,11 @@ export interface ElectricAuthContext {
   readonly shape: Readonly<ShapeDefinition>;
   /** Optional structured subset query parameters */
   readonly subset?: Readonly<SubsetParams>;
-  /** `true` when `ELECTRIC_SECRET` is configured and matched `?secret=` or `Bearer` */
+  /** `true` when `SLIPSTREAM_SECRET` is configured and matched `?secret=` or `Bearer` */
   readonly hasValidSecret: boolean;
 }
 
-export interface ElectricDeleteAuthContext {
+export interface SlipstreamDeleteAuthContext {
   readonly request: Request;
   readonly url: URL;
   readonly handle?: string;
@@ -78,7 +78,7 @@ export interface ElectricDeleteAuthContext {
   readonly hasValidSecret: boolean;
 }
 
-export interface ElectricShapeAuthTransform {
+export interface SlipstreamShapeAuthTransform {
   /** Override target PostgreSQL schema */
   schema?: string;
   /** Override target PostgreSQL table */
@@ -103,7 +103,7 @@ export interface ElectricShapeAuthTransform {
   replica?: ReplicaMode;
   /**
    * Override `Cache-Control` visibility for this shape response:
-   * - `"private"` (default when `electric.auth.ts` is active): prevents cross-user CDN caching
+   * - `"private"` (default when `slipstream.auth.ts` is active): prevents cross-user CDN caching
    * - `"public"`: emits upstream Electric's CDN-friendly `public, max-age=..., stale-while-revalidate=...` headers
    */
   cache?: "private" | "public";
@@ -111,24 +111,24 @@ export interface ElectricShapeAuthTransform {
   headers?: Record<string, string>;
 }
 
-export interface PrevalidatedElectricAuthTransform
-  extends ElectricShapeAuthTransform {
+export interface PrevalidatedSlipstreamAuthTransform
+  extends SlipstreamShapeAuthTransform {
   readonly [PREVALIDATED_AUTH_TRANSFORM]: true;
   readonly normalizedParams?: Record<string, unknown>;
   readonly policyAllowedColumnsSet?: ReadonlySet<string>;
 }
 
-export type ElectricAuthResult =
+export type SlipstreamAuthResult =
   | Response
-  | ElectricShapeAuthTransform
+  | SlipstreamShapeAuthTransform
   | boolean
   | void
   | null
   | undefined;
 
-export type ElectricAuthFn = (
-  ctx: ElectricAuthContext
-) => ElectricAuthResult | Promise<ElectricAuthResult>;
+export type SlipstreamAuthFn = (
+  ctx: SlipstreamAuthContext
+) => SlipstreamAuthResult | Promise<SlipstreamAuthResult>;
 
 export type { SlipstreamEvent } from "../server-events.ts";
 
@@ -139,7 +139,7 @@ interface ServerHooks {
   onEvent?: import("../server-events.ts").EventHook;
 }
 
-export interface ElectricAuthConfigObject extends ServerHooks {
+export interface SlipstreamAuthConfigObject extends ServerHooks {
   /** Optional raw HTTP middleware invoked before `/v1/health` or `/v1/shape` routing */
   onRequest?: (
     request: Request
@@ -150,13 +150,13 @@ export interface ElectricAuthConfigObject extends ServerHooks {
     | undefined
     | Promise<Response | void | null | undefined>;
   /** Authorize and/or transform `GET` and `POST /v1/shape` requests */
-  shape?: ElectricAuthFn;
+  shape?: SlipstreamAuthFn;
   /**
-   * Authorize `DELETE /v1/shape` requests when `ELECTRIC_SECRET` was not supplied.
-   * When omitted, client `DELETE /v1/shape` calls without `ELECTRIC_SECRET` are rejected (`403`).
+   * Authorize `DELETE /v1/shape` requests when `SLIPSTREAM_SECRET` was not supplied.
+   * When omitted, client `DELETE /v1/shape` calls without `SLIPSTREAM_SECRET` are rejected (`403`).
    */
   onDelete?: (
-    ctx: ElectricDeleteAuthContext
+    ctx: SlipstreamDeleteAuthContext
   ) =>
     | Response
     | boolean
@@ -165,10 +165,10 @@ export interface ElectricAuthConfigObject extends ServerHooks {
     | undefined
     | Promise<Response | boolean | void | null | undefined>;
   /** Authorize, resolve named queries, or tenant-scope `GET` and `POST /v1/query` requests */
-  query?: ElectricLiveQueryAuthFn;
+  query?: SlipstreamLiveQueryAuthFn;
   /**
-   * Authorize `DELETE /v1/query` requests when `ELECTRIC_SECRET` was not supplied.
-   * When omitted, client `DELETE /v1/query` calls without `ELECTRIC_SECRET` are rejected (`403`).
+   * Authorize `DELETE /v1/query` requests when `SLIPSTREAM_SECRET` was not supplied.
+   * When omitted, client `DELETE /v1/query` calls without `SLIPSTREAM_SECRET` are rejected (`403`).
    */
   onDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"];
 }
@@ -177,16 +177,16 @@ export interface ElectricAuthConfigObject extends ServerHooks {
 // Declarative RLS-Style Table Policies (`defineAuth({ authenticate, tables })`)
 // ============================================================================
 
-export type ElectricWhereScalar = string | number | boolean | bigint;
+export type SlipstreamWhereScalar = string | number | boolean | bigint;
 
-export type ElectricWhereValue =
-  | ElectricWhereScalar
+export type SlipstreamWhereValue =
+  | SlipstreamWhereScalar
   | null
-  | readonly ElectricWhereScalar[];
+  | readonly SlipstreamWhereScalar[];
 
-export type ElectricWhereRecord = Readonly<Record<string, ElectricWhereValue>>;
+export type SlipstreamWhereRecord = Readonly<Record<string, SlipstreamWhereValue>>;
 
-export interface ElectricWhereSql {
+export interface SlipstreamWhereSql {
   readonly sql: string;
   readonly params?: AuthParamsInput;
 }
@@ -197,12 +197,12 @@ export interface ElectricWhereSql {
  * - SQL + params: `{ sql: "owner_id = $1 OR is_public = true", params: [user.id] }`
  * - Static SQL string: `"is_public = true"`
  */
-export type ElectricTableWhere =
+export type SlipstreamTableWhere =
   | string
-  | ElectricWhereSql
-  | ElectricWhereRecord;
+  | SlipstreamWhereSql
+  | SlipstreamWhereRecord;
 
-export interface ElectricBaseTablePolicy {
+export interface SlipstreamBaseTablePolicy {
   /**
    * Ceiling of columns clients may project or reference in `where`, subqueries, or `subset__*`.
    * Include primary key column(s) so clients can filter or order by them.
@@ -219,15 +219,15 @@ export interface ElectricBaseTablePolicy {
   cache?: "private" | "public";
 }
 
-export interface ElectricAuthenticatedTablePolicy<TUser = unknown>
-  extends ElectricBaseTablePolicy {
+export interface SlipstreamAuthenticatedTablePolicy<TUser = unknown>
+  extends SlipstreamBaseTablePolicy {
   public?: false;
   /** Optional gate check after `authenticate` succeeds (`false` -> `403`, or custom `Response`) */
   allow?:
     | boolean
     | ((
         user: TUser,
-        ctx: ElectricAuthContext
+        ctx: SlipstreamAuthContext
       ) => boolean | Response | Promise<boolean | Response>);
   /**
    * Row-level restriction `AND`ed onto every direct request or `IN (SELECT ...)` subquery touching this table:
@@ -236,81 +236,81 @@ export interface ElectricAuthenticatedTablePolicy<TUser = unknown>
    * - Static SQL: `"published = true"`
    */
   where?:
-    | ElectricTableWhere
+    | SlipstreamTableWhere
     | ((
         user: TUser,
-        ctx: ElectricAuthContext
-      ) => ElectricTableWhere | Promise<ElectricTableWhere>);
+        ctx: SlipstreamAuthContext
+      ) => SlipstreamTableWhere | Promise<SlipstreamTableWhere>);
   /** Extra HTTP headers to attach to `/v1/shape` responses when this is the top-level table */
   headers?:
     | Record<string, string>
     | ((
         user: TUser,
-        ctx: ElectricAuthContext
+        ctx: SlipstreamAuthContext
       ) =>
         | Record<string, string>
         | undefined
         | Promise<Record<string, string> | undefined>);
 }
 
-export interface ElectricPublicTablePolicy<TUser = unknown>
-  extends ElectricBaseTablePolicy {
+export interface SlipstreamPublicTablePolicy<TUser = unknown>
+  extends SlipstreamBaseTablePolicy {
   /** Allow unauthenticated access; static public tables default to `Cache-Control: public` */
   public: true;
   allow?:
     | boolean
     | ((
         user: TUser | null,
-        ctx: ElectricAuthContext
+        ctx: SlipstreamAuthContext
       ) => boolean | Response | Promise<boolean | Response>);
   where?:
-    | ElectricTableWhere
+    | SlipstreamTableWhere
     | ((
         user: TUser | null,
-        ctx: ElectricAuthContext
-      ) => ElectricTableWhere | Promise<ElectricTableWhere>);
+        ctx: SlipstreamAuthContext
+      ) => SlipstreamTableWhere | Promise<SlipstreamTableWhere>);
   headers?:
     | Record<string, string>
     | ((
         user: TUser | null,
-        ctx: ElectricAuthContext
+        ctx: SlipstreamAuthContext
       ) =>
         | Record<string, string>
         | undefined
         | Promise<Record<string, string> | undefined>);
 }
 
-export type ElectricTablePolicy<TUser = unknown> =
-  | ElectricAuthenticatedTablePolicy<TUser>
-  | ElectricPublicTablePolicy<TUser>;
+export type SlipstreamTablePolicy<TUser = unknown> =
+  | SlipstreamAuthenticatedTablePolicy<TUser>
+  | SlipstreamPublicTablePolicy<TUser>;
 
 export type InferAuthUser<TAuthReturn> = Exclude<
   Awaited<TAuthReturn>,
   Response | false | null | undefined | void
 >;
 
-export interface ElectricPolicyAuthConfigWithAuth<TAuthReturn> extends ServerHooks {
+export interface SlipstreamPolicyAuthConfigWithAuth<TAuthReturn> extends ServerHooks {
   /**
    * Verify the incoming request once and return a user/session context.
    * Returning `null`, `undefined`, or `false` rejects non-public tables with `401 Unauthorized`.
    * Returning a `Response` sends that response directly (with CORS headers preserved).
    */
-  authenticate: (request: Request, ctx: ElectricAuthContext) => TAuthReturn;
+  authenticate: (request: Request, ctx: SlipstreamAuthContext) => TAuthReturn;
   /**
    * Fail-closed allowlist of accessible tables (`"todos"` -> `"public"."todos"`, or `"schema.table"`).
    * Any table not listed in `tables` is automatically rejected with `403 Forbidden` (both directly and in subqueries).
    */
   tables: Record<
     string,
-    ElectricTablePolicy<NoInfer<InferAuthUser<TAuthReturn>>>
+    SlipstreamTablePolicy<NoInfer<InferAuthUser<TAuthReturn>>>
   >;
-  onRequest?: ElectricAuthConfigObject["onRequest"];
-  onDelete?: ElectricAuthConfigObject["onDelete"];
-  query?: ElectricAuthConfigObject["query"];
-  onDeleteQuery?: ElectricAuthConfigObject["onDeleteQuery"];
+  onRequest?: SlipstreamAuthConfigObject["onRequest"];
+  onDelete?: SlipstreamAuthConfigObject["onDelete"];
+  query?: SlipstreamAuthConfigObject["query"];
+  onDeleteQuery?: SlipstreamAuthConfigObject["onDeleteQuery"];
 }
 
-export interface ElectricPolicyAuthConfigWithoutAuth extends ServerHooks {
+export interface SlipstreamPolicyAuthConfigWithoutAuth extends ServerHooks {
   authenticate?: undefined;
   /**
    * Fail-closed allowlist of accessible tables (`"todos"` -> `"public"."todos"`, or `"schema.table"`).
@@ -318,18 +318,18 @@ export interface ElectricPolicyAuthConfigWithoutAuth extends ServerHooks {
    */
   tables: Record<
     string,
-    ElectricPublicTablePolicy<null> | ElectricAuthenticatedTablePolicy<undefined>
+    SlipstreamPublicTablePolicy<null> | SlipstreamAuthenticatedTablePolicy<undefined>
   >;
-  onRequest?: ElectricAuthConfigObject["onRequest"];
-  onDelete?: ElectricAuthConfigObject["onDelete"];
-  query?: ElectricAuthConfigObject["query"];
-  onDeleteQuery?: ElectricAuthConfigObject["onDeleteQuery"];
+  onRequest?: SlipstreamAuthConfigObject["onRequest"];
+  onDelete?: SlipstreamAuthConfigObject["onDelete"];
+  query?: SlipstreamAuthConfigObject["query"];
+  onDeleteQuery?: SlipstreamAuthConfigObject["onDeleteQuery"];
 }
 
-export interface ElectricPolicyAuthConfig<TUser = unknown> extends ServerHooks {
+export interface SlipstreamPolicyAuthConfig<TUser = unknown> extends ServerHooks {
   authenticate?: (
     request: Request,
-    ctx: ElectricAuthContext
+    ctx: SlipstreamAuthContext
   ) =>
     | TUser
     | Response
@@ -337,48 +337,48 @@ export interface ElectricPolicyAuthConfig<TUser = unknown> extends ServerHooks {
     | null
     | undefined
     | Promise<TUser | Response | false | null | undefined>;
-  tables: Record<string, ElectricTablePolicy<TUser>>;
-  onRequest?: ElectricAuthConfigObject["onRequest"];
-  onDelete?: ElectricAuthConfigObject["onDelete"];
-  query?: ElectricAuthConfigObject["query"];
-  onDeleteQuery?: ElectricAuthConfigObject["onDeleteQuery"];
+  tables: Record<string, SlipstreamTablePolicy<TUser>>;
+  onRequest?: SlipstreamAuthConfigObject["onRequest"];
+  onDelete?: SlipstreamAuthConfigObject["onDelete"];
+  query?: SlipstreamAuthConfigObject["query"];
+  onDeleteQuery?: SlipstreamAuthConfigObject["onDeleteQuery"];
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type ElectricAuthConfig =
-  | ElectricAuthFn
-  | ElectricAuthConfigObject
-  | ElectricPolicyAuthConfig<any>;
+export type SlipstreamAuthConfig =
+  | SlipstreamAuthFn
+  | SlipstreamAuthConfigObject
+  | SlipstreamPolicyAuthConfig<any>;
 
-export interface NormalizedElectricAuth extends ServerHooks {
-  onRequest?: ElectricAuthConfigObject["onRequest"];
-  shape?: ElectricAuthFn;
-  onDelete?: ElectricAuthConfigObject["onDelete"];
-  query?: ElectricAuthConfigObject["query"];
-  onDeleteQuery?: ElectricAuthConfigObject["onDeleteQuery"];
+export interface NormalizedSlipstreamAuth extends ServerHooks {
+  onRequest?: SlipstreamAuthConfigObject["onRequest"];
+  shape?: SlipstreamAuthFn;
+  onDelete?: SlipstreamAuthConfigObject["onDelete"];
+  query?: SlipstreamAuthConfigObject["query"];
+  onDeleteQuery?: SlipstreamAuthConfigObject["onDeleteQuery"];
 }
 
 export const DEFAULT_AUTH_FILENAMES = [
-  "electric.auth.ts",
-  "electric.auth.mts",
-  "electric.auth.js",
-  "electric.auth.mjs",
+  "slipstream.auth.ts",
+  "slipstream.auth.mts",
+  "slipstream.auth.js",
+  "slipstream.auth.mjs",
 ] as const;
 
 /**
- * Type-safe helper for authoring an `electric.auth.ts` module.
+ * Type-safe helper for authoring a `slipstream.auth.ts` module.
  */
-export function defineAuth(auth: ElectricAuthFn): ElectricAuthFn;
+export function defineAuth(auth: SlipstreamAuthFn): SlipstreamAuthFn;
 export function defineAuth<TAuthReturn>(
-  auth: ElectricPolicyAuthConfigWithAuth<TAuthReturn>
-): ElectricPolicyAuthConfigWithAuth<TAuthReturn>;
+  auth: SlipstreamPolicyAuthConfigWithAuth<TAuthReturn>
+): SlipstreamPolicyAuthConfigWithAuth<TAuthReturn>;
 export function defineAuth(
-  auth: ElectricPolicyAuthConfigWithoutAuth
-): ElectricPolicyAuthConfigWithoutAuth;
+  auth: SlipstreamPolicyAuthConfigWithoutAuth
+): SlipstreamPolicyAuthConfigWithoutAuth;
 export function defineAuth(
-  auth: ElectricAuthConfigObject
-): ElectricAuthConfigObject;
-export function defineAuth(auth: ElectricAuthConfig): ElectricAuthConfig {
+  auth: SlipstreamAuthConfigObject
+): SlipstreamAuthConfigObject;
+export function defineAuth(auth: SlipstreamAuthConfig): SlipstreamAuthConfig {
   return auth;
 }
 
@@ -536,14 +536,14 @@ interface CompiledTablePolicy {
   readonly table: string;
   readonly isPublic: boolean;
   readonly hasDynamicCallbacks: boolean;
-  readonly allow?: ElectricTablePolicy["allow"];
-  readonly where?: ElectricTablePolicy["where"];
+  readonly allow?: SlipstreamTablePolicy["allow"];
+  readonly where?: SlipstreamTablePolicy["where"];
   readonly staticWhere?: CompiledPredicate | null;
   readonly columns?: readonly string[];
   readonly allowedColumnsSet?: ReadonlySet<string>;
   readonly replica?: ReplicaMode;
   readonly cache: "private" | "public";
-  readonly headers?: ElectricTablePolicy["headers"];
+  readonly headers?: SlipstreamTablePolicy["headers"];
 }
 
 /**
@@ -569,7 +569,7 @@ function shiftCompiledPredicateSql(
 }
 
 export function compileWhereRecordToSql(
-  record: ElectricWhereRecord
+  record: SlipstreamWhereRecord
 ): CompiledPredicate | null {
   if (!isPlainObject(record)) {
     throw new AuthPolicyDeniedError(
@@ -766,7 +766,7 @@ function compileServerWhereSql(
 }
 
 function compileLiveQueryTableWhereInput(
-  input: ElectricTableWhere
+  input: SlipstreamTableWhere
 ): CompiledPredicate | null {
   try {
     return compileTableWhereInput(input);
@@ -864,7 +864,7 @@ function derivePrincipalIdFromUserAndPolicies(
 }
 
 export function compileTableWhereInput(
-  input: ElectricTableWhere
+  input: SlipstreamTableWhere
 ): CompiledPredicate | null {
   if (typeof input === "string") {
     return compileServerWhereSql(input);
@@ -888,7 +888,7 @@ export function compileTableWhereInput(
         input.params as AuthParamsInput | undefined
       );
     }
-    return compileWhereRecordToSql(input as ElectricWhereRecord);
+    return compileWhereRecordToSql(input as SlipstreamWhereRecord);
   }
   throw new AuthPolicyDeniedError(
     "Table policy `where` must be a `{ column: value }` object, a SQL string, or `{ sql, params }`"
@@ -1288,19 +1288,19 @@ function validateClientSubsetScope(
 }
 
 function compileTablePoliciesAuth(
-  config: ElectricPolicyAuthConfig<unknown>
-): NormalizedElectricAuth {
+  config: SlipstreamPolicyAuthConfig<unknown>
+): NormalizedSlipstreamAuth {
   if (
     config.authenticate !== undefined &&
     typeof config.authenticate !== "function"
   ) {
     throw new Error(
-      "Invalid Electric auth configuration: `authenticate` must be a function."
+      "Invalid Slipstream auth configuration: `authenticate` must be a function."
     );
   }
   if (!isPlainObject(config.tables)) {
     throw new Error(
-      "Invalid Electric auth configuration: `tables` must be a plain object mapping table names to policies."
+      "Invalid Slipstream auth configuration: `tables` must be a plain object mapping table names to policies."
     );
   }
 
@@ -1324,11 +1324,11 @@ function compileTablePoliciesAuth(
     const mapKey = `${schema}\0${table}`;
     if (compiledTables.has(mapKey)) {
       throw new Error(
-        `Duplicate table policy for "${schema}"."${table}" in Electric auth configuration.`
+        `Duplicate table policy for "${schema}"."${table}" in Slipstream auth configuration.`
       );
     }
 
-    const policy = rawPolicy as unknown as ElectricTablePolicy<unknown>;
+    const policy = rawPolicy as unknown as SlipstreamTablePolicy<unknown>;
     if (policy.public !== undefined && typeof policy.public !== "boolean") {
       throw new Error(
         `Invalid policy for table "${rawKey}": \`public\` must be a boolean.`
@@ -1436,7 +1436,7 @@ function compileTablePoliciesAuth(
     });
   }
 
-  const shapeHook: ElectricAuthFn = async (ctx) => {
+  const shapeHook: SlipstreamAuthFn = async (ctx) => {
     const outerPolicy = compiledTables.get(
       `${ctx.shape.schema}\0${ctx.shape.table}`
     );
@@ -1879,7 +1879,7 @@ function compileTablePoliciesAuth(
         : [...outerPolicy.columns]
       : undefined;
 
-    const prevalidated: PrevalidatedElectricAuthTransform = {
+    const prevalidated: PrevalidatedSlipstreamAuthTransform = {
       [PREVALIDATED_AUTH_TRANSFORM]: true,
       where: finalWhere,
       normalizedParams: finalParams,
@@ -1896,13 +1896,13 @@ function compileTablePoliciesAuth(
 
   const hasAnyPublicTable = [...compiledTables.values()].some((p) => p.isPublic);
 
-  const queryHook: ElectricLiveQueryAuthFn = async (qCtx) => {
+  const queryHook: SlipstreamLiveQueryAuthFn = async (qCtx) => {
     let sql = qCtx.sql;
     let params: readonly unknown[] = qCtx.params;
     let customPrincipalId: string | undefined;
     let customCache: "private" | "public" | undefined;
     let customHeaders: Record<string, string> | undefined;
-    let customAndWhere: ElectricLiveQueryAuthTransform["andWhere"];
+    let customAndWhere: SlipstreamLiveQueryAuthTransform["andWhere"];
     let customTablePolicies:
       | Readonly<Record<string, LiveQueryTableSecurityPolicy>>
       | undefined;
@@ -1986,7 +1986,7 @@ function compileTablePoliciesAuth(
     const makeCompatAuthCtx = (
       schema: string,
       table: string
-    ): ElectricAuthContext => ({
+    ): SlipstreamAuthContext => ({
       request: qCtx.request,
       url: qCtx.url,
       method: qCtx.method,
@@ -2203,9 +2203,9 @@ function compileTablePoliciesAuth(
   };
 }
 
-export function normalizeElectricAuth(
-  config: ElectricAuthConfig
-): NormalizedElectricAuth {
+export function normalizeSlipstreamAuth(
+  config: SlipstreamAuthConfig
+): NormalizedSlipstreamAuth {
   if (typeof config === "function") {
     return { shape: config };
   }
@@ -2224,7 +2224,7 @@ export function normalizeElectricAuth(
     if (onEvent) hooks.onEvent = onEvent;
     if ("tables" in config && "shape" in config) {
       throw new Error(
-        "Invalid Electric auth configuration: specify either declarative `tables` policies or a low-level `shape` hook, not both."
+        "Invalid Slipstream auth configuration: specify either declarative `tables` policies or a low-level `shape` hook, not both."
       );
     }
 
@@ -2232,12 +2232,12 @@ export function normalizeElectricAuth(
       for (const key of Object.keys(config)) {
         if (!ALLOWED_POLICY_TOP_KEYS.has(key)) {
           throw new Error(
-            `Invalid Electric auth configuration: unknown option "${key}".`
+            `Invalid Slipstream auth configuration: unknown option "${key}".`
           );
         }
       }
       return {
-        ...compileTablePoliciesAuth(config as unknown as ElectricPolicyAuthConfig<unknown>),
+        ...compileTablePoliciesAuth(config as unknown as SlipstreamPolicyAuthConfig<unknown>),
         ...hooks,
       };
     }
@@ -2245,11 +2245,11 @@ export function normalizeElectricAuth(
     for (const key of Object.keys(config)) {
       if (!ALLOWED_HOOK_TOP_KEYS.has(key)) {
         throw new Error(
-          `Invalid Electric auth configuration: unknown option "${key}".`
+          `Invalid Slipstream auth configuration: unknown option "${key}".`
         );
       }
     }
-    const hookConfig = config as ElectricAuthConfigObject;
+    const hookConfig = config as SlipstreamAuthConfigObject;
     if (
       dashboardPassword !== undefined || onEvent !== undefined ||
       typeof hookConfig.shape === "function" ||
@@ -2269,7 +2269,7 @@ export function normalizeElectricAuth(
     }
   }
   throw new Error(
-    "Invalid Electric auth configuration: expected `defineAuth({ authenticate, tables })`, a function, or an object with `shape`, `query`, `onRequest`, `onDelete`, or `onDeleteQuery`."
+    "Invalid Slipstream auth configuration: expected `defineAuth({ authenticate, tables })`, a function, or an object with `shape`, `query`, `onRequest`, `onDelete`, or `onDeleteQuery`."
   );
 }
 
@@ -2358,11 +2358,11 @@ export function invalidAuthTransformReason(value: unknown): string | null {
 
 export function isPrevalidatedAuthTransform(
   value: unknown
-): value is PrevalidatedElectricAuthTransform {
+): value is PrevalidatedSlipstreamAuthTransform {
   return (
     typeof value === "object" &&
     value !== null &&
-    (value as PrevalidatedElectricAuthTransform)[
+    (value as PrevalidatedSlipstreamAuthTransform)[
       PREVALIDATED_AUTH_TRANSFORM
     ] === true
   );
@@ -2370,7 +2370,7 @@ export function isPrevalidatedAuthTransform(
 
 export function applyAuthTransformToDefinition(
   base: ShapeDefinition,
-  transform: ElectricShapeAuthTransform
+  transform: SlipstreamShapeAuthTransform
 ): ShapeDefinition {
   if (isPrevalidatedAuthTransform(transform)) {
     return {
@@ -2485,7 +2485,7 @@ export function discoverAuthFilePath(
   if (explicitPath) {
     const resolved = path.resolve(cwd, explicitPath);
     if (!existsSync(resolved)) {
-      throw new Error(`Electric auth file not found at: ${resolved}`);
+      throw new Error(`Slipstream auth file not found at: ${resolved}`);
     }
     return resolved;
   }
@@ -2499,12 +2499,12 @@ export function discoverAuthFilePath(
   return null;
 }
 
-export async function loadElectricAuthFile(
+export async function loadSlipstreamAuthFile(
   filePath: string
-): Promise<NormalizedElectricAuth> {
+): Promise<NormalizedSlipstreamAuth> {
   const resolved = path.resolve(filePath);
   if (!existsSync(resolved)) {
-    throw new Error(`Electric auth file not found at: ${resolved}`);
+    throw new Error(`Slipstream auth file not found at: ${resolved}`);
   }
 
   const mod = (await import(pathToFileURL(resolved).href)) as Record<
@@ -2520,19 +2520,19 @@ export async function loadElectricAuthFile(
       : undefined);
 
   if (candidate !== undefined) {
-    return normalizeElectricAuth(candidate as ElectricAuthConfig);
+    return normalizeSlipstreamAuth(candidate as SlipstreamAuthConfig);
   }
 
   if (isPlainObject(mod.tables)) {
-    return normalizeElectricAuth({
-      authenticate: mod.authenticate as ElectricPolicyAuthConfig["authenticate"],
-      tables: mod.tables as ElectricPolicyAuthConfig["tables"],
+    return normalizeSlipstreamAuth({
+      authenticate: mod.authenticate as SlipstreamPolicyAuthConfig["authenticate"],
+      tables: mod.tables as SlipstreamPolicyAuthConfig["tables"],
       dashboardPassword: mod.dashboardPassword as string | undefined,
       onEvent: mod.onEvent as ServerHooks["onEvent"],
-      onRequest: mod.onRequest as ElectricAuthConfigObject["onRequest"],
-      onDelete: mod.onDelete as ElectricAuthConfigObject["onDelete"],
-      query: mod.query as ElectricAuthConfigObject["query"],
-      onDeleteQuery: mod.onDeleteQuery as ElectricAuthConfigObject["onDeleteQuery"],
+      onRequest: mod.onRequest as SlipstreamAuthConfigObject["onRequest"],
+      onDelete: mod.onDelete as SlipstreamAuthConfigObject["onDelete"],
+      query: mod.query as SlipstreamAuthConfigObject["query"],
+      onDeleteQuery: mod.onDeleteQuery as SlipstreamAuthConfigObject["onDeleteQuery"],
     });
   }
 
@@ -2544,14 +2544,14 @@ export async function loadElectricAuthFile(
     typeof mod.query === "function" ||
     typeof mod.onDeleteQuery === "function"
   ) {
-    return normalizeElectricAuth({
-      shape: mod.shape as ElectricAuthFn | undefined,
+    return normalizeSlipstreamAuth({
+      shape: mod.shape as SlipstreamAuthFn | undefined,
       dashboardPassword: mod.dashboardPassword as string | undefined,
       onEvent: mod.onEvent as ServerHooks["onEvent"],
-      onRequest: mod.onRequest as ElectricAuthConfigObject["onRequest"],
-      onDelete: mod.onDelete as ElectricAuthConfigObject["onDelete"],
-      query: mod.query as ElectricAuthConfigObject["query"],
-      onDeleteQuery: mod.onDeleteQuery as ElectricAuthConfigObject["onDeleteQuery"],
+      onRequest: mod.onRequest as SlipstreamAuthConfigObject["onRequest"],
+      onDelete: mod.onDelete as SlipstreamAuthConfigObject["onDelete"],
+      query: mod.query as SlipstreamAuthConfigObject["query"],
+      onDeleteQuery: mod.onDeleteQuery as SlipstreamAuthConfigObject["onDeleteQuery"],
     });
   }
 

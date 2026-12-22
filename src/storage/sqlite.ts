@@ -291,7 +291,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         const msg = err instanceof Error ? err.message : String(err);
         if (/locked|busy/i.test(msg)) {
           throw new Error(
-            `SQLite file "${filename}" is still in use by another electric-ts process ` +
+            `SQLite file "${filename}" is still in use by another slipstream-ts process ` +
               `(waited ${lockTimeoutMs} ms for it to stop)`
           );
         }

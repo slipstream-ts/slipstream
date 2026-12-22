@@ -9,8 +9,8 @@ import {
   SHAPE_SCHEMA_HEADER,
 } from "../src/http/headers.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import {
   isChangeMessage,
@@ -32,12 +32,12 @@ const todosRel: RelationInfo = {
 };
 
 describe("Electric v1 HTTP Protocol Conformance (/v1/shape)", () => {
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   const doFetch = (input: string | URL | Request, init?: RequestInit) =>
     server.handler(new Request(input, init));
 
   before(async () => {
-    server = await startElectricServer({
+    server = await startServer({
       listenHttp: false,
       secret: "test_secret_123",
       livePollTimeoutMs: 150,
@@ -284,7 +284,7 @@ describe("Electric v1 HTTP Protocol Conformance (/v1/shape)", () => {
 });
 
 it("negotiates gzip independently for clients waking on the same live page", async () => {
-  const server = await startElectricServer({
+  const server = await startServer({
     hostname: "127.0.0.1",
     port: 0,
     snapshotProvider: {

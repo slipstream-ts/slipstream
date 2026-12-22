@@ -92,14 +92,14 @@ import {
   ensureAuthResponseCors,
   invalidAuthTransformReason,
   isPrevalidatedAuthTransform,
-  normalizeElectricAuth,
+  normalizeSlipstreamAuth,
   validateClientFilterScope,
-  type ElectricAuthConfig,
-  type ElectricAuthResult,
-  type NormalizedElectricAuth,
+  type SlipstreamAuthConfig,
+  type SlipstreamAuthResult,
+  type NormalizedSlipstreamAuth,
 } from "./auth.ts";
 
-export interface ElectricHttpHandlerOptions {
+export interface SlipstreamHttpHandlerOptions {
   /** Shape backend (optional when `liveQueryManager` is provided). */
   shapeManager?: ShapeBackend;
   /** Unified single-engine backend: runs `/v1/shape` directly on `LiveQueryManager`. */
@@ -122,7 +122,7 @@ export interface ElectricHttpHandlerOptions {
   isDraining?: () => boolean;
   /** False before the initial replication slot check completes on boot, answering `/v1/shape` with 503 Retry-After: 1. */
   isReady?: () => boolean;
-  auth?: ElectricAuthConfig | NormalizedElectricAuth;
+  auth?: SlipstreamAuthConfig | NormalizedSlipstreamAuth;
   corsOrigin?: string | readonly string[];
   authorizeRequest?: (
     req: Request,
@@ -130,7 +130,7 @@ export interface ElectricHttpHandlerOptions {
   ) => Response | null | Promise<Response | null>;
 }
 
-export interface ElectricRequestView {
+export interface SlipstreamRequestView {
   readonly method: string;
   readonly url: URL;
   getHeader(lowerName: string): string | null;
@@ -139,20 +139,20 @@ export interface ElectricRequestView {
   toWebRequest(): Request;
 }
 
-export type ElectricResponseBodyPlan = SyncResponseBody;
-export type ElectricResponsePlan = SyncResponsePlan;
+export type SlipstreamResponseBodyPlan = SyncResponseBody;
+export type SlipstreamResponsePlan = SyncResponsePlan;
 
-export function createElectricCoreHandler(
-  options: ElectricHttpHandlerOptions
-): (req: ElectricRequestView) => Promise<ElectricResponsePlan> {
+export function createSlipstreamCoreHandler(
+  options: SlipstreamHttpHandlerOptions
+): (req: SlipstreamRequestView) => Promise<SlipstreamResponsePlan> {
   const defaultPageSize = options.defaultPageSize ?? 100_000;
   const livePollTimeoutMs = options.livePollTimeoutMs ?? 20_000;
   const sseHeartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? 15_000;
   const sseTimeoutMs = options.sseTimeoutMs ?? 60_000;
   const cacheMaxAge = options.cacheMaxAge ?? 60;
   const cacheStaleAge = options.cacheStaleAge ?? 300;
-  const normalizedAuth: NormalizedElectricAuth | undefined = options.auth
-    ? normalizeElectricAuth(options.auth as ElectricAuthConfig)
+  const normalizedAuth: NormalizedSlipstreamAuth | undefined = options.auth
+    ? normalizeSlipstreamAuth(options.auth as SlipstreamAuthConfig)
     : undefined;
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
   const defaultSendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
@@ -163,7 +163,7 @@ export function createElectricCoreHandler(
     : options.shapeManager!;
   if (!shapeManager) {
     throw new Error(
-      "createElectricCoreHandler requires either `liveQueryManager` or `shapeManager`"
+      "createSlipstreamCoreHandler requires either `liveQueryManager` or `shapeManager`"
     );
   }
 
@@ -201,17 +201,17 @@ export function createElectricCoreHandler(
   }
 
   return async function handleCoreRequest(
-    req: ElectricRequestView
-  ): Promise<ElectricResponsePlan> {
+    req: SlipstreamRequestView
+  ): Promise<SlipstreamResponsePlan> {
     const requestOrigin = req.getHeader("origin");
     const plan = await handleCoreRequestInner(req, requestOrigin);
     return applyCorsToPlan(plan, requestOrigin, allowedCorsOrigins);
   };
 
   async function handleCoreRequestInner(
-    req: ElectricRequestView,
+    req: SlipstreamRequestView,
     requestOrigin: string | null
-  ): Promise<ElectricResponsePlan> {
+  ): Promise<SlipstreamResponsePlan> {
     let sendCacheHeaders = defaultSendCacheHeaders;
     const { url, method } = req;
 
@@ -290,7 +290,7 @@ export function createElectricCoreHandler(
         if (!hasValidSecret) {
           if (!normalizedAuth.onDelete) {
             return jsonErrorPlan(
-              "Forbidden: shape deletion requires ELECTRIC_SECRET or an onDelete auth hook",
+              "Forbidden: shape deletion requires SLIPSTREAM_SECRET or an onDelete auth hook",
               403,
               sendCacheHeaders
             );
@@ -424,7 +424,7 @@ export function createElectricCoreHandler(
       const clientWhere = parsedReq.definition.where;
       const clientParams = parsedReq.definition.params;
 
-      let authResult: ElectricAuthResult;
+      let authResult: SlipstreamAuthResult;
       try {
         authResult = await normalizedAuth.shape({
           request: req.toWebRequest(),
@@ -584,8 +584,8 @@ export function createElectricCoreHandler(
     }
 
     const withExtraHeaders = (
-      plan: ElectricResponsePlan
-    ): ElectricResponsePlan => {
+      plan: SlipstreamResponsePlan
+    ): SlipstreamResponsePlan => {
       if (!extraAuthHeaders) return plan;
       for (const [k, v] of Object.entries(extraAuthHeaders)) {
         plan.headers[k.toLowerCase()] = v;
@@ -856,14 +856,14 @@ export function createElectricCoreHandler(
   };
 }
 
-export function createElectricHttpHandler(
-  options: ElectricHttpHandlerOptions
+export function createSlipstreamHttpHandler(
+  options: SlipstreamHttpHandlerOptions
 ): (request: Request) => Promise<Response> {
-  return webHandlerFromCore(createElectricCoreHandler(options));
+  return webHandlerFromCore(createSlipstreamCoreHandler(options));
 }
 
 export function webHandlerFromCore(
-  coreHandler: ReturnType<typeof createElectricCoreHandler>
+  coreHandler: ReturnType<typeof createSlipstreamCoreHandler>
 ): (request: Request) => Promise<Response> {
   return async function handleRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -959,7 +959,7 @@ async function serveSubsetSnapshotPlan(
   requestOffset: string,
   answerOffsets: SubsetAnswerOffsets,
   sendCacheHeaders: boolean
-): Promise<ElectricResponsePlan> {
+): Promise<SlipstreamResponsePlan> {
   // The answer's handle and offset are fixed before the query takes its snapshot (#159);
   // the rules are in subset-answer-offsets.ts.
   const handle = shape.handle;
@@ -1411,7 +1411,7 @@ function handleDeleteShapePlan(
   shapeManager: ShapeBackend,
   allowShapeDeletion: boolean,
   sendCacheHeaders: boolean
-): ElectricResponsePlan {
+): SlipstreamResponsePlan {
   if (!allowShapeDeletion) {
     return jsonErrorPlan("Shape deletion is disabled", 405, sendCacheHeaders);
   }
@@ -1488,7 +1488,7 @@ function validationErrorPlan(
   field: string,
   reasons: string[],
   sendCacheHeaders = true
-): ElectricResponsePlan {
+): SlipstreamResponsePlan {
   const headers: Record<string, string> = {
     ...BASE_CORS_HEADERS,
     "content-type": "application/json; charset=utf-8",
@@ -1518,7 +1518,7 @@ function storageUnavailablePlan(
   err: unknown,
   sendCacheHeaders: boolean,
   onStorageWriteError?: () => void
-): ElectricResponsePlan {
+): SlipstreamResponsePlan {
   onStorageWriteError?.();
   console.error(
     JSON.stringify({
@@ -1538,7 +1538,7 @@ function serviceUnavailablePlanFor(
   err: unknown,
   sendCacheHeaders: boolean,
   onStorageWriteError?: () => void
-): ElectricResponsePlan | null {
+): SlipstreamResponsePlan | null {
   if (isStorageWriteError(err)) {
     return storageUnavailablePlan(err, sendCacheHeaders, onStorageWriteError);
   }

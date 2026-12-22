@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { SqliteIvmStateStore } from "../src/live/sqlite-ivm-store.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { preparePrivateDatabaseFile } from "../src/storage/private-file.ts";
@@ -155,9 +155,9 @@ describe("storage files are private (#87)", { skip: !posix }, () => {
     }
   });
 
-  it("startElectricServer with sqlitePath keeps the files private (library users, no CLI)", async () => {
+  it("startServer with sqlitePath keeps the files private (library users, no CLI)", async () => {
     const dir = tmp();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       snapshotProvider: provider,
       sqlitePath: path.join(dir, "shapes.sqlite"),
@@ -193,11 +193,11 @@ function rawRequest(
 
 describe("every response carries X-Content-Type-Options: nosniff (#87)", () => {
   const secret = "nosniff_secret";
-  let server: Awaited<ReturnType<typeof startElectricServer>>;
+  let server: Awaited<ReturnType<typeof startServer>>;
   let port: number;
 
   before(async () => {
-    server = await startElectricServer({ port: 0, secret, snapshotProvider: provider });
+    server = await startServer({ port: 0, secret, snapshotProvider: provider });
     port = Number(new URL(server.url).port);
   });
   after(async () => {
@@ -290,13 +290,13 @@ describe("the CLI keeps its storage private in an operator-made 0755 directory (
       env: {
         ...process.env,
         DATABASE_URL: LIVE_PG_URL,
-        ELECTRIC_INSECURE: "true",
+        SLIPSTREAM_INSECURE: "true",
         HOST: "127.0.0.1",
         PORT: String(port),
-        ELECTRIC_STORAGE_DIR: dir,
+        SLIPSTREAM_STORAGE_DIR: dir,
         SQLITE_PATH: "",
-        ELECTRIC_REPLICATION_SLOT: slot,
-        ELECTRIC_PUBLICATION_NAME: publication,
+        SLIPSTREAM_REPLICATION_SLOT: slot,
+        SLIPSTREAM_PUBLICATION_NAME: publication,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
