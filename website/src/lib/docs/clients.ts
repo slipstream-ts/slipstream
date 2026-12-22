@@ -38,7 +38,7 @@ export const CLIENTS_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "Point `shapeOptions.url` at `/v1/query` and pass your SQL query in `params.sql`. Any table you reference automatically enforces its row-level policy and allowed columns from [slipstream.auth.ts](/docs/integrated-auth#table-policies):",
+          text: "Point `shapeOptions.url` at `/v1/query` and pass your SQL query in `params.sql`. Any table you reference automatically enforces its row-level policy and allowed columns from [slipstream.config.ts](/docs/integrated-auth#table-policies):",
         },
         {
           type: "code",
@@ -170,7 +170,7 @@ export function Todos() {
         },
         {
           type: "paragraph",
-          text: "Pass positional `$1..$N` parameters via `params[\"1\"]`, `params[\"2\"]`, etc., or define named queries in `slipstream.auth.ts` so the browser only sends `params: { name: \"project-summary\", \"1\": projectId }` without raw SQL on the client (see [Escape Hatches](/docs/integrated-auth#escape-hatches)).",
+          text: "Pass positional `$1..$N` parameters via `params[\"1\"]`, `params[\"2\"]`, etc., or define named queries in `slipstream.config.ts` so the browser only sends `params: { name: \"project-summary\", \"1\": projectId }` without raw SQL on the client (see [Escape Hatches](/docs/integrated-auth#escape-hatches)).",
         },
         {
           type: "heading",
@@ -184,7 +184,7 @@ export function Todos() {
             "**`SELECT` projections & expressions**: column aliases, `COALESCE`, `CASE`, arithmetic, string/boolean expressions.",
             "**`JOIN`s**: `INNER JOIN` and `LEFT JOIN` with incremental equijoin maintenance.",
             "**`GROUP BY` & aggregates**: O(1) algebraic `COUNT`, `SUM`, `AVG` and O(log U) B-tree `MIN` / `MAX`.",
-            "**`WHERE`, `EXISTS`, `IN`**: pushed down to base-table scans with automatic RLS injection from `slipstream.auth.ts`.",
+            "**`WHERE`, `EXISTS`, `IN`**: pushed down to base-table scans with automatic RLS injection from `slipstream.config.ts`.",
             "**`ORDER BY` & `LIMIT`**: maintained incrementally as rows enter or leave the top-N window. Ordered rows carry `headers.sort_key` or `headers.op_position` depending on the client and authorization mode, and `slipstream-ts` keeps `rows` in order with it (see the [HTTP API](/docs/http-api#live-query-endpoint)).",
           ],
         },

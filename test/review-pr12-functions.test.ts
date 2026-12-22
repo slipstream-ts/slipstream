@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { defineAuth } from "../src/http/auth.ts";
+import { defineConfig } from "../src/http/auth.ts";
 import {
   startServer,
   type RunningSlipstreamServer,
@@ -48,7 +48,7 @@ describe(
         databaseUrl: LIVE_PG_URL,
         slotName,
         publicationName,
-        auth: defineAuth(async ({ request }) => {
+        auth: defineConfig(async ({ request }) => {
           const user = request.headers
             .get("authorization")
             ?.replace(/^Bearer\s+/i, "");

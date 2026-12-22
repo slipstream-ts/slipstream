@@ -22,7 +22,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
-  defineAuth,
+  defineConfig,
   LiveQueryStream,
   startServer,
   type CommittedTransaction,
@@ -100,7 +100,7 @@ function createMultiTenantAuth() {
     "tok-org-10": { id: "user-10", orgId: 10, orgBigInt: 10n },
     "tok-org-20": { id: "user-20", orgId: 20, orgBigInt: 20n },
   };
-  return defineAuth({
+  return defineConfig({
     authenticate: (req) => {
       const hdr = req.headers.get("authorization") ?? "";
       const tok = hdr.startsWith("Bearer ") ? hdr.slice(7).trim() : "";

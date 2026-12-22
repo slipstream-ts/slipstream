@@ -1,5 +1,5 @@
 /**
- * Auth hook (`slipstream.auth.ts`) checks that only exist on the integration branch,
+ * Auth hook (`slipstream.config.ts`) checks that only exist on the integration branch,
  * where the hook runs inside one request handler shared by the Web `Request`
  * handler, HTTP/1.1 and HTTP/2:
  *
@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import http2 from "node:http2";
 import { describe, it } from "node:test";
-import { defineAuth, type SlipstreamAuthConfig } from "../src/http/auth.ts";
+import { defineConfig, type SlipstreamAuthConfig } from "../src/http/auth.ts";
 import {
   startServer as startSlipstreamServer,
   type RunningSlipstreamServer,
@@ -140,7 +140,7 @@ describe("Auth hook: a POST body can be read by the hook", () => {
   for (const transport of TRANSPORTS) {
     it(`gives the shape hook a readable body over the ${transport}`, async () => {
       const bodies: unknown[] = [];
-      const auth = defineAuth(async ({ request, method }) => {
+      const auth = defineConfig(async ({ request, method }) => {
         // e.g. a hook that inspects the subset the client asks for.
         if (method === "POST") bodies.push(await request.json());
         return { andWhere: { sql: "user_id = $1", params: ["user_alice"] } };
@@ -161,7 +161,7 @@ describe("Auth hook: a POST body can be read by the hook", () => {
 
   it("lets an onRequest hook look at the request without consuming the handler's body", async () => {
     let seenMethod = "";
-    const auth = defineAuth({
+    const auth = defineConfig({
       onRequest(request) {
         seenMethod = request.method;
         return undefined;
@@ -188,7 +188,7 @@ describe("Auth hook: a POST body can be read by the hook", () => {
 });
 
 describe("Auth hook hardening holds on every transport and for POST subsets", () => {
-  const scoped = defineAuth(async () => ({
+  const scoped = defineConfig(async () => ({
     andWhere: { sql: "user_id = $1", params: ["user_alice"] },
     columns: ["id", "title"],
   }));
@@ -255,7 +255,7 @@ describe("Auth hook hardening holds on every transport and for POST subsets", ()
 
     it(`fails closed on a bad hook result or a hook error over the ${transport}`, async () => {
       await withSilencedErrorLog(async () => {
-        const misspelled = defineAuth(
+        const misspelled = defineConfig(
           (async () => ({ andwhere: "user_id = 'user_alice'" })) as never
         );
         await withTransport(transport, misspelled, async (send) => {
@@ -269,7 +269,7 @@ describe("Auth hook hardening holds on every transport and for POST subsets", ()
           }
         });
 
-        const throwing = defineAuth(async () => {
+        const throwing = defineConfig(async () => {
           throw new Error("connect ECONNREFUSED 10.0.3.7:5432 password=hunter2");
         });
         await withTransport(transport, throwing, async (send) => {
