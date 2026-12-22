@@ -12,7 +12,7 @@ import { mkdirSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { startServer } from "slipstream-ts/server";
+import { startServer, type RunningSlipstreamServer } from "slipstream-ts/server";
 import { closePrisma } from "../src/lib/prisma.ts";
 import { ensureAndSeedTodos } from "../src/lib/seed.ts";
 import { EmbeddedTodosPgServer } from "./embedded-pg.ts";
@@ -41,8 +41,6 @@ export interface LocalSyncStackOptions {
   forceEmbeddedPg?: boolean;
   dataDir?: string;
 }
-
-type RunningSlipstreamServer = Awaited<ReturnType<typeof startServer>>;
 
 export interface RunningLocalSyncStack {
   databaseUrl: string;

@@ -67,13 +67,13 @@ import {
   buildTupleSortComparator,
   canonicalValueKey,
   shallowEqualRows,
-  containsAnyNull,
   EMPTY_ARRAY_SUBLINK,
   EMPTY_EXISTS_SUBLINK,
   EMPTY_SCALAR_SUBLINK,
   EMPTY_SET_SUBLINK,
   evalOutputExpr,
   arrayStringKind,
+  resolvedStringKind,
   stringKindOf,
   type StringKind,
   evalSqlExpr,
@@ -85,13 +85,11 @@ import {
   recordSubLinkCorrelation,
   recordSubLinkOutputKinds,
   recordSubLinkOutputShape,
-  trimBpcharText,
-  trimBpcharValue,
+  aggregateResultPadShape,
+  aggregateResultStringType,
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
-  aggregateResultPadShape,
-  aggregateResultStringType,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
@@ -103,6 +101,7 @@ import {
   type TupleValues,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
+import { trimBpcharText, trimBpcharValue } from "../where/typing.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
 import {
   createBoundedInMemoryJoinOperator,
@@ -1904,8 +1903,8 @@ function inferProjectedColumnType(
   // A computed varchar keeps its type too: next to char(n) it compares as char(n), so
   // `ch = v` over `coalesce(vc, vc) AS v` ignores v's trailing spaces. Arrays alike.
   const kindCtx = { layout, params: [], sublinkSlotMap };
-  const kind = stringKindOf(expr, kindCtx);
-  if (kind === "bpchar" || kind === "varchar") return kind;
+  const kind = resolvedStringKind(expr, kindCtx);
+  if (kind === "bpchar" || kind === "varchar" || kind === "name") return kind;
   const arrayKind = arrayStringKind(expr, kindCtx);
   if (arrayKind === "bpchar" || arrayKind === "varchar") return `${arrayKind}[]`;
   return undefined;
@@ -2318,6 +2317,10 @@ function compileSetOperation(
   const leftUntyped = left.outputColumns.map(
     (_c, i) => Boolean(left.untypedOutputs?.[i]) && !right.untypedOutputs?.[i]
   );
+  const leftToName = left.outputColumns.map(
+    (c, i) => isBpcharTypeName(c.typeName) && right.outputColumns[i]?.typeName === "name"
+  );
+  const useRightType = leftUntyped.map((untyped, i) => untyped || leftToName[i]);
   const rightToText = left.outputColumns.map((c, i) => {
     if (leftUntyped[i]) return false;
     const lt = c.typeName?.toLowerCase() ?? "";
@@ -2326,12 +2329,12 @@ function compileSetOperation(
   });
   const bpcharSetCols = left.outputColumns.map(
     (c, i) =>
-      isBpcharOrArray(c.typeName) ||
+      (!leftToName[i] && isBpcharOrArray(c.typeName)) ||
       ((c.typeName === undefined || leftUntyped[i]) && isBpcharOrArray(right.outputColumns[i]?.typeName))
   );
   const setOutputColumns = left.outputColumns.map((c, i) => {
     const rt = right.outputColumns[i]?.typeName;
-    return leftUntyped[i] && rt !== undefined ? { ...c, typeName: rt } : c;
+    return useRightType[i] && rt !== undefined ? { ...c, typeName: rt } : c;
   });
   // Rows of different field types in one column (ROW(ch) UNION ALL ROW(t)) have no common
   // padding shape: each branch's rows are held as compared, their char(n) fields without the
@@ -2359,8 +2362,8 @@ function compileSetOperation(
         return [corrKey, next] as KeyValue<string, TupleValues>;
       })
     );
-  const leftStream: ScopedStream = shapeMismatch.some((m, i) => m && objectShape(left.rowPadShapes?.[i]))
-    ? settleBranch(left.stream, left.rowPadShapes, undefined)
+  const leftStream: ScopedStream = leftToName.some(Boolean) || shapeMismatch.some((m, i) => m && objectShape(left.rowPadShapes?.[i]))
+    ? settleBranch(left.stream, left.rowPadShapes, leftToName)
     : left.stream;
   const rightStream: ScopedStream =
     rightToText.some(Boolean) || shapeMismatch.some((m, i) => m && objectShape(right.rowPadShapes?.[i]))
@@ -2454,11 +2457,11 @@ function compileSetOperation(
   // and holds the right branch's rows with their char(n) fields' padding (NULL UNION ROW(ch)).
   const untypedRightShape = (i: number): PadShape | undefined =>
     i < colCount && leftUntyped[i] ? right.rowPadShapes?.[i] : undefined;
-  const setLayout = leftUntyped.some(Boolean) || shapeMismatch.some(Boolean)
+  const setLayout = useRightType.some(Boolean) || shapeMismatch.some(Boolean)
     ? new RowLayout(
         left.layout.slots.map((slot, i) => {
           let out = slot;
-          if (i < colCount && leftUntyped[i] && right.outputColumns[i]?.typeName !== undefined) {
+          if (i < colCount && useRightType[i] && right.outputColumns[i]?.typeName !== undefined) {
             out = { ...out, typeName: right.outputColumns[i]!.typeName };
           }
           const shape = untypedRightShape(i);
@@ -3575,7 +3578,7 @@ function combineStreamsWithJoin(
     const out = new Array<unknown>(totalMergedWidth);
     for (let u = 0; u < usingCount; u++) {
       const spec = usingResolved[u]!;
-      const lv = lTup ? lTup[spec.leftIdx] : null;
+      const lv = joinType === "JOIN_RIGHT" ? null : lTup?.[spec.leftIdx];
       const rv = rTup ? rTup[spec.rightIdx] : null;
       out[u] =
         lv !== null && lv !== undefined
@@ -3743,8 +3746,8 @@ function combineStreamsWithJoin(
             side === "left" ? leftCtx : rightCtx
           );
       const val = keyTrim(pair, side) ? trimBpcharValue(raw) : raw;
-      if (!pair.nullMatchesNull && containsAnyNull(val)) {
-        // SQL `NULL = NULL` is UNKNOWN (never matches!) — give left and right disjoint null namespaces!
+      if (!pair.nullMatchesNull && (val === null || val === undefined)) {
+        // Row constructors were split into fields. A remaining record key can contain null fields.
         return `${corrKey}|__NULL_${side}__`;
       }
       key += `|${canonicalValueKey(val)}`;
@@ -3850,7 +3853,7 @@ function combineStreamsWithJoin(
                 ? readDirectSlot(tuple, pair.rightExpr.__directSlotIdx, paramFreeRightCtx.layout)
                 : evalSqlExpr(pair.rightExpr, tuple, paramFreeRightCtx);
               const val = keyTrim(pair, "right") ? trimBpcharValue(raw) : raw;
-              if (containsAnyNull(val)) {
+              if (val === null || val === undefined) {
                 // In `inner` / `left` joins, a `NULL` equijoin key on the right side never matches any left row!
                 return null;
               }
@@ -4134,7 +4137,7 @@ function withPadShape(padShape: PadShape | undefined): { padShape?: PadShape } {
   return padShape === undefined ? {} : { padShape };
 }
 
-/** `ROW(a, b) = ROW(c, d)` as `a = c`, `b = d` (recursively); anything else as it is. */
+/** `ROW(a, b) = ROW(c, d)` as `a = c`, `b = d`. Nested rows are records, so matching null fields compare equal. */
 function splitRowComparison(node: Node): Node[] {
   const e = "A_Expr" in node ? node.A_Expr : undefined;
   if (
@@ -4149,11 +4152,9 @@ function splitRowComparison(node: Node): Node[] {
   const l = e.lexpr && "RowExpr" in e.lexpr ? e.lexpr.RowExpr?.args : undefined;
   const r = e.rexpr && "RowExpr" in e.rexpr ? e.rexpr.RowExpr?.args : undefined;
   if (!l || !r || l.length === 0 || l.length !== r.length) return [node];
-  return l.flatMap((lf, i) =>
-    splitRowComparison({
-      A_Expr: { kind: e.kind, name: e.name, lexpr: lf, rexpr: r[i]! },
-    } as Node)
-  );
+  return l.map((lf, i) => ({
+    A_Expr: { kind: e.kind, name: e.name, lexpr: lf, rexpr: r[i]! },
+  } as Node));
 }
 
 function flattenAndConjuncts(node: Node): Node[] {

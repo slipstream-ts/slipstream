@@ -8,8 +8,8 @@ import { SHAPE_HANDLE_HEADER } from "../src/http/headers.ts";
 import {
   applyAuthTransformToDefinition,
   compileWhereRecordToSql,
-  defineAuth,
-  discoverAuthFilePath,
+  defineConfig,
+  discoverConfigFilePath,
   normalizeSlipstreamAuth,
   shiftSqlPositionalParams,
   type SlipstreamShapeAuthTransform,
@@ -71,7 +71,7 @@ const seedRows = [
   { id: "4", user_id: "user_bob", title: "costs $1", done: "true" },
 ];
 
-describe("In-Process Auth & Row Scoping (`slipstream.auth.ts`)", () => {
+describe("In-Process Auth & Row Scoping (`slipstream.config.ts`)", () => {
   it("shifts SQL positional parameters without touching string literals", () => {
     const shifted = shiftSqlPositionalParams(
       `user_id = $1 AND note != 'keep $1 literal' AND org_id = $2`,
@@ -92,7 +92,7 @@ describe("In-Process Auth & Row Scoping (`slipstream.auth.ts`)", () => {
     const server = await startServer({
       listenHttp: false,
       secret: "backend_admin_secret",
-      auth: defineAuth({
+      auth: defineConfig({
         async onRequest(request) {
           const url = new URL(request.url);
           if (url.pathname === "/v1/whoami") {
@@ -238,18 +238,18 @@ describe("In-Process Auth & Row Scoping (`slipstream.auth.ts`)", () => {
     }
   });
 
-  it("auto-discovers and dynamically loads an external `slipstream.auth.ts` module", async () => {
+  it("auto-discovers and dynamically loads an external `slipstream.config.ts` module", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-auth-test-"));
     const indexImportHref = pathToFileURL(
       path.resolve(import.meta.dirname, "../src/index.ts")
     ).href;
-    const authFilePath = path.join(tmpDir, "slipstream.auth.ts");
-    const namedAuthPath = path.join(tmpDir, "named.auth.ts");
+    const configFilePath = path.join(tmpDir, "slipstream.config.ts");
+    const namedConfigPath = path.join(tmpDir, "named.config.ts");
 
     writeFileSync(
-      authFilePath,
-      `import { defineAuth } from ${JSON.stringify(indexImportHref)};
-export default defineAuth(async ({ request }) => {
+      configFilePath,
+      `import { defineConfig } from ${JSON.stringify(indexImportHref)};
+export default defineConfig(async ({ request }) => {
   const userId = request.headers.get("x-user-id");
   if (!userId) {
     return new Response(JSON.stringify({ error: "No x-user-id" }), {
@@ -268,7 +268,7 @@ export default defineAuth(async ({ request }) => {
     );
 
     writeFileSync(
-      namedAuthPath,
+      namedConfigPath,
       `export function authenticate(request) {
   const userId = request.headers.get("x-user-id");
   return userId ? { userId } : null;
@@ -284,12 +284,12 @@ export const tables = {
     );
 
     try {
-      const discovered = discoverAuthFilePath(undefined, tmpDir);
-      assert.equal(discovered, authFilePath);
+      const discovered = discoverConfigFilePath(undefined, tmpDir);
+      assert.equal(discovered, configFilePath);
 
       const server = await startServer({
         listenHttp: false,
-        authFile: discovered!,
+        configFile: discovered!,
         snapshotProvider: {
           async queryTableSnapshot() {
             return {
@@ -326,7 +326,7 @@ export const tables = {
       // Named exports (`export const authenticate` + `export const tables`) also load cleanly
       const policyServer = await startServer({
         listenHttp: false,
-        authFile: namedAuthPath,
+        configFile: namedConfigPath,
         snapshotProvider: {
           async queryTableSnapshot() {
             return { relation: todosRel, lsn: 601n, rows: seedRows };
@@ -360,7 +360,7 @@ export const tables = {
     const server = await startServer({
       listenHttp: false,
       corsOrigin: "https://app.example.com, http://localhost:3000",
-      auth: defineAuth(async () => ({})),
+      auth: defineConfig(async () => ({})),
       snapshotProvider: {
         async queryTableSnapshot() {
           return {
@@ -408,7 +408,7 @@ export const tables = {
   it("allows opting into public CDN Cache-Control per shape with `cache: 'public'`", async () => {
     const server = await startServer({
       listenHttp: false,
-      auth: defineAuth(async ({ shape }) => {
+      auth: defineConfig(async ({ shape }) => {
         if (shape.table === "todos") {
           return { cache: "public" };
         }
@@ -642,7 +642,7 @@ export const tables = {
 
     const server = await startServer({
       listenHttp: false,
-      auth: defineAuth({
+      auth: defineConfig({
         async authenticate(request) {
           const tok = request.headers
             .get("authorization")
@@ -1065,7 +1065,7 @@ export const tables = {
     // thrown error hides internal message, and POST body remains readable via `request.json()`
     const server = await startServer({
       listenHttp: false,
-      auth: defineAuth(async ({ request, method }) => {
+      auth: defineConfig(async ({ request, method }) => {
         const mode = request.headers.get("x-test-mode");
         if (mode === "typo") {
           return { andwhere: "user_id = 'nobody'" } as unknown as Record<
@@ -1137,7 +1137,7 @@ export const tables = {
 
   it("rewrites 3-level nested `IN (SELECT ...)` subqueries with per-table parameterized policies in ascending `$1..$N` order", async () => {
     const normalized = normalizeSlipstreamAuth(
-      defineAuth({
+      defineConfig({
         authenticate: () => ({
           userId: "user_alice",
           orgId: "org_1",
@@ -1288,7 +1288,7 @@ export const tables = {
     const server = await startServer({
       listenHttp: false,
       store: sqliteStore,
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate(request) {
           const mode = request.headers.get("x-user");
           if (mode === "alice") {
@@ -1471,7 +1471,7 @@ export const tables = {
 
     const server = await startServer({
       listenHttp: false,
-      auth: defineAuth({
+      auth: defineConfig({
         tables: {
           pkless_notes: {
             public: true,
@@ -1534,7 +1534,7 @@ export const tables = {
   it("canonicalizes aliased subqueries (`FROM tbl AS p`) for table-qualified SQL policies and blocks correlated outer-column probing via subqueries", async () => {
     const server = await startServer({
       listenHttp: false,
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: () => ({ userId: "user_alice", orgId: "org_1" }),
         tables: {
           todos: {
@@ -1703,7 +1703,7 @@ export const tables = {
     const server = await startServer({
       listenHttp: false,
       snapshotProvider: pgSnapshots,
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: () => ({ userId: "user_alice", orgId: "org_1" }),
         tables: {
           [`${schemaName}.todos`]: {
@@ -1875,7 +1875,7 @@ export const tables = {
 
     const server = await startServer({
       listenHttp: false,
-      auth: defineAuth({
+      auth: defineConfig({
         async authenticate(req) {
           const tok = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
           return tok ? (sessions.get(tok) ?? null) : null;

@@ -323,7 +323,7 @@ function subqueryKeyScan(set: ReadonlySet<string>, options: unknown[][]): boolea
 }
 
 /** An array as Postgres prints it (array_out): `{a,"b c",NULL}`, elements quoted when needed. */
-function pgArrayText(arr: readonly unknown[], elemType: SqlType): string {
+export function pgArrayText(arr: readonly unknown[], elemType: SqlType): string {
   const parts = arr.map((el) => {
     if (el === null || el === undefined) return "NULL";
     if (Array.isArray(el)) return pgArrayText(el, elemType);
@@ -399,14 +399,6 @@ function checkCharLengths(ast: WhereAst): void {
     }
   };
   visit(ast);
-}
-
-/** `text` cut or padded with spaces to n characters, charged against the evaluation limits. */
-function padBpcharText(text: string, n: number): string {
-  const chars = Array.from(text);
-  if (chars.length > n) return chars.slice(0, n).join("");
-  chargeBuiltValue(text.length + (n - chars.length), "a cast to char(n)");
-  return text + " ".repeat(n - chars.length);
 }
 
 /** The same filter over a rewritten AST (constants replaced by their canonical form). */
@@ -1157,15 +1149,6 @@ function extremeArgIndex(
   return bestIdx;
 }
 
-/** A value cast to char(n) (bpchar when `length` is undefined), held without its padding. */
-function toBpchar(text: string, length: number | undefined): string {
-  const cut =
-    length !== undefined && codePointLength(text) > length
-      ? Array.from(text).slice(0, length).join("")
-      : text;
-  return trimBpcharText(cut);
-}
-
 function evalExpr(
   ast: WhereAst,
   row: RowData,
@@ -1235,7 +1218,9 @@ function evalExpr(
       if (inner === null || inner === undefined) return null;
       if (!ast.isArray && Array.isArray(inner) && sqlTypeOfPgType(pgType) === "text") {
         // The array's text keeps the padding of char(n) elements: `chs::text` is {"a  "}.
-        return pgArrayText(paddedArray(ast.expr, row, params, colMap, subqueryValues, precompiled) ?? inner, arrayElementInfo(ast.expr, colMap).type);
+        const elements = paddedArray(ast.expr, row, params, colMap, subqueryValues, precompiled) ?? inner;
+        const text = pgArrayText(elements, arrayElementInfo(ast.expr, colMap).type);
+        return nodeInfo(ast, colMap).bpchar ? toBpchar(text, ast.charLength) : text;
       }
       if (!ast.isArray) {
         const castInfo = nodeInfo(ast, colMap);
@@ -2848,6 +2833,29 @@ function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatche
     likeMatcherCacheChars += pattern.length;
   }
   return matcher;
+}
+
+/** Postgres counts Unicode characters, and ignores trailing ASCII spaces in comparisons. */
+export function toBpchar(text: string, length: number | undefined): string {
+  return trimBpcharText(fitBpchar(text, length, false));
+}
+
+export function padBpcharText(text: string, length: number | undefined): string {
+  return fitBpchar(text, length, true);
+}
+
+function fitBpchar(text: string, length: number | undefined, pad: boolean): string {
+  if (length === undefined) return text;
+  let remaining = length;
+  let end = 0;
+  for (const ch of text) {
+    if (remaining === 0) return text.slice(0, end);
+    end += ch.length;
+    remaining--;
+  }
+  if (!pad) return text;
+  chargeBuiltValue(text.length + remaining, "a cast to char(n)");
+  return text + " ".repeat(remaining);
 }
 
 export function codePointLength(s: string): number {

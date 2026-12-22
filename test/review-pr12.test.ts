@@ -1,5 +1,5 @@
 /**
- * Security regression tests for the in-process auth hook (`slipstream.auth.ts`).
+ * Security regression tests for the in-process auth hook (`slipstream.config.ts`).
  *
  * Every test here is an attack by an authenticated, low-privilege end user of an
  * app that scopes rows with `andWhere`, or a hook mistake that must fail closed.
@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { defineAuth, type SlipstreamAuthConfig } from "../src/http/auth.ts";
+import { defineConfig, type SlipstreamAuthConfig } from "../src/http/auth.ts";
 import {
   startServer,
   type RunningSlipstreamServer,
@@ -48,7 +48,7 @@ const seedRows = [
 ];
 
 /** The README's recommended hook: the bearer token is the user id. */
-const scopeByUser = defineAuth(async ({ request, shape }) => {
+const scopeByUser = defineConfig(async ({ request, shape }) => {
   const user = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
   if (!user) return Response.json({ error: "Missing token" }, { status: 401 });
   if (shape.table !== "todos") {
@@ -245,7 +245,7 @@ describe(
 describe("Auth hook: client-supplied filters cannot widen the hook's scope", () => {
   it("rejects a client where that reads the hook's own andWhere parameters", async () => {
     const server = await startMockServer(
-      defineAuth(async () => ({
+      defineConfig(async () => ({
         // An internal tenant key the user is not supposed to learn.
         andWhere: { sql: "user_id = $1", params: ["user_alice"] },
       }))
@@ -298,7 +298,7 @@ describe("Auth hook: client-supplied filters cannot widen the hook's scope", () 
 
   it("still allows subqueries the hook itself writes", async () => {
     const server = await startMockServer(
-      defineAuth(async () => ({
+      defineConfig(async () => ({
         where: "user_id = $1 AND id IN (SELECT id FROM todos WHERE done = false)",
         params: ["user_alice"],
       }))
@@ -317,7 +317,7 @@ describe("Auth hook: client-supplied filters cannot widen the hook's scope", () 
 
   it("does not let a client filter or sort on columns the hook hid", async () => {
     const server = await startMockServer(
-      defineAuth(async () => ({
+      defineConfig(async () => ({
         andWhere: { sql: "user_id = $1", params: ["user_alice"] },
         columns: ["id", "title"],
       }))
@@ -407,7 +407,7 @@ describe("Auth hook: unexpected return values fail closed", () => {
 
   it("does not send a hook's exception message to the client", async () => {
     const server = await startMockServer(
-      defineAuth(async () => {
+      defineConfig(async () => {
         throw new Error(
           "connect ECONNREFUSED 10.0.3.7:5432 (session db, password=hunter2)"
         );
@@ -434,7 +434,7 @@ describe("Auth hook: unexpected return values fail closed", () => {
 
   it("does not send an onRequest or onDelete exception message to the client", async () => {
     const server = await startMockServer(
-      defineAuth({
+      defineConfig({
         async onRequest(request) {
           if (new URL(request.url).searchParams.has("boom")) {
             throw new Error("jwks fetch failed for https://internal.example/keys");
@@ -498,7 +498,7 @@ describe("Auth hook: unexpected return values fail closed", () => {
 
 describe("Auth hook: CORS and startup", () => {
   it("keeps `Vary: Origin` on real HTTP responses when origins are restricted", async () => {
-    const server = await startMockServer(defineAuth(async () => ({ cache: "public" })), {
+    const server = await startMockServer(defineConfig(async () => ({ cache: "public" })), {
       listenHttp: true,
       port: 0,
       hostname: "127.0.0.1",
@@ -525,12 +525,12 @@ describe("Auth hook: CORS and startup", () => {
     }
   });
 
-  it("the CLI still requires SLIPSTREAM_SECRET when the auth file has no `shape` hook", () => {
+  it("the CLI still requires SLIPSTREAM_SECRET when the config file has no `shape` hook", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-auth-cli-"));
-    const authFile = path.join(tmpDir, "slipstream.auth.ts");
+    const configFile = path.join(tmpDir, "slipstream.config.ts");
     // Only a custom route: nothing in this file authorizes /v1/shape.
     writeFileSync(
-      authFile,
+      configFile,
       `export default {
   async onRequest(request: Request) {
     if (new URL(request.url).pathname === "/v1/whoami") return Response.json({ ok: true });
@@ -549,9 +549,9 @@ describe("Auth hook: CORS and startup", () => {
       };
       delete env.SLIPSTREAM_SECRET;
       delete env.SLIPSTREAM_INSECURE;
-      delete env.SLIPSTREAM_AUTH;
+      delete env.SLIPSTREAM_CONFIG;
       const cli = path.resolve(import.meta.dirname, "../src/cli.ts");
-      const run = spawnSync(process.execPath, [cli, "--auth", authFile], {
+      const run = spawnSync(process.execPath, [cli, "--config", configFile], {
         env,
         cwd: tmpDir,
         encoding: "utf8",
@@ -571,7 +571,7 @@ describe("Auth hook: CORS and startup", () => {
   it("allows both onRequest and shape hooks to read POST JSON body across node:http and Web handler", async () => {
     const seen: string[] = [];
     const server = await startMockServer(
-      defineAuth({
+      defineConfig({
         async onRequest(request) {
           if (request.method === "POST") {
             const body = (await request.json()) as { order_by?: string };
@@ -622,7 +622,7 @@ describe("Auth hook: CORS and startup", () => {
   it("preserves multiple Set-Cookie headers on custom auth Responses under wildcard and restricted CORS", async () => {
     for (const corsOrigin of [undefined, "https://app.example.com"]) {
       const server = await startMockServer(
-        defineAuth(async () => {
+        defineConfig(async () => {
           const headers = new Headers({ "content-type": "application/json" });
           headers.append("set-cookie", "s1=a; Path=/; HttpOnly");
           headers.append("set-cookie", "s2=b; Path=/; HttpOnly");
@@ -654,7 +654,7 @@ describe("Auth hook: CORS and startup", () => {
 
   it("allows an onDelete hook to authorize DELETE requests without a shape hook when SLIPSTREAM_SECRET protects reads", async () => {
     const server = await startMockServer(
-      defineAuth({
+      defineConfig({
         async onDelete({ request }) {
           return request.headers.get("x-delete-admin") === "yes";
         },
@@ -720,7 +720,7 @@ describe("Auth hook: CORS and startup", () => {
       startServer({
         listenHttp: false,
         sqlitePath,
-        auth: defineAuth(async () => ({
+        auth: defineConfig(async () => ({
           where: "project_id IN (SELECT p.id FROM projects AS p WHERE p.org_id = $1)",
           params: ["org_1"],
         })),
@@ -761,7 +761,7 @@ describe("Auth hook: CORS and startup", () => {
     }
   });
 
-  it("validates auth/authFile before opening SQLite or background resources in startServer", async () => {
+  it("validates auth/configFile before opening SQLite or background resources in startServer", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-auth-startup-"));
     const sqlitePath = path.join(tmpDir, "should-not-exist.sqlite");
     try {
@@ -770,7 +770,7 @@ describe("Auth hook: CORS and startup", () => {
           startServer({
             listenHttp: false,
             sqlitePath,
-            authFile: path.join(tmpDir, "missing.auth.ts"),
+            configFile: path.join(tmpDir, "missing.config.ts"),
             snapshotProvider: {
               async queryTableSnapshot() {
                 return { relation: todosRel, lsn: 1n, rows: [] };
@@ -782,7 +782,7 @@ describe("Auth hook: CORS and startup", () => {
       assert.equal(
         existsSync(sqlitePath),
         false,
-        "SQLite file must not be created when authFile validation fails"
+        "SQLite file must not be created when configFile validation fails"
       );
       // After the failed startup, starting with the same sqlitePath succeeds immediately with no leaked lock
       const okServer = await startServer({

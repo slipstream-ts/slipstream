@@ -103,6 +103,8 @@ export interface NodeInfo {
   readonly bpchar?: true;
   /** The value is of type varchar, which Postgres converts to bpchar next to a bpchar value. */
   readonly varchar?: true;
+  /** Postgres can implicitly convert bpchar to name but not the reverse. */
+  readonly pgName?: true;
   /**
    * Comparison-like nodes: the operands are compared as bpchar, so both lose their trailing
    * spaces (one is bpchar, the other bpchar, varchar or untyped). BETWEEN: the `>= low` half.
@@ -119,6 +121,11 @@ export interface NodeInfo {
 /** Types a char(n) value can be cast to or declared with. */
 const BPCHAR_NAMES = new Set(["bpchar", "char", "character"]);
 const VARCHAR_NAMES = new Set(["varchar", "character varying"]);
+
+function commonStringInfo(args: readonly NodeInfo[]): NodeInfo | undefined {
+  const first = args.find((a) => a.type !== "unknown");
+  return first?.bpchar || first?.varchar ? args.find((a) => a.pgName) ?? first : first;
+}
 
 /** Whether Postgres compares values of infos `a` and `b` as bpchar. */
 export function comparesAsBpchar(a: NodeInfo, b: NodeInfo): boolean {
@@ -219,6 +226,7 @@ function columnValueInfo(meta: RelationColumn): NodeInfo {
   const type = sqlTypeOfPgType(meta.typeName);
   if (type !== "text") return { type };
   if (meta.typeName === "bpchar") return { type, collation: meta.collation, bpchar: true };
+  if (meta.typeName === "name") return { type, collation: meta.collation, pgName: true };
   if (meta.typeName === "varchar") return { type, collation: meta.collation, varchar: true };
   return { type, collation: meta.collation };
 }
@@ -587,6 +595,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       const inner = nodeInfo(node.expr, colMap);
       const target = castTargetInfo(node.targetType, colMap);
       if (target.type !== "text") return target;
+      if (node.targetType === "name") return { type: "text", collation: inner.collation, pgName: true };
       if (BPCHAR_NAMES.has(node.targetType)) return { type: "text", collation: inner.collation, bpchar: true };
       if (VARCHAR_NAMES.has(node.targetType)) return { type: "text", collation: inner.collation, varchar: true };
       return { type: "text", collation: inner.collation };
@@ -655,14 +664,8 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           : comparisonDomain(commonType(e.type, items[idx]!.type))
       );
       const enumType = [e, ...items].find((i) => i.enumType)?.enumType;
-      // The grouped items take one common type with the tested value. Every string type
-      // converts implicitly to every other, so Postgres keeps the first typed one: with a
-      // char(n) value, `ch IN ('a', 'b'::text)` compares as bpchar; `vc IN ('a'::char(3), 'b')`
-      // as varchar.
-      const firstTyped = [e, ...items.filter((_i, idx) => constant[idx])].find(
-        (i) => i.type !== "unknown"
-      );
-      const groupBpchar = grouped && firstTyped?.bpchar === true;
+      const group = [e, ...items.filter((_i, idx) => constant[idx])];
+      const groupBpchar = grouped && commonStringInfo(group)?.bpchar === true;
       const itemBpchar = node.list.map((_item, idx) =>
         constant[idx] && grouped ? groupBpchar : comparesAsBpchar(e, items[idx]!)
       );
@@ -736,9 +739,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           for (const a of args) t = unionType(t, a.type);
           const domain = comparisonDomain(t);
           const enumType = domain === "enum" ? args.find((a) => a.enumType)?.enumType : undefined;
-          // All string types convert to each other implicitly, so the common type is the
-          // first typed argument's: coalesce(ch, t) is bpchar, coalesce(vc, ch) is varchar.
-          const firstTyped = args.find((a) => a.type !== "unknown");
+          const firstTyped = commonStringInfo(args);
           const bpchar = firstTyped?.bpchar === true;
           const varchar = firstTyped?.varchar === true;
           return {
@@ -748,6 +749,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
             ...(enumType ? { enumType } : {}),
             ...(bpchar ? { bpchar: true as const, bpcharCompare: true as const } : {}),
             ...(varchar ? { varchar: true as const } : {}),
+            ...(firstTyped?.pgName ? { pgName: true as const } : {}),
           };
         }
         case "NULLIF": {

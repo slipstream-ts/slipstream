@@ -12,7 +12,7 @@ import { after, before, describe, it } from "node:test";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   CHUNK_UP_TO_DATE_HEADER,
-  defineAuth,
+  defineConfig,
   LiveQueryStream,
   PostgresWireClient,
   SHAPE_HANDLE_HEADER,
@@ -1042,15 +1042,15 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     }
   });
 
-  it("integrates with defineAuth (tables, shape, query, onRequest, corsOrigin) and fails closed symmetrically across /v1/shape and /v1/query", async () => {
+  it("integrates with defineConfig (tables, shape, query, onRequest, corsOrigin) and fails closed symmetrically across /v1/shape and /v1/query", async () => {
     const { snapshotProvider } = createInMemoryTables();
 
-    // 1a. `defineAuth({ tables })` enforces table allowlist + RLS symmetrically across `/v1/shape` and `/v1/query`
+    // 1a. `defineConfig({ tables })` enforces table allowlist + RLS symmetrically across `/v1/shape` and `/v1/query`
     const tablePolicyServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      auth: defineAuth({
+      auth: defineConfig({
         tables: {
           users: { public: true, where: { org_id: 100 } },
         },
@@ -1082,12 +1082,12 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await tablePolicyServer.stop();
     }
 
-    // 1b. Low-level `defineAuth({ shape })` without `tables` or `query` must fail closed (403) on `/v1/query`
+    // 1b. Low-level `defineConfig({ shape })` without `tables` or `query` must fail closed (403) on `/v1/query`
     const shapeOnlyServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      auth: defineAuth({
+      auth: defineConfig({
         shape: () => true,
       }),
     });
@@ -1105,13 +1105,13 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await shapeOnlyServer.stop();
     }
 
-    // 2. `defineAuth({ query })` without `tables`/`shape` must fail closed (403) on `/v1/shape`
+    // 2. `defineConfig({ query })` without `tables`/`shape` must fail closed (403) on `/v1/shape`
     const queryOnlyServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
       corsOrigin: "https://app.example.com",
-      auth: defineAuth({
+      auth: defineConfig({
         async onRequest(req) {
           if (req.headers.get("x-block") === "1") {
             return Response.json({ blocked: true }, { status: 429 });
@@ -1237,7 +1237,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      auth: defineAuth({
+      auth: defineConfig({
         shape: () => false,
         query: () => ({
           andWhere: { sql: "org_id = $1", params: [100] },
@@ -1365,7 +1365,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       // test/live-query-limits.test.ts.
       queryInUseGraceMs: 0,
       livePollTimeoutMs: 2_000,
-      auth: defineAuth({
+      auth: defineConfig({
         shape: () => false,
         query: ({ request }) => {
           const auth = request.headers.get("authorization");

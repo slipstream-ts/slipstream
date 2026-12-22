@@ -30,9 +30,9 @@ export type HeaderValueProvider = ClientHeaderValueProvider;
 export interface LiveQueryStreamOptions {
   /** URL of the `/v1/query` endpoint (supports full URLs and browser-relative paths like `"/v1/query"`). */
   url: string;
-  /** SQL `SELECT` query (optional if `name` is resolved by server `authorizeQuery` / `slipstream.auth.ts`). */
+  /** SQL `SELECT` query (optional if `name` is resolved by server `authorizeQuery` / `slipstream.config.ts`). */
   sql?: string;
-  /** Optional named query resolved by server `authorizeQuery` / `slipstream.auth.ts`. */
+  /** Optional named query resolved by server `authorizeQuery` / `slipstream.config.ts`. */
   name?: string;
   /** Positional `$1..$N` parameters (`[v1, v2]` or `{ "1": v1 }`). */
   params?: readonly unknown[] | Record<string, unknown>;
