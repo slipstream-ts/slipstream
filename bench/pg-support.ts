@@ -118,6 +118,10 @@ export async function spawnServer(
       SLIPSTREAM_INSECURE: "true",
       SLIPSTREAM_REPLICATION_SLOT: slot,
       SLIPSTREAM_PUBLICATION_NAME: pub,
+      // A/B runs this harness against older CLIs too. Give them the same private slot and publication.
+      ELECTRIC_INSECURE: "true",
+      ELECTRIC_REPLICATION_SLOT: slot,
+      ELECTRIC_PUBLICATION_NAME: pub,
       ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],
