@@ -429,7 +429,7 @@ function toPgQueryResult(res: pg.QueryResult<unknown[]>): PgQueryResult {
   };
 }
 
-function buildPgSslOption(config: PgConnectionConfig): boolean | tls.ConnectionOptions {
+export function buildPgSslOption(config: PgConnectionConfig): boolean | tls.ConnectionOptions {
   const mode = config.sslMode ?? "disable";
   if (mode === "disable") return false;
   const rejectUnauthorized =
@@ -437,7 +437,13 @@ function buildPgSslOption(config: PgConnectionConfig): boolean | tls.ConnectionO
     (mode === "verify-ca" || mode === "verify-full");
   const options: tls.ConnectionOptions = {};
   try {
-    if (config.sslRootCert && config.sslRootCert !== "system") {
+    if (config.sslRootCert === "system") {
+      // libpq trusts the OS store here, which differs from Node's bundled roots (a
+      // corporate or provider CA installed on the host is only in the OS store).
+      const system = (tls as { getCACertificates?: (type: string) => string[] })
+        .getCACertificates?.("system");
+      if (system?.length) options.ca = system;
+    } else if (config.sslRootCert) {
       options.ca = readFileSync(config.sslRootCert);
     }
     if (config.sslCert) options.cert = readFileSync(config.sslCert);
@@ -445,7 +451,7 @@ function buildPgSslOption(config: PgConnectionConfig): boolean | tls.ConnectionO
   } catch (err) {
     throw new Error(`Cannot read Postgres TLS file: ${(err as Error).message}`);
   }
-  if (options.ca || options.cert || options.key) {
+  if ((config.sslRootCert && config.sslRootCert !== "system") || options.cert || options.key) {
     // Fail before any socket opens on a malformed PEM: otherwise the error surfaces
     // inside the TLS upgrade, after the TCP connection to Postgres exists.
     try {

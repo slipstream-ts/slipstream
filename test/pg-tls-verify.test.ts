@@ -16,7 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import { after, before, describe, it } from "node:test";
-import { parsePostgresUrl, PostgresWireClient } from "../src/pg/wire.ts";
+import { buildPgSslOption, parsePostgresUrl, PostgresWireClient } from "../src/pg/wire.ts";
 
 function frame(typeChar: string, body: Uint8Array): Buffer {
   const out = Buffer.alloc(1 + 4 + body.byteLength);
@@ -195,6 +195,15 @@ describe("Postgres TLS verification modes", () => {
       () => parsePostgresUrl("postgres://u@h/db?ssl=true&sslrootcert=system"),
       /may not be used with sslrootcert=system/
     );
+    // ...and trusts the OS certificate store, not only Node's bundled roots.
+    const getCA = (tls as { getCACertificates?: (type: string) => string[] }).getCACertificates;
+    const systemCAs = getCA?.("system") ?? [];
+    if (systemCAs.length) {
+      const opt = buildPgSslOption(parsePostgresUrl("postgres://u@h/db?sslrootcert=system"));
+      assert.ok(typeof opt === "object" && opt !== null);
+      assert.deepEqual(opt.ca, systemCAs);
+      assert.equal(opt.rejectUnauthorized, true);
+    }
     const pg = await mockTlsPostgres(ipCert);
     try {
       await assert.rejects(
