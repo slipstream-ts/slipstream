@@ -2011,11 +2011,10 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
     if (typeof shape === "object") return shape;
   }
   if ("MinMaxExpr" in node && node.MinMaxExpr) {
-    // GREATEST / LEAST of rows return the winning row with its fields' padding.
-    for (const a of node.MinMaxExpr.args ?? []) {
-      const shape = padShapeOf(a, ctx);
-      if (typeof shape === "object") return shape;
-    }
+    // GREATEST / LEAST of rows return the winning row with its fields' padding, when every
+    // non-NULL argument agrees on it: greatest(ROW(1, ch), ROW(2, t)) can return the text row.
+    const shape = agreedBranchShape(node.MinMaxExpr.args ?? [], ctx);
+    if (typeof shape === "object") return shape;
   }
   if (isArrayConcat(node)) {
     // ARRAY[ROW(ch)] || ARRAY[ROW(ch)] (or || ROW(ch)) keeps the padding of its rows' fields.

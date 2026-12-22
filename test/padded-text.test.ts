@@ -838,6 +838,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT id, (to_json(greatest(ROW(ch), ROW(ch)))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(least(ROW(ch), ROW(ch)))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery("SELECT id, (greatest(ROW(ch), ROW(ch)) = ROW('a'::char(2)))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    // Rows of different field types: the pick keeps its own fields (a text field keeps its spaces).
+    valueQuery("SELECT id, (v = ROW(2, t))::text AS v FROM (SELECT id, t, greatest(ROW(1, ch), ROW(2, t)) AS v FROM {t} WHERE t IS NOT NULL) s"),
+    valueQuery("SELECT id, (v = ROW(1, t))::text AS v FROM (SELECT id, t, least(ROW(2, ch), ROW(1, t)) AS v FROM {t} WHERE t IS NOT NULL) s"),
+    valueQuery("SELECT id, (v = ROW(2, ch))::text AS v FROM (SELECT id, ch, greatest(ROW(2, ch), ROW(1, t)) AS v FROM {t} WHERE ch IS NOT NULL) s"),
     // NULLIF of rows sends its first argument with its fields' padding, and compares without it.
     valueQuery(`SELECT id, (to_json(NULLIF(ROW(ch), ROW('z'::char(3))))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(ARRAY[NULLIF(ROW(ch), ROW('z'::char(3)))])::text LIKE '%"a  "%')::text AS v FROM {t}`),
