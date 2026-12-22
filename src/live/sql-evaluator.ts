@@ -1928,7 +1928,10 @@ function readResolvedColumn(
  */
 function castPrintsPadding(tc: TypeCast, ctx: EvalContext): boolean {
   if (!tc.arg || !castsToString(tc)) return false;
-  return arrayStringKind(tc.arg, ctx) === "bpchar" || typeof padShapeOf(tc.arg, ctx) === "object";
+  if (arrayStringKind(tc.arg, ctx) === "bpchar" || typeof padShapeOf(tc.arg, ctx) === "object") return true;
+  // Text is printed: a record picked among others of different field types (CASE, COALESCE,
+  // lag/lead, array_agg of them) is printed with the picked record's padding too.
+  return holdsPaddedRow(tc.arg, ctx, true);
 }
 
 /** Whether `tc` casts to a scalar string type (text, varchar, name or bpchar). */
