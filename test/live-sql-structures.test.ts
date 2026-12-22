@@ -242,7 +242,7 @@ describe(
       for (const sql of answered) await assertSame(`/* new client */ ${sql}`, "new client");
     });
 
-    it("marks the plans whose window results changed, so saved state is rebuilt", async () => {
+    it("marks shared joins and changed window plans, so saved state is rebuilt", async () => {
       const plan = async (sql: string): Promise<string> => {
         const url = new URL(`${server.url}/v1/query`);
         url.searchParams.set("sql", sqlFor(sql));
@@ -258,6 +258,8 @@ describe(
       ]) {
         assert.match(await plan(`/* plan */ ${sql}`), /W316/, sql);
       }
+      const shared = "SELECT v.x FROM (VALUES (1)) v(x) JOIN {c} c ON c.id = v.x JOIN {p} p ON p.id = v.x";
+      assert.match(await plan(shared), /SJ.*;seed316/);
       const plain = "SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 0 FOLLOWING) AS n FROM {c}";
       assert.doesNotMatch(await plan(`/* plan */ ${plain}`), /W316/, plain);
     });

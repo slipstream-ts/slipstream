@@ -727,6 +727,10 @@ export function compileLiveSqlCircuit(options: {
     planRecorder.tokens.push("W316");
   }
 
+  // Old shared joins may have probed empty indexes during initial seeding. Record
+  // this on both creation and rehydration, even when the unit seed is skipped.
+  if (sharedRightTables.size > 0) planRecorder.tokens.push("seed316");
+
   // A keyless shape always selects the entire primary row. Predicates and
   // joins need typed values, but its output identity is the exact Postgres
   // text. Consolidate on that text only, including changes like 1.50 → 1.500.
