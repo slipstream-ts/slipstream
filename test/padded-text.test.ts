@@ -474,6 +474,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // An array's text keeps the padding of its char(n) elements. (/v1/query does not print
     // arrays cast to text in Postgres's format at all, on main too, so only shapes are checked.)
     shape(`chs::text = '{"a  ","zz "}'`),
+    // concat() prints an array argument as Postgres does, its char(n) elements padded.
+    shape(`concat(ARRAY[ch]) LIKE '%  %'`),
+    shape(`concat(ARRAY[ch], 'x') = '{"a  "}x'`),
+    shape(`concat(chs) = '{"a  ","zz "}'`),
     // Through COALESCE and NULLIF too: the array they return keeps its padded elements.
     shape(`coalesce(chs, chs)::text = '{"a  ","zz "}'`),
     shape(`nullif(chs, '{q}')::text = '{"a  ","zz "}'`),
@@ -667,6 +671,11 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape(`chs BETWEEN SYMMETRIC '{"a  ",zz}' AND '{"a ",zz}'`),
     // A char(n)[] or a row with char(n) fields cast to text prints the padding.
     valueQuery("SELECT id, (chs::text LIKE '%  %')::text AS v FROM {t}"),
+    // A cast of a char(n)[] or a row to bpchar / char(n) prints it, the elements keeping their padding.
+    valueQuery("SELECT id, (chs::bpchar LIKE '%  %')::text AS v FROM {t}"),
+    valueQuery(`SELECT id, (chs::char(20) LIKE '%a  "%')::text AS v FROM {t}`),
+    valueQuery("SELECT id, (ROW(ch)::bpchar LIKE '%  %')::text AS v FROM {t}"),
+    valueQuery("SELECT id, (concat(ARRAY[ch]) LIKE '%  %')::text AS v FROM {t}"),
     // ARRAY(SELECT chs) is a char(n)[][] too, compared without its elements' padding.
     valueQuery("SELECT id, (ARRAY(SELECT u.chs FROM {t} u WHERE u.id = t.id AND u.chs IS NOT NULL) = ARRAY[t.chs])::text AS v FROM {t} t WHERE t.chs IS NOT NULL"),
     // An array literal picked by COALESCE / GREATEST / CASE next to a bpchar[] is parsed, then trimmed.

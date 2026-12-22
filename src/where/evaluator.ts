@@ -1808,7 +1808,11 @@ function evalExpr(
         nodeInfo(ast, colMap).bpcharCompare === true;
       let args = ast.args.map((a, i) => {
         if (seesPadding && (ast.fnName === "CONCAT" || i === 0)) {
-          return paddedText(a, row, params, colMap, subqueryValues, precompiled);
+          // An array argument prints its char(n) elements padded: concat(ARRAY[ch]) is {"a  "}.
+          const arr = isArrayNode(a, colMap)
+            ? paddedArray(a, row, params, colMap, subqueryValues, precompiled)
+            : undefined;
+          return arr ?? paddedText(a, row, params, colMap, subqueryValues, precompiled);
         }
         const v = evalExpr(a, row, params, colMap, subqueryValues, precompiled);
         return bpcharArgs ? trimBpcharValue(v) : v;
@@ -1931,7 +1935,9 @@ function evalExpr(
             .map((a, i) =>
               a === null || a === undefined
                 ? ""
-                : pgText(a, nodeInfo(ast.args[i]!, colMap).type)
+                : Array.isArray(a)
+                  ? pgArrayText(a, arrayElementInfo(ast.args[i]!, colMap).type)
+                  : pgText(a, nodeInfo(ast.args[i]!, colMap).type)
             )
             .join("");
         default:

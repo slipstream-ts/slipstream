@@ -1950,14 +1950,14 @@ function readResolvedColumn(
 
 /**
  * Whether a cast prints its array or row argument as text, so that the elements (or fields)
- * of char(n) type keep their padding: a scalar text/varchar/name target of a char(n)[] or of
- * a row with char(n) fields.
+ * of char(n) type keep their padding: a scalar text/varchar/name/char(n) target of a char(n)[]
+ * or of a row with char(n) fields (`chs::bpchar` is '{"a  "}').
  */
 function castPrintsPadding(tc: TypeCast, ctx: EvalContext): boolean {
   const tn = tc.typeName;
   if (!tc.arg || (tn?.arrayBounds?.length ?? 0) > 0) return false;
   const target = extractQualifiedNameLast(tn?.names ?? [])?.toLowerCase();
-  if (target !== "text" && target !== "varchar" && target !== "name") return false;
+  if (target !== "text" && target !== "varchar" && target !== "name" && target !== "bpchar") return false;
   return arrayStringKind(tc.arg, ctx) === "bpchar" || typeof padShapeOf(tc.arg, ctx) === "object";
 }
 
