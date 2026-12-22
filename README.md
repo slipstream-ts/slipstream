@@ -26,7 +26,7 @@ const stream = new ShapeStream({
 stream.subscribe(messages => console.log(messages))
 ```
 
-If the app runs on another origin, add its URL to `cors.origins` in `slipstream.config.ts`. A same-origin proxy needs no CORS configuration.
+If the app runs on another origin, add its URL to `cors.origins` in [`slipstream.config.ts`](https://slipstream-ts.com/docs/configuration). A same-origin proxy needs no CORS configuration.
 
 - React 18+ apps can import `useShape` and `useLiveQuery` from `slipstream-ts/react`.
 - Servers can import `startServer` and `defineConfig` from `slipstream-ts/server`.
