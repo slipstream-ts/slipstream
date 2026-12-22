@@ -962,6 +962,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT a.n AS id, 'hit' AS v FROM (SELECT id AS n, ROW(ch) AS v FROM {t}) a JOIN (SELECT ROW(ch::char(2)) AS v FROM {t} WHERE id = 10) b USING (v)"),
     // lag/lead returning a default row of other field types keeps that row's text field as is.
     valueQuery("SELECT id, (lag(ROW(ch), 1, ROW(t)) OVER (PARTITION BY id) = ROW(t))::text AS v FROM {t} WHERE t IS NOT NULL"),
+    // The row lag/lead picks keeps its own padding in outputs when value and default differ in type.
+    valueQuery(`SELECT id, (to_json(lag(ROW(ch), 1, ROW(t)) OVER (ORDER BY id))::text LIKE '%  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (to_json(lead(ROW(ch), 1, ROW(t)) OVER (ORDER BY id))::text LIKE '%  "%')::text AS v FROM {t}`),
+    valueQuery("SELECT id, CASE WHEN rn > 1 AND v IS NOT NULL THEN (v = ROW('a'::char(3)))::text END AS v FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn, lag(ROW(ch), 1, ROW(t)) OVER (ORDER BY id) AS v FROM {t}) s"),
     valueQuery("SELECT id, (lead(ROW(ch), 1, ROW(t)) OVER (PARTITION BY id) = ROW(t))::text AS v FROM {t} WHERE t IS NOT NULL"),
     // A scalar subquery over VALUES (ROW(ch)) compares the row without the padding.
     valueQuery("SELECT id, ((VALUES (ROW(ch))) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
