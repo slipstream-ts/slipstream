@@ -122,6 +122,18 @@ export interface NodeInfo {
 const BPCHAR_NAMES = new Set(["bpchar", "char", "character"]);
 const VARCHAR_NAMES = new Set(["varchar", "character varying"]);
 
+/**
+ * The string flags of an array built from `infos` (ARRAY[...], COALESCE of arrays, `||`): the
+ * first typed element's, except that bpchar and varchar give way to name, which they convert to
+ * implicitly but not back (ARRAY[ch, nm] is a name[], its name elements keep their spaces).
+ */
+function arrayStringFlags(infos: readonly NodeInfo[]): { bpchar?: true; varchar?: true; pgName?: true } {
+  const first = infos.find((i) => i.type !== "unknown");
+  if (!first) return {};
+  if ((first.bpchar || first.varchar) && infos.some((i) => i.pgName)) return { pgName: true };
+  return first.bpchar ? { bpchar: true } : first.varchar ? { varchar: true } : first.pgName ? { pgName: true } : {};
+}
+
 function commonStringInfo(args: readonly NodeInfo[]): NodeInfo | undefined {
   const first = args.find((a) => a.type !== "unknown");
   return first?.bpchar || first?.varchar ? args.find((a) => a.pgName) ?? first : first;
@@ -1020,17 +1032,16 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
     let t: SqlType = "unknown";
     let collation: PgCollationInfo | undefined;
     // ARRAY[...] of strings takes its first typed element's string type: ARRAY[ch, 'x'] is a
-    // char(n)[], ARRAY[vc, ch] a varchar[], ARRAY['a'] a text[].
-    let stringFlags: { bpchar?: true; varchar?: true } | undefined;
+    // char(n)[], ARRAY[vc, ch] a varchar[], ARRAY['a'] a text[] (but ARRAY[ch, nm] a name[]).
+    const infos: NodeInfo[] = [];
     for (const el of node.elements) {
       // ARRAY[ARRAY[r]] is a two-dimensional real[]: nested arrays pass their element type up.
       const i = isArrayNode(el, colMap) ? arrayElementInfo(el, colMap) : nodeInfo(el, colMap);
+      infos.push(i);
       t = unionType(t, i.type);
       collation ??= i.collation;
-      if (stringFlags === undefined && i.type !== "unknown") {
-        stringFlags = i.bpchar ? { bpchar: true } : i.varchar ? { varchar: true } : {};
-      }
     }
+    const stringFlags = arrayStringFlags(infos);
     // Postgres resolves ARRAY['a'] and ARRAY[NULL] to text[] (select_common_type).
     const type = comparisonDomain(t);
     const enumType =
@@ -1065,17 +1076,16 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
     let collation: PgCollationInfo | undefined;
     let enumType: PgEnumType | undefined;
     // The string type is the first typed part's: COALESCE(vcs, vcs) and vcs || vcs are varchar[],
-    // chs || vcs a char(n)[] (as for ARRAY[...]).
-    let stringFlags: { bpchar?: true; varchar?: true } | undefined;
+    // chs || vcs a char(n)[] (as for ARRAY[...]; chs || nm is a name[]).
+    const infos: NodeInfo[] = [];
     for (const p of parts) {
       const i = isArrayNode(p, colMap) ? arrayElementInfo(p, colMap) : nodeInfo(p, colMap);
+      infos.push(i);
       t = unionType(t, i.type);
       collation ??= i.collation;
       enumType ??= i.enumType;
-      if (stringFlags === undefined && i.type !== "unknown") {
-        stringFlags = i.bpchar ? { bpchar: true } : i.varchar ? { varchar: true } : {};
-      }
     }
+    const stringFlags = arrayStringFlags(infos);
     return {
       type: t,
       collation,

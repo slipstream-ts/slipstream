@@ -286,6 +286,18 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueOf("coalesce(ch, 'x'::name)", true),
     valueQuery("SELECT id, ch AS v FROM {t} UNION ALL SELECT 99 AS id, 'x'::name AS v", true),
     shape("coalesce(ch, 'x'::name) LIKE 'a'"),
+    // bpchar and varchar convert to name but not back: these arrays are name[], whose name
+    // elements keep their spaces.
+    shape("ARRAY[ch, 'z '::name] @> ARRAY['z '::name]"),
+    shape("ARRAY[vc, 'z '::name] @> ARRAY['z '::name]"),
+    shape("(chs || 'z '::name) @> ARRAY['z '::name]"),
+    shape("coalesce(chs, ARRAY['z '::name]) @> ARRAY['z '::name]"),
+    valueOf("(ARRAY[ch, 'z '::name] @> ARRAY['z '::name])::text"),
+    valueOf("(ARRAY['z '::name, ch] @> ARRAY['z '::name])::text"),
+    // (A NULL array || an element is NULL in the engine but {"z "} in Postgres: rows without chs left out.)
+    valueQuery("SELECT id, ((chs || 'z '::name) @> ARRAY['z '::name])::text AS v FROM {t} WHERE chs IS NOT NULL"),
+    valueOf("(coalesce(chs, ARRAY['z '::name]) @> ARRAY['z '::name])::text"),
+    valueOf("ARRAY[ch, 'z '::name]::text"),
     valueOf("CASE 'a  ' WHEN ch THEN 'yes' ELSE 'no' END"),
     valueOf("ARRAY['a'::char(3)]::char(3)", true),
     shape(`chs::char(3) = '{"a'`),

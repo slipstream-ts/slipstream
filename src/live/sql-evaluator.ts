@@ -1179,6 +1179,14 @@ export function evalSqlExpr(
     let inner = printed ? evalPaddedText(arg, tuple, ctx) : evalSqlExpr(arg, tuple, ctx);
     if (printed && Array.isArray(inner) && arrayStringKind(arg, ctx) === "bpchar") {
       inner = pgArrayText(inner, "text");
+    } else if (
+      !printed &&
+      Array.isArray(inner) &&
+      castsToString(node.TypeCast) &&
+      resolvedArrayStringKind(arg, ctx) === "name"
+    ) {
+      // A name[] built from char(n) values (ARRAY[ch, nm]) holds them without their padding.
+      inner = pgArrayText(inner, "text");
     }
     return castSqlValue(inner, node.TypeCast.typeName);
   }
@@ -1939,11 +1947,16 @@ function readResolvedColumn(
  * or of a row with char(n) fields (`chs::bpchar` is '{"a  "}').
  */
 function castPrintsPadding(tc: TypeCast, ctx: EvalContext): boolean {
-  const tn = tc.typeName;
-  if (!tc.arg || (tn?.arrayBounds?.length ?? 0) > 0) return false;
-  const target = extractQualifiedNameLast(tn?.names ?? [])?.toLowerCase();
-  if (target !== "text" && target !== "varchar" && target !== "name" && target !== "bpchar") return false;
+  if (!tc.arg || !castsToString(tc)) return false;
   return arrayStringKind(tc.arg, ctx) === "bpchar" || typeof padShapeOf(tc.arg, ctx) === "object";
+}
+
+/** Whether `tc` casts to a scalar string type (text, varchar, name or bpchar). */
+function castsToString(tc: TypeCast): boolean {
+  const tn = tc.typeName;
+  if ((tn?.arrayBounds?.length ?? 0) > 0) return false;
+  const target = extractQualifiedNameLast(tn?.names ?? [])?.toLowerCase();
+  return target === "text" || target === "varchar" || target === "name" || target === "bpchar";
 }
 
 /** `v` without the char(n) padding `shape` says it holds. */
@@ -2588,16 +2601,31 @@ function evalAExpr(
 
 /** The string type of an array operand's elements, as `stringKindOf` gives it for scalars. */
 export function arrayStringKind(node: Node | undefined, ctx: EvalContext): StringKind {
+  const kind = resolvedArrayStringKind(node, ctx);
+  return kind === "name" ? "other" : kind;
+}
+
+/**
+ * The common string kind of array parts taken in order: the first typed one's, except that
+ * bpchar and varchar give way to name, which they convert to implicitly but not back
+ * (ARRAY[ch, nm] and chs || nms are name[]).
+ */
+function commonArrayKind(kinds: readonly ResolvedStringKind[]): ResolvedStringKind {
+  const first = kinds.find((k) => k !== "unknown");
+  if (first === undefined) return "other";
+  return (first === "bpchar" || first === "varchar") && kinds.includes("name") ? "name" : first;
+}
+
+function resolvedArrayStringKind(node: Node | undefined, ctx: EvalContext): ResolvedStringKind {
   if (!node) return "other";
   if ("A_Const" in node && node.A_Const) return node.A_Const.sval !== undefined ? "unknown" : "other";
   if ("ParamRef" in node && node.ParamRef) return "unknown";
-  const kindOf = (t: string | undefined): StringKind =>
-    t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
+  const kindOf = (t: string | undefined): ResolvedStringKind => kindOfTypeName(t);
   // An aggregate or window result (min(chs), first_value(chs) OVER ...) has its slot's type.
   const mapped = "SubLink" in node ? undefined : ctx.sublinkSlotMap?.get(node);
   if (mapped !== undefined) {
     const t = ctx.layout.slots[mapped]?.typeName?.toLowerCase();
-    return t === "bpchar[]" ? "bpchar" : t === "varchar[]" ? "varchar" : "other";
+    return t?.endsWith("[]") ? kindOfTypeName(t.slice(0, -2)) : "other";
   }
   if ("TypeCast" in node && node.TypeCast) {
     const tn = node.TypeCast.typeName;
@@ -2615,22 +2643,24 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
     return SUBLINK_OUTPUT_ARRAY_KINDS.get(node.SubLink)?.[0] ?? "other";
   }
   if ("A_Indirection" in node && node.A_Indirection && subscriptKind(node.A_Indirection) === "slice") {
-    const k = arrayStringKind(node.A_Indirection.arg, ctx);
+    const k = resolvedArrayStringKind(node.A_Indirection.arg, ctx);
     return k === "unknown" ? "other" : k;
   }
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
-    // ARRAY[...] takes the type of its first typed element (all string types convert to each
-    // other): ARRAY[ch, 'x'] is bpchar[], ARRAY[vc, ch] varchar[], ARRAY['a'] text[].
+    // ARRAY[...] takes the type of its first typed element (string types convert to each
+    // other): ARRAY[ch, 'x'] is bpchar[], ARRAY[vc, ch] varchar[], ARRAY['a'] text[]; but
+    // bpchar and varchar convert to name and not back, so ARRAY[ch, nm] is name[].
+    const kinds: ResolvedStringKind[] = [];
     for (const e of node.A_ArrayExpr.elements ?? []) {
-      let k = "A_ArrayExpr" in e && e.A_ArrayExpr ? arrayStringKind(e, ctx) : stringKindOf(e, ctx);
+      let k = "A_ArrayExpr" in e && e.A_ArrayExpr ? resolvedArrayStringKind(e, ctx) : resolvedStringKind(e, ctx);
       // ARRAY[chs] of a char(n)[] column (or any array-valued element) is a char(n)[][].
       if (k === "other") {
-        const ak = arrayStringKind(e, ctx);
-        if (ak === "bpchar" || ak === "varchar") k = ak;
+        const ak = resolvedArrayStringKind(e, ctx);
+        if (ak === "bpchar" || ak === "varchar" || ak === "name") k = ak;
       }
-      if (k !== "unknown") return k;
+      kinds.push(k);
     }
-    return "other";
+    return commonArrayKind(kinds);
   }
   // COALESCE, GREATEST/LEAST and CASE (ELSE first) take their first typed branch's type, as
   // for scalars; NULLIF its first argument's. coalesce(chs, chs) is a bpchar[].
@@ -2648,15 +2678,15 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
             ]
           : undefined;
   if (branches) {
+    const kinds: ResolvedStringKind[] = [];
     for (const b of branches) {
       if (!b || ("A_Const" in b && b.A_Const?.isnull)) continue;
-      const k = arrayStringKind(b, ctx);
-      if (k !== "unknown") return k;
+      kinds.push(resolvedArrayStringKind(b, ctx));
     }
-    return "other";
+    return commonArrayKind(kinds);
   }
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
-    const k = arrayStringKind(node.A_Expr.lexpr, ctx);
+    const k = resolvedArrayStringKind(node.A_Expr.lexpr, ctx);
     return k === "unknown" ? "other" : k;
   }
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_OP" && extractQualifiedNameLast(node.A_Expr.name ?? []) === "||") {
@@ -2664,14 +2694,10 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
     // varchar[]. A scalar next to an array is an element of its type.
     const l = node.A_Expr.lexpr;
     const r = node.A_Expr.rexpr;
-    const lk = arrayStringKind(l, ctx);
-    const rk = arrayStringKind(r, ctx);
+    const lk = resolvedArrayStringKind(l, ctx);
+    const rk = resolvedArrayStringKind(r, ctx);
     if ((lk === "other" || lk === "unknown") && (rk === "other" || rk === "unknown")) return "other";
-    for (const [side, k] of [[l, lk], [r, rk]] as const) {
-      const kind = k === "other" ? stringKindOf(side, ctx) : k;
-      if (kind !== "unknown") return kind;
-    }
-    return "other";
+    return commonArrayKind([lk === "other" ? resolvedStringKind(l, ctx) : lk, rk === "other" ? resolvedStringKind(r, ctx) : rk]);
   }
   if ("FuncCall" in node && node.FuncCall) {
     const fc = node.FuncCall;
