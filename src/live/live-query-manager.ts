@@ -34,6 +34,7 @@ import {
   type ShapeWireConfig,
 } from "./shape-adapter.ts";
 import { ShapeValidationError, notSyncableMessage } from "../engine/key.ts";
+import { checkTypesExist } from "./cast-types.ts";
 import { findShapeSubqueryProblems } from "./shape-subquery-checks.ts";
 import { restoreWhereConstants } from "../where/constants.ts";
 import {
@@ -3475,6 +3476,8 @@ export class LiveQueryManager {
   ): Promise<LiveQueryInstance> {
     const effectiveSchema = defaultSchema ?? this.defaultSchema;
     const parsed = await this.parseSubscription(sql, effectiveSchema, shapeConfig);
+    // A plain shape's whole clause goes to Postgres with its snapshot, which checks this.
+    if (!shapeConfig?.whereFilter) await checkTypesExist(parsed.stmt, this.snapshotProvider);
     const handle = `${LIVE_HANDLE_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`;
 
     // Pre-fetch relation metadata when `getRelationInfo` is available so:
