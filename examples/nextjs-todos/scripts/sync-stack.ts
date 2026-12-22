@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import {
   startElectricServer,
   type RunningElectricServer,
-} from "../../../src/http/server.ts";
+} from "slipstream-ts/server";
 import { closePrisma } from "../src/lib/prisma.ts";
 import { ensureAndSeedTodos } from "../src/lib/seed.ts";
 import { EmbeddedTodosPgServer } from "./embedded-pg.ts";
