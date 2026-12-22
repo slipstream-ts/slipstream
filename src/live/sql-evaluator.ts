@@ -3439,25 +3439,23 @@ export function aggregateResultStringType(fc: FuncCall, ctx: EvalContext): strin
   return ak === "bpchar" || ak === "varchar" || ak === "name" ? `${ak}[]` : undefined;
 }
 
-// LAG, LEAD and ARRAY_AGG can select records with different field types.
+// Window functions and aggregates can select records with different field types.
 // Keep both forms when no single shape can undo the padding.
 type RecordResult = { padded: unknown; value: unknown };
 
 function resultRowShape(fc: FuncCall, ctx: EvalContext): PadShape | "mixed" | undefined {
   const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
+  if (name !== "array_agg" && !VALUE_RETURNING_FNS.has(name)) return undefined;
   const args = fc.args ?? [];
-  if (name === "array_agg") {
-    const shape = padShapeOf(args[0], ctx);
-    if (typeof shape === "object") return { each: shape };
-    return args[0] && holdsPaddedRow(args[0], ctx, true) ? "mixed" : undefined;
-  }
-  if (name !== "min" && name !== "max" && !(fc.over && VALUE_RETURNING_FNS.has(name))) return undefined;
-  const shape = padShapeOf(args[0], ctx);
-  if ((name === "lag" || name === "lead") && args[2]) {
-    if (typeof shape !== "object" && typeof padShapeOf(args[2], ctx) !== "object") return undefined;
-    return agreedBranchShape([args[0], args[2]], ctx) ?? "mixed";
-  }
-  return typeof shape === "object" ? shape : undefined;
+  const branches = (name === "lag" || name === "lead") && args[2] ? [args[0], args[2]] : [args[0]];
+  const shape = branches.length === 1 ? padShapeOf(args[0], ctx) : agreedBranchShape(branches, ctx);
+  if (typeof shape === "object") return name === "array_agg" ? { each: shape } : shape;
+  return branches.some((b) => b && (typeof padShapeOf(b, ctx) === "object" || holdsPaddedRow(b, ctx, true)))
+    ? "mixed" : undefined;
+}
+
+function mixedRecordValue(arg: Node | undefined, tuple: TupleValues, ctx: EvalContext): RecordResult {
+  return { value: evalSqlExpr(arg, tuple, ctx), padded: evalOutputExpr(arg, tuple, ctx) };
 }
 
 /** Whether a value-returning function returns a char(n) value or array, sent padded. */
@@ -3610,6 +3608,9 @@ export function evaluateAggregateCall(
       }
       // min/max of a char(n) value (or array) compare without the padding and return the
       // value as it is.
+      if (bestTuple && resultRowShape(fc, ctx) === "mixed") {
+        return { value: best, padded: evalOutputExpr(firstArg, bestTuple, ctx) } satisfies RecordResult;
+      }
       if (bestTuple && extremaKeepsPadding(firstArg, ctx)) {
         return evalPaddedText(firstArg, bestTuple, ctx);
       }
@@ -3786,7 +3787,8 @@ export function evaluateWindowCallForPartition(
   // lag/lead/first_value/... of a char(n) value return it with its padding (#309), and so
   // do they for a row's char(n) fields (first_value(ROW(ch))).
   const rowShape = resultRowShape(fc, ctx);
-  const valueOf = rowShape || returnsPaddedBpchar(fc, ctx) ? evalPaddedText : evalSqlExpr;
+  const valueOf = rowShape === "mixed" ? mixedRecordValue
+    : rowShape || returnsPaddedBpchar(fc, ctx) ? evalPaddedText : evalSqlExpr;
 
   // Ranking & Offset Window Functions
   switch (fnName) {
@@ -3837,12 +3839,7 @@ export function evaluateWindowCallForPartition(
         const inRange = targetIdx >= 0 && targetIdx < n;
         const arg = args[inRange ? 0 : 2];
         const tuple = orderedTuples[inRange ? targetIdx : i]!;
-        if (rowShape === "mixed") {
-          const padded = evalOutputExpr(arg, tuple, ctx);
-          out[i] = { padded, value: applyPadShape(padShapeOf(arg, ctx), padded) } satisfies RecordResult;
-        } else {
-          out[i] = arg ? valueOf(arg, tuple, ctx) : null;
-        }
+        out[i] = arg ? valueOf(arg, tuple, ctx) : null;
       }
       return out;
     }

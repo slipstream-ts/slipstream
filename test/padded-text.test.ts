@@ -659,6 +659,14 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     query("SELECT id, chs FROM {t} UNION SELECT id, ARRAY[ch, 'zz']::char(4)[] FROM {t}"),
     // A row picked by a window value function keeps its char(n) fields' padding.
     valueQuery(`SELECT id, (to_json(first_value(ROW(ch)) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    ...["first_value", "last_value", "nth_value", "lag", "lead"].flatMap((fn) => {
+      const offset = fn === "nth_value" ? ", 1" : fn === "lag" || fn === "lead" ? ", 0" : "";
+      const picked = `${fn}(CASE WHEN id = 1 THEN ROW(ch) ELSE ROW(t) END${offset}) OVER (PARTITION BY id)`;
+      return [
+        valueQuery(`SELECT id, (to_json(${picked})::text LIKE '%"a  "%')::text AS v FROM {t}`),
+        valueQuery(`SELECT id, (${picked} = ROW('a'::char(1)))::text AS v FROM {t} WHERE id = 1`),
+      ];
+    }),
     valueQuery(`SELECT id, (to_json(lag(ROW(ch), 1, ROW(t)) OVER (ORDER BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(lead(ROW(t), 1, ROW(ch)) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery("SELECT id, (lag(ROW(ch), 0, ROW(t)) OVER (ORDER BY id) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
