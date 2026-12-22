@@ -145,6 +145,17 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
     sslMode = checkSslMode(envSslMode);
   }
   const sslRootCert = param("sslrootcert", "PGSSLROOTCERT");
+  if (sslRootCert === "system") {
+    // libpq: the system trust store implies verify-full, and a weaker explicit mode is
+    // refused, since any public CA could otherwise vouch for an impostor.
+    if (!urlSslMode && !rawSsl && !envSslMode) {
+      sslMode = "verify-full";
+    } else if (sslMode !== "verify-full") {
+      throw new Error(
+        `sslmode "${sslMode}" may not be used with sslrootcert=system; use sslmode=verify-full or remove sslmode`
+      );
+    }
+  }
   // libpq: with a root CA file, sslmode=require also verifies the server's chain.
   if (sslMode === "require" && sslRootCert && sslRootCert !== "system") {
     sslMode = "verify-ca";

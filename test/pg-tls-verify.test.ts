@@ -178,9 +178,22 @@ describe("Postgres TLS verification modes", () => {
       parsePostgresUrl(`postgres://u@h/db?sslmode=require&sslrootcert=${caPath}`).sslMode,
       "verify-ca"
     );
+    // sslrootcert=system implies verify-full and refuses weaker modes (libpq 16+).
+    assert.equal(parsePostgresUrl("postgres://u@h/db?sslrootcert=system").sslMode, "verify-full");
     assert.equal(
-      parsePostgresUrl("postgres://u@h/db?sslmode=require&sslrootcert=system").sslMode,
-      "require"
+      parsePostgresUrl("postgres://u@h/db?sslmode=verify-full&sslrootcert=system").sslMode,
+      "verify-full"
+    );
+    for (const weak of ["disable", "allow", "prefer", "require", "no-verify", "verify-ca"]) {
+      assert.throws(
+        () => parsePostgresUrl(`postgres://u@h/db?sslmode=${weak}&sslrootcert=system`),
+        /may not be used with sslrootcert=system/,
+        weak
+      );
+    }
+    assert.throws(
+      () => parsePostgresUrl("postgres://u@h/db?ssl=true&sslrootcert=system"),
+      /may not be used with sslrootcert=system/
     );
     const pg = await mockTlsPostgres(ipCert);
     try {
