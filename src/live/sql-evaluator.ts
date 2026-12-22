@@ -1459,11 +1459,13 @@ function kindOfTypeName(t: string | undefined): ResolvedStringKind {
 }
 
 // bpchar and varchar convert implicitly to name, but name cannot convert back to bpchar.
-function commonStringKind(nodes: readonly (Node | undefined)[], ctx: EvalContext): ResolvedStringKind {
+function commonStringKind(nodes: readonly (Node | undefined)[], ctx: EvalContext, array = false): ResolvedStringKind {
   let first: ResolvedStringKind | undefined;
   for (const node of nodes) {
     if (!node) continue;
-    const kind = resolvedStringKind(node, ctx);
+    let kind = resolvedStringKind(node, ctx);
+    // Multidimensional constructors inherit the nested array's element type.
+    if (array && kind === "other") kind = arrayStringKind(node, ctx);
     if (kind === "unknown") continue;
     if (kind === "name") return kind;
     first ??= kind;
@@ -2619,18 +2621,8 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
     return k === "unknown" ? "other" : k;
   }
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
-    // ARRAY[...] takes the type of its first typed element (all string types convert to each
-    // other): ARRAY[ch, 'x'] is bpchar[], ARRAY[vc, ch] varchar[], ARRAY['a'] text[].
-    for (const e of node.A_ArrayExpr.elements ?? []) {
-      let k = "A_ArrayExpr" in e && e.A_ArrayExpr ? arrayStringKind(e, ctx) : stringKindOf(e, ctx);
-      // ARRAY[chs] of a char(n)[] column (or any array-valued element) is a char(n)[][].
-      if (k === "other") {
-        const ak = arrayStringKind(e, ctx);
-        if (ak === "bpchar" || ak === "varchar") k = ak;
-      }
-      if (k !== "unknown") return k;
-    }
-    return "other";
+    const kind = commonStringKind(node.A_ArrayExpr.elements ?? [], ctx, true);
+    return kind === "name" ? "other" : kind;
   }
   // COALESCE, GREATEST/LEAST and CASE (ELSE first) take their first typed branch's type, as
   // for scalars; NULLIF its first argument's. coalesce(chs, chs) is a bpchar[].

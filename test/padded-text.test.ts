@@ -283,6 +283,8 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
   });
 
   const CHECKS: Check[] = [
+    shape("ARRAY[ch, 'z '::name] @> ARRAY['z '::name]"),
+    rowsWhere("ARRAY[ch, 'z '::name] @> ARRAY['z '::name]"),
     valueOf("coalesce(ch, 'x'::name)", true),
     valueQuery("SELECT id, ch AS v FROM {t} UNION ALL SELECT 99 AS id, 'x'::name AS v", true),
     shape("coalesce(ch, 'x'::name) LIKE 'a'"),
