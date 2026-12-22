@@ -589,6 +589,11 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // A row collected by an aggregate keeps its char(n) field's padding.
     // (/v1/query writes a row in JSON as {"elements": [...]}, on main too, so only the padding
     // of the field is checked.)
+    valueQuery(`SELECT id, (json_agg(CASE WHEN id = 1 THEN ROW(ch) ELSE ROW(t) END)::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
+    valueQuery(`SELECT id, (jsonb_agg(coalesce(ROW(ch), ROW(t)))::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
+    valueQuery(`SELECT id, (to_json(array_agg(CASE WHEN id = 1 THEN ROW(ch) ELSE ROW(t) END))::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
+    valueQuery(`SELECT id, (to_json((array_agg(CASE WHEN id = 1 THEN ROW(ch) ELSE ROW(t) END))[1])::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
+    valueQuery("SELECT id, (array_agg(CASE WHEN id = 1 THEN ROW(ch) ELSE ROW(t) END) = ARRAY[ROW('a'::char(1))])::text AS v FROM {t} WHERE id = 1 GROUP BY id"),
     valueQuery(`SELECT min(id) AS id, (json_agg(ROW(ch) ORDER BY id)::text LIKE '%"a  "%')::text AS v FROM {t} WHERE id = 1`),
     valueQuery(`SELECT min(id) AS id, (jsonb_agg(ROW(ch, id) ORDER BY id)::text LIKE '%"a  "%')::text AS v FROM {t} WHERE id = 1`),
     {

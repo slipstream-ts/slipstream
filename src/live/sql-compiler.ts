@@ -87,7 +87,7 @@ import {
   recordSubLinkCorrelation,
   recordSubLinkOutputKinds,
   recordSubLinkOutputShape,
-  aggregateResultPadShape,
+  aggregatePadding,
   aggregateResultStringType,
   evalSqlPredicate,
   evaluateAggregateCall,
@@ -5472,7 +5472,7 @@ function compileGroupByAndAggregates(
       // padded and compared without its padding, a varchar one compares with char(n) as
       // char(n) (#309). array_agg is an array of its argument's type.
       ...withTypeName(aggregateResultStringType(aggCalls[a]!, preGroupCtx)),
-      ...withPadShape(aggregateResultPadShape(aggCalls[a]!, preGroupCtx)),
+      ...aggregatePadding(aggCalls[a]!, preGroupCtx),
     });
   }
 
@@ -5820,7 +5820,7 @@ function compileWindowFunctions(
         hiddenFromStar: true,
         internal: true,
         ...withTypeName(aggregateResultStringType(fc, winCtx)),
-        ...withPadShape(aggregateResultPadShape(fc, winCtx)),
+        ...aggregatePadding(fc, winCtx),
       },
     ];
     curRel = {
