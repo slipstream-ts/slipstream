@@ -1115,11 +1115,10 @@ export function evalSqlExpr(
     const slotType = ctx.layout.slots[slotIdx]?.typeName;
     const slotShape = ctx.layout.slots[slotIdx]?.padShape;
     if (typeof slotShape === "object") return applyPadShape(slotShape, mappedVal);
-    if ((mappedVal instanceof SqlRowTuple || Array.isArray(mappedVal)) && "FuncCall" in node && node.FuncCall) {
-      // A row (or array of rows) a window function picked is held with its char(n) fields
-      // padded; comparisons read those fields without the padding.
-      const row = windowValueRowExpr(node.FuncCall, ctx);
-      if (row) return trimRowFields(row, mappedVal, ctx);
+    if ("FuncCall" in node && node.FuncCall?.over) {
+      const shape = windowRowShape(node.FuncCall, ctx);
+      if (shape === "mixed") return (mappedVal as WindowRow).value;
+      if (shape) return applyPadShape(shape, mappedVal);
     }
     if (typeof mappedVal === "string" && isBpcharTypeName(slotType)) return trimBpcharText(mappedVal);
     if (Array.isArray(mappedVal) && slotType?.toLowerCase() === "bpchar[]") return trimBpcharValue(mappedVal);
@@ -1705,13 +1704,15 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
       const v = evalSqlExpr(node, tuple, ctx);
       return v !== null && v !== undefined && sv?.kind === "scalar" && sv.padded !== undefined ? sv.padded : v;
     }
+    if ("FuncCall" in node && node.FuncCall?.over) {
+      const shape = windowRowShape(node.FuncCall, ctx);
+      if (shape === "mixed") return (tuple[mapped] as WindowRow).padded;
+      if (shape) return tuple[mapped];
+    }
     const slotType = ctx.layout.slots[mapped]?.typeName;
     if (isBpcharTypeName(slotType) || slotType?.toLowerCase() === "bpchar[]") return tuple[mapped] ?? null;
     // A row (or array of rows) a window function picked is held with its char(n) fields padded.
     if (tuple[mapped] instanceof SqlRowTuple) return tuple[mapped];
-    if (Array.isArray(tuple[mapped]) && "FuncCall" in node && node.FuncCall && windowValueRowExpr(node.FuncCall, ctx)) {
-      return tuple[mapped];
-    }
     return evalSqlExpr(node, tuple, ctx);
   }
   if (node && "RowExpr" in node && node.RowExpr) {
@@ -1903,8 +1904,9 @@ export function evalOutputExpr(
   if (node && holdsPaddedRow(node, ctx, finalOutput)) return evalPaddedText(node, tuple, ctx);
   // A row picked by a window value function, or returned by a scalar subquery, keeps the
   // padding of its char(n) fields.
-  if (node && "FuncCall" in node && node.FuncCall && windowValueRowExpr(node.FuncCall, ctx)) {
-    return evalPaddedText(node, tuple, ctx);
+  if (node && "FuncCall" in node && node.FuncCall?.over) {
+    const shape = windowRowShape(node.FuncCall, ctx);
+    if (shape && (finalOutput || shape !== "mixed")) return evalPaddedText(node, tuple, ctx);
   }
   if (node && "SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
     return evalPaddedText(node, tuple, ctx);
@@ -2043,8 +2045,8 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
   }
   if ("FuncCall" in node && node.FuncCall?.over) {
     // A row (or array of rows) a window value function picks keeps its fields' padding.
-    const picked = windowValueRowExpr(node.FuncCall, ctx);
-    if (picked) return padShapeOf(picked, ctx);
+    const shape = windowRowShape(node.FuncCall, ctx);
+    if (typeof shape === "object") return shape;
   }
   if (stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar") return "bpchar";
   return undefined;
@@ -3450,35 +3452,20 @@ export function aggregateResultStringType(fc: FuncCall, ctx: EvalContext): strin
   return ak === "bpchar" || ak === "varchar" || ak === "name" ? `${ak}[]` : undefined;
 }
 
-/**
- * The ROW(...) a window value function (first_value, lag, ...) returns, if it returns one:
- * its value argument, or lag/lead's default. Its char(n) fields are held padded.
- */
-function windowValueRowExpr(fc: FuncCall, ctx: EvalContext): Node | undefined {
-  if (!fc.over) return undefined;
+// When LAG/LEAD can return records with different field types, one slot shape
+// cannot undo the padding. Keep the selected record's two forms like a scalar subquery.
+type WindowRow = { padded: unknown; value: unknown };
+
+function windowRowShape(fc: FuncCall, ctx: EvalContext): PadShape | "mixed" | undefined {
   const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
   if (!VALUE_RETURNING_FNS.has(name)) return undefined;
   const args = fc.args ?? [];
-  if (name === "lag" || name === "lead") {
-    // The value and the default can be rows of different field types (lag(ROW(ch), 1, ROW(t))
-    // returns the default's text field as it is): keep a shape only when every
-    // non-NULL one agrees, like CASE / COALESCE branches (#309).
-    const candidates = [args[0], args[2]];
-    if (typeof agreedBranchShape(candidates, ctx) !== "object") return undefined;
-    return candidates.find((a) => a && !isNullConstant(a) && typeof padShapeOf(a, ctx) === "object");
+  const shape = padShapeOf(args[0], ctx);
+  if ((name === "lag" || name === "lead") && args[2]) {
+    if (typeof shape !== "object" && typeof padShapeOf(args[2], ctx) !== "object") return undefined;
+    return agreedBranchShape([args[0], args[2]], ctx) ?? "mixed";
   }
-  // ROW(...), ARRAY[ROW(ch)], a derived table's row column, CASE / COALESCE picking a row.
-  const a = args[0];
-  return a && typeof padShapeOf(a, ctx) === "object" ? a : undefined;
-}
-
-/**
- * A row (or array of rows) built by `node`, with its char(n) fields without their padding: how
- * a held padded value is read for comparisons.
- */
-function trimRowFields(node: Node | undefined, value: unknown, ctx: EvalContext): unknown {
-  const shape = padShapeOf(node, ctx);
-  return typeof shape === "object" ? applyPadShape(shape, value) : value;
+  return typeof shape === "object" ? shape : undefined;
 }
 
 /** Whether a value-returning function returns a char(n) value or array, sent padded. */
@@ -3805,7 +3792,8 @@ export function evaluateWindowCallForPartition(
   const args = fc.args ?? [];
   // lag/lead/first_value/... of a char(n) value return it with its padding (#309), and so
   // do they for a row's char(n) fields (first_value(ROW(ch))).
-  const valueOf = windowValueRowExpr(fc, ctx) || returnsPaddedBpchar(fc, ctx) ? evalPaddedText : evalSqlExpr;
+  const rowShape = windowRowShape(fc, ctx);
+  const valueOf = rowShape || returnsPaddedBpchar(fc, ctx) ? evalPaddedText : evalSqlExpr;
 
   // Ranking & Offset Window Functions
   switch (fnName) {
@@ -3853,13 +3841,14 @@ export function evaluateWindowCallForPartition(
             ? Number(evalSqlExpr(args[1], orderedTuples[i]!, ctx) ?? 1)
             : 1;
         const targetIdx = isLead ? i + offset : i - offset;
-        if (targetIdx >= 0 && targetIdx < n) {
-          out[i] = valueOf(args[0], orderedTuples[targetIdx]!, ctx);
+        const inRange = targetIdx >= 0 && targetIdx < n;
+        const arg = args[inRange ? 0 : 2];
+        const tuple = orderedTuples[inRange ? targetIdx : i]!;
+        if (rowShape === "mixed") {
+          const padded = evalOutputExpr(arg, tuple, ctx);
+          out[i] = { padded, value: applyPadShape(padShapeOf(arg, ctx), padded) } satisfies WindowRow;
         } else {
-          out[i] =
-            args.length >= 3
-              ? valueOf(args[2], orderedTuples[i]!, ctx)
-              : null;
+          out[i] = arg ? valueOf(arg, tuple, ctx) : null;
         }
       }
       return out;
