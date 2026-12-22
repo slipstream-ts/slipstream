@@ -2,7 +2,7 @@
  * `@electric-sql/client`-compatible `ShapeStream` and `Shape` client SDK in TypeScript.
  *
  * Delegates HTTP/SSE transport, silence watchdogs, `Retry-After` jitter, `409` CDN cache-busting,
- * `onError` recovery, and `pause()` / `resume()` to `ElectricSyncEngine` (`./transport.ts`),
+ * `onError` recovery, and `pause()` / `resume()` to `SlipstreamSyncEngine` (`./transport.ts`),
  * while adding structured subset snapshots (`fetchSnapshot` / `requestSnapshot`) and
  * subquery `tags` / `removed_tags` / `event: "move-out"` materialization.
  */
@@ -31,7 +31,7 @@ import {
   applyExpiredHandleAndCacheBuster,
   computeCanonicalShapeCacheKey,
   computeRetryDelayMs,
-  ElectricSyncEngine,
+  SlipstreamSyncEngine,
   FetchBackoffError,
   isRetryableHttpStatus,
   parseRetryAfterMs,
@@ -100,7 +100,7 @@ function formatColumnsParam(columns: string | string[]): string {
 export class ShapeStream {
   public readonly options: ShapeStreamOptions;
   private activeQueryParams: Record<string, unknown> | undefined;
-  private readonly engine: ElectricSyncEngine;
+  private readonly engine: SlipstreamSyncEngine;
   private readonly subscribers = new Set<ShapeStreamSubscriber>();
   private snapshotQueue: Promise<void> = Promise.resolve();
   private readonly resetListeners = new Set<() => void>();
@@ -111,8 +111,8 @@ export class ShapeStream {
   constructor(options: ShapeStreamOptions) {
     this.options = options;
     this.activeQueryParams = options.params.params;
-    this.engine = new ElectricSyncEngine({
-      errorPrefix: "Electric",
+    this.engine = new SlipstreamSyncEngine({
+      errorPrefix: "Slipstream",
       initialOffset: options.offset,
       initialHandle: options.handle,
       subscribe: options.subscribe,
@@ -373,7 +373,7 @@ export class ShapeStream {
         res = await fetchFn(url.toString(), init);
         if (res.status === 409) {
           void res.body?.cancel().catch(() => {});
-          if (attempt >= 4) throw new FetchBackoffError("Electric subset HTTP 409", 409);
+          if (attempt >= 4) throw new FetchBackoffError("Slipstream subset HTTP 409", 409);
           // A replacement log has its own offsets. Retry from scratch without
           // mutating the running stream until the new response is validated.
           restarted = true;
@@ -411,7 +411,7 @@ export class ShapeStream {
       const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
       const text = await res.text().catch(() => "");
       throw new FetchBackoffError(
-        `Electric subset HTTP ${res.status}: ${text}`,
+        `Slipstream subset HTTP ${res.status}: ${text}`,
         res.status,
         retryAfterMs
       );
@@ -422,7 +422,7 @@ export class ShapeStream {
     if (!responseHandle || !responseOffset || !parseConcreteOffset(responseOffset)) {
       void res.body?.cancel().catch(() => {});
       throw new FetchBackoffError(
-        "Electric subset expected electric-handle and a concrete electric-offset",
+        "Slipstream subset expected electric-handle and a concrete electric-offset",
         res.status
       );
     }
@@ -430,7 +430,7 @@ export class ShapeStream {
     const requestedHandle = url.searchParams.get("handle");
     if (requestedHandle && requestedHandle !== responseHandle) {
       void res.body?.cancel().catch(() => {});
-      throw new FetchBackoffError("Electric subset returned a different handle", res.status);
+      throw new FetchBackoffError("Slipstream subset returned a different handle", res.status);
     }
     const activeSchema = readResponseSchema(res) ??
       (!restarted && responseHandle === this.engine.currentHandle ? this.engine.currentSchema : undefined);
@@ -448,7 +448,7 @@ export class ShapeStream {
       payload = await res.json();
       if (!isSnapshotMetadata(payload?.metadata) || !Array.isArray(payload.data)) {
         throw new FetchBackoffError(
-          "Electric subset expected snapshot metadata and a data array",
+          "Slipstream subset expected snapshot metadata and a data array",
           res.status
         );
       }

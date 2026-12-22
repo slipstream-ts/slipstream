@@ -4,7 +4,7 @@
  *   npm run load                                   # 60s: 200 shapes, 400 clients, 100 tx/s
  *   npm run load -- --duration 1800 --check        # 30-minute soak, fail on leaks / errors
  *   npm run load -- --shapes 2000 --clients 1000 --rate 300 --rows-per-tx 5 --transport sse
- *   npm run load -- --target-url http://10.0.0.2:3000 --slot electric_ts_slot_default
+ *   npm run load -- --target-url http://10.0.0.2:3000 --slot slipstream_slot_default
  *   npm run load -- --out bench-results/load.json  # JSON report (comparable across runs)
  *
  * Uses an open-loop multi-connection Postgres writer pool (eliminates Coordinated Omission),

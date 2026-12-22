@@ -66,12 +66,12 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
       env: {
         ...process.env,
         DATABASE_URL: PG_URL,
-        ELECTRIC_INSECURE: "true",
+        SLIPSTREAM_INSECURE: "true",
         HOST: "127.0.0.1",
         PORT: String(port),
         SQLITE_PATH: path.join(dir, "shapes.sqlite"),
-        ELECTRIC_REPLICATION_SLOT: slot,
-        ELECTRIC_PUBLICATION_NAME: publication,
+        SLIPSTREAM_REPLICATION_SLOT: slot,
+        SLIPSTREAM_PUBLICATION_NAME: publication,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -113,7 +113,7 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
     admin = PostgresWireClient.fromUrl(PG_URL, false);
     await admin.connect();
     await admin.query(`CREATE SCHEMA "${schema}"`);
-    dir = mkdtempSync(path.join(tmpdir(), "electric-ts-restart-"));
+    dir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-restart-"));
     port = await freePort();
   });
 

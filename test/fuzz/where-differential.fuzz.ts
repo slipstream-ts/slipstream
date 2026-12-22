@@ -7,7 +7,7 @@
  * would see rows Postgres says don't belong in its shape (or miss rows that do).
  *
  * Clauses Postgres rejects (type errors, overflow) are skipped and counted; clauses Postgres
- * accepts but electric-ts fails to parse are reported as failures.
+ * accepts but slipstream-ts fails to parse are reported as failures.
  */
 
 import assert from "node:assert/strict";
@@ -66,7 +66,7 @@ async function cCollationDatabaseUrl(): Promise<string> {
 export const KNOWN_DIVERGENCES: Partial<GenFeatures> = {};
 
 /**
- * Clauses Postgres runs and electric-ts refuses with a 400 on purpose (documented limits). The
+ * Clauses Postgres runs and slipstream-ts refuses with a 400 on purpose (documented limits). The
  * generator produces few of them; any other refusal of a clause Postgres accepts is a failure.
  */
 const KNOWN_UNSUPPORTED = [
@@ -180,7 +180,7 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
           continue;
         }
         // The generator stays on the supported surface, so a clause refused for its types
-        // (also a 400 at creation) is one Postgres runs and electric-ts wrongly turns down.
+        // (also a 400 at creation) is one Postgres runs and slipstream-ts wrongly turns down.
         const typeProblems = compiled.typeProblems(relation);
         if (typeProblems.length > 0) {
           if (typeProblems.every((p) => KNOWN_UNSUPPORTED.some((re) => re.test(p)))) {
@@ -198,7 +198,7 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
         if (clause.bound) boundCompared++;
       } catch (err) {
         failures.push(
-          `#${i} electric-ts threw where Postgres accepted:\n  where: ${clause.electric}\n  params: ${JSON.stringify(clause.params)}\n  error: ${(err as Error).message}`
+          `#${i} slipstream-ts threw where Postgres accepted:\n  where: ${clause.electric}\n  params: ${JSON.stringify(clause.params)}\n  error: ${(err as Error).message}`
         );
         continue;
       }
@@ -207,7 +207,7 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
       if (missing.length || extra.length) {
         const sample = rows.find((r) => r.id === (missing[0] ?? extra[0]));
         failures.push(
-          `#${i} selection mismatch:\n  where: ${clause.electric}\n  params: ${JSON.stringify(clause.params)}\n  missing (PG matched, electric-ts did not): ${missing.join(",") || "-"}\n  extra (electric-ts matched, PG did not): ${extra.join(",") || "-"}\n  sample row: ${JSON.stringify(sample)}`
+          `#${i} selection mismatch:\n  where: ${clause.electric}\n  params: ${JSON.stringify(clause.params)}\n  missing (PG matched, slipstream-ts did not): ${missing.join(",") || "-"}\n  extra (slipstream-ts matched, PG did not): ${extra.join(",") || "-"}\n  sample row: ${JSON.stringify(sample)}`
         );
       }
     }

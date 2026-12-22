@@ -28,7 +28,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
           ordered: true,
           items: [
             "`SQLITE_PATH` (explicit file path, if set)",
-            "`ELECTRIC_STORAGE_DIR/shapes.sqlite`",
+            "`SLIPSTREAM_STORAGE_DIR/shapes.sqlite`",
             "`RAILWAY_VOLUME_MOUNT_PATH/shapes.sqlite`",
             "`/data/shapes.sqlite` (if `/data` is writable) or `./data/shapes.sqlite`",
           ],
@@ -49,7 +49,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "By default, the server checks the Postgres catalog at startup and every five seconds. This catches changes made while the server was offline or while a table had no writes, including added or removed columns, type changes, changes to primary-key membership or nullability, and renamed enum labels. Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to adjust the interval. Setting it to `0` disables both checks.",
+          text: "By default, the server checks the Postgres catalog at startup and every five seconds. This catches changes made while the server was offline or while a table had no writes, including added or removed columns, type changes, changes to primary-key membership or nullability, and renamed enum labels. Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to adjust the interval. Setting it to `0` disables both checks.",
         },
         {
           type: "paragraph",
@@ -69,7 +69,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "When your platform sends `SIGTERM` during a rolling deploy, Slipstream executes a clean drain sequence (bounded by `ELECTRIC_SHUTDOWN_TIMEOUT_MS`, default `20000` ms):",
+          text: "When your platform sends `SIGTERM` during a rolling deploy, Slipstream executes a clean drain sequence (bounded by `SLIPSTREAM_SHUTDOWN_TIMEOUT_MS`, default `20000` ms):",
         },
         {
           type: "list",
@@ -86,7 +86,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
           type: "callout",
           variant: "tip",
           title: "Avoid lock contention during overlapping deploys",
-          text: "If a new container starts slightly before the old one exits, `ELECTRIC_SQLITE_LOCK_TIMEOUT_MS` (default `60000` ms) lets the new instance wait cleanly for the old process to release `shapes.sqlite`.",
+          text: "If a new container starts slightly before the old one exits, `SLIPSTREAM_SQLITE_LOCK_TIMEOUT_MS` (default `60000` ms) lets the new instance wait cleanly for the old process to release `shapes.sqlite`.",
         },
         {
           type: "heading",
@@ -129,7 +129,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
             "**Raw Postgres Wire & Logical Replication**: Connects directly to PostgreSQL over TCP/TLS (`sslmode=require` supported) using the v3 wire protocol and `pgoutput` logical replication (`wal_level = logical`).",
             "**Non-Blocking Initial Snapshots**: When a client requests a new shape, initial snapshots run in bounded batches on worker threads (`WorkerSnapshotProvider`) so heavy first-time table loads never block live WAL ingestion or SSE heartbeats.",
             "**Persistent `node:sqlite` Shape Logs**: Shape metadata, handles, offsets, and compacted logs are stored in built-in `node:sqlite` (`shapes.sqlite`). Deploys and restarts resume cleanly without triggering `409 must-refetch` storms.",
-            "**In-Process Auth (`electric.auth.ts`)**: Optionally verifies Clerk, Better Auth, JWT, or session cookies right inside Slipstream and enforces fail-closed per-table row policies and allowed columns.",
+            "**In-Process Auth (`slipstream.auth.ts`)**: Optionally verifies Clerk, Better Auth, JWT, or session cookies right inside Slipstream and enforces fail-closed per-table row policies and allowed columns.",
             "**Native HTTP/2 & HTTP/1.1**: Serves `/v1/shape` over native `h2` (TLS), `h2c`, and HTTP/1.1, multiplexing hundreds of live long-poll or SSE streams onto a single connection.",
           ],
         },
@@ -200,7 +200,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
             "**Stateless fast-path**: Single-table `SELECT` queries without joins or aggregates bypass heavy IVM state completely and route WAL changes directly.",
             "**SQLite-backed DBSP state & hibernation**: Stateful `JOIN` and `GROUP BY` operator tables live in SQLite rather than V8 heap, and idle queries hibernate and evict automatically when clients disconnect.",
             "**O(1) algebraic aggregates & B-tree MIN/MAX**: `COUNT`, `SUM`, and `AVG` update in O(1); `MIN` and `MAX` maintain an O(log U) B-tree index.",
-            "**Predicate pushdown & equality routing**: `WHERE` filters (including RLS policies from `electric.auth.ts`) push down to base-table scans and index equality predicates for O(1) WAL routing.",
+            "**Predicate pushdown & equality routing**: `WHERE` filters (including RLS policies from `slipstream.auth.ts`) push down to base-table scans and index equality predicates for O(1) WAL routing.",
           ],
         },
         {

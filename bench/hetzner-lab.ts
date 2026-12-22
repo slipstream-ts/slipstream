@@ -5,7 +5,7 @@
  * `HCLOUD_TOKEN`. Spins up:
  *   1. Private Hetzner VPC network (`10.10.0.0/16`)
  *   2. VM 1 (`electric-sut`): tiny target box (`cx22` in EU by default, running
- *      512 MB / 1 vCPU capped `electric-ts` on :3001 and `electricsql/electric:latest` on :3002)
+ *      512 MB / 1 vCPU capped `slipstream-ts` on :3001 and `electricsql/electric:latest` on :3002)
  *   3. VM 2 (`electric-loadgen`): beefy 8-vCPU box (`cx42`/`cpx41`) running Postgres 17
  *      (`wal_level=logical`) + `bench:parity` / `bench:cliff` / `bench:edge` against VM 1
  *      over the private `10.10.0.x` network (zero public jitter, zero egress fees).
@@ -203,16 +203,16 @@ apt-get update -qq
 apt-get install -y -qq ca-certificates curl docker.io >/dev/null
 systemctl enable --now docker
 
-rm -rf /opt/electric-ts
-mkdir -p /opt/electric-ts
-tar -xzf /tmp/electric-ts.tar.gz -C /opt/electric-ts
-cd /opt/electric-ts
+rm -rf /opt/slipstream-ts
+mkdir -p /opt/slipstream-ts
+tar -xzf /tmp/slipstream-ts.tar.gz -C /opt/slipstream-ts
+cd /opt/slipstream-ts
 
-docker build -q -f deploy/fly.Dockerfile -t electric-ts:bench .
+docker build -q -f deploy/fly.Dockerfile -t slipstream-ts:bench .
 docker pull -q electricsql/electric:latest
 
-mkdir -p /var/lib/electric-ts-data /var/lib/electric-elixir-data
-docker rm -f electric-ts electric-elixir 2>/dev/null || true
+mkdir -p /var/lib/slipstream-ts-data /var/lib/electric-elixir-data
+docker rm -f slipstream-ts electric-elixir 2>/dev/null || true
 
 cat <<'CTLEOF' >/usr/local/bin/sut-ctl.sh
 #!/usr/bin/env bash
@@ -231,7 +231,7 @@ wait_health() {
     sleep 1
   done
   echo "SUT port \${port} failed healthcheck" >&2
-  docker logs --tail 40 "\$([ "\$port" = "3001" ] && echo electric-ts || echo electric-elixir)" >&2 || true
+  docker logs --tail 40 "\$([ "\$port" = "3001" ] && echo slipstream-ts || echo electric-elixir)" >&2 || true
   return 1
 }
 
@@ -239,24 +239,24 @@ case "\$cmd" in
   start)
     if [ "\$target" = "ts" ]; then
       docker rm -f electric-elixir 2>/dev/null || true
-      docker rm -f electric-ts 2>/dev/null || true
+      docker rm -f slipstream-ts 2>/dev/null || true
       if [ "\$flag" = "--clean" ]; then
-        rm -rf /var/lib/electric-ts-data/*
+        rm -rf /var/lib/slipstream-ts-data/*
       fi
-      docker run -d --name electric-ts --restart unless-stopped \
+      docker run -d --name slipstream-ts --restart unless-stopped \
         --memory=512m --memory-swap=512m --cpus=1.0 --ulimit nofile=65536:65536 \
         -p 3001:3000 \
-        -v /var/lib/electric-ts-data:/data \
+        -v /var/lib/slipstream-ts-data:/data \
         -e DATABASE_URL="postgresql://postgres:password@\${PG_IP}:5432/electric" \
-        -e ELECTRIC_INSECURE=true \
-        -e ELECTRIC_STORAGE_DIR=/data \
-        -e ELECTRIC_REPLICATION_SLOT=electric_ts_slot_parity \
-        -e ELECTRIC_PUBLICATION_NAME=electric_ts_pub_parity \
+        -e SLIPSTREAM_INSECURE=true \
+        -e SLIPSTREAM_STORAGE_DIR=/data \
+        -e SLIPSTREAM_REPLICATION_SLOT=slipstream_slot_parity \
+        -e SLIPSTREAM_PUBLICATION_NAME=slipstream_pub_parity \
         -e HOST=0.0.0.0 -e PORT=3000 \
-        electric-ts:bench >/dev/null
+        slipstream-ts:bench >/dev/null
       wait_health 3001
     elif [ "\$target" = "elixir" ]; then
-      docker rm -f electric-ts 2>/dev/null || true
+      docker rm -f slipstream-ts 2>/dev/null || true
       docker rm -f electric-elixir 2>/dev/null || true
       if [ "\$flag" = "--clean" ]; then
         rm -rf /var/lib/electric-elixir-data/*
@@ -274,18 +274,18 @@ case "\$cmd" in
         electricsql/electric:latest >/dev/null
       wait_health 3002
     elif [ "\$target" = "both" ]; then
-      docker rm -f electric-ts electric-elixir 2>/dev/null || true
-      docker run -d --name electric-ts --restart unless-stopped \
+      docker rm -f slipstream-ts electric-elixir 2>/dev/null || true
+      docker run -d --name slipstream-ts --restart unless-stopped \
         --memory=512m --memory-swap=512m --cpus=1.0 --ulimit nofile=65536:65536 \
         -p 3001:3000 \
-        -v /var/lib/electric-ts-data:/data \
+        -v /var/lib/slipstream-ts-data:/data \
         -e DATABASE_URL="postgresql://postgres:password@\${PG_IP}:5432/electric" \
-        -e ELECTRIC_INSECURE=true \
-        -e ELECTRIC_STORAGE_DIR=/data \
-        -e ELECTRIC_REPLICATION_SLOT=electric_ts_slot_parity \
-        -e ELECTRIC_PUBLICATION_NAME=electric_ts_pub_parity \
+        -e SLIPSTREAM_INSECURE=true \
+        -e SLIPSTREAM_STORAGE_DIR=/data \
+        -e SLIPSTREAM_REPLICATION_SLOT=slipstream_slot_parity \
+        -e SLIPSTREAM_PUBLICATION_NAME=slipstream_pub_parity \
         -e HOST=0.0.0.0 -e PORT=3000 \
-        electric-ts:bench >/dev/null
+        slipstream-ts:bench >/dev/null
       docker run -d --name electric-elixir --restart unless-stopped \
         --memory=512m --memory-swap=512m --cpus=1.0 --ulimit nofile=65536:65536 \
         -p 3002:3000 \
@@ -302,7 +302,7 @@ case "\$cmd" in
     fi
     ;;
   stats-start)
-    cname="\$([ "\$target" = "ts" ] && echo electric-ts || echo electric-elixir)"
+    cname="\$([ "\$target" = "ts" ] && echo slipstream-ts || echo electric-elixir)"
     logfile="\${3:-/tmp/sut-stats.log}"
     rm -f "\$logfile" /tmp/sut-stats.pid
     nohup bash -c 'while true; do docker stats --no-stream --format "{{.MemUsage}}\\t{{.CPUPerc}}\\t{{.MemPerc}}" "\$1" >>"\$2" 2>/dev/null || true; sleep 2; done' _ "\$cname" "\$logfile" </dev/null >/dev/null 2>&1 &
@@ -388,10 +388,10 @@ for i in $(seq 1 40); do
 done
 docker exec pg-bench pg_isready -U postgres -d electric
 
-rm -rf /opt/electric-ts
-mkdir -p /opt/electric-ts
-tar -xzf /tmp/electric-ts.tar.gz -C /opt/electric-ts
-cd /opt/electric-ts
+rm -rf /opt/slipstream-ts
+mkdir -p /opt/slipstream-ts
+tar -xzf /tmp/slipstream-ts.tar.gz -C /opt/slipstream-ts
+cd /opt/slipstream-ts
 npm ci --silent
 mkdir -p bench-results
 `;
@@ -400,7 +400,7 @@ mkdir -p bench-results
 function benchmarkRunScript(plan: HetznerLabPlan, sutPrivateIp: string): string {
   const cmds: string[] = [
     "set -euo pipefail",
-    "cd /opt/electric-ts",
+    "cd /opt/slipstream-ts",
     'export DATABASE_URL="postgresql://postgres:password@127.0.0.1:5432/electric"',
   ];
 
@@ -416,7 +416,7 @@ function benchmarkRunScript(plan: HetznerLabPlan, sutPrivateIp: string): string 
   }
   if (plan.mode === "edge" || plan.mode === "all") {
     cmds.push(
-      `npm run bench:edge -- --eval bulk-tx --target-url http://${sutPrivateIp}:3001 --slot electric_ts_slot_parity --sizes 10000,50000 --clients 100 --out bench-results/edge-bulk-tx.json`
+      `npm run bench:edge -- --eval bulk-tx --target-url http://${sutPrivateIp}:3001 --slot slipstream_slot_parity --sizes 10000,50000 --clients 100 --out bench-results/edge-bulk-tx.json`
     );
     cmds.push(
       `npm run bench:edge -- --eval herd --target-url http://${sutPrivateIp}:3001 --clients 200 --shapes 100 --out bench-results/edge-herd.json`
@@ -433,7 +433,7 @@ async function main(): Promise<void> {
       location: { type: "string", default: "ash" },
       "sut-type": { type: "string" },
       "loadgen-type": { type: "string" },
-      repo: { type: "string", default: "https://github.com/WattsBros/electric-ts.git" },
+      repo: { type: "string", default: "https://github.com/WattsBros/slipstream-ts.git" },
       branch: { type: "string", default: "HEAD" },
       "out-dir": { type: "string", default: "bench-results/hetzner" },
       "keep-sut": { type: "boolean", default: false },
@@ -456,7 +456,7 @@ async function main(): Promise<void> {
       "## Hetzner 2-VM Performance Lab Plan",
       "",
       `- **Location:** \`${plan.location}\` (network zone: \`${plan.networkZone}\`)`,
-      `- **VM 1 (SUT, 512MB/1vCPU cgroup):** \`${plan.sutType}\` (runs \`electric-ts\` :3001 + \`electricsql/electric:latest\` :3002)`,
+      `- **VM 1 (SUT, 512MB/1vCPU cgroup):** \`${plan.sutType}\` (runs \`slipstream-ts\` :3001 + \`electricsql/electric:latest\` :3002)`,
       `- **VM 2 (Postgres 17 + Load Gen):** \`${plan.loadgenType}\``,
       `- **Repo / Branch:** \`${plan.repoUrl}\` @ \`${plan.branch}\``,
       `- **Mode:** \`${plan.mode}\`${plan.mode === "cliff" || plan.mode === "all" ? ` (axis=\`${plan.axis}\`)` : ""}`,
@@ -550,7 +550,7 @@ async function main(): Promise<void> {
     await Promise.all([waitForSsh(lgPubIp, privKey), waitForSsh(sutPubIp, privKey)]);
 
     // Upload tracked git archive directly via SCP so private repos need no GitHub token on VMs
-    const tarball = path.join(keyDir, "electric-ts.tar.gz");
+    const tarball = path.join(keyDir, "slipstream-ts.tar.gz");
     console.error(`[hetzner] archiving git ref "${plan.branch}" and uploading to both VMs...`);
     execFileSync("git", ["archive", "--format=tar.gz", "-o", tarball, plan.branch], { stdio: "inherit" });
     for (const host of [lgPubIp, sutPubIp]) {
@@ -564,7 +564,7 @@ async function main(): Promise<void> {
           "-o",
           "UserKnownHostsFile=/dev/null",
           tarball,
-          `root@${host}:/tmp/electric-ts.tar.gz`,
+          `root@${host}:/tmp/slipstream-ts.tar.gz`,
         ],
         { encoding: "utf8" }
       );
@@ -576,7 +576,7 @@ async function main(): Promise<void> {
     console.error(`[hetzner] bootstrapping Postgres 17 + Node 24 on LoadGen...`);
     sshRun(lgPubIp, privKey, loadgenSetupScript());
 
-    console.error(`[hetzner] bootstrapping 512MB electric-ts + Elixir Electric containers on SUT...`);
+    console.error(`[hetzner] bootstrapping 512MB slipstream-ts + Elixir Electric containers on SUT...`);
     sshRun(sutPubIp, privKey, sutSetupScript(lgPrivIp));
 
     const outDir = path.resolve(a["out-dir"]);
@@ -596,7 +596,7 @@ async function main(): Promise<void> {
         target: "ts" | "elixir";
         cmd: string;
       }
-      const baseEnv = 'ulimit -n 65536 2>/dev/null || true; cd /opt/electric-ts && export DATABASE_URL="postgresql://postgres:password@127.0.0.1:5432/electric"';
+      const baseEnv = 'ulimit -n 65536 2>/dev/null || true; cd /opt/slipstream-ts && export DATABASE_URL="postgresql://postgres:password@127.0.0.1:5432/electric"';
       const tsUrl = `http://${sutPrivIp}:3001`;
       const elUrl = `http://${sutPrivIp}:3002`;
       const phases: MatrixPhase[] = [
@@ -654,11 +654,11 @@ async function main(): Promise<void> {
 
       sutStatsSummary = {};
       for (const phase of phases) {
-        const cname = phase.target === "ts" ? "electric-ts" : "electric-elixir";
-        const slot = phase.target === "ts" ? "electric_ts_slot_parity" : "electric_slot_parity";
+        const cname = phase.target === "ts" ? "slipstream-ts" : "electric-elixir";
+        const slot = phase.target === "ts" ? "slipstream_slot_parity" : "electric_slot_parity";
         console.error(`\n[hetzner] === Phase ${phase.id} (isolated ${cname}) ===`);
         // Stop idle container, drop old PG replication slot, start fresh clean target container
-        sshRun(sutPubIp, privKey, "docker rm -f electric-ts electric-elixir 2>/dev/null || true", 60_000);
+        sshRun(sutPubIp, privKey, "docker rm -f slipstream-ts electric-elixir 2>/dev/null || true", 60_000);
         sshRun(
           lgPubIp,
           privKey,
@@ -702,7 +702,7 @@ async function main(): Promise<void> {
         "-o",
         "UserKnownHostsFile=/dev/null",
         "-r",
-        `root@${lgPubIp}:/opt/electric-ts/bench-results/.`,
+        `root@${lgPubIp}:/opt/slipstream-ts/bench-results/.`,
         outDir,
       ],
       { stdio: "inherit" }

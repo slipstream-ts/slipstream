@@ -1,5 +1,5 @@
 /**
- * Security regression tests for the in-process auth hook (`electric.auth.ts`).
+ * Security regression tests for the in-process auth hook (`slipstream.auth.ts`).
  *
  * Every test here is an attack by an authenticated, low-privilege end user of an
  * app that scopes rows with `andWhere`, or a hook mistake that must fail closed.
@@ -11,10 +11,10 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { defineAuth, type ElectricAuthConfig } from "../src/http/auth.ts";
+import { defineAuth, type SlipstreamAuthConfig } from "../src/http/auth.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { SqlSyntaxError, tokenizeWhereClause } from "../src/where/lexer.ts";
@@ -58,10 +58,10 @@ const scopeByUser = defineAuth(async ({ request, shape }) => {
 });
 
 async function startMockServer(
-  auth: ElectricAuthConfig,
+  auth: SlipstreamAuthConfig,
   extra: Record<string, unknown> = {}
-): Promise<RunningElectricServer> {
-  return startElectricServer({
+): Promise<RunningSlipstreamServer> {
+  return startServer({
     listenHttp: false,
     auth,
     snapshotProvider: {
@@ -120,7 +120,7 @@ describe(
     const slotName = `rv12_slot_${tag}`;
     const publicationName = `rv12_pub_${tag}`;
     let admin: PostgresWireClient;
-    let server: RunningElectricServer;
+    let server: RunningSlipstreamServer;
 
     before(async () => {
       admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -134,7 +134,7 @@ describe(
         CREATE TABLE "${schema}".secrets (id INT PRIMARY KEY, token TEXT);
         INSERT INTO "${schema}".secrets VALUES (1, 'sk_live_abc');
       `);
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: LIVE_PG_URL,
@@ -370,7 +370,7 @@ describe("Auth hook: unexpected return values fail closed", () => {
   for (const [label, value] of cases) {
     it(`does not serve the unscoped shape when the hook returns ${label}`, async () => {
       const server = await startMockServer(
-        (async () => value) as unknown as ElectricAuthConfig
+        (async () => value) as unknown as SlipstreamAuthConfig
       );
       const origError = console.error;
       console.error = () => {};
@@ -394,7 +394,7 @@ describe("Auth hook: unexpected return values fail closed", () => {
   it("still allows `true`, `undefined`, `null` and an empty transform", async () => {
     for (const value of [true, undefined, null, {}]) {
       const server = await startMockServer(
-        (async () => value) as unknown as ElectricAuthConfig
+        (async () => value) as unknown as SlipstreamAuthConfig
       );
       try {
         const res = await server.handler(new Request(shapeUrl(server.url, {})));
@@ -479,7 +479,7 @@ describe("Auth hook: unexpected return values fail closed", () => {
         headers: new Map(),
         body: null,
       })) as unknown as NonNullable<
-        Exclude<ElectricAuthConfig, (...args: never[]) => unknown>["onRequest"]
+        Exclude<SlipstreamAuthConfig, (...args: never[]) => unknown>["onRequest"]
       >,
     });
     const origError = console.error;
@@ -525,9 +525,9 @@ describe("Auth hook: CORS and startup", () => {
     }
   });
 
-  it("the CLI still requires ELECTRIC_SECRET when the auth file has no `shape` hook", () => {
+  it("the CLI still requires SLIPSTREAM_SECRET when the auth file has no `shape` hook", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-auth-cli-"));
-    const authFile = path.join(tmpDir, "electric.auth.ts");
+    const authFile = path.join(tmpDir, "slipstream.auth.ts");
     // Only a custom route: nothing in this file authorizes /v1/shape.
     writeFileSync(
       authFile,
@@ -544,12 +544,12 @@ describe("Auth hook: CORS and startup", () => {
         ...process.env,
         // Unroutable on purpose: the process must exit before it tries to connect.
         DATABASE_URL: "postgresql://nobody:nothing@127.0.0.1:1/none",
-        ELECTRIC_STORAGE_DIR: tmpDir,
+        SLIPSTREAM_STORAGE_DIR: tmpDir,
         PORT: "3429",
       };
-      delete env.ELECTRIC_SECRET;
-      delete env.ELECTRIC_INSECURE;
-      delete env.ELECTRIC_AUTH;
+      delete env.SLIPSTREAM_SECRET;
+      delete env.SLIPSTREAM_INSECURE;
+      delete env.SLIPSTREAM_AUTH;
       const cli = path.resolve(import.meta.dirname, "../src/cli.ts");
       const run = spawnSync(process.execPath, [cli, "--auth", authFile], {
         env,
@@ -562,7 +562,7 @@ describe("Auth hook: CORS and startup", () => {
         1,
         `expected exit 1, got status=${run.status} signal=${run.signal}\nstdout: ${run.stdout}\nstderr: ${run.stderr}`
       );
-      assert.match(run.stderr, /ELECTRIC_SECRET/);
+      assert.match(run.stderr, /SLIPSTREAM_SECRET/);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -652,7 +652,7 @@ describe("Auth hook: CORS and startup", () => {
     }
   });
 
-  it("allows an onDelete hook to authorize DELETE requests without a shape hook when ELECTRIC_SECRET protects reads", async () => {
+  it("allows an onDelete hook to authorize DELETE requests without a shape hook when SLIPSTREAM_SECRET protects reads", async () => {
     const server = await startMockServer(
       defineAuth({
         async onDelete({ request }) {
@@ -662,7 +662,7 @@ describe("Auth hook: CORS and startup", () => {
       { secret: "read-secret-123" }
     );
     try {
-      // Reads still require ELECTRIC_SECRET because there is no `shape` hook
+      // Reads still require SLIPSTREAM_SECRET because there is no `shape` hook
       const unauthRead = await server.handler(
         new Request(shapeUrl(server.url, {}))
       );
@@ -680,7 +680,7 @@ describe("Auth hook: CORS and startup", () => {
       );
       assert.equal(deniedDel.status, 403);
 
-      // Admin-authorized DELETE succeeds via `onDelete` without needing ELECTRIC_SECRET
+      // Admin-authorized DELETE succeeds via `onDelete` without needing SLIPSTREAM_SECRET
       const okDel = await server.handler(
         new Request(shapeUrl(server.url, { handle }), {
           method: "DELETE",
@@ -717,7 +717,7 @@ describe("Auth hook: CORS and startup", () => {
       ],
     };
     const makeServer = () =>
-      startElectricServer({
+      startServer({
         listenHttp: false,
         sqlitePath,
         auth: defineAuth(async () => ({
@@ -761,13 +761,13 @@ describe("Auth hook: CORS and startup", () => {
     }
   });
 
-  it("validates auth/authFile before opening SQLite or background resources in startElectricServer", async () => {
+  it("validates auth/authFile before opening SQLite or background resources in startServer", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-auth-startup-"));
     const sqlitePath = path.join(tmpDir, "should-not-exist.sqlite");
     try {
       await assert.rejects(
         () =>
-          startElectricServer({
+          startServer({
             listenHttp: false,
             sqlitePath,
             authFile: path.join(tmpDir, "missing.auth.ts"),
@@ -785,7 +785,7 @@ describe("Auth hook: CORS and startup", () => {
         "SQLite file must not be created when authFile validation fails"
       );
       // After the failed startup, starting with the same sqlitePath succeeds immediately with no leaked lock
-      const okServer = await startElectricServer({
+      const okServer = await startServer({
         listenHttp: false,
         sqlitePath,
         sqliteLockTimeoutMs: 50,

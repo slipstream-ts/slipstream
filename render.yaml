@@ -2,7 +2,7 @@
 #Note: Uses Render's `starter` plan (always-on 24/7, never spins down like free tier)
 services:
   - type: web
-    name: electric-ts
+    name: slipstream-ts
     runtime: node
     plan: starter
     numInstances: 1
@@ -11,7 +11,7 @@ services:
     healthCheckPath: /v1/health
     maxShutdownDelaySeconds: 30
     disk:
-      name: electric-data
+      name: slipstream-data
       mountPath: /data
       sizeGB: 3
     envVars:
@@ -21,9 +21,9 @@ services:
         value: "0.0.0.0"
       - key: PORT
         value: "3000"
-      - key: ELECTRIC_STORAGE_DIR
+      - key: SLIPSTREAM_STORAGE_DIR
         value: "/data"
-      - key: ELECTRIC_SECRET
+      - key: SLIPSTREAM_SECRET
         generateValue: true
       - key: DATABASE_URL
         sync: false

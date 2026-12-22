@@ -1,5 +1,5 @@
 /**
- * Fault injection: electric-ts is SIGKILLed (OOM kill / power cut) while WAL is flowing, then
+ * Fault injection: slipstream-ts is SIGKILLed (OOM kill / power cut) while WAL is flowing, then
  * restarted on the same SQLite file and replication slot.
  *
  * Clients keep following over real HTTP throughout. After the last restart they must converge

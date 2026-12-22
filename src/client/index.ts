@@ -50,10 +50,10 @@ export {
 export {
   computeLiveQueryHookKey,
   computeShapeHookKey,
-  createElectricReactHooks,
+  createSlipstreamReactHooks,
   preloadLiveQuery,
   preloadShape,
-  type ElectricReactHooks,
+  type SlipstreamReactHooks,
   type MinimalReactRuntime,
   type PreloadOptions,
   type ShapeSnapshot,
