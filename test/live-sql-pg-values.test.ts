@@ -1544,6 +1544,40 @@ const ANSWERED: string[] = [
     "array_length(ARRAY[[i, j]], 0)", "array_length(ARRAY[i, j], 2)", "(ARRAY[[i, 2], [3, 0.5]])[1][1] / 2",
     "cardinality(ARRAY[[a, p], [p, a]])", "array_length(ARRAY[[d, d]], 2)", "cardinality(ARRAY[ARRAY[s, c], ARRAY[c, s]])",
   ].map(value),
+  // DISTINCT in a collecting aggregate: Postgres finds duplicates by sorting, so the values come
+  // in ascending order with one NULL last, whatever their type.
+  ...[
+    "array_agg(DISTINCT i)::text", "array_agg(DISTINCT big)::text", "array_agg(DISTINCT f)::text", "array_agg(DISTINCT d)::text",
+    "array_agg(DISTINCT ts)::text", "array_agg(DISTINCT tz)::text", "array_agg(DISTINCT iv)::text", "array_agg(DISTINCT flag)::text",
+    "array_agg(DISTINCT c)::text", "string_agg(DISTINCT c, ',')", "jsonb_agg(DISTINCT i)::text", "jsonb_agg(DISTINCT f)::text",
+    "array_agg(DISTINCT i ORDER BY i DESC)::text", "(array_agg(DISTINCT n) FILTER (WHERE id < 4))::text", "array_agg(DISTINCT i / 2.0)::text",
+    "array_agg(DISTINCT coalesce(i, 0.5))::text", "string_agg(DISTINCT i::text, '-')", "array_agg(DISTINCT r)::text",
+  ].map(grouped),
+  "SELECT array_agg(DISTINCT i)::text AS v, array_agg(DISTINCT a::float8)::text AS w, jsonb_agg(DISTINCT big)::text AS x, count(DISTINCT iv) AS y FROM t",
+  "SELECT array_agg(DISTINCT u)::text AS v, array_agg(DISTINCT tm)::text AS w, array_agg(DISTINCT bt)::text AS x, array_agg(DISTINCT by)::text AS y FROM k",
+  // ntile takes an integer, a quoted one too; a NULL count gives NULLs.
+  "SELECT id, ntile(2) OVER (ORDER BY id) AS a, ntile(NULL) OVER (ORDER BY id) AS b, ntile('3') OVER (ORDER BY id) AS c, ntile(2000000000) OVER (ORDER BY id) AS e FROM t",
+  "SELECT id, ntile(n) OVER (PARTITION BY id) AS v, ntile(2::smallint) OVER (ORDER BY id) AS w FROM t WHERE n > 0",
+  // BETWEEN SYMMETRIC with a NULL bound is unknown unless the other bound already decides it.
+  ...[
+    "i BETWEEN SYMMETRIC NULL AND 3", "i NOT BETWEEN SYMMETRIC 3 AND NULL", "a BETWEEN SYMMETRIC p AND i", "a NOT BETWEEN SYMMETRIC big AND NULL",
+    "c BETWEEN SYMMETRIC 'c' AND 'B'", "d BETWEEN SYMMETRIC '2030-01-01' AND '2020-01-01'", "iv BETWEEN SYMMETRIC '2 days' AND '1 hour'",
+    "f BETWEEN SYMMETRIC 'NaN' AND 0", "big BETWEEN SYMMETRIC 9007199254740993 AND i", "i BETWEEN SYMMETRIC j AND NULL",
+    "ts NOT BETWEEN SYMMETRIC d AND NULL", "a BETWEEN SYMMETRIC NULL AND NULL",
+  ].map(value),
+  filter("i NOT BETWEEN SYMMETRIC j AND NULL"),
+  filter("(a BETWEEN SYMMETRIC NULL AND p) IS NULL"),
+  // A NULL array element equals nothing, also in an array that an expression builds.
+  ...[
+    "ia @> ARRAY[NULL]::int[]", "ia @> '{1,NULL}'", "ia && ARRAY[NULL]::int[]", "ia && ARRAY[NULL, 1]", "ia <@ ia", "ia <@ ARRAY[1, 2, NULL]",
+    "ia @> '{}'", "(ia || NULL::int) <@ (ia || NULL::int)", "(ia || NULL::int) && ia", "coalesce(ia, ARRAY[NULL]::int[]) <@ ARRAY[1, 2, 3]",
+    "ia[1:2] <@ ARRAY[1, 2, 3]", "ta @> ARRAY[NULL]::text[]", "na <@ (na || NULL::numeric)", "jb @> '[null]'", "ua <@ (NULL::uuid || ua)",
+  ].map(kValue),
+  // A shift keeps the type of its left side: a smallint wraps at 16 bits, a bigint at 64.
+  ...[
+    "(i % 100)::smallint << 14", "(i % 100)::smallint >> 1", "((i % 100)::smallint << 10) + 1", "(i % 100)::smallint << 20", "big << 70", "big >> 65",
+    "1::bigint << 63", "i << 33", "i >> 33", "coalesce((i % 100)::smallint << 9, 0) + 32767",
+  ].map(value),
   // Window aggregates over a frame that starts at the first row are computed in one pass,
   // with the types and the exact sums of the aggregates themselves.
   ...[
@@ -1757,6 +1791,12 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("greatest(i::smallint, 5::smallint) + 32767::smallint"), /smallint out of range/],
   // The rows of an array of arrays have the same dimensions, and six dimensions are the most.
   [value("ARRAY[[[[[[[i]]]]]]]::text"), /number of array dimensions \(7\) exceeds the maximum allowed \(6\)/],
+  // ntile has no bigint, numeric or float8 form.
+  [value("ntile(0) OVER (ORDER BY id)"), /argument of ntile must be greater than zero/],
+  [value("ntile(coalesce(big, 2)) OVER (ORDER BY id)"), /function ntile\(bigint\) does not exist/],
+  [value("ntile(2.5) OVER (ORDER BY id)"), /function ntile\(numeric\) does not exist/],
+  [value("ntile(coalesce(f, 2)) OVER (ORDER BY id)"), /function ntile\(double precision\) does not exist/],
+  [value("ntile('x') OVER (ORDER BY id)"), /invalid input syntax for type integer/],
   [value("ARRAY[[i, j], [1]]::text"), /multidimensional arrays must have array expressions with matching dimensions/],
   [kValue("ARRAY[ia, na]::text"), /multidimensional arrays must have array expressions with matching dimensions/],
   [kValue("ARRAY[ia, NULL]::text"), /multidimensional arrays must have array expressions with matching dimensions/],
@@ -1777,6 +1817,8 @@ const SUITES: Record<string, Suite> = {
       top("s DESC NULLS LAST LIMIT 3"),
       grouped("min(s)"),
       grouped("max(s)"),
+      grouped("array_agg(DISTINCT s)::text"),
+      "SELECT string_agg(DISTINCT s, ',') AS v FROM t",
       "SELECT id, s FROM t ORDER BY s",
       // COLLATE "default" is the database's collation, which orders by code point here.
       value(`s COLLATE "default" < 'b'`),
@@ -1809,6 +1851,8 @@ const SUITES: Record<string, Suite> = {
       top(`s COLLATE "C" DESC NULLS LAST LIMIT 3`),
       grouped("min(c)"),
       grouped(`max(s COLLATE "C")`),
+      grouped("array_agg(DISTINCT c)::text"),
+      `SELECT string_agg(DISTINCT s COLLATE "C", ',') AS v, array_agg(DISTINCT s COLLATE "C")::text AS w FROM t`,
       "SELECT id, c FROM t ORDER BY c",
       ...DERIVED_COLUMN_CASES,
       // A computed time, bytea value or bit string is not text: its order needs no collation.
@@ -1834,6 +1878,9 @@ const SUITES: Record<string, Suite> = {
       [top("s DESC NULLS LAST LIMIT 3"), /collation/],
       [grouped("min(s)"), /collation/],
       [grouped("max(s)"), /collation/],
+      // DISTINCT in a collecting aggregate sorts its values.
+      ["SELECT array_agg(DISTINCT s)::text AS v FROM t", /collation/],
+      ["SELECT string_agg(DISTINCT s, ',') AS v FROM t", /collation/],
       [value("greatest(s, 'b')"), /collation/],
       ["SELECT id, s FROM t ORDER BY s", /collation/],
       // COLLATE "default" names the database's collation, also on a column declared "C".

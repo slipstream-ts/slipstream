@@ -2798,7 +2798,7 @@ const MAX_ARRAY_DIMENSIONS = 6;
  * as text (`ARRAY[ia, '{7,8,9}']`) and is read in place.
  */
 function arrayOfArraysIsEmpty(nodes: readonly Node[], values: unknown[], layout: RowLayout): boolean {
-  const isArrayNode = (n: Node) => isSqlArrayNode(n, layout);
+  const isArrayNode = (n: Node) => isArrayValuedNode(n, layout);
   const first = nodes.findIndex(isArrayNode);
   if (first < 0) return false;
   // The elements of a jsonb[] can be JS arrays as well, so its dimensions are not counted.
@@ -2860,13 +2860,13 @@ function sqlArrayDimensions(v: unknown[], node: Node | undefined, layout: RowLay
       firstNode !== undefined && Array.isArray(firstValue) && !isJsonTypedExpr(firstNode, layout)
         ? sqlArrayDimensions(firstValue, firstNode, layout)
         : [];
-    return [v.length, ...(inner.length > 0 && isSqlArrayNode(firstNode!, layout) ? inner : [])];
+    return [v.length, ...(inner.length > 0 && isArrayValuedNode(firstNode!, layout) ? inner : [])];
   }
   return isSqlArrayExpr(node, layout) && !isJsonTypedExpr(node, layout) ? sqlArrayShape(v) : [v.length];
 }
 
-/** An `ARRAY[...]`, or an expression that says it is an SQL array. */
-function isSqlArrayNode(node: Node, layout: RowLayout): boolean {
+/** An `ARRAY[...]`, or an expression whose type says it is an SQL array. */
+function isArrayValuedNode(node: Node, layout: RowLayout): boolean {
   return ("A_ArrayExpr" in node && !!node.A_ArrayExpr) || isSqlArrayExpr(node, layout);
 }
 
@@ -3455,33 +3455,30 @@ function evalAExpr(
     let val = evalSqlExpr(expr.lexpr, tuple, ctx);
     val = readAsOperandOf(val, expr.lexpr, items[0], ctx.layout);
     val = readAsOperandOf(val, expr.lexpr, items[1], ctx.layout);
-    let lo = readAsOperandOf(evalSqlExpr(items[0], tuple, ctx), items[0], expr.lexpr, ctx.layout);
-    let hi = readAsOperandOf(evalSqlExpr(items[1], tuple, ctx), items[1], expr.lexpr, ctx.layout);
+    const lo = readAsOperandOf(evalSqlExpr(items[0], tuple, ctx), items[0], expr.lexpr, ctx.layout);
+    const hi = readAsOperandOf(evalSqlExpr(items[1], tuple, ctx), items[1], expr.lexpr, ctx.layout);
     const isSym =
       kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
     if (typeof val === "string" && (typeof lo === "string" || typeof hi === "string")) {
       checkTextOrderForNodes(ctx, [expr.lexpr, items[0], items[1]], "BETWEEN");
     }
-    if (
-      isSym &&
-      lo !== null &&
-      lo !== undefined &&
-      hi !== null &&
-      hi !== undefined &&
-      sqlCompareNonNull(lo, hi) > 0
-    ) {
-      [lo, hi] = [hi, lo];
+    const within = (low: unknown, lowNode: Node | undefined, high: unknown, highNode: Node | undefined): boolean | null => {
+      const ge =
+        (expr.lexpr && lowNode ? jsonbComparison(">=", val, low, expr.lexpr, lowNode, ctx) : undefined) ??
+        sqlCompareTriBool(">=", val, low);
+      const le =
+        (expr.lexpr && highNode ? jsonbComparison("<=", val, high, expr.lexpr, highNode, ctx) : undefined) ??
+        sqlCompareTriBool("<=", val, high);
+      if (ge === false || le === false) return false;
+      return ge === null || le === null ? null : true;
+    };
+    let between = within(lo, items[0], hi, items[1]);
+    if (isSym && between !== true) {
+      // SYMMETRIC is `within(lo, hi) OR within(hi, lo)`. With a NULL bound the order of
+      // the bounds is unknown, so one false side does not make the whole false.
+      const swapped = within(hi, items[1], lo, items[0]);
+      between = swapped === true ? true : between === null || swapped === null ? null : false;
     }
-    const ge =
-      (expr.lexpr && items[0] ? jsonbComparison(">=", val, lo, expr.lexpr, items[0], ctx) : undefined) ??
-      sqlCompareTriBool(">=", val, lo);
-    const le =
-      (expr.lexpr && items[1] ? jsonbComparison("<=", val, hi, expr.lexpr, items[1], ctx) : undefined) ??
-      sqlCompareTriBool("<=", val, hi);
-    let between: boolean | null;
-    if (ge === false || le === false) between = false;
-    else if (ge === null || le === null) between = null;
-    else between = true;
 
     const negated =
       kind === "AEXPR_NOT_BETWEEN" || kind === "AEXPR_NOT_BETWEEN_SYM";
@@ -3681,6 +3678,17 @@ function evalAExpr(
     if (kind === "array") return concatArrayOperands(lNull ? [] : l, rNull ? [] : r, expr.lexpr, expr.rexpr, ctx.layout);
     return concatArrayOperands(lNull ? null : l, rNull ? null : r, expr.lexpr, expr.rexpr, ctx.layout);
   }
+  if ((opName === "@>" || opName === "<@") && Array.isArray(l) && Array.isArray(r)) {
+    // A NULL array element equals nothing, so an array that has one is contained in no
+    // array. A jsonb array is also held as a JS array, but there null does equal null.
+    const contained = opName === "@>" ? r : l;
+    if (
+      contained.some((item) => item === null || item === undefined) &&
+      (isSqlArrayNode(expr.lexpr, ctx) || isSqlArrayNode(expr.rexpr, ctx))
+    ) {
+      return false;
+    }
+  }
   return evalBinaryOperator(
     opName,
     l,
@@ -3688,7 +3696,8 @@ function evalAExpr(
     typeof l === "number" &&
       typeof r === "number" &&
       isStaticInt2(expr.lexpr, ctx.layout) &&
-      isStaticInt2(expr.rexpr, ctx.layout)
+      // A shift keeps the type of its left side: `smallint << integer` is a smallint.
+      (opName === "<<" || opName === ">>" || isStaticInt2(expr.rexpr, ctx.layout))
   );
 }
 
@@ -4451,6 +4460,41 @@ function jsonbCompareValues(
   }
 }
 
+/** Whether all non-NULL values are numbers, all are strings, all booleans, or all timestamps. */
+function isOneScalarKind(items: Array<{ val: unknown }>): boolean {
+  let kind: string | undefined;
+  for (const { val } of items) {
+    if (val === null || val === undefined) continue;
+    let own: string = typeof val;
+    if (own === "bigint" || val instanceof PgNumeric || val instanceof SqlFloat) own = "number";
+    if (val instanceof SqlTimestamp || val instanceof Date) own = "timestamp";
+    else if (val instanceof SqlInterval) own = "interval";
+    else if (own !== "number" && own !== "string" && own !== "boolean") return false;
+    kind ??= own;
+    if (own !== kind) return false;
+  }
+  return true;
+}
+
+/** Whether an expression is known to be a SQL array (`int[]`), as opposed to a jsonb array. */
+function isSqlArrayNode(node: Node | undefined, ctx: EvalContext): boolean {
+  if (!node) return false;
+  if ("A_ArrayExpr" in node) return true;
+  if ("SubLink" in node) return node.SubLink?.subLinkType === "ARRAY_SUBLINK";
+  if ("TypeCast" in node && (node.TypeCast?.typeName?.arrayBounds?.length ?? 0) > 0) return true;
+  if ("FuncCall" in node && node.FuncCall) {
+    if (extractQualifiedNameLast(node.FuncCall.funcname).toLowerCase() === "array_agg") return true;
+  }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const names = extractStringList(node.ColumnRef.fields);
+    const resolved = ctx.layout.resolve(names[names.length - 2], names[names.length - 1] ?? "");
+    if (resolved.kind !== "local" && resolved.kind !== "outer") return false;
+    return /^_|\[\]$/.test(resolved.typeName ?? "");
+  }
+  // What is computed from arrays: `ia || 1`, `coalesce(ia, ARRAY[0])`, a slice.
+  return isSqlArrayExpr(node, ctx.layout);
+}
+
 function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): unknown {
   const cmpOp = normalizeComparisonOp(op);
   if (cmpOp) {
@@ -4600,7 +4644,10 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
     case "&&": {
       if (Array.isArray(l) && Array.isArray(r)) {
         const lSet = new Set(l.map(canonicalValueKey));
-        return r.some((item) => lSet.has(canonicalValueKey(item)));
+        // Arrays only (jsonb has no &&): a NULL element overlaps nothing.
+        return r.some(
+          (item) => item !== null && item !== undefined && lSet.has(canonicalValueKey(item))
+        );
       }
       return false;
     }
@@ -5185,13 +5232,25 @@ export function evaluateAggregateCall(
   if (isDistinct) {
     const seen = new Set<string>();
     const deduped: Array<{ val: unknown; tuple: TupleValues }> = [];
+    const collects = /^(array|json|jsonb|string)_agg$/.test(fnName);
     for (const item of values) {
-      if (item.val === null || item.val === undefined) continue;
+      // The collecting aggregates keep one NULL; the others skip NULLs in any case.
+      if (!collects && (item.val === null || item.val === undefined)) continue;
       const k = canonicalValueKey(item.val);
       if (!seen.has(k)) {
         seen.add(k);
         deduped.push(item);
       }
+    }
+    // PostgreSQL finds duplicates by sorting, so without an ORDER BY of its own the result
+    // is in ascending order, NULL last. jsonb values of several kinds have an order of
+    // their own, which the comparison here does not know: they stay as they came.
+    if (collects && orderNodes.length === 0 && isOneScalarKind(deduped)) {
+      // Text sorts by the collation, which is only known here when it is byte order.
+      if (deduped.filter((item) => typeof item.val === "string").length > 1) {
+        checkTextOrderForNodes(ctx, [firstArg], `${fnName}(DISTINCT)`);
+      }
+      deduped.sort((x, y) => sqlCompareTotalOrder(x.val, y.val));
     }
     values = deduped;
   }
@@ -5503,12 +5562,25 @@ export function evaluateWindowCallForPartition(
       return Array.from({ length: n }, (_, i) => new SqlFloat((peerEnd[i]! + 1) / n));
     case "ntile": {
       const bucketsRaw = evalSqlExpr(args[0], orderedTuples[0]!, ctx);
-      const buckets = Math.max(1, toPlainNumber(bucketsRaw ?? 1));
+      if (bucketsRaw === null || bucketsRaw === undefined) return new Array<null>(n).fill(null);
+      // ntile takes an integer; Postgres has no ntile(bigint) or ntile(numeric).
+      const bucketCount =
+        typeof bucketsRaw === "string" && isUntypedOperand(args[0]!, ctx.layout)
+          ? coerceTextLike(bucketsRaw, 0)
+          : bucketsRaw;
+      if (typeof bucketCount !== "number" || !Number.isInteger(bucketCount)) {
+        throw new LiveSqlValidationError(`function ntile(${sqlTypeNameOf(bucketsRaw)}) does not exist`);
+      }
+      const buckets = bucketCount;
+      if (!(buckets > 0)) {
+        throw new LiveSqlValidationError("argument of ntile must be greater than zero");
+      }
       const base = Math.floor(n / buckets);
       const rem = n % buckets;
       const out = new Array<number>(n);
       let idx = 0;
-      for (let b = 1; b <= buckets; b++) {
+      // Buckets after the last row are empty: a client may ask for any number of them.
+      for (let b = 1; idx < n; b++) {
         const count = base + (b <= rem ? 1 : 0);
         for (let c = 0; c < count && idx < n; c++) {
           out[idx++] = b;

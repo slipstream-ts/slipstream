@@ -1,0 +1,163 @@
+/**
+ * Live SQL answers (`/v1/query`) that used to differ from PostgreSQL 17, or that used to
+ * stall the server. Every expected value was read from PostgreSQL with the same rows.
+ */
+
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import {
+  startServer,
+  type RelationInfo,
+  type RowData,
+  type RunningSlipstreamServer,
+} from "../src/index.ts";
+
+const column = (name: string, typeOid: number, typeName: string, isKey = false) => ({
+  name,
+  typeOid,
+  typeName,
+  typeMod: -1,
+  isKey,
+});
+
+const tables: Record<string, { relation: RelationInfo; rows: RowData[] }> = {
+  t: {
+    relation: {
+      oid: 7001,
+      schema: "public",
+      table: "t",
+      replicaIdentity: "f",
+      columns: [
+        column("id", 23, "int4", true),
+        column("i", 23, "int4"),
+        column("s", 25, "text"),
+        { ...column("a", 1007, "int4"), dimensions: 1 },
+        column("jb", 3802, "jsonb"),
+        column("ts", 1184, "timestamptz"),
+      ],
+    },
+    rows: [
+      { id: 1, i: 5, s: "a,b", a: "{1,2}", jb: "[1, null]", ts: "2024-05-15 10:20:30+00" },
+      { id: 2, i: null, s: "12x", a: "{1,NULL}", jb: '{"a": 1}', ts: "2023-12-31 00:00:00+00" },
+      { id: 3, i: 1, s: null, a: "{}", jb: null, ts: null },
+      { id: 4, i: 4, s: "", a: null, jb: "[2]", ts: "2024-01-01 00:00:00+00" },
+      { id: 5, i: 1, s: "zz", a: "{NULL}", jb: "[null]", ts: "2024-01-01 00:00:00.000001+00" },
+    ],
+  },
+  u: {
+    relation: {
+      oid: 7002,
+      schema: "public",
+      table: "u",
+      replicaIdentity: "f",
+      columns: [column("id", 23, "int4", true), column("tid", 23, "int4")],
+    },
+    rows: [
+      { id: 1, tid: 1 },
+      { id: 2, tid: 1 },
+      { id: 3, tid: 4 },
+    ],
+  },
+};
+
+describe("live SQL gives PostgreSQL's answer", () => {
+  let server: RunningSlipstreamServer;
+
+  before(async () => {
+    server = await startServer({
+      port: 0,
+      snapshotProvider: {
+        getRelationInfo: async (_schema, table) => tables[table]?.relation ?? null,
+        queryTableSnapshot: async (def) => ({ ...tables[def.table]!, lsn: 50n }),
+      },
+    });
+  });
+  after(async () => {
+    await server.stop();
+  });
+
+  const ask = async (sql: string): Promise<{ status: number; body: unknown }> => {
+    const url = new URL("/v1/query", server.url);
+    url.search = new URLSearchParams({ sql, offset: "-1" }).toString();
+    const res = await fetch(url);
+    return { status: res.status, body: await res.json() };
+  };
+  /** The rows of the answer as arrays of column values, in no particular order. */
+  const rows = async (sql: string): Promise<unknown[][]> => {
+    const { status, body } = await ask(sql);
+    assert.equal(status, 200, `${sql}: ${JSON.stringify(body)}`);
+    return (body as { value?: RowData }[])
+      .filter((m) => m.value)
+      .map((m) => Object.values(m.value!))
+      .sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1));
+  };
+  /** The single column of the rows that satisfy a condition on `t`. */
+  const ids = async (where: string): Promise<unknown[]> =>
+    (await rows(`SELECT id FROM t WHERE ${where}`)).map((r) => Number(r[0]));
+  const refused = async (sql: string, reason: RegExp): Promise<void> => {
+    const { status, body } = await ask(sql);
+    assert.equal(status, 400, `${sql}: ${JSON.stringify(body)}`);
+    assert.match(JSON.stringify(body), reason);
+  };
+
+  it("ntile: any bucket count is bounded work, NULL gives NULL, zero is refused", async () => {
+    const started = performance.now();
+    assert.deepEqual(await rows("SELECT id, ntile(2000000000) OVER (ORDER BY id) AS b FROM t"), [
+      [1, 1], [2, 2], [3, 3], [4, 4], [5, 5],
+    ]);
+    assert.ok(performance.now() - started < 1000);
+    assert.deepEqual((await rows("SELECT id, ntile(2) OVER (ORDER BY id) AS b FROM t")).map((r) => Number(r[1])), [1, 1, 1, 2, 2]);
+    assert.deepEqual((await rows("SELECT id, ntile(NULL) OVER (ORDER BY id) AS b FROM t")).map((r) => r[1]), [null, null, null, null, null]);
+    await refused("SELECT id, ntile(0) OVER (ORDER BY id) AS b FROM t", /argument of ntile must be greater than zero/);
+  });
+
+  it("bigint shifts keep 64 bits and products stay within numeric's range", async () => {
+    const one = async (expr: string): Promise<string> =>
+      String((await rows(`SELECT id, ${expr} AS v FROM t WHERE id = 1`))[0]![1]);
+    assert.equal(await one("1::bigint << 1000000000"), "1");
+    assert.equal(await one("1::bigint << 1000000000::bigint"), "1");
+    assert.equal(await one("1::bigint << 40"), String(2 ** 40));
+    assert.equal(await one("1::bigint << 63"), "-9223372036854775808");
+    assert.equal(await one("(-8)::bigint >> 1"), "-4");
+    assert.equal(await one("4294967296::bigint >> 65"), "2147483648");
+    let squares = "SELECT id, 9007199254740993 AS v FROM t";
+    for (let k = 0; k < 24; k++) squares = `SELECT id, v * v AS v FROM (${squares}) q${k}`;
+    // The first square is already past bigint: PostgreSQL says "bigint out of range".
+    await refused(squares, /bigint out of range/);
+  });
+
+  it("BETWEEN SYMMETRIC with a NULL bound is unknown, never false", async () => {
+    assert.deepEqual(await ids("i NOT BETWEEN SYMMETRIC NULL AND 3"), []);
+    assert.deepEqual(await ids("i NOT BETWEEN SYMMETRIC 3 AND NULL"), []);
+    assert.deepEqual(await ids("(i BETWEEN SYMMETRIC NULL AND 3) IS NULL"), [1, 2, 3, 4, 5]);
+    assert.deepEqual(await ids("i BETWEEN SYMMETRIC 4 AND 1"), [3, 4, 5]);
+    assert.deepEqual(await ids("i NOT BETWEEN SYMMETRIC 4 AND 1"), [1]);
+    assert.deepEqual(await ids("i NOT BETWEEN NULL AND 3"), [1, 4]);
+  });
+
+  it("a NULL array element equals nothing in @>, <@ and &&", async () => {
+    assert.deepEqual(await ids("a @> ARRAY[NULL]::int[]"), []);
+    assert.deepEqual(await ids("a @> '{1,NULL}'::int[]"), []);
+    assert.deepEqual(await ids("a && ARRAY[NULL]::int[]"), []);
+    assert.deepEqual(await ids("a && ARRAY[NULL, 1]"), [1, 2]);
+    assert.deepEqual(await ids("a <@ a"), [1, 3]);
+    assert.deepEqual(await ids("a <@ ARRAY[1, 2, NULL]"), [1, 3]);
+    assert.deepEqual(await ids("a @> '{}'::int[]"), [1, 2, 3, 5]);
+    // jsonb null does equal jsonb null.
+    assert.deepEqual(await ids("jb @> '[null]'::jsonb"), [1, 5]);
+  });
+
+  it("DISTINCT in a collecting aggregate keeps one NULL and sorts", async () => {
+    const one = async (expr: string) => (await rows(`SELECT ${expr} AS v FROM t`))[0]![0];
+    assert.deepEqual(await one("array_agg(DISTINCT i)"), [1, 4, 5, null]);
+    assert.deepEqual(await one("jsonb_agg(DISTINCT i)"), [1, 4, 5, null]);
+    assert.deepEqual(await one("array_agg(DISTINCT i ORDER BY i DESC)"), [null, 5, 4, 1]);
+    assert.deepEqual(await one("array_agg(DISTINCT i) FILTER (WHERE id < 3)"), [5, null]);
+    assert.equal(await one("string_agg(DISTINCT i::text, '-')"), "1-4-5");
+    // jsonb values of several kinds cannot be compared here, but must not fail the query.
+    const mixed = "CASE id WHEN 1 THEN 'true'::jsonb WHEN 2 THEN '{\"toString\": 1}'::jsonb WHEN 3 THEN '1'::jsonb ELSE jb END";
+    assert.equal(((await one(`jsonb_agg(DISTINCT ${mixed})`)) as unknown[]).length, 5);
+    assert.equal(await one("count(DISTINCT i)"), 3);
+    assert.equal(await one("sum(DISTINCT i)"), 10);
+  });
+});

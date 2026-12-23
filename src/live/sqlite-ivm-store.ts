@@ -21,7 +21,8 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
+import { WAL_SIZE_LIMIT_BYTES, type SharedSqliteDatabase } from "../storage/sqlite.ts";
+import { IdleVacuum } from "../storage/idle-vacuum.ts";
 import { preparePrivateDatabaseFile } from "../storage/private-file.ts";
 import {
   MultiSet,
@@ -846,6 +847,8 @@ export class SqliteIvmStateStore {
   private lazyBatchDepth = 0;
   private lazyBatchBegun = false;
   private closed = false;
+  /** Set for a database of its own; a shared one is vacuumed by its owner. */
+  private readonly vacuum: IdleVacuum | null;
 
   constructor(
     filenameOrShared: string | SharedSqliteDatabase = ":memory:",
@@ -873,6 +876,7 @@ export class SqliteIvmStateStore {
         PRAGMA cache_size = -${cacheKib};
         PRAGMA mmap_size = ${mmapBytes};
         PRAGMA wal_autocheckpoint = 4000;
+        PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};
       `);
     } else {
       this.filename = filenameOrShared.filename;
@@ -1210,6 +1214,8 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_inflight_wal WHERE buf_id = ?
       `),
     };
+    this.vacuum = this.ownsDatabase && this.isPersistentDisk() ? new IdleVacuum(this.db) : null;
+    this.scheduleVacuum(); // For the inflight rows of a crashed snapshot, deleted above.
   }
 
   /**
@@ -1235,6 +1241,7 @@ export class SqliteIvmStateStore {
   public close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.vacuum?.close();
     const stmtsRecord = this.stmts as unknown as Record<string, unknown>;
     for (const key of Object.keys(stmtsRecord)) {
       delete stmtsRecord[key];
@@ -1243,6 +1250,11 @@ export class SqliteIvmStateStore {
       return;
     }
     this.db.close();
+  }
+
+  private scheduleVacuum(): void {
+    if (this.sharedTx) this.sharedTx.scheduleVacuum?.();
+    else this.vacuum?.schedule();
   }
 
   public runInTransaction<T>(fn: () => T): T {
@@ -1349,6 +1361,7 @@ export class SqliteIvmStateStore {
     this.runInTransaction(() => {
       this.stmts.deleteInflightWalByBuf.run(bufId);
     });
+    this.scheduleVacuum();
   }
 
   // --------------------------------------------------------------------------
@@ -1448,6 +1461,7 @@ export class SqliteIvmStateStore {
       this.stmts.deleteOutputsByHandle.run(handle);
       this.stmts.removeSharedKeySubsByQuery.run(handle);
     });
+    this.scheduleVacuum();
   }
 
   // --------------------------------------------------------------------------
@@ -1556,6 +1570,7 @@ export class SqliteIvmStateStore {
       this.stmts.deleteBaseRowsByHandle.run(sharedHandle);
       this.stmts.deleteQueryState.run(sharedHandle);
     });
+    this.scheduleVacuum();
   }
 
   public deleteQueryAll(handle: string): void {
@@ -1598,6 +1613,7 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_inflight_wal;
       `);
     });
+    this.scheduleVacuum();
   }
 
   // --------------------------------------------------------------------------
@@ -1660,6 +1676,7 @@ export class SqliteIvmStateStore {
 
   public clearBaseRowsForTable(handle: string, tableKey: string): void {
     this.stmts.clearBaseRowsForTable.run(handle, tableKey);
+    this.scheduleVacuum();
   }
 
   public drainTableBaseRowsForTruncate(
@@ -1671,6 +1688,7 @@ export class SqliteIvmStateStore {
       mult: number;
     }>;
     this.stmts.clearBaseRowsForTable.run(handle, tableKey);
+    this.scheduleVacuum();
     const retractions: Array<[RowData, number]> = [];
     for (const r of rows) {
       if (r.mult > 0) {
