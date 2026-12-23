@@ -1527,6 +1527,15 @@ export class LiveQueryManager {
     return storeLsn > this.globalLastSeenLsn ? storeLsn : this.globalLastSeenLsn;
   }
 
+  /**
+   * The position up to which every commit is in the stored logs. `getGlobalLastSeenLsn`
+   * can be ahead of it: a new shape's snapshot raises that one to the snapshot's LSN
+   * while commits before it are still to be applied to the other shapes.
+   */
+  public getAppliedLsn(): bigint {
+    return this.store.getLastAppliedLsn();
+  }
+
   public getByHandle(handle: string): LiveQueryInstance | undefined {
     return this.byHandle.get(handle);
   }
