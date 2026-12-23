@@ -156,18 +156,5 @@ export default defineConfig({
       type: "paragraph",
       text: "Use the data for your own metrics, logs or alerts. The server never waits for the returned promise. Keep synchronous work short. Delivery is best effort with no retries. If eight calls are still pending, further notifications are dropped until a call finishes.",
     },
-    {
-      type: "heading",
-      id: "migration",
-      level: 2,
-      text: "Upgrading from alpha.3",
-    },
-    {
-      type: "list",
-      items: [
-        "Move `corsOrigin` or `SLIPSTREAM_CORS_ORIGIN` to `cors.origins` as an array. To keep wildcard access, explicitly set `origins: [\"*\"]`.",
-        "Replace `SLIPSTREAM_DASHBOARD` with `dashboard.enabled`. Move `dashboardPassword` or `dashboard.secret` to `dashboard.password`. To reuse an existing dedicated secret, assign `process.env.SLIPSTREAM_DASHBOARD_SECRET` explicitly.",
-      ],
-    },
   ],
 };
