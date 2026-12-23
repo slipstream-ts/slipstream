@@ -215,16 +215,29 @@ export function compareWithCatalog(
   return removedPartitions(rel, catalog, acceptedPartitions);
 }
 
-/** Gives `rel`'s columns the catalog's numbers where they have none. Returns whether any did. */
-function numberColumns(rel: RelationInfo, catalog: CatalogRelation): boolean {
-  let changed = false;
-  rel.columns.forEach((col, i) => {
-    const attnum = catalog.columns[i]?.attnum;
-    if (col.attnum !== undefined || attnum === undefined) return;
-    col.attnum = attnum;
-    changed = true;
-  });
-  return changed;
+/**
+ * Gives `rel`'s columns the catalog's numbers where they have none. Returns whether any did.
+ * The columns are copied: stored shapes of one table share them (`numbered` keeps it so),
+ * and each shape whose columns change must be saved.
+ */
+function numberColumns(
+  rel: RelationInfo,
+  catalog: CatalogRelation,
+  numbered: Map<RelationInfo["columns"], RelationInfo["columns"]>
+): boolean {
+  if (!rel.columns.some((c, i) => c.attnum === undefined && catalog.columns[i]?.attnum !== undefined)) {
+    return false;
+  }
+  let columns = numbered.get(rel.columns);
+  if (!columns) {
+    columns = rel.columns.map((c, i) => {
+      const attnum = c.attnum ?? catalog.columns[i]?.attnum;
+      return attnum === undefined ? c : { ...c, attnum };
+    });
+    numbered.set(rel.columns, columns);
+  }
+  rel.columns = columns;
+  return true;
 }
 
 /**
@@ -400,6 +413,7 @@ export class SchemaWatcher {
     const stale: StaleRelation[] = [];
     const grown: AddedPartitions[] = [];
     const numbered: RelationInfo[] = [];
+    const sharedColumns = new Map<RelationInfo["columns"], RelationInfo["columns"]>();
     const seen = new Set<RelationInfo>();
     for (const rel of relations) {
       if (!stillInUse.has(rel)) continue;
@@ -412,7 +426,7 @@ export class SchemaWatcher {
         stale.push(problem);
         continue;
       }
-      if (numberColumns(rel, catalog.get(rel.oid)!)) numbered.push(rel);
+      if (numberColumns(rel, catalog.get(rel.oid)!, sharedColumns)) numbered.push(rel);
       const added = addedPartitions(rel, catalog.get(rel.oid), accepted);
       if (added.length > 0) grown.push({ relation: rel, added });
     }
