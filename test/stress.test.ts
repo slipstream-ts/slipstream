@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Shape, ShapeStream } from "../src/client/shape-stream.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import type { RelationInfo, WalChange } from "../src/types.ts";
 
 /**
@@ -30,7 +30,7 @@ async function runStress(opts: { identity: Identity; tenants: number; budgetMs?:
   const { identity, tenants } = opts;
   const eventsRel = relationFor(identity);
   const full = identity === "f";
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false,
     livePollTimeoutMs: 400,
     sseHeartbeatIntervalMs: 150,

@@ -22,9 +22,9 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
-  defineAuth,
+  defineConfig,
   LiveQueryStream,
-  startElectricServer,
+  startServer,
   type CommittedTransaction,
   type RelationInfo,
   type RowData,
@@ -100,7 +100,7 @@ function createMultiTenantAuth() {
     "tok-org-10": { id: "user-10", orgId: 10, orgBigInt: 10n },
     "tok-org-20": { id: "user-20", orgId: 20, orgBigInt: 20n },
   };
-  return defineAuth({
+  return defineConfig({
     authenticate: (req) => {
       const hdr = req.headers.get("authorization") ?? "";
       const tok = hdr.startsWith("Bearer ") ? hdr.slice(7).trim() : "";
@@ -118,7 +118,7 @@ function createMultiTenantAuth() {
 describe("Security Audit — Unified Single-Engine /v1/shape & /v1/query", () => {
   it("blocks pre-auth sparse-array OOM DoS and excessive/non-contiguous params on /v1/query", async () => {
     const { snapshotProvider } = createTestFixture();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -186,7 +186,7 @@ describe("Security Audit — Unified Single-Engine /v1/shape & /v1/query", () =>
 
   it("enforces strict cross-endpoint DELETE and handle isolation between /v1/shape and /v1/query", async () => {
     const { snapshotProvider } = createTestFixture();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -236,7 +236,7 @@ describe("Security Audit — Unified Single-Engine /v1/shape & /v1/query", () =>
     }
 
     // Reverse direction: /v1/shape DELETE allowed, /v1/query DELETE forbidden
-    const server2 = await startElectricServer({
+    const server2 = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -274,7 +274,7 @@ describe("Security Audit — Unified Single-Engine /v1/shape & /v1/query", () =>
 
   it("prevents cross-tenant handle hijacking and invalidated-handle replacement leaks", async () => {
     const { state, snapshotProvider } = createTestFixture();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -346,7 +346,7 @@ describe("Security Audit — Unified Single-Engine /v1/shape & /v1/query", () =>
 
   it("blocks prototype pollution, CTE shadowing, disallowed tables/columns, volatile SQL, and oversized POSTs", async () => {
     const { snapshotProvider } = createTestFixture();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -423,7 +423,7 @@ describe("Security Audit — Unified Single-Engine /v1/shape & /v1/query", () =>
 
   it("handles BigInt tenant policy params on /v1/query without JSON serialization crashes", async () => {
     const { snapshotProvider } = createTestFixture();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -461,7 +461,7 @@ describe("Security Audit — Unified Single-Engine /v1/shape & /v1/query", () =>
 describe("Deeper Reliability Audit — Slow SSE, Compaction Watermarks & Rapid Restart Cycles", () => {
   it("isolates a stalled SSE consumer so fast consumers still receive live writes immediately", async () => {
     const { state, snapshotProvider } = createTestFixture();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -528,7 +528,7 @@ describe("Deeper Reliability Audit — Slow SSE, Compaction Watermarks & Rapid R
   it("handles compaction with purgeTombstones cleanly and returns 409 for lagging offsets", async () => {
     const { state, snapshotProvider } = createTestFixture();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rel-compact-"));
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -645,7 +645,7 @@ describe("Deeper Reliability Audit — Slow SSE, Compaction Watermarks & Rapid R
 
     try {
       for (let cycle = 0; cycle < 5; cycle++) {
-        const server = await startElectricServer({
+        const server = await startServer({
           port: 0,
           hostname: "127.0.0.1",
           snapshotProvider,

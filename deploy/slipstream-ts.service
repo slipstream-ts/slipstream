@@ -1,0 +1,30 @@
+# systemd unit for running slipstream-ts 24/7 on any Linux VPS (Hetzner, DigitalOcean, Lightsail)
+# Copy to /etc/systemd/system/slipstream-ts.service, then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now slipstream-ts
+
+[Unit]
+Description=slipstream-ts PostgreSQL Sync Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+WorkingDirectory=/opt/slipstream-ts
+Environment=NODE_ENV=production
+Environment=HOST=0.0.0.0
+Environment=PORT=3000
+Environment=SLIPSTREAM_STORAGE_DIR=/var/lib/slipstream-ts
+EnvironmentFile=/etc/slipstream-ts.env
+ExecStart=/usr/bin/env node src/cli.ts
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=25
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

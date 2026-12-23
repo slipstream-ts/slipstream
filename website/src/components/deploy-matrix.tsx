@@ -50,7 +50,7 @@ export function DeployMatrix() {
             <div className="space-y-2.5">
               <div className="text-white/60">LINKS</div>
               <a
-                href="https://electric-ts-demo.vercel.app"
+                href="https://slipstream-ts-demo.vercel.app"
                 target="_blank"
                 rel="noreferrer"
                 className="block hover:underline"
@@ -69,7 +69,7 @@ export function DeployMatrix() {
           </div>
 
           <div className="mt-10 border-t border-white/20 pt-4 font-mono text-[11px] text-white/75">
-            NODE.JS 24+ &amp; BUN · ZERO RUNTIME DEPENDENCIES
+            NODE.JS 24+ &amp; BUN · SINGLE PROCESS
           </div>
         </div>
       </div>

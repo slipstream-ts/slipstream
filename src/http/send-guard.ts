@@ -142,42 +142,6 @@ export function* splitFramed(
   yield (pending ?? before) + after;
 }
 
-/**
- * The JSON array of `rawItems`, followed by `trailingJson` when given, in pieces of at
- * most about `maxBytes` for writing one at a time. Small rows are joined up to that
- * size; a larger row is cut by itself and is not copied.
- */
-export function* jsonArrayPieces(
-  rawItems: readonly string[],
-  trailingJson: string | null,
-  maxBytes: number = SEND_SLICE_BYTES
-): Generator<string, void, undefined> {
-  const close = trailingJson ? `,${trailingJson}]` : "]";
-  if (rawItems.length === 0) {
-    yield trailingJson ? `[${trailingJson}]` : "[]";
-    return;
-  }
-  let from = 0;
-  while (from < rawItems.length) {
-    const first = rawItems[from]!;
-    let to = from + 1;
-    let chars = first.length;
-    while (
-      to < rawItems.length &&
-      chars + 1 + rawItems[to]!.length <= maxBytes
-    ) {
-      chars += 1 + rawItems[to++]!.length;
-    }
-    yield* splitFramed(
-      from === 0 ? "[" : ",",
-      to === from + 1 ? first : rawItems.slice(from, to).join(","),
-      to < rawItems.length ? "" : close,
-      maxBytes
-    );
-    from = to;
-  }
-}
-
 /** The part of a Node HTTP/1.1 or HTTP/2 response that the send timeout looks at. */
 export interface WatchableResponse {
   /** Bytes written to the response that the socket has not taken yet. */

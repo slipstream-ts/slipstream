@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { defineAuth } from "../src/http/auth.ts";
+import { defineConfig } from "../src/http/auth.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
 
@@ -59,10 +59,10 @@ function describeHeaders(res: Response): string {
 const bearer = { authorization: `Bearer ${SECRET}` };
 
 describe("Cache-Control for secret-authorised shape responses (#73)", () => {
-  describe("ELECTRIC_SECRET only", () => {
-    let server: RunningElectricServer;
+  describe("SLIPSTREAM_SECRET only", () => {
+    let server: RunningSlipstreamServer;
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         secret: SECRET,
         snapshotProvider,
@@ -149,14 +149,15 @@ describe("Cache-Control for secret-authorised shape responses (#73)", () => {
     });
   });
 
-  describe("ELECTRIC_SECRET with an auth hook that asks for public caching", () => {
-    let server: RunningElectricServer;
+  describe("SLIPSTREAM_SECRET with an auth hook that asks for public caching", () => {
+    let server: RunningSlipstreamServer;
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         secret: SECRET,
         snapshotProvider,
         auth: { shape: () => ({ cache: "public" }) },
+        authorizeQuery: () => ({ cache: "public" }),
       });
     });
     after(async () => {
@@ -172,6 +173,27 @@ describe("Cache-Control for secret-authorised shape responses (#73)", () => {
       assert.equal(sharedCacheMayReplay(res), false, describeHeaders(res));
     });
 
+    it("keeps a bearer-only SQL response private while preserving public reads", async () => {
+      const url = new URL("/v1/query", server.url);
+      url.searchParams.set("sql", "SELECT id FROM items");
+      url.searchParams.set("offset", "-1");
+      for (const log of ["full", "changes_only"]) {
+        url.searchParams.set("log", log);
+        for (const [headers, secret, expected] of [
+          [bearer, "", /\bprivate\b/],
+          [bearer, "wrong", /\bprivate\b/],
+          [bearer, SECRET, /^public\b/],
+          [{}, "", /^public\b/],
+        ] as const) {
+          if (secret) url.searchParams.set("secret", secret);
+          else url.searchParams.delete("secret");
+          const res = await fetch(url, { headers });
+          assert.equal(res.status, 200, await res.text());
+          assert.match(res.headers.get("cache-control") ?? "", expected, describeHeaders(res));
+        }
+      }
+    });
+
     it("still honours the hook's choice for callers without the secret", async () => {
       const res = await fetch(`${server.url}/v1/shape?table=items&offset=-1`);
       assert.equal(res.status, 200, await res.clone().text());
@@ -180,14 +202,14 @@ describe("Cache-Control for secret-authorised shape responses (#73)", () => {
     });
   });
 
-  describe("ELECTRIC_SECRET with a policy that marks the table public", () => {
-    let server: RunningElectricServer;
+  describe("SLIPSTREAM_SECRET with a policy that marks the table public", () => {
+    let server: RunningSlipstreamServer;
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         secret: SECRET,
         snapshotProvider,
-        auth: defineAuth({
+        auth: defineConfig({
           async authenticate() {
             return null;
           },

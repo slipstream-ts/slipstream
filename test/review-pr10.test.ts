@@ -1,5 +1,5 @@
 /**
- * Regression tests for the direct `node:http` path (`startElectricServer` with a
+ * Regression tests for the direct `node:http` path (`startServer` with a
  * listening socket). The other HTTP suites call the Web `handler` in-process, so
  * these use raw sockets to cover what only the `node:http` dispatch does:
  * request-target parsing, header serialisation and streamed gzip bodies.
@@ -11,8 +11,8 @@ import { Transform } from "node:stream";
 import { after, before, describe, it } from "node:test";
 import zlib from "node:zlib";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
 
@@ -101,12 +101,12 @@ function sendRaw(
 }
 
 describe("node:http direct dispatch (PR #10 review)", () => {
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let port: number;
   const authorizeCalls: string[] = [];
 
   before(async () => {
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       authorizeRequest: (req) => {
@@ -208,7 +208,7 @@ describe("node:http direct dispatch (PR #10 review)", () => {
     for (const host of ["a b", "example.com:99999", "exa mple.com"]) {
       const res = await sendRaw(port, get("/v1/shape?table=todos&offset=-1", host));
       assert.equal(res.status, 400, `Host: ${host} -> ${res.statusLine}`);
-      assert.equal(res.headers["access-control-allow-origin"]?.[0], "*");
+      assert.equal(res.headers["access-control-allow-origin"]?.[0], undefined);
     }
 
     // A Host value carrying a path and `?` must not turn `/x&table=...` into a
@@ -323,6 +323,30 @@ describe("node:http direct dispatch (PR #10 review)", () => {
     });
     assert.equal(res.status, 413);
     assert.deepEqual(await res.json(), { error: "Payload too large" });
+  });
+
+  it("gives pending writes time to drain after 413, then closes an unfinished upload", async () => {
+    const short = await startServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      requestTimeoutMs: 140,
+      snapshotProvider: { async queryTableSnapshot() { throw new Error("Unexpected snapshot"); } },
+    });
+    try {
+      const start = performance.now();
+      const result = await sendRaw(short.port,
+        "POST /v1/shape?table=todos&offset=-1 HTTP/1.1\r\nHost: localhost\r\n" +
+        "Content-Length: 1048704\r\n\r\n"
+      );
+      assert.equal(result.status, 413);
+      assert.deepEqual(JSON.parse(result.body.toString()), { error: "Payload too large" });
+      assert.ok(result.closedByServer);
+      // Neither res.end() cutting the drain short nor a second response on timeout.
+      assert.ok(performance.now() - start >= 80);
+      assert.ok(!result.bytes.includes("HTTP/1.1 408"));
+    } finally {
+      await short.stop();
+    }
   });
 
   it("streams open text/event-stream responses returned by authorizeRequest without buffering", async () => {

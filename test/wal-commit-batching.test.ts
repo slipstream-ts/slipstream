@@ -42,7 +42,7 @@ function txTouchingTenants(lsn: bigint, tenants: string[]): CommittedTransaction
 }
 
 async function withDb(fn: (dbFile: string) => Promise<void>) {
-  const dir = mkdtempSync(path.join(tmpdir(), "electric-ts-batch-"));
+  const dir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-batch-"));
   try {
     await fn(path.join(dir, "shapes.sqlite"));
   } finally {

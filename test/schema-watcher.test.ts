@@ -15,7 +15,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import {
   CatalogReader,
   catalogQuery,
@@ -397,10 +397,10 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
   const pubName = `ets_schema_pub_${tag}`;
   const dir = mkdtempSync(path.join(tmpdir(), "ets-schema-"));
   let admin: PostgresWireClient;
-  let server: RunningElectricServer | undefined;
+  let server: RunningSlipstreamServer | undefined;
 
   const start = async (schemaCheckIntervalMs = CHECK_MS) => {
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
@@ -648,10 +648,10 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
   const pubName = `ets_parts_pub_${tag}`;
   const dir = mkdtempSync(path.join(tmpdir(), "ets-parts-"));
   let admin: PostgresWireClient;
-  let server: RunningElectricServer | undefined;
+  let server: RunningSlipstreamServer | undefined;
 
   const start = async () => {
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

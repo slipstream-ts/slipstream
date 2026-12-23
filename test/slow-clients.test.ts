@@ -19,7 +19,6 @@ import vm from "node:vm";
 import { RawChunkCache } from "../src/engine/raw-chunk-cache.ts";
 import { LARGE_READ_BYTES, rawItemsSize } from "../src/engine/read-gate.ts";
 import {
-  jsonArrayPieces,
   SEND_SLICE_BYTES,
   SendGuard,
   splitForSending,
@@ -28,10 +27,15 @@ import {
   type WatchableResponse,
 } from "../src/http/send-guard.ts";
 import {
-  startElectricServer,
-  type ElectricServerConfig,
-  type RunningElectricServer,
+  startServer as startSlipstreamServer,
+  type SlipstreamServerConfig,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
+import {
+  jsonLinePieces,
+  snapshotPlan,
+  yieldRawJsonArraySlices,
+} from "../src/http/sync-protocol.ts";
 import type { ReadRawChunkResult } from "../src/storage/interface.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo, ShapeDefinition } from "../src/types.ts";
@@ -105,10 +109,10 @@ class CountingStore extends SqliteShapeLogStore {
 }
 
 async function startServer(
-  config: Partial<ElectricServerConfig>
-): Promise<{ server: RunningElectricServer; store: CountingStore; port: number }> {
+  config: Partial<SlipstreamServerConfig>
+): Promise<{ server: RunningSlipstreamServer; store: CountingStore; port: number }> {
   const store = new CountingStore();
-  const server = await startElectricServer({
+  const server = await startSlipstreamServer({
     port: 0,
     snapshotProvider,
     store,
@@ -204,7 +208,7 @@ function assertAllRows(body: string, table: Table, from = 1): void {
  * kernel took whole responses, so that nothing is left waiting.
  */
 async function responsesAreWaiting(
-  server: RunningElectricServer,
+  server: RunningSlipstreamServer,
   clients: number
 ): Promise<boolean> {
   try {
@@ -409,7 +413,7 @@ describe("pieces of framed rows", () => {
     }
   });
 
-  it("writes a JSON array in bounded pieces whatever the size of its rows", () => {
+  it("writes the lines of a large JSON response in bounded pieces whatever the size of its rows", () => {
     const small = Array.from({ length: 300 }, (_, i) => JSON.stringify({ i, text: "é😀" }));
     const huge = JSON.stringify({ body: "é😀xy".repeat(5_000) });
     const trailing = '{"headers":{"control":"up-to-date"}}';
@@ -423,22 +427,43 @@ describe("pieces of framed rows", () => {
     ];
     for (const [rows, tail] of cases) {
       for (const max of [64, 1000, SEND_SLICE_BYTES]) {
-        const pieces = [...jsonArrayPieces(rows, tail, max)];
-        const expected = `[${[...rows, ...(tail ? [tail] : [])].join(",")}]`;
-        assert.equal(pieces.join(""), expected);
-        assert.equal(
-          (JSON.parse(pieces.join("")) as unknown[]).length,
-          rows.length + (tail ? 1 : 0)
-        );
-        for (const piece of pieces) {
-          // A piece is one slice plus the bracket or comma and the closing control.
-          assert.ok(
-            byteLength(piece) <= max + 2 + (tail ? tail.length : 0),
-            `a piece of ${byteLength(piece)} bytes with a limit of ${max}`
+        // Lines of a few rows, of many, and the size the server uses.
+        for (const lineChars of [1, 200, 5_000, undefined]) {
+          const pieces = [...jsonLinePieces(rows, tail, max, lineChars)];
+          // Byte for byte what the unbounded writer sends, line breaks included.
+          assert.equal(
+            pieces.join(""),
+            [...yieldRawJsonArraySlices(rows, tail, lineChars)].join("")
           );
+          assert.equal(
+            (JSON.parse(pieces.join("")) as unknown[]).length,
+            rows.length + (tail ? 1 : 0)
+          );
+          for (const piece of pieces) {
+            // A piece is one slice plus its separator and the closing control.
+            assert.ok(
+              byteLength(piece) <= max + 4 + (tail ? tail.length : 0),
+              `a piece of ${byteLength(piece)} bytes with a limit of ${max}`
+            );
+          }
         }
       }
     }
+  });
+
+  it("estimates what a streamed subset response holds until it is sent", () => {
+    const rows = Array.from({ length: 5_000 }, (_, i) => ({
+      id: i,
+      text: "x".repeat(100 + (i % 7) * 40),
+    }));
+    const { body } = snapshotPlan({}, { metadata: {} }, "rows", rows);
+    assert.ok(body.kind === "json-slices");
+    const estimate = body.approxBytes ?? 0;
+    const sent = [...body.slices].join("").length;
+    assert.ok(
+      estimate > sent * 0.8 && estimate < sent * 1.25,
+      `estimated ${estimate} for a response of ${sent}`
+    );
   });
 
   it("does not copy a large row for every response that is sending it", (t: TestContext) => {
@@ -462,7 +487,7 @@ describe("pieces of framed rows", () => {
     // Sixteen responses of each kind, each stalled after its first piece.
     const stalled: Array<Generator<string>> = [];
     for (let i = 0; i < 16; i++) {
-      stalled.push(jsonArrayPieces([row], null), splitFramed("data: ", row, "\n\n"));
+      stalled.push(jsonLinePieces([row], null), splitFramed("data: ", row, "\n\n"));
     }
     for (const pieces of stalled) assert.equal(pieces.next().done, false);
     const grown = held() - start;
@@ -537,7 +562,7 @@ describe("SendGuard send timeout", () => {
 });
 
 describe("large responses to clients that do not read (HTTP/1.1)", () => {
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let store: CountingStore;
   let port: number;
   const sockets: net.Socket[] = [];
@@ -732,7 +757,7 @@ describe("large responses to clients that do not read (HTTP/1.1)", () => {
 });
 
 describe("send timeout", () => {
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let store: CountingStore;
   let port: number;
 
@@ -891,12 +916,12 @@ describe("send timeout", () => {
 });
 
 describe("shape event stream with a slow consumer", () => {
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let store: CountingStore;
 
   before(async () => {
     store = new CountingStore();
-    server = await startElectricServer({
+    server = await startSlipstreamServer({
       listenHttp: false,
       snapshotProvider,
       store,

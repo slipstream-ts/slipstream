@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { isStorageWriteError, SqliteTransactionLostError } from "../src/storage/errors.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
@@ -69,7 +69,7 @@ describe("a snapshot that cannot be stored answers 503", () => {
   };
 
   it("on /v1/shape, with Retry-After and without the SQLite text", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         getRelationInfo: async () => relation,
@@ -119,7 +119,7 @@ describe("a live query that cannot be stored answers 503", () => {
     `http://localhost/v1/query?sql=${encodeURIComponent(countSql)}&params=${encodeURIComponent("[10]")}${extra}`;
 
   it("on /v1/query, with Retry-After and without the SQLite text, and health says so", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         getRelationInfo: async (_schema: string, table: string) => (table === "posts" ? postsRel : commentsRel),
@@ -164,7 +164,7 @@ describe("a live query that cannot be stored answers 503", () => {
     };
     const dir = mkdtempSync(join(tmpdir(), "storage-full-wake-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startElectricServer({ listenHttp: false, store, snapshotProvider: provider });
+    const server = await startServer({ listenHttp: false, store, snapshotProvider: provider });
     const comment = (id: number, lsn: bigint): CommittedTransaction => ({
       xid: Number(lsn),
       lsn,
@@ -275,7 +275,7 @@ describe("a commit that could not be stored is sent again", () => {
     const rows: Record<string, RowData[]> = { posts: [{ id: 1 }], comments: [{ id: 1, post_id: 1 }] };
     const dir = mkdtempSync(join(tmpdir(), "storage-full-resend-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       store,
       snapshotProvider: {
@@ -345,7 +345,7 @@ describe("a commit that could not be stored is sent again", () => {
     changes: [{ kind: "insert", relation: itemsRel, newRow: { id, score } }],
   });
   /** Applies `tx` once with the store unable to write its position, then as Postgres resends it. */
-  async function failThenResend(server: RunningElectricServer, store: SqliteShapeLogStore, tx: CommittedTransaction) {
+  async function failThenResend(server: RunningSlipstreamServer, store: SqliteShapeLogStore, tx: CommittedTransaction) {
     const realSetLsn = store.setLastAppliedLsn.bind(store);
     store.setLastAppliedLsn = () => {
       throw sqliteError(13, "database or disk is full");
@@ -357,11 +357,11 @@ describe("a commit that could not be stored is sent again", () => {
     }
     await server.liveQueryManager.applyTransaction(tx);
   }
-  /** Reads a live query to up-to-date, folding its messages into key -> row and position. */
+  /** Reads a live query to up-to-date, folding its messages into key -> row and sort key. */
   async function readQuery(
-    server: RunningElectricServer,
+    server: RunningSlipstreamServer,
     url: string,
-    rows = new Map<string, { value: RowData; position?: number }>(),
+    rows = new Map<string, { value: RowData; sortKey?: string }>(),
     from: { handle?: string; offset: string } = { offset: "-1" }
   ) {
     let { handle, offset } = from;
@@ -382,21 +382,28 @@ describe("a commit that could not be stored is sent again", () => {
         const prev = rows.get(m.key);
         rows.set(m.key, {
           value: { ...prev?.value, ...m.value },
-          position: m.headers.op_position ?? prev?.position,
+          sortKey: m.headers.sort_key ?? prev?.sortKey,
         });
       }
       if (upToDate) break;
     }
     return { rows, handle, offset };
   }
-  const byRow = (rows: Map<string, { value: RowData; position?: number }>) =>
-    [...rows.values()].map((r) => `${r.value.id}@${r.position}`).sort();
+  /** The ids in the order a client shows them: by sort key, then by message key. */
+  const idsInOrder = (rows: Map<string, { value: RowData; sortKey?: string }>) => {
+    const entries = [...rows.entries()];
+    for (const [key, r] of entries) assert.equal(typeof r.sortKey, "string", `no sort key for ${key}`);
+    entries.sort(([ka, a], [kb, b]) =>
+      a.sortKey! < b.sortKey! ? -1 : a.sortKey! > b.sortKey! ? 1 : ka < kb ? -1 : ka > kb ? 1 : 0
+    );
+    return entries.map(([, r]) => r.value.id);
+  };
 
-  it("an ordered query's followers get the positions it moved", async () => {
+  it("an ordered query's followers get the row a resent commit put ahead of the others", async () => {
     const rows: RowData[] = [{ id: 1, score: 10 }, { id: 2, score: 20 }, { id: 3, score: 30 }];
     const dir = mkdtempSync(join(tmpdir(), "storage-full-order-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       store,
       snapshotProvider: {
@@ -406,18 +413,18 @@ describe("a commit that could not be stored is sent again", () => {
     });
     try {
       for (const sql of ["SELECT id, score FROM items ORDER BY score", "SELECT id, score FROM items ORDER BY score LIMIT 2"]) {
-        const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
+        const url = `http://localhost/v1/query?sort_keys=1&sql=${encodeURIComponent(sql)}`;
         await readQuery(server, url);
       }
-      // A row ahead of the others: each of them moves down one place.
+      // A row ahead of the others.
       rows.push({ id: 4, score: 5 });
       await failThenResend(server, store, insertItem(20n, 4, 5));
       for (const [sql, expected] of [
-        ["SELECT id, score FROM items ORDER BY score", ["1@1", "2@2", "3@3", "4@0"]],
-        ["SELECT id, score FROM items ORDER BY score LIMIT 2", ["1@1", "4@0"]],
+        ["SELECT id, score FROM items ORDER BY score", [4, 1, 2, 3]],
+        ["SELECT id, score FROM items ORDER BY score LIMIT 2", [4, 1]],
       ] as const) {
-        const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
-        assert.deepEqual(byRow((await readQuery(server, url)).rows), expected, sql);
+        const url = `http://localhost/v1/query?sort_keys=1&sql=${encodeURIComponent(sql)}`;
+        assert.deepEqual(idsInOrder((await readQuery(server, url)).rows), expected, sql);
       }
     } finally {
       await server.stop();
@@ -430,7 +437,7 @@ describe("a commit that could not be stored is sent again", () => {
     const rows: RowData[] = [{ id: 1, score: 10 }, { id: 2, score: 20 }];
     const dir = mkdtempSync(join(tmpdir(), "storage-full-budget-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       store,
       maxQueryWorkBudget: 4,
@@ -471,7 +478,7 @@ describe("a commit that could not be stored is sent again", () => {
     const rows: RowData[] = [{ id: 1, score: 10 }];
     const dir = mkdtempSync(join(tmpdir(), "storage-full-offset-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       store,
       snapshotProvider: {
@@ -515,7 +522,7 @@ describe("a commit that could not be stored is sent again", () => {
     const rows: RowData[] = [{ id: 1, score: 10 }];
     const dir = mkdtempSync(join(tmpdir(), "storage-full-ivmfile-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       store,
       ivmSqlitePath: join(dir, "ivm.db"),
@@ -543,7 +550,7 @@ describe("a commit that could not be stored is sent again", () => {
     const rows: RowData[] = [{ id: 1, score: 10 }, { id: 2, score: 20 }, { id: 3, score: 30 }];
     const dir = mkdtempSync(join(tmpdir(), "storage-full-compact-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       store,
       snapshotProvider: {
@@ -593,7 +600,7 @@ describe("a commit that could not be stored is sent again", () => {
         assert.equal(res.status, 200, await res.clone().text());
       }
       const result = await readQuery(server, url);
-      assert.deepEqual(byRow(result.rows).map((r) => r.split("@")[0]).sort(), ["1", "3"]);
+      assert.deepEqual([...result.rows.values()].map((r) => String(r.value.id)).sort(), ["1", "3"]);
     } finally {
       await server.stop();
       store.close();
@@ -605,7 +612,7 @@ describe("a commit that could not be stored is sent again", () => {
     const rows: Record<string, RowData[]> = { posts: [{ id: 1 }], comments: [{ id: 1, post_id: 1 }] };
     const dir = mkdtempSync(join(tmpdir(), "storage-full-lost-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       store,
       snapshotProvider: {
@@ -660,7 +667,7 @@ describe("a commit that could not be stored is sent again", () => {
     let snapshotStarted: () => void = () => {};
     const dir = mkdtempSync(join(tmpdir(), "storage-full-inflight-"));
     const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       store,
       snapshotProvider: {
@@ -706,8 +713,9 @@ describe("live: the storage fills up while replicating", { skip: !pgAvailable },
   const dir = mkdtempSync(join(tmpdir(), "storage-full-"));
   let admin: PostgresWireClient;
   let store: SqliteShapeLogStore;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let nextId = 1;
+  const events: import("../src/server-events.ts").SlipstreamEvent[] = [];
   const logs: string[] = [];
   const consoleError = console.error;
 
@@ -756,12 +764,14 @@ describe("live: the storage fills up while replicating", { skip: !pgAvailable },
     await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, body text)`);
     await insertRows(50);
     store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
       slotName,
       publicationName: pubName,
+      allowUnauthenticatedSync: true,
+      auth: { onEvent: (event) => events.push(event) },
       store,
     });
   });
@@ -848,6 +858,9 @@ describe("live: the storage fills up while replicating", { skip: !pgAvailable },
       return shape.rows === 2050 ? shape : undefined;
     });
     assert.equal(caughtUp.rows, 2050);
+    assert.deepEqual(events.filter(e => e.type === "storage_error").map(e => e.source), ["replication"]);
+    assert.deepEqual(events.filter(e => e.type.startsWith("replication_") && e.type !== "replication_lag")
+      .map(e => e.type), ["replication_disconnected", "replication_reconnected"]);
     const filtered = await fetch(`${server.url}/v1/shape?table=${table}&where=${encodeURIComponent("id > 10")}&offset=-1`);
     assert.equal(filtered.status, 200, await filtered.text());
   });

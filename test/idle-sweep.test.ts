@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { SqliteShapeLogStore, startElectricServer, type RelationInfo } from "../src/index.ts";
+import { SqliteShapeLogStore, startServer, type RelationInfo } from "../src/index.ts";
 
 const relation: RelationInfo = {
   schema: "public", table: "items", oid: 9001, replicaIdentity: "f",
@@ -10,7 +10,7 @@ const relation: RelationInfo = {
 
 it("yields during expiry and protects a stream opened between slices", async () => {
   const store = new SqliteShapeLogStore(":memory:");
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false, store, abandonedQueryTtlMs: 50,
     snapshotProvider: {
       async getRelationInfo() { return relation; },

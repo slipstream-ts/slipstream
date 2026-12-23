@@ -32,7 +32,7 @@ import {
   parseRetryAfterMs,
 } from "../src/client/shape-stream.ts";
 import { EXPOSED_ELECTRIC_HEADERS } from "../src/http/headers.ts";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import type { RelationInfo, RowData } from "../src/types.ts";
 import { ShapeFollower } from "./fault/harness.ts";
@@ -196,7 +196,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
 
   it("keeps SSE initial electric-offset header at parsedReq.offset so early stream drops never skip unread changes", async () => {
     const rows: RowData[] = [{ id: "1", title: "seed", done: "f" }];
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot() {
@@ -278,11 +278,11 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "ets-slot-gate-"));
     const sqliteA = path.join(dir, "a.sqlite");
     const sqliteB = path.join(dir, "b.sqlite");
-    let serverA: RunningElectricServer | undefined;
-    let serverB: RunningElectricServer | undefined;
+    let serverA: RunningSlipstreamServer | undefined;
+    let serverB: RunningSlipstreamServer | undefined;
 
     try {
-      serverA = await startElectricServer({
+      serverA = await startServer({
         listenHttp: false,
         databaseUrl: pg.connectionUrl,
         pgStreamFactory: () => pg.connectInMemoryStream(),
@@ -296,7 +296,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
 
       // Start serverB while serverA still holds `shared_slot` (`55006 slot is active`),
       // with a short `initialConnectTimeoutMs` so we can probe serverB before takeover.
-      serverB = await startElectricServer({
+      serverB = await startServer({
         listenHttp: false,
         databaseUrl: pg.connectionUrl,
         pgStreamFactory: () => pg.connectInMemoryStream(),
@@ -413,7 +413,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
       },
     });
 
-    const s1 = await startElectricServer({
+    const s1 = await startServer({
       port: 0,
       sqlitePath,
       snapshotProvider: makeProvider(),
@@ -454,7 +454,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
 
       // Restart `s2` on the same SQLite file: `todos` (snapshotted at LSN 200) must NOT regress
       // `global_last_seen_lsn` below 900!
-      const s2 = await startElectricServer({
+      const s2 = await startServer({
         port: 0,
         sqlitePath,
         snapshotProvider: makeProvider(),
@@ -501,7 +501,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
       ],
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot(def) {
@@ -625,7 +625,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     });
 
     const startInstance = () =>
-      startElectricServer({
+      startServer({
         port,
         hostname: "127.0.0.1",
         databaseUrl: pg.connectionUrl,
@@ -637,7 +637,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
         sseHeartbeatIntervalMs: 10_000,
       });
 
-    let activeServer: RunningElectricServer | undefined = await startInstance();
+    let activeServer: RunningSlipstreamServer | undefined = await startInstance();
 
     let resets = 0;
     const shapeUrl = `http://127.0.0.1:${port}/v1/shape`;
@@ -835,7 +835,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     });
 
     const startInstance = () =>
-      startElectricServer({
+      startServer({
         port,
         hostname: "127.0.0.1",
         databaseUrl: pg.connectionUrl,
@@ -845,7 +845,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
         livePollTimeoutMs: 2_000,
       });
 
-    let activeServer: RunningElectricServer | undefined = await startInstance();
+    let activeServer: RunningSlipstreamServer | undefined = await startInstance();
     const base = `http://127.0.0.1:${port}/v1/shape?table=todos`;
 
     let writing = true;
@@ -1001,7 +1001,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
   it("answers a request already sent on an idle keep-alive socket with 503 instead of resetting it during stop()", async () => {
     const pg = new MockPostgresTcpServer({ authMode: "trust", initialLsn: 0x5000n });
     const dir = mkdtempSync(path.join(tmpdir(), "ets-unread-idle-"));
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: pg.connectionUrl,
@@ -1046,7 +1046,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
   it("answers a connection still in the accept queue when stop() closes the listener with 503 instead of resetting it", async () => {
     const pg = new MockPostgresTcpServer({ authMode: "trust", initialLsn: 0x5000n });
     const dir = mkdtempSync(path.join(tmpdir(), "ets-accept-queue-"));
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: pg.connectionUrl,
@@ -1123,13 +1123,13 @@ describe(
         env: {
           ...process.env,
           DATABASE_URL: LIVE_PG_URL,
-          ELECTRIC_INSECURE: "true",
+          SLIPSTREAM_INSECURE: "true",
           HOST: "127.0.0.1",
           PORT: String(port),
           SQLITE_PATH: path.join(dir, "shapes.sqlite"),
-          ELECTRIC_REPLICATION_SLOT: slot,
-          ELECTRIC_PUBLICATION_NAME: pub,
-          ELECTRIC_SQLITE_LOCK_TIMEOUT_MS: "30000",
+          SLIPSTREAM_REPLICATION_SLOT: slot,
+          SLIPSTREAM_PUBLICATION_NAME: pub,
+          SLIPSTREAM_SQLITE_LOCK_TIMEOUT_MS: "30000",
         },
         stdio: ["ignore", "pipe", "pipe"],
       });
