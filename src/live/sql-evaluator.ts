@@ -1434,6 +1434,50 @@ function normalizeComparisonOp(
   }
 }
 
+const IN_SET_MIN_ITEMS = 8;
+
+interface ConstantInList {
+  readonly type: "number" | "string";
+  readonly values: ReadonlySet<unknown>;
+  readonly hasNull: boolean;
+}
+
+/** Keyed by the parsed list, so an entry lives as long as the compiled query. */
+const constantInLists = new WeakMap<readonly Node[], ConstantInList | null>();
+
+/**
+ * The items of a long `x IN (...)` list as a set, when all are literals of one type for which
+ * set membership is the same as `=`: strings, or numbers below 2^53. NULL items are noted
+ * apart. Null for any other list; those are compared item by item, with the coercions of
+ * {@link sqlCompareNonNull}.
+ */
+function constantInList(items: readonly Node[]): ConstantInList | null {
+  const cached = constantInLists.get(items);
+  if (cached !== undefined) return cached;
+  let result: ConstantInList | null = null;
+  const values = new Set<unknown>();
+  let hasNull = false;
+  let type: string | undefined;
+  for (const item of items) {
+    const value = "A_Const" in item && item.A_Const ? decodeAConst(item.A_Const) : undefined;
+    if (value === null) {
+      hasNull = true;
+      continue;
+    }
+    const usable =
+      typeof value === "string" || (typeof value === "number" && Math.abs(value) < 2 ** 53);
+    if (!usable || (type !== undefined && type !== typeof value)) {
+      type = undefined;
+      break;
+    }
+    type = typeof value;
+    values.add(value);
+  }
+  if (type === "number" || type === "string") result = { type, values, hasNull };
+  constantInLists.set(items, result);
+  return result;
+}
+
 function evalAExpr(
   expr: A_Expr,
   tuple: TupleValues,
@@ -1461,6 +1505,17 @@ function evalAExpr(
     const items =
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
     if (items.length === 0) return isNotIn;
+
+    const constants = items.length >= IN_SET_MIN_ITEMS ? constantInList(items) : null;
+    if (constants) {
+      if (lhs === null || lhs === undefined) return null;
+      if (constants.type === typeof lhs || (constants.type === "number" && typeof lhs === "bigint")) {
+        // No item is beyond 2^53, so a bigint that is equal to one converts exactly, and one
+        // that rounds to 2^53 or more is equal to none.
+        if (constants.values.has(typeof lhs === "bigint" ? Number(lhs) : lhs)) return !isNotIn;
+        return constants.hasNull ? null : isNotIn;
+      }
+    }
 
     let sawNull = false;
     for (const item of items) {
