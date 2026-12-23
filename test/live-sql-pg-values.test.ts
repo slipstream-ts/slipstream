@@ -1497,6 +1497,53 @@ const ANSWERED: string[] = [
     "(coalesce(tm - '1:00', '2 days'))::text", "(coalesce('11:00' - tm, '2 days'))::text", "(coalesce(tm - time '09:00', '2 days'))::text",
     "(coalesce(tm + '1 hour', '9:5'))::text",
   ].map(kValue),
+  // bit_and, bit_or and bit_xor are integers of their argument's width, so what is computed
+  // from them, or picked beside them, has that type too. Of bit strings they are bit strings.
+  "SELECT coalesce(2147483647, bit_and(big)) + 1 AS v, coalesce(2147483647, bit_or(big)) + 1 AS w, coalesce(2147483647, bit_xor(big)) + 1 AS x FROM t",
+  ...[
+    "bit_and(i)", "bit_or(i)", "bit_xor(i)", "bit_and(big)", "bit_or(big)::text", "bit_xor(big)", "bit_and(n)", "bit_or(n)",
+    "coalesce(2147483647, bit_and(big)) + 1", "coalesce(bit_or(big), 2147483647) + 1", "coalesce(bit_xor(n), 2147483647)::bigint + 1",
+    "bit_or(i) / 2.0", "coalesce(bit_and(i), 0.5) / 2", "bit_or(big) / 2", "bit_xor(i) / 2", "bit_or(i::smallint)",
+    "bit_and(i::smallint) + 32767", "coalesce(bit_xor(i::smallint), 32767) + 1", "bit_and(i) FILTER (WHERE id <> 2)",
+    "bit_or(DISTINCT i)", "bit_xor(DISTINCT big)", "bit_or(big ORDER BY id)", "CASE WHEN j = 1 THEN 2147483647 ELSE bit_or(big) END + 1",
+    "nullif(bit_or(i), 7)", "greatest(bit_and(big), 2147483647) + 1", "bit_or(i + 1)", "bit_and(a::int)", "bit_or(i) + bit_and(big)",
+    "max(i::smallint) - 100::smallint", "min(i::smallint) + 2::smallint", "bit_or(i::smallint) & 255::smallint",
+  ].map(grouped),
+  "SELECT q.j, q.v + 1 AS v, q.w / 2 AS w FROM (SELECT j, coalesce(2147483647, bit_and(big)) AS v, bit_or(i) AS w FROM t GROUP BY j) q",
+  ...[
+    "coalesce(2147483647, bit_and(big) OVER (PARTITION BY j)) + 1", "bit_or(i) OVER (ORDER BY id)", "bit_xor(big) OVER (ORDER BY id)",
+    "bit_and(i) OVER (PARTITION BY j ORDER BY id)", "abs(i::smallint) + 100::smallint", "coalesce(i::smallint, 1::smallint) + 2::smallint",
+    "lag(i::smallint) OVER (ORDER BY id) - 1::smallint", "nullif(i::smallint, 7::smallint) * 1::smallint",
+  ].map(value),
+  "SELECT bit_and(bt)::text AS v, bit_or(bt)::text AS w, bit_xor(bt)::text AS x FROM k",
+  "SELECT (bit_or(bt) = '1111') AS v, (coalesce(bit_and(bt), '1111'))::text AS w, (bit_xor(bt) & B'0111')::text AS x FROM k",
+  "SELECT (q.v & B'0111')::text AS a, (q.v = '1111') AS b, (q.w | '0001')::text AS c FROM (SELECT bit_or(bt) AS v, bit_and(bt) AS w FROM k) q",
+  "SELECT bit_or(bt) FILTER (WHERE id > 1)::text AS v, bit_and(bt || bt)::text AS w, bit_xor(DISTINCT bt)::text AS x FROM k",
+  ...["(bit_or(bt) OVER (ORDER BY id))::text", "(bit_and(bt) OVER ())::text", "(bit_xor(bt) OVER (ORDER BY id DESC))::text"].map(kValue),
+  // `ARRAY[a, b]` over arrays is an array of one more dimension: its rows have the same
+  // dimensions and one element type, and rows that are all NULL or empty make the empty array.
+  ...[
+    "ARRAY[ia, ia]::text", "cardinality(ARRAY[ia, ia])", "array_length(ARRAY[ia, ia], 1)", "array_length(ARRAY[ia, ia], 2)",
+    "array_length(ARRAY[ia, ia], 3)", "ARRAY[ta, ta]::text", "cardinality(ARRAY[ta, ta])", "array_length(ARRAY[ta, ta], 2)",
+    "cardinality(ARRAY[ua, ua])", "ARRAY[ua, ua]::text", "ARRAY[ia[1:1], na]::text", "(ARRAY[ia[1:1], na])[1][1] / 2",
+    "(ARRAY[na, ia[1:1]])[2][1] / 2", "cardinality(ARRAY[ia[1:1], na])", "ARRAY[ARRAY[ia, ia], ARRAY[ia, ia]]::text",
+    "cardinality(ARRAY[ARRAY[ia, ia], ARRAY[ia, ia]])", "array_length(ARRAY[ARRAY[ia, ia]], 3)", "ARRAY[NULL::int[], NULL]::text",
+    "cardinality(ARRAY[NULL::int[], NULL::int[]])", "(ARRAY[ia, ia])[2][1] / 2", "cardinality(ARRAY[ia, ia] || ia)",
+    "array_length(ARRAY[ia, ia] || ARRAY[ia], 1)", "cardinality(coalesce(ARRAY[ia, ia], ARRAY[ia]))",
+    // The elements of a jsonb[] are not dimensions, also where they are JSON arrays.
+    "cardinality(ARRAY[jb, jb])", "array_length(ARRAY[jb, jb], 1)", "array_length(ARRAY[jb, jb], 2)", "cardinality(ARRAY[jb] || jb)",
+  ].map(kValue),
+  "SELECT id, ARRAY[ia, NULL]::text AS v, cardinality(ARRAY[ia, NULL]) AS w FROM k WHERE id = 4",
+  "SELECT id, ARRAY[ia, ARRAY[0.5, 1.5]]::text AS v, (ARRAY[ia, ARRAY[0.5, 1.5]])[1][1] / 2 AS w, (ARRAY[ARRAY[0.5, 1.5], ia])[2][1] / 2 AS x FROM k WHERE id = 1",
+  "SELECT id, ARRAY[ia, '{7,8}']::text AS v, (ARRAY[ia, '{7,8}'])[2][1] / 2 AS w, ARRAY[ta, '{x,y}']::text AS x, ARRAY['{x,y}', ta]::text AS y FROM k WHERE id = 1",
+  "SELECT q.id, cardinality(q.x) AS a, array_length(q.x, 2) AS b, q.x[1][1] / 2 AS c FROM (SELECT id, ARRAY[ia, ARRAY[0.5, 1.5]] AS x FROM k WHERE id = 1) q",
+  ...[
+    "ARRAY[[i, j], [j, i]]::text", "cardinality(ARRAY[[i, j], [j, i]])", "array_length(ARRAY[[i, j], [3, 4], [5, 6]], 1)",
+    "array_length(ARRAY[[i, j, 1], [3, 4, 5]], 2)", "array_length(ARRAY[[i, j]], 3)", "cardinality(ARRAY[[[i], [j]], [[1], [2]]])",
+    "array_length(ARRAY[[[i], [j]], [[1], [2]]], 3)", "ARRAY[[[[[[i]]]]]]::text", "cardinality(ARRAY[[[[[[i, j]]]]]])",
+    "array_length(ARRAY[[i, j]], 0)", "array_length(ARRAY[i, j], 2)", "(ARRAY[[i, 2], [3, 0.5]])[1][1] / 2",
+    "cardinality(ARRAY[[a, p], [p, a]])", "array_length(ARRAY[[d, d]], 2)", "cardinality(ARRAY[ARRAY[s, c], ARRAY[c, s]])",
+  ].map(value),
   // Window aggregates over a frame that starts at the first row are computed in one pass,
   // with the types and the exact sums of the aggregates themselves.
   ...[
@@ -1694,6 +1741,28 @@ const REFUSED: Array<[string, RegExp]> = [
   [kFilter("bt = '1012'"), /is not a valid binary digit/],
   [kFilter("bt = 'xg'"), /is not a valid hexadecimal digit/],
   [`SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE tm = '16:05+023')`, /a form live queries do not read/],
+  // Postgres has bit_and, bit_or and bit_xor for integers and bit strings only.
+  [grouped("bit_and(a)"), /function bit_and\(numeric\) does not exist/],
+  [grouped("bit_or(s)"), /function bit_or\(text\) does not exist/],
+  [grouped("bit_xor(f)"), /function bit_xor\(double precision\) does not exist/],
+  [grouped("bit_xor('5')"), /function bit_xor\(unknown\) is not unique/],
+  [grouped("bit_or(NULL)"), /function bit_or\(unknown\) is not unique/],
+  ["SELECT bit_or(u) AS v FROM k", /function bit_or\(uuid\) does not exist/],
+  ["SELECT bit_and(vb)::text AS v FROM k", /cannot AND bit strings of different sizes/],
+  // A smallint computed from smallints overflows as one, also through a function or a choice.
+  [grouped("bit_or(i::smallint) + 32767::smallint"), /smallint out of range/],
+  [grouped("max(i::smallint) + 32767::smallint"), /smallint out of range/],
+  [value("abs(i::smallint) + 32767::smallint"), /smallint out of range/],
+  [value("coalesce(i::smallint, 1::smallint) * 32767::smallint"), /smallint out of range/],
+  [value("greatest(i::smallint, 5::smallint) + 32767::smallint"), /smallint out of range/],
+  // The rows of an array of arrays have the same dimensions, and six dimensions are the most.
+  [value("ARRAY[[[[[[[i]]]]]]]::text"), /number of array dimensions \(7\) exceeds the maximum allowed \(6\)/],
+  [value("ARRAY[[i, j], [1]]::text"), /multidimensional arrays must have array expressions with matching dimensions/],
+  [kValue("ARRAY[ia, na]::text"), /multidimensional arrays must have array expressions with matching dimensions/],
+  [kValue("ARRAY[ia, NULL]::text"), /multidimensional arrays must have array expressions with matching dimensions/],
+  [kValue("ARRAY[ARRAY[ia, ia], ia]::text"), /multidimensional arrays must have array expressions with matching dimensions/],
+  ["SELECT id, ARRAY[ia, '{}']::text AS v FROM k WHERE id = 1", /multidimensional arrays must have array expressions with matching dimensions/],
+  ["SELECT id, ARRAY[ia, '{7,8,9}']::text AS v FROM k WHERE id = 1", /multidimensional arrays must have array expressions with matching dimensions/],
 ];
 
 const SUITES: Record<string, Suite> = {

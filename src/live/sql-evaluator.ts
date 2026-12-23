@@ -1385,6 +1385,8 @@ export function evalSqlExpr(
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
     const elementNodes = node.A_ArrayExpr.elements ?? [];
     const elements = elementNodes.map((e) => evalSqlExpr(e, tuple, ctx));
+    if (arrayOfArraysIsEmpty(elementNodes, elements, ctx.layout)) return [];
+    chargeBuiltValue(approxValueBytes(elements), "ARRAY[]");
     // The elements of an array have one type: `ARRAY[1, 0.5]` is a numeric array, and so is
     // `ARRAY[[1, 2], [3, 0.5]]`. A quoted element beside a uuid, time or bytea one is a value
     // of that type: `ARRAY[tm, '17:00']` holds 17:00:00.
@@ -1419,9 +1421,9 @@ export function evalSqlExpr(
       });
       if (!allNumbers) return elements;
     }
-    return isNumberStaticType(type) || isTemporalStaticType(type)
-      ? mapArrayLiteral(elementNodes, elements, (el) => widenToStaticType(el, type))
-      : elements;
+    // A row that is an array itself (`ARRAY[ia, na]`) is widened element by element.
+    const widen = (el: unknown): unknown => (Array.isArray(el) ? el.map(widen) : widenToStaticType(el, type));
+    return isNumberStaticType(type) || isTemporalStaticType(type) ? mapArrayLiteral(elementNodes, elements, widen) : elements;
   }
 
   if ("A_Indirection" in node && node.A_Indirection) {
@@ -2002,6 +2004,10 @@ function isStaticInt2(node: Node | undefined, layout: RowLayout): boolean {
         isStaticInt2(node.A_Expr.rexpr, layout) &&
         (!node.A_Expr.lexpr || isStaticInt2(node.A_Expr.lexpr, layout));
     }
+  } else {
+    // What hands a smallint on, or picks among smallints: `max(sm)`, `bit_or(sm)`,
+    // `coalesce(sm, sm)`, and a grouped expression read from its slot.
+    result = staticTypeOf(node, layout) === "int2";
   }
   staticInt2Cache.set(node, { layout, result });
   return result;
@@ -2212,6 +2218,11 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
     case "avg":
       if (first === "float4" || first === "float8") return "float8";
       return isNumberStaticType(first) ? "numeric" : undefined;
+    case "bit_and":
+    case "bit_or":
+    case "bit_xor":
+      // An integer of the argument's width. (Of a bit string it is one: `inputFormTypeOf`.)
+      return first === "int2" || first === "int4" || first === "int8" ? first : undefined;
     default:
       return undefined;
   }
@@ -2571,8 +2582,25 @@ function staticArrayElementType(node: Node, layout: RowLayout): StaticType | und
   const declared = declaredStaticTypeNames.get(node);
   if (declared !== undefined) return elementOfName(declared);
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
-    // `ARRAY[[1, 2], [3, 0.5]]` has one element type for all of its rows.
-    return staticCommonType(arrayLiteralLeafNodes(node.A_ArrayExpr.elements ?? []), layout);
+    // `ARRAY[[1, 2], [3, 0.5]]` has one element type for all of its rows, and so has
+    // `ARRAY[ia, na]` over an integer and a numeric array.
+    const leaves = arrayLiteralLeafNodes(node.A_ArrayExpr.elements ?? []);
+    const rowTypes = leaves.map((leaf) => staticArrayElementType(leaf, layout));
+    if (rowTypes.every((t) => t === undefined)) return staticCommonType(leaves, layout);
+    // Some row is an array itself: `ARRAY[ia, ARRAY[0.5, 1.5]]`.
+    let common: StaticType = "unknown";
+    for (let i = 0; i < leaves.length; i++) {
+      const type = rowTypes[i] ?? staticTypeOf(leaves[i]!, layout);
+      if (type === undefined) return undefined;
+      if (type === "unknown" || type === common) continue;
+      if (common === "unknown") common = type;
+      else if (isNumberStaticType(type) && isNumberStaticType(common)) {
+        if (NUMBER_TYPE_RANK[type]! > NUMBER_TYPE_RANK[common]!) common = type;
+      } else if (isTemporalStaticType(type) && isTemporalStaticType(common)) {
+        if (TEMPORAL_TYPE_RANK[type]! > TEMPORAL_TYPE_RANK[common]!) common = type;
+      } else return undefined;
+    }
+    return common;
   }
   if ("TypeCast" in node && node.TypeCast?.typeName) {
     const tn = node.TypeCast.typeName;
@@ -2624,6 +2652,13 @@ function staticArrayElementType(node: Node, layout: RowLayout): StaticType | und
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
     // NULLIF returns its first argument.
     return node.A_Expr.lexpr ? staticArrayElementType(node.A_Expr.lexpr, layout) : undefined;
+  }
+  if ("A_Indirection" in node && node.A_Indirection?.arg) {
+    // A slice of an array is an array of the same elements: `na[1:2]`.
+    const steps = node.A_Indirection.indirection ?? [];
+    const isSlice = steps.some((step) => "A_Indices" in step && step.A_Indices?.is_slice);
+    const subscripts = steps.every((step) => "A_Indices" in step && step.A_Indices);
+    return isSlice && subscripts ? staticArrayElementType(node.A_Indirection.arg, layout) : undefined;
   }
   const branches = conditionalBranchNodes(node);
   // `coalesce(ARRAY[1], ARRAY[0.5])` is a numeric array whichever branch is taken.
@@ -2754,6 +2789,52 @@ function mapArrayLiteral(nodes: Node[], values: unknown[], fn: (v: unknown) => u
   });
 }
 
+const MAX_ARRAY_DIMENSIONS = 6;
+
+/**
+ * `ARRAY[a, b]` over arrays builds an array of one more dimension, by Postgres' rules: the
+ * rows have the same dimensions, six dimensions are the most, and rows that are all NULL or
+ * empty make the empty array (true is returned for that). A quoted row is an array written
+ * as text (`ARRAY[ia, '{7,8,9}']`) and is read in place.
+ */
+function arrayOfArraysIsEmpty(nodes: readonly Node[], values: unknown[], layout: RowLayout): boolean {
+  const isArrayNode = (n: Node) => isSqlArrayNode(n, layout);
+  const first = nodes.findIndex(isArrayNode);
+  if (first < 0) return false;
+  // The elements of a jsonb[] can be JS arrays as well, so its dimensions are not counted.
+  if (arrayLiteralLeafNodes([...nodes]).some((n) => isJsonTypedExpr(n, layout) || isJsonArrayTypedExpr(n, layout))) {
+    return false;
+  }
+  const mismatch = () =>
+    new LiveSqlValidationError("multidimensional arrays must have array expressions with matching dimensions");
+  let shape: number[] | undefined;
+  let anyEmpty = false;
+  for (let i = 0; i < values.length; i++) {
+    let v = values[i];
+    if (typeof v === "string" && isUntypedOperand(nodes[i]!, layout)) {
+      const typed = nodes.findIndex((n, j) => j !== i && isArrayNode(n) && !isUntypedOperand(n, layout));
+      if (typed >= 0) v = values[i] = readArrayConcatConstant(v, values[typed], nodes[typed]!, layout);
+    }
+    const dims = sqlArrayShape(v);
+    if (v === null || v === undefined || dims[0] === 0) {
+      anyEmpty = true;
+      continue;
+    }
+    if (dims.length === 0) throw mismatch();
+    if (shape === undefined) {
+      if (dims.length + 1 > MAX_ARRAY_DIMENSIONS) {
+        throw new LiveSqlValidationError(
+          `number of array dimensions (${dims.length + 1}) exceeds the maximum allowed (${MAX_ARRAY_DIMENSIONS})`
+        );
+      }
+      shape = dims;
+    } else if (dims.length !== shape.length || dims.some((n, d) => n !== shape![d])) throw mismatch();
+  }
+  if (!anyEmpty) return false;
+  if (shape !== undefined) throw mismatch();
+  return true;
+}
+
 /** The length of each dimension of an SQL array value: [2] for `{1,2}`, [2, 3] for `{{1,2,3},{4,5,6}}`. */
 function sqlArrayShape(v: unknown): number[] {
   const shape: number[] = [];
@@ -2762,6 +2843,31 @@ function sqlArrayShape(v: unknown): number[] {
     v = v[0];
   }
   return shape;
+}
+
+/**
+ * The length of each dimension of the array `node` gave. The elements of a jsonb[] can be JS
+ * arrays as well, so further dimensions are counted only where the expression says that the
+ * value is an SQL array of something else; where it does not say, one dimension is counted.
+ */
+function sqlArrayDimensions(v: unknown[], node: Node | undefined, layout: RowLayout): number[] {
+  if (node === undefined || isJsonArrayTypedExpr(node, layout)) return [v.length];
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
+    // `ARRAY[a, b]`: its rows, and the dimensions of the first row when that is an array.
+    const firstNode = node.A_ArrayExpr.elements?.[0];
+    const firstValue: unknown = v[0];
+    const inner =
+      firstNode !== undefined && Array.isArray(firstValue) && !isJsonTypedExpr(firstNode, layout)
+        ? sqlArrayDimensions(firstValue, firstNode, layout)
+        : [];
+    return [v.length, ...(inner.length > 0 && isSqlArrayNode(firstNode!, layout) ? inner : [])];
+  }
+  return isSqlArrayExpr(node, layout) && !isJsonTypedExpr(node, layout) ? sqlArrayShape(v) : [v.length];
+}
+
+/** An `ARRAY[...]`, or an expression that says it is an SQL array. */
+function isSqlArrayNode(node: Node, layout: RowLayout): boolean {
+  return ("A_ArrayExpr" in node && !!node.A_ArrayExpr) || isSqlArrayExpr(node, layout);
 }
 
 /** Whether a NULL operand of `||` next to an array is an element or an array. */
@@ -3543,6 +3649,7 @@ function evalAExpr(
       }
     } else if (lNull !== rNull && !Array.isArray(lNull ? r : l) && isSqlArrayExpr(lNull ? expr.lexpr : expr.rexpr, ctx.layout)) {
       // A NULL array and an element: the array of that one element.
+      chargeConcatenation(l, r);
       return concatArrayOperands(lNull ? [] : l, rNull ? [] : r, expr.lexpr, expr.rexpr, ctx.layout);
     }
   }
@@ -3561,17 +3668,18 @@ function evalAExpr(
     // array's one element, and beside any other NULL the answer is NULL.
     const valueNode = lNull ? expr.rexpr : expr.lexpr;
     if (valueNode && isJsonTypedExpr(valueNode, ctx.layout)) {
-      return nullNode && isSqlArrayExpr(nullNode, ctx.layout) ? [lNull ? r : l] : null;
+      if (!nullNode || !isSqlArrayExpr(nullNode, ctx.layout)) return null;
+      chargeConcatenation(l, r);
+      return [lNull ? r : l];
     }
     const kind = nullNode ? nullConcatOperandKind(nullNode, ctx.layout) : undefined;
+    if (kind !== "array" && kind !== "element") return null;
+    // Either way a new array is built, of the size of what it is built from.
+    chargeConcatenation(l, r);
     // A NULL array adds no element, and its type still counts: `ARRAY[1] || NULL::numeric[]`
     // is a numeric array.
     if (kind === "array") return concatArrayOperands(lNull ? [] : l, rNull ? [] : r, expr.lexpr, expr.rexpr, ctx.layout);
-    if (kind === "element") {
-      chargeConcatenation(l, r);
-      return concatArrayOperands(lNull ? null : l, rNull ? null : r, expr.lexpr, expr.rexpr, ctx.layout);
-    }
-    return null;
+    return concatArrayOperands(lNull ? null : l, rNull ? null : r, expr.lexpr, expr.rexpr, ctx.layout);
   }
   return evalBinaryOperator(
     opName,
@@ -3631,6 +3739,10 @@ function inputFormTypeOf(node: Node, layout: RowLayout): string | undefined {
       // `lag('9:05', 1, tm)` is a time: the value and the default have one type.
       const args = node.FuncCall.args ?? [];
       result = (name === "lag" || name === "lead") && args.length >= 3 ? firstTyped([first, args[2]]) : inputFormTypeOf(first, layout);
+    } else if (first && BITWISE_AGGREGATE_NAMES.has(name)) {
+      // `bit_and(bits)` is a bit string as its argument is.
+      const argType = inputFormTypeOf(first, layout);
+      if (isBitTypeName(argType)) result = argType;
     }
   } else if ("ColumnRef" in node && node.ColumnRef) {
     const fields = node.ColumnRef.fields ?? [];
@@ -3672,6 +3784,7 @@ function inputFormTypeOf(node: Node, layout: RowLayout): string | undefined {
 }
 
 const PASS_THROUGH_FUNCTIONS = new Set(["min", "max", "lag", "lead", "first_value", "last_value", "nth_value"]);
+const BITWISE_AGGREGATE_NAMES = new Set(["bit_and", "bit_or", "bit_xor"]);
 
 /** The type of `node` when it is uuid, time, timetz, bytea, bit or varbit: a value held as text. */
 function printedScalarTypeOf(node: Node | undefined, layout: RowLayout): string | undefined {
@@ -4911,13 +5024,19 @@ function evalScalarFuncCall(
       return sqlFloatFunction("log", args[0]);
 
     // Array & JSON helpers
-    case "cardinality":
-      return Array.isArray(args[0]) ? args[0].length : 0;
+    case "cardinality": {
+      if (!Array.isArray(args[0])) return 0;
+      // Every element of every dimension: 6 for `{{1,2,3},{4,5,6}}`.
+      let count = 1;
+      for (const n of sqlArrayDimensions(args[0], rawArgs[0], ctx.layout)) count *= n;
+      return count;
+    }
     case "array_length": {
       if (!Array.isArray(args[0])) return null;
       const dim = toPlainNumber(args[1]);
-      if (dim !== 1) return null;
-      return args[0].length === 0 ? null : args[0].length;
+      const dims = sqlArrayDimensions(args[0], rawArgs[0], ctx.layout);
+      if (!Number.isInteger(dim) || dim < 1 || dim > dims.length) return null;
+      return dims[0] === 0 ? null : dims[dim - 1]!;
     }
     case "to_json":
     case "to_jsonb":
@@ -5168,9 +5287,24 @@ export function evaluateAggregateCall(
     case "bit_or":
     case "bit_xor": {
       const op = fnName === "bit_and" ? "&" : fnName === "bit_or" ? "|" : "#";
+      // Postgres has these for smallint, integer, bigint and bit strings only. A bit string
+      // is held as the text Postgres prints, so the expression has to say that it is one.
+      const bitType = firstArg ? printedScalarTypeOf(firstArg, ctx.layout) : undefined;
+      const ofBits = isBitTypeName(bitType);
+      if (firstArg && !ofBits && isUntypedOperand(firstArg, ctx.layout)) {
+        throw new LiveSqlValidationError(`function ${fnName}(unknown) is not unique`);
+      }
       let acc: unknown = null;
       for (const { val } of values) {
         if (val === null || val === undefined) continue;
+        if (ofBits) {
+          acc = acc === null ? val : bitStringOperator(op, acc, val);
+          continue;
+        }
+        const isInteger = typeof val === "bigint" || (typeof val === "number" && Number.isInteger(val));
+        if (!isInteger || bitType !== undefined) {
+          throw new LiveSqlValidationError(`function ${fnName}(${bitType ?? sqlTypeNameOf(val)}) does not exist`);
+        }
         acc = acc === null ? sqlArith("|", val, 0) : sqlArith(op, acc, val);
       }
       return acc;

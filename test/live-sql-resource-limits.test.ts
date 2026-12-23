@@ -399,10 +399,24 @@ function inMemoryUsers(): SnapshotProvider {
     { id: 2, name: "Bob" },
     { id: 3, name: "Cara" },
   ];
+  // Stored values over the limit for built values: an array of 1.2 MB and a text of 1.1 MB.
+  const docs: RelationInfo = {
+    oid: 7002,
+    schema: "public",
+    table: "docs",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "parts", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
+      { name: "body", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    ],
+  };
+  const docRows: RowData[] = [{ id: 1, parts: ["x".repeat(600_000), "y".repeat(600_000)], body: "z".repeat(1_100_000) }];
   return {
-    getRelationInfo: async (_schema, table) => (table === "users" ? users : null),
+    getRelationInfo: async (_schema, table) => (table === "users" ? users : table === "docs" ? docs : null),
     queryTableSnapshot: async (def) => {
       if (def.table === "users") return { relation: users, lsn: 10n, rows: [...rows] };
+      if (def.table === "docs") return { relation: docs, lsn: 10n, rows: [...docRows] };
       throw new Error(`Relation "${def.schema}.${def.table}" does not exist`);
     },
   };
@@ -524,6 +538,15 @@ describe("one /v1/query request cannot take the server down", () => {
     assert.ok(res.body.includes('"a":2') && res.body.includes('"b":400000') && res.body.includes('"j":800002'), res.body);
   });
 
+  it("answers a NULL array beside a stored array or element under the limit", async () => {
+    const res = await query(
+      "select array_length(parts[1:1] || NULL::text[], 1) as a, array_length(NULL::text[] || parts[2:2], 1) as b, " +
+        "array_length(NULL::text[] || left(body, 500000), 1) as c, array_length(ARRAY[parts[1], 'k'], 1) as d from docs"
+    );
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"a":1') && res.body.includes('"b":1') && res.body.includes('"c":1') && res.body.includes('"d":2'), res.body);
+  });
+
   it("returns the string unchanged from replace() with an empty search string, like PostgreSQL", async () => {
     const res = await query("select replace('abc', '', 'x') as a, replace('', '', 'y') as b");
     assert.equal(res.status, 200, res.body);
@@ -568,6 +591,13 @@ describe("one /v1/query request cannot take the server down", () => {
     ["bytea || bytea of 300 kB each", "select length(repeat('x', 300000)::bytea || repeat('y', 300000)::bytea) as n", /the \|\| operator would build/],
     ["the text of a json value || 600 kB of text", "select length(to_json(repeat('x', 600000)) || repeat('y', 600000)) as n", /the \|\| operator would build/],
     ["recursive CTE doubling an array", "with recursive t(a) as (select ARRAY[repeat('a', 1000)] union all select a || a from t) select array_length(a, 1) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget/],
+    // A NULL array beside an array or an element adds nothing, and the result is still a new array.
+    ["a stored 1.2 MB array || a NULL array", "select array_length(parts || NULL::text[], 1) as n from docs", /the \|\| operator would build/],
+    ["a NULL array || a stored 1.2 MB array", "select array_length(NULL::text[] || parts, 1) as n from docs", /the \|\| operator would build/],
+    ["a NULL array || a stored 1.1 MB element", "select array_length(NULL::text[] || body, 1) as n from docs", /the \|\| operator would build/],
+    ["a stored 1.1 MB element || a NULL array", "select array_length(body || NULL::text[], 1) as n from docs", /the \|\| operator would build/],
+    ["ARRAY[] of two 600 kB strings", "select array_length(ARRAY[repeat('x', 600000), repeat('y', 600000)], 1) as n", /ARRAY\[\] would build/],
+    ["recursive CTE nesting an array in itself", "with recursive t(n, a) as (select 1, ARRAY['a'] union all select n + 1, ARRAY[a, a] from t where n < 40) select max(n) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget|array dimensions/],
     ["LIKE with many wildcards over 100,000 rows", `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, /SLIPSTREAM_LIVE_MAX_/],
     ["window over 100,000 rows", "select g, sum(g) over (order by g) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_EVAL_MS/],
     ["a 100,000-item IN list", `select id from users where id in (${Array.from({ length: 100000 }, (_, i) => i).join(",")})`, /SLIPSTREAM_LIVE_MAX_SQL_BYTES/],
