@@ -369,9 +369,7 @@ export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    if (typeof timer === "object" && timer !== null && "unref" in timer) {
-      (timer as { unref?: () => void }).unref?.();
-    }
+    // Not unref'd: in Node this timer can be all that keeps a waiting client's process alive.
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }
