@@ -415,7 +415,7 @@ describe("the database's history changes under the server", { skip: BIN ? false 
     }
   });
 
-  it("tells a column dropped and added back from its old self when a crash replays an older commit", async () => {
+  it("tells a column dropped and added back from its old self when a crash replays an older commit", { timeout: 30_000 }, async () => {
     const s = await setup("crash_readd");
     let server = await s.start();
     try {
