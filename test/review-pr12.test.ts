@@ -25,6 +25,7 @@ import {
   type RelationInfo,
   type ShapeLogMessage,
 } from "../src/types.ts";
+import { logAuthHookError } from "../src/http/sync-protocol.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const todosRel: RelationInfo = {
@@ -422,14 +423,90 @@ describe("Auth hook: unexpected return values fail closed", () => {
       const text = await res.text();
       assert.ok(!text.includes("hunter2"), `leaked: ${text}`);
       assert.ok(!text.includes("10.0.3.7"), `leaked: ${text}`);
-      assert.ok(
-        JSON.stringify(errors).includes("hunter2"),
-        "the real error should still be logged on the server"
-      );
+      const log = JSON.stringify(errors);
+      assert.ok(!log.includes("hunter2"), `leaked to the log: ${log}`);
+      assert.ok(log.includes("auth shape hook threw an exception"), log);
     } finally {
       console.error = origError;
       await server.stop();
     }
+  });
+
+  it("logs which hook failed with the error's type and code, never its message", async () => {
+    const boom = () => {
+      throw Object.assign(new TypeError("token=hunter2 refused"), { code: "ECONNREFUSED" });
+    };
+    const server = await startMockServer(
+      defineConfig({
+        async onRequest(request) {
+          if (new URL(request.url).searchParams.has("boom")) boom();
+        },
+        shape: boom,
+        query: boom,
+        onDelete: boom,
+        onDeleteQuery: boom,
+      })
+    );
+    const sql = encodeURIComponent("SELECT id FROM todos");
+    const cases: Array<[string, string, string]> = [
+      ["onRequest", "GET", "/v1/health?boom=1"],
+      ["shape", "GET", "/v1/shape?table=todos&offset=-1"],
+      ["query", "GET", `/v1/query?sql=${sql}&offset=-1`],
+      ["onDelete", "DELETE", "/v1/shape?table=todos"],
+      ["onDeleteQuery", "DELETE", "/v1/query?handle=missing"],
+    ];
+    const origError = console.error;
+    try {
+      for (const [hook, method, path] of cases) {
+        const lines: string[] = [];
+        console.error = (...args: unknown[]) => lines.push(args.join(" "));
+        const res = await server.handler(new Request(server.url + path, { method }));
+        assert.equal(res.status, 500, hook);
+        assert.ok(!(await res.text()).includes("hunter2"), hook);
+        assert.deepEqual(
+          lines.map((line) => JSON.parse(line)),
+          [
+            {
+              level: "error",
+              msg: `auth ${hook} hook threw an exception`,
+              errorType: "TypeError",
+              errorCode: "ECONNREFUSED",
+            },
+          ]
+        );
+      }
+    } finally {
+      console.error = origError;
+      await server.stop();
+    }
+  });
+
+  it("drops an error name or code that is not a plain identifier", () => {
+    const lines: string[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => lines.push(args.join(" "));
+    try {
+      const named = new Error("x");
+      named.name = "secret hunter2";
+      logAuthHookError("shape", Object.assign(named, { code: "hunter2 leaked" }));
+      logAuthHookError("shape", "hunter2");
+      logAuthHookError("shape", undefined);
+      logAuthHookError(
+        "shape",
+        Object.defineProperty({}, "code", {
+          get() {
+            throw new Error("hunter2");
+          },
+        })
+      );
+    } finally {
+      console.error = origError;
+    }
+    assert.ok(!lines.join().includes("hunter2"), lines.join());
+    assert.deepEqual(
+      lines.map((line) => (JSON.parse(line) as { errorType: string }).errorType),
+      ["Error", "string", "undefined", "object"]
+    );
   });
 
   it("does not send an onRequest or onDelete exception message to the client", async () => {

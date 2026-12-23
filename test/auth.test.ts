@@ -1105,11 +1105,24 @@ export const tables = {
       );
       assert.equal(typoRes.status, 500);
 
-      const throwRes = await server.handler(
-        new Request(`${server.url}/v1/shape?table=todos&offset=-1`, {
-          headers: { "x-test-mode": "throw" },
-        })
-      );
+      const errors: string[] = [];
+      const originalError = console.error;
+      let throwRes: Response;
+      try {
+        console.error = (...args: unknown[]) => {
+          errors.push(args.join(" "));
+        };
+        throwRes = await server.handler(
+          new Request(`${server.url}/v1/shape?table=todos&offset=-1`, {
+            headers: { "x-test-mode": "throw" },
+          })
+        );
+      } finally {
+        console.error = originalError;
+      }
+      const log = errors.join("\n");
+      assert.match(log, /auth shape hook threw an exception/);
+      assert.doesNotMatch(log, /DB_PASSWORD_LEAK_12345/);
       assert.equal(throwRes.status, 500);
       const throwText = await throwRes.text();
       assert.ok(
