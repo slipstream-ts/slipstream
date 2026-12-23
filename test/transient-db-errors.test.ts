@@ -108,6 +108,7 @@ describe("isTransientDatabaseError", () => {
       new Error("PostgreSQL socket is not open"),
       new Error("PostgresWireClient is not connected"),
       new Error("Snapshot worker exited with code 1"),
+      new Error("Snapshot worker pool closed"),
       new Error("connect ECONNREFUSED 127.0.0.1:5432"),
       errno("ECONNRESET"),
       errno("ETIMEDOUT"),

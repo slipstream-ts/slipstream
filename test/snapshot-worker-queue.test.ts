@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { Worker } from "node:worker_threads";
 import {
   snapshotConnectionsPerWorker,
   WorkerSnapshotProvider,
@@ -20,10 +21,31 @@ it("bounds the pool's Postgres connections", () => {
   assert.deepEqual([1, 2, 3, 4, 8].map(total), [4, 4, 3, 4, 8]);
 });
 
+it("can be imported in an application's own worker", async () => {
+  const url = JSON.stringify(new URL("../src/pg/snapshot-worker.ts", import.meta.url).href);
+  const worker = new Worker(
+    `import(${url}).then((m) => require("node:worker_threads").parentPort.postMessage(typeof m.WorkerSnapshotProvider));`,
+    { eval: true }
+  );
+  try {
+    const answer = await new Promise((resolve, reject) => {
+      worker.once("message", resolve);
+      worker.once("error", reject);
+    });
+    assert.equal(answer, "function");
+  } finally {
+    await worker.terminate();
+  }
+});
+
 describe("snapshot worker queue", { skip: !(await probeLivePostgres()) }, () => {
   const schema = `snapq_${Date.now().toString(36)}_${process.pid}`;
   const shape = (table: string): ShapeDefinition => ({ schema, table, replica: "default" });
   let admin: PostgresWireClient;
+  // A role of its own, to tell the pool's connections from those of other tests.
+  const poolUrl = new URL(LIVE_PG_URL);
+  poolUrl.username = schema;
+  poolUrl.password = "pool";
 
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL);
@@ -32,10 +54,13 @@ describe("snapshot worker queue", { skip: !(await probeLivePostgres()) }, () => 
       CREATE TABLE "${schema}".big AS SELECT g AS id FROM generate_series(1, 20000) g;
       ALTER TABLE "${schema}".big ADD PRIMARY KEY (id);
       CREATE TABLE "${schema}".tiny (id int PRIMARY KEY);
-      INSERT INTO "${schema}".tiny VALUES (1);`);
+      INSERT INTO "${schema}".tiny VALUES (1);
+      CREATE ROLE "${schema}" LOGIN PASSWORD 'pool';
+      GRANT USAGE ON SCHEMA "${schema}" TO "${schema}";
+      GRANT SELECT ON ALL TABLES IN SCHEMA "${schema}" TO "${schema}";`);
   });
   after(async () => {
-    await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await admin.query(`DROP SCHEMA "${schema}" CASCADE; DROP ROLE "${schema}"`);
     await admin.close();
   });
 
@@ -86,15 +111,21 @@ describe("snapshot worker queue", { skip: !(await probeLivePostgres()) }, () => 
 
   for (const [workers, syncs] of [[1, 1], [1, 2], [2, 3], [4, 3]] as const) {
     it(`${workers} worker(s): one-row shapes finish while ${syncs} large first sync(s) run`, async () => {
-      const provider = new WorkerSnapshotProvider({ databaseUrl: LIVE_PG_URL, poolSize: workers });
+      const provider = new WorkerSnapshotProvider({ databaseUrl: poolUrl.href, poolSize: workers });
       try {
         const big = await stalledSyncs(provider, syncs);
         try {
-          await runTinyRequests(provider);
-          const [res] = await admin.query(
-            `SELECT count(*) AS n FROM pg_stat_activity WHERE query LIKE '%"${schema}"%' AND pid <> pg_backend_pid()`
-          );
-          assert.ok(Number(res!.rows[0]!.n) <= 4, "more connections than the pool may use");
+          let running = true;
+          const tiny = runTinyRequests(provider).finally(() => (running = false));
+          let most = 0;
+          do {
+            const [res] = await admin.query(
+              `SELECT count(*) AS n FROM pg_stat_activity WHERE usename = '${schema}'`
+            );
+            most = Math.max(most, Number(res!.rows[0]!.n));
+          } while (running);
+          await tiny;
+          assert.ok(most > syncs && most <= 4, `${most} connections`);
         } finally {
           big.release();
         }
@@ -107,10 +138,13 @@ describe("snapshot worker queue", { skip: !(await probeLivePostgres()) }, () => 
   }
 
   it("starts queued requests once a sync ends, and rejects them when closed", async () => {
-    const provider = new WorkerSnapshotProvider({ databaseUrl: LIVE_PG_URL, poolSize: 1 });
+    const provider = new WorkerSnapshotProvider({ databaseUrl: poolUrl.href, poolSize: 1 });
     try {
       const first = await stalledSyncs(provider, 4);
-      const queued = provider.queryTableSnapshot(shape("tiny"));
+      let answered = false;
+      const queued = provider.queryTableSnapshot(shape("tiny")).finally(() => (answered = true));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(answered, false, "all connections are taken, so it must wait");
       first.release();
       assert.equal((await queued).rows.length, 1);
       await Promise.all(first.done);

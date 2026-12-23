@@ -389,7 +389,7 @@ const CONNECTION_ERROR_MESSAGE = new RegExp(
 
 /** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
 const TRANSIENT_CONNECTION_MESSAGE =
-  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
+  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|Snapshot worker pool closed|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
 
 /** The SQLSTATE of a Postgres error, also after crossing the snapshot worker as a plain `Error`. */
 function sqlStateOf(err: Error): string | undefined {

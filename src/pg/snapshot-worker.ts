@@ -76,6 +76,8 @@ type WorkerControlMessage =
 
 /** Worker thread settings, passed as `workerData`. */
 interface SnapshotWorkerData {
+  /** Tells this pool's threads from an application's own worker that imports this module. */
+  slipstreamSnapshotWorker: true;
   /** Most Postgres connections (and so requests at once) for this worker. */
   connections: number;
 }
@@ -125,10 +127,11 @@ type WorkerRpcResponse =
 // ============================================================================
 // Worker Thread Entrypoint
 // ============================================================================
-if (!isMainThread && parentPort) {
+const threadSettings = workerData as SnapshotWorkerData | null | undefined;
+if (!isMainThread && parentPort && threadSettings?.slipstreamSnapshotWorker) {
   const providersByUrl = new Map<string, PostgresSnapshotProvider>();
   const port = parentPort;
-  const { connections } = workerData as SnapshotWorkerData;
+  const { connections } = threadSettings;
 
   interface StreamCreditState {
     credits: number;
@@ -550,6 +553,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
       try {
         const worker = new Worker(new URL(import.meta.url), {
           workerData: {
+            slipstreamSnapshotWorker: true,
             connections: this.connectionsPerWorker,
           } satisfies SnapshotWorkerData,
         });
