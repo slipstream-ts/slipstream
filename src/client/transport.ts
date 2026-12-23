@@ -913,7 +913,10 @@ export async function consumeSseStreamAtomic(
 ): Promise<ConsumeSseResult> {
   const { reader, cancel, release } = watchBody(options.body, options.watchdog.signal);
   const decoder = new TextDecoder("utf-8");
-  let buffer = "";
+  // Reads are joined only once an event is complete: searching or flattening the text again for
+  // every read takes quadratic time on a large row.
+  let parts: string[] = [];
+  let endsWithNewline = false;
   let trailingCr = false;
 
   let committedOffset = options.initialOffset;
@@ -923,7 +926,9 @@ export async function consumeSseStreamAtomic(
   );
   let pendingMessages: ShapeLogMessage[] = [];
 
-  const appendDecodedChunk = (chunk: string) => {
+  /** Returns the text received so far when it holds a complete event. */
+  const appendDecodedChunk = (chunk: string): string | undefined => {
+    if (!chunk) return undefined;
     let text = chunk;
     if (trailingCr) {
       trailingCr = false;
@@ -933,7 +938,15 @@ export async function consumeSseStreamAtomic(
     }
     // Normalize once so two trailing CRs remain two line breaks.
     trailingCr = text.endsWith("\r");
-    buffer += text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    text = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (!text) return undefined;
+    const complete = (endsWithNewline && text.startsWith("\n")) || text.includes("\n\n");
+    parts.push(text);
+    endsWithNewline = text.endsWith("\n");
+    if (!complete) return undefined;
+    const joined = parts.join("");
+    parts = [];
+    return joined;
   };
 
   try {
@@ -950,7 +963,8 @@ export async function consumeSseStreamAtomic(
       // Rearm silence watchdog on EVERY byte chunk — including `: keep-alive` comments (#4840)!
       options.watchdog.rearm();
       options.onBytes?.();
-      appendDecodedChunk(decoder.decode(readRes.value, { stream: true }));
+      let buffer = appendDecodedChunk(decoder.decode(readRes.value, { stream: true }));
+      if (buffer === undefined) continue;
 
       let boundary = buffer.indexOf("\n\n");
       while (boundary !== -1) {
@@ -1035,6 +1049,8 @@ export async function consumeSseStreamAtomic(
           }
         }
       }
+      if (buffer) parts.push(buffer);
+      endsWithNewline = buffer.endsWith("\n");
     }
   } catch (err) {
     cancel();
