@@ -31,6 +31,35 @@ const MIB = 1024 * 1024;
  */
 export const SEND_SLICE_BYTES = 64 * 1024;
 
+/** Memory one value takes besides its text: object header, pointer, number. */
+const VALUE_OVERHEAD_BYTES = 16;
+
+/**
+ * About how much memory `value` holds, for rows that wait in memory until they are
+ * sent: the length of every string in it plus a fixed amount per value. One pass
+ * that builds no text, so it costs little next to serializing the rows, and unlike
+ * a sample of the first rows it sees a few huge rows among many small ones.
+ */
+export function approxValueBytes(value: unknown, depth = 0): number {
+  if (typeof value === "string") return value.length + VALUE_OVERHEAD_BYTES;
+  if (value === null || typeof value !== "object") return VALUE_OVERHEAD_BYTES;
+  if (ArrayBuffer.isView(value)) return value.byteLength + VALUE_OVERHEAD_BYTES;
+  // Deeper than any row the server builds: count the rest as one value.
+  if (depth >= 32) return VALUE_OVERHEAD_BYTES;
+  let total = VALUE_OVERHEAD_BYTES;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      total += approxValueBytes(value[i], depth + 1);
+    }
+    return total;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    total += approxValueBytes(record[key], depth + 1);
+  }
+  return total;
+}
+
 /**
  * Charged to every streamed response on top of the data it shares: the compressor's
  * window and output buffer plus the slice being written.

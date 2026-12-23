@@ -451,18 +451,33 @@ describe("pieces of framed rows", () => {
     }
   });
 
-  it("estimates what a streamed subset response holds until it is sent", () => {
-    const rows = Array.from({ length: 5_000 }, (_, i) => ({
+  it("counts every row of a streamed subset response, not only the first ones", () => {
+    const even = Array.from({ length: 5_000 }, (_, i) => ({
       id: i,
       text: "x".repeat(100 + (i % 7) * 40),
     }));
-    const { body } = snapshotPlan({}, { metadata: {} }, "rows", rows);
-    assert.ok(body.kind === "json-slices");
-    const estimate = body.approxBytes ?? 0;
-    const sent = [...body.slices].join("").length;
+    const plan = snapshotPlan({}, { metadata: {} }, "rows", even);
+    assert.ok(plan.body.kind === "json-slices");
+    const estimate = plan.body.approxBytes ?? 0;
+    const sent = [...plan.body.slices].join("").length;
     assert.ok(
-      estimate > sent * 0.8 && estimate < sent * 1.25,
+      estimate > sent * 0.8 && estimate < sent * 1.5,
       `estimated ${estimate} for a response of ${sent}`
+    );
+
+    // Many small rows first, a few huge ones at the end: the first batch says
+    // nothing about what the response holds.
+    const huge = "y".repeat(MIB);
+    const uneven: unknown[] = Array.from({ length: 3_000 }, (_, i) => ({
+      id: i,
+      body: "x".repeat(100),
+    }));
+    for (let i = 0; i < 16; i++) uneven.push({ id: 3_000 + i, body: huge, tags: [huge.slice(0, 10)] });
+    const { body } = snapshotPlan({}, { metadata: {} }, "data", uneven);
+    assert.ok(body.kind === "json-slices");
+    assert.ok(
+      (body.approxBytes ?? 0) >= 16 * MIB,
+      `estimated ${body.approxBytes} for 16 MiB of rows`
     );
   });
 
@@ -753,6 +768,52 @@ describe("large responses to clients that do not read (HTTP/1.1)", () => {
       readsBefore + 1,
       "a compaction is followed by a new read"
     );
+  });
+});
+
+describe("initial pages for clients that do not read (HTTP/2)", () => {
+  let server: RunningSlipstreamServer;
+  let port: number;
+
+  before(async () => {
+    // The default send timeout (60 s) is far longer than this test.
+    ({ server, port } = await startServer({}));
+  });
+
+  after(async () => {
+    await server.stop();
+  });
+
+  it("does not make other first syncs wait for them", async () => {
+    // More stalled first pages than initial pages are prepared at once (32). Each
+    // is about 400 kB, far more than an HTTP/2 stream takes unread.
+    const session = http2.connect(server.url);
+    session.on("error", () => {});
+    try {
+      for (let i = 0; i < 40; i++) {
+        const stalled = session.request({ ":path": "/v1/shape?table=mid&offset=-1" });
+        stalled.on("error", () => {});
+        stalled.pause();
+        stalled.end();
+      }
+      await waitFor(
+        "the stalled pages to be waiting",
+        () => server.sendGuard.stats().watchedResponses >= 32
+      );
+      const other = await Promise.race([
+        get(port, "/v1/shape?table=small&offset=-1"),
+        sleep(5_000).then(() => null),
+      ]);
+      assert.ok(other, "a small first sync was held up by stalled clients");
+      assert.equal(other.status, 200);
+      assertAllRows(other.body, "small");
+      await waitFor(
+        "every stalled page to be waiting",
+        () => server.sendGuard.stats().watchedResponses === 40
+      );
+    } finally {
+      session.destroy();
+    }
   });
 });
 

@@ -23,6 +23,7 @@ export function getLiveClientCounts(): { longPoll: number; sse: number } {
 import type { ReadRawChunkResult } from "../storage/interface.ts";
 import {
   SEND_SLICE_BYTES,
+  approxValueBytes,
   splitFramed,
   type SendGuard,
 } from "./send-guard.ts";
@@ -190,8 +191,9 @@ export function snapshotPlan(
     body: {
       kind: "json-slices",
       slices: jsonBatches(first, next, prefix, "]}"),
-      // The rows wait in memory until the last of them is sent.
-      approxBytes: Math.ceil((first.length / Math.max(1, index)) * rows.length),
+      // The rows wait in memory until the last of them is sent. Every row is
+      // measured: the size of the first ones says nothing about the rest.
+      approxBytes: approxValueBytes(rows),
     },
   };
 }

@@ -1203,6 +1203,14 @@ export async function startServer(
               hasSnapshotSlot = await initialPages.acquire(getSignal());
               if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
             }
+            // The slot limits how many initial pages are encoded and compressed at
+            // once. It goes back as soon as this one is ready to be written: a
+            // client that is slow to take its page must not keep others waiting.
+            const releaseSlot = () => {
+              if (!hasSnapshotSlot) return;
+              hasSnapshotSlot = false;
+              initialPages.release();
+            };
             const share = parsedUrl.searchParams.get("live") === "true" && rawItems.length <= 256;
             await sendBufferedText(
               req,
@@ -1211,7 +1219,8 @@ export async function startServer(
               plan.headers,
               encodePage(rawItems, trailingJson, share),
               compressPage,
-              sendContext
+              sendContext,
+              releaseSlot
             );
             return;
           }
@@ -2320,7 +2329,9 @@ async function sendBufferedText(
   headers: Record<string, string>,
   page: BufferedPage,
   compress: (raw: Buffer) => Promise<Buffer>,
-  send: SendContext
+  send: SendContext,
+  /** Called once the body is ready, right before its first byte is written. */
+  onReady?: () => void
 ): Promise<void> {
   const rawBuf = page.raw;
   const contentType = headers["content-type"] ?? "";
@@ -2333,6 +2344,7 @@ async function sendBufferedText(
       ? () => gzipPage(page, compress)
       : null,
     (byteLength, gzipped) => {
+      onReady?.();
       if (isJson) addVaryAcceptEncoding(headers);
       if (gzipped) headers["content-encoding"] = "gzip";
       headers["content-length"] = String(byteLength);
