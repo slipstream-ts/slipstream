@@ -1929,7 +1929,11 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         LIMIT 1`);
       if (!replaced[0]?.rows.length) return context;
     }
-    throw new Error(`Table ${name} was truncated or rewritten during every attempt to read it`);
+    // As a serialization failure, so that it is answered 503 with Retry-After.
+    throw new PostgresQueryError({
+      C: "40001",
+      M: `Table ${name} was truncated or rewritten during every attempt to read it`,
+    });
   }
 
   private async captureSnapshotContext(
