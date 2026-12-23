@@ -3,6 +3,7 @@
  * and Window Function Evaluator over `libpg-query` AST nodes.
  */
 
+import { createHash } from "node:crypto";
 import type {
   A_Expr,
   FuncCall,
@@ -130,18 +131,65 @@ export function findColumnIndex(
   return found;
 }
 
-export class RowLayout {
-  public readonly slots: readonly ColumnSlot[];
-  public readonly parent?: RowLayout;
-  private readonly byQualified = new Map<string, number[]>();
-  private readonly byUnqualified = new Map<string, number[]>();
+/** Column positions by name. `RowLayout`s with the same columns share one. */
+interface LayoutNames {
+  readonly byQualified: ReadonlyMap<string, number[]>;
+  readonly byUnqualified: ReadonlyMap<string, number[]>;
   /**
    * The same, keyed by the exact column name. Postgres has already folded unquoted names
    * to lower case, so `"Id"` and `id` are different columns: an exact match wins over one
    * that only differs by case (#118).
    */
-  private readonly byQualifiedExact = new Map<string, number[]>();
-  private readonly byUnqualifiedExact = new Map<string, number[]>();
+  readonly byQualifiedExact: ReadonlyMap<string, number[]>;
+  readonly byUnqualifiedExact: ReadonlyMap<string, number[]>;
+}
+
+/**
+ * Every live query keeps several layouts over the same few tables, and these maps were
+ * almost half of its heap. Held weakly: they go away with the last layout that uses them.
+ */
+const sharedLayoutNames = new Map<string, WeakRef<LayoutNames>>();
+const droppedLayoutNames = new FinalizationRegistry<string>((key) => {
+  if (!sharedLayoutNames.get(key)?.deref()) sharedLayoutNames.delete(key);
+});
+
+function layoutNames(slots: readonly ColumnSlot[]): LayoutNames {
+  const parts: unknown[] = [];
+  for (const slot of slots) {
+    if (slot.internal) continue;
+    parts.push(slot.index, slot.tableAlias, slot.name, !slot.qualifiedOnly && !slot.usingMerged);
+  }
+  const key = createHash("sha256").update(JSON.stringify(parts)).digest("base64");
+  const shared = sharedLayoutNames.get(key)?.deref();
+  if (shared) return shared;
+
+  const byQualified = new Map<string, number[]>();
+  const byUnqualified = new Map<string, number[]>();
+  const byQualifiedExact = new Map<string, number[]>();
+  const byUnqualifiedExact = new Map<string, number[]>();
+  for (const slot of slots) {
+    if (slot.internal) continue;
+    const colLower = slot.name.toLowerCase();
+    if (slot.tableAlias) {
+      const alias = slot.tableAlias.toLowerCase();
+      pushIndex(byQualified, `${alias}.${colLower}`, slot.index);
+      pushIndex(byQualifiedExact, `${alias}.${slot.name}`, slot.index);
+    }
+    if (!slot.qualifiedOnly && !slot.usingMerged) {
+      pushIndex(byUnqualified, colLower, slot.index);
+      pushIndex(byUnqualifiedExact, slot.name, slot.index);
+    }
+  }
+  const names = { byQualified, byUnqualified, byQualifiedExact, byUnqualifiedExact };
+  sharedLayoutNames.set(key, new WeakRef(names));
+  droppedLayoutNames.register(names, key);
+  return names;
+}
+
+export class RowLayout {
+  public readonly slots: readonly ColumnSlot[];
+  public readonly parent?: RowLayout;
+  private readonly names: LayoutNames;
   /** USING columns by exact name, and by lower-cased name as a fallback. */
   private readonly mergedUsingByCol = new Map<string, number>();
   private readonly mergedUsingByColLower = new Map<string, number>();
@@ -162,33 +210,7 @@ export class RowLayout {
       }
     }
 
-    for (const slot of slots) {
-      if (slot.internal) continue;
-      const colLower = slot.name.toLowerCase();
-      if (slot.tableAlias) {
-        const qKey = `${slot.tableAlias.toLowerCase()}.${colLower}`;
-        let qList = this.byQualified.get(qKey);
-        if (!qList) {
-          qList = [];
-          this.byQualified.set(qKey, qList);
-        }
-        qList.push(slot.index);
-        pushIndex(
-          this.byQualifiedExact,
-          `${slot.tableAlias.toLowerCase()}.${slot.name}`,
-          slot.index
-        );
-      }
-      if (!slot.qualifiedOnly && !slot.usingMerged) {
-        let uList = this.byUnqualified.get(colLower);
-        if (!uList) {
-          uList = [];
-          this.byUnqualified.set(colLower, uList);
-        }
-        uList.push(slot.index);
-        pushIndex(this.byUnqualifiedExact, slot.name, slot.index);
-      }
-    }
+    this.names = layoutNames(slots);
   }
 
   public get width(): number {
@@ -211,8 +233,8 @@ export class RowLayout {
     if (qualifier) {
       const qKey = `${qualifier.toLowerCase()}.${colLower}`;
       const hits =
-        this.byQualifiedExact.get(`${qualifier.toLowerCase()}.${colName}`) ??
-        this.byQualified.get(qKey);
+        this.names.byQualifiedExact.get(`${qualifier.toLowerCase()}.${colName}`) ??
+        this.names.byQualified.get(qKey);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
@@ -233,7 +255,7 @@ export class RowLayout {
         };
       }
     } else {
-      const exactHits = this.byUnqualifiedExact.get(colName);
+      const exactHits = this.names.byUnqualifiedExact.get(colName);
       const mergedIdx =
         this.mergedUsingByCol.get(colName) ??
         (exactHits ? undefined : this.mergedUsingByColLower.get(colLower));
@@ -249,7 +271,7 @@ export class RowLayout {
               typeName,
             };
       }
-      const hits = exactHits ?? this.byUnqualified.get(colLower);
+      const hits = exactHits ?? this.names.byUnqualified.get(colLower);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
