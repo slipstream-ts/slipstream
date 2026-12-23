@@ -299,6 +299,8 @@ export default defineConfig({
 });
 ```
 
+If a hook throws, the client gets a generic 500 and the log names the hook with the error's type and code. The message is left out because it can hold credentials or request data. Catch the error in your hook to log more.
+
 ---
 
 ## PostgreSQL schema migrations

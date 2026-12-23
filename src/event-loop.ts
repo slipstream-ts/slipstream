@@ -106,7 +106,7 @@ export class TurnBudget {
  * most a held answer is delayed, and so about how often waiting clients are answered
  * while a burst is applied.
  */
-export const DEFAULT_BACKLOG_HOLD_MS = 50;
+export const DEFAULT_BACKLOG_HOLD_MS = 30;
 
 /**
  * Lets live readers (long-polls and event streams of shapes and live queries) wait

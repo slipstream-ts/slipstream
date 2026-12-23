@@ -202,6 +202,43 @@ export function constantTimeSecretEqual(a: string | null, b: string): boolean {
   return timingSafeEqual(da, db);
 }
 
+/** Names and codes come from application code too, so only identifier-like ones are logged. */
+function identifierOf(read: () => unknown, pattern: RegExp): string | undefined {
+  try {
+    const value = read();
+    return typeof value === "string" && pattern.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Logs that an auth hook threw. The message is left out, because application errors can
+ * carry credentials, tokens or request data. The error's class and code (`TypeError`,
+ * `ECONNREFUSED`) say what kind of failure it was; a hook that wants more in the log
+ * can catch the error and log it itself.
+ */
+export function logAuthHookError(
+  hook: "shape" | "query" | "onRequest" | "onDelete" | "onDeleteQuery",
+  err: unknown
+): void {
+  const errorType =
+    identifierOf(() => (err instanceof Error ? err.name : undefined), /^[A-Za-z]\w{0,63}$/) ??
+    (err instanceof Error ? "Error" : typeof err);
+  const errorCode = identifierOf(
+    () => (err as { code?: unknown } | null | undefined)?.code,
+    /^[A-Z0-9_]{1,64}$/
+  );
+  console.error(
+    JSON.stringify({
+      level: "error",
+      msg: `auth ${hook} hook threw an exception`,
+      errorType,
+      ...(errorCode ? { errorCode } : {}),
+    })
+  );
+}
+
 /** Header-only credentials cannot authorize a shared cache entry keyed by URL (#73). */
 export function secretAuthSource(
   url: URL,
@@ -290,13 +327,7 @@ export async function runOnRequestHook(
   try {
     intercepted = await onRequest(getWebRequest());
   } catch (err) {
-    console.error(
-      JSON.stringify({
-        level: "error",
-        msg: "auth onRequest hook threw an exception",
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
+    logAuthHookError("onRequest", err);
     return jsonErrorPlan("Internal authentication error", 500, sendCacheHeaders);
   }
   if (intercepted instanceof Response) {
@@ -378,11 +409,13 @@ export function retryableUnavailablePlan(
  * `08P01` (protocol violation) is in the connection class but is not an outage: Postgres
  * raises it for a message it cannot accept, such as a NUL byte inside a string or a bind
  * with the wrong number of parameters, and sending the same request again fails the same way.
+ * `25P03` and `25P04` are the idle and transaction timeouts, which end the connection as `57014`
+ * (`statement_timeout`) ends a statement.
  * Class `28` (invalid authorization) and `3D000` (database does not exist) only happen while
  * connecting, so they mean the server's own database settings are broken, not the request.
  */
 const TRANSIENT_SQLSTATE =
-  /^(?:08(?!P01)...|28...|3D000|53...|57...|40001|40P01|55P03|55006)$/;
+  /^(?:08(?!P01)...|25P0[34]|28...|3D000|53...|57...|40001|40P01|55P03|55006)$/;
 
 /** `PostgresConnectionError`, also after crossing the snapshot worker as a plain `Error`. */
 const CONNECTION_ERROR_MESSAGE = new RegExp(

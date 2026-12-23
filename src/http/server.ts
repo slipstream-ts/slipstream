@@ -840,13 +840,17 @@ export async function startServer(
     const isH2 = req.httpVersionMajor >= 2;
     const entry: InFlightEntry = { res, isH2 };
     inFlight.add(entry);
+    // Both events can fire. Share one listener and detach the pair on completion
+    // instead of retaining two once wrappers for the lifetime of every stream.
     const markDone = () => {
       if (inFlight.delete(entry)) {
+        res.off("close", markDone);
+        res.off("finish", markDone);
         onRequestDone?.();
       }
     };
-    res.once("close", markDone);
-    res.once("finish", markDone);
+    res.on("close", markDone);
+    res.on("finish", markDone);
 
     let hasSnapshotSlot = false;
     let cleanupAbortListeners: (() => void) | null = null;
@@ -1531,7 +1535,7 @@ interface CompatServerResponse {
   end(chunk?: Uint8Array | string, cb?: () => void): unknown;
   destroy(error?: Error): unknown;
   listenerCount(event: string): number;
-  on(event: "close" | "drain" | "error", listener: (...args: unknown[]) => void): unknown;
+  on(event: "close" | "drain" | "finish" | "error", listener: (...args: unknown[]) => void): unknown;
   once(event: "close" | "finish" | "error", listener: (...args: unknown[]) => void): unknown;
   off(event: "close" | "drain" | "finish" | "error", listener: (...args: unknown[]) => void): unknown;
 }
@@ -1869,10 +1873,9 @@ function createCleartextHttp1And2Server(opts: {
           req.once("end", clearBodyTimer);
         }
 
-        let finished = false;
         const onResDone = () => {
-          if (finished) return;
-          finished = true;
+          res.off("finish", onResDone);
+          res.off("close", onResDone);
           clearBodyTimer();
           inFlightRequests = Math.max(0, inFlightRequests - 1);
           if (inFlightRequests === 0 && !socket.destroyed) {
@@ -1880,8 +1883,8 @@ function createCleartextHttp1And2Server(opts: {
             scheduleKeepAliveWatch(Date.now());
           }
         };
-        res.once("finish", onResDone);
-        res.once("close", onResDone);
+        res.on("finish", onResDone);
+        res.on("close", onResDone);
       },
     });
 
@@ -1897,7 +1900,7 @@ function createCleartextHttp1And2Server(opts: {
     };
 
     socket.on("data", onData);
-    socket.once("close", () => {
+    socket.on("close", () => {
       idleH1Sockets.delete(socket);
       clearSocketTimers();
       socket.removeListener("data", onData);

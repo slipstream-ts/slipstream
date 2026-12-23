@@ -250,6 +250,8 @@ class Parser {
   private depth = 0;
   private subqueryDepth = 0;
   public subqueries: SubquerySpec[] = [];
+  /** Where each subquery's table stands in the text when it has no schema, at every depth. */
+  public readonly unqualifiedTables: number[] = [];
 
   constructor(rawSql: string, tokens: Token[]) {
     this.rawSql = rawSql;
@@ -565,6 +567,7 @@ class Parser {
 
     this.expectKeyword("FROM");
 
+    const tableStart = this.peek().position;
     const firstIdent = this.expectIdentName();
     let schema: string | undefined;
     let table = firstIdent;
@@ -572,6 +575,8 @@ class Parser {
       this.consume();
       schema = firstIdent;
       table = this.expectIdentName();
+    } else {
+      this.unqualifiedTables.push(tableStart);
     }
 
     let alias: string | undefined;
@@ -905,6 +910,20 @@ export function parseWhereClauseWithSubqueries(whereSql: string): {
   const parser = new Parser(whereSql, tokens);
   const ast = parser.parseRoot();
   return { ast, subqueries: parser.subqueries };
+}
+
+/**
+ * Puts `quotedSchema` in front of every subquery table that has no schema. The rest of the text
+ * stays as written, so types such as `::mood` still resolve on the role's search_path.
+ */
+export function qualifySubqueryTables(whereSql: string, quotedSchema: string): string {
+  const parser = new Parser(whereSql, tokenizeWhereClause(whereSql));
+  parser.parseRoot();
+  let out = whereSql;
+  for (const at of parser.unqualifiedTables.sort((a, b) => b - a)) {
+    out = `${out.slice(0, at)}${quotedSchema}.${out.slice(at)}`;
+  }
+  return out;
 }
 
 export function parseWhereClause(whereSql: string): WhereAst {

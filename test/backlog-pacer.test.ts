@@ -174,7 +174,7 @@ describe("live readers during a WAL burst through the pgoutput assembler (#96)",
     const unpaced = await burstWithClient(0);
     const paced = await burstWithClient(DEFAULT_BACKLOG_HOLD_MS);
     assert.equal(paced.applied.length, TXS);
-    // About one answer per 10 ms turn without pacing, one per 50 ms window with it.
+    // About one answer per 10 ms turn without pacing, one per backlog window with it.
     assert.ok(
       paced.answers * 2 <= unpaced.answers,
       `answered ${paced.answers} times with pacing and ${unpaced.answers} times without`
