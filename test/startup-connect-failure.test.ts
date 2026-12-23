@@ -54,9 +54,14 @@ describe("startup when replication is refused", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "ets-startup-fail-"));
     const httpPort = await freePort();
     const logs: string[] = [];
+    // The test polls plain http://, so never inherit HTTPS settings from the runner.
+    const inherited = { ...process.env };
+    delete inherited.SLIPSTREAM_TLS_CERT;
+    delete inherited.SLIPSTREAM_TLS_KEY;
     const proc = spawn(process.execPath, [CLI], {
       env: {
-        ...process.env,
+        ...inherited,
+        SLIPSTREAM_HTTPS: "false",
         DATABASE_URL: url.toString(),
         SLIPSTREAM_PUBLICATION_NAME: publication,
         SLIPSTREAM_REPLICATION_SLOT: `ets_norepl_slot_${tag}`,
