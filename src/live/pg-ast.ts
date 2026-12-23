@@ -412,6 +412,11 @@ function validateAndCollectSelect(
       "FOR UPDATE / FOR SHARE locking clauses are not allowed in live queries"
     );
   }
+  if (stmt.limitOption === "LIMIT_OPTION_WITH_TIES") {
+    throw new LiveSqlValidationError(
+      "FETCH FIRST ... WITH TIES is not supported in live queries; use LIMIT, or rank() in a subquery"
+    );
+  }
 
   const nextCtes = new Set(visibleCtes);
   if (stmt.withClause?.ctes) {
