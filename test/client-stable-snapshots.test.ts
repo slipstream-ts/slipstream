@@ -139,6 +139,22 @@ for (const [name, use] of Object.entries(sources)) {
       assert.deepEqual(component.render(), [2]);
       component.unmount();
     });
+
+    it("does not compare with a selection from before the selector was taken away", async () => {
+      const { push, fetchClient } = fakeServer();
+      let extra: object = { selector: (snapshot: any) => snapshot.rows.length };
+      const component = mount((hooks) => use(hooks, { fetchClient, ...extra }));
+      await push(change(1, "insert", "one"));
+      assert.equal(component.last(), 1);
+      extra = {};
+      assert.equal((component.render() as any).rows.length, 1);
+      extra = {
+        selector: (snapshot: any) => snapshot.rows.map((row: any) => row.id),
+        isEqual: (a: number[], b: number[]) => a.join() === b.join(),
+      };
+      assert.deepEqual(component.render(), [1]);
+      component.unmount();
+    });
   });
 }
 

@@ -919,8 +919,13 @@ function runManagedStoreHook<
   if (slotRef.current && prevSelector !== options.selector) {
     // Run the new selector, but keep the last result for `isEqual` to compare with: an inline
     // selector is a new function on every render.
-    slotRef.current.memoState.rawSnap = null;
-    slotRef.current.ssrMemoState.rawSnap = null;
+    for (const memo of [slotRef.current.memoState, slotRef.current.ssrMemoState]) {
+      memo.rawSnap = null;
+      if (!options.selector) {
+        memo.hasValue = false;
+        memo.selected = undefined as unknown as Selection;
+      }
+    }
   }
   if (slotRef.current && prevSignal !== options.signal) {
     slotRef.current = null;
