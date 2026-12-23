@@ -669,6 +669,16 @@ function collectFromItem(
   }
 }
 
+function isTextConstant(node: Node | undefined): boolean {
+  if (!node) return false;
+  if ("A_Const" in node) return node.A_Const !== undefined && "sval" in node.A_Const;
+  if (!("TypeCast" in node) || !node.TypeCast) return false;
+  return (
+    extractQualifiedNameLast(node.TypeCast.typeName?.names) === "text" &&
+    isTextConstant(node.TypeCast.arg)
+  );
+}
+
 function walkExprNode(
   node: unknown,
   visibleCtes: ReadonlySet<string>,
@@ -712,6 +722,13 @@ function walkExprNode(
     if (VOLATILE_FUNCTIONS.has(fnName)) {
       throw new LiveSqlValidationError(
         `Volatile/non-deterministic function "${fnName}()" is not allowed in live queries`
+      );
+    }
+    // A quoted second argument is a pattern to PostgreSQL, even when it is all digits. The
+    // evaluator, which refuses the other patterns, would read it as a start position.
+    if (fnName === "substring" && isTextConstant((rec.FuncCall as FuncCall).args?.[1])) {
+      throw new LiveSqlValidationError(
+        "substring() with a pattern is not supported in live queries; give a start position"
       );
     }
   }

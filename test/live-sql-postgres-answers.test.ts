@@ -166,4 +166,21 @@ describe("live SQL gives PostgreSQL's answer", () => {
     assert.deepEqual(await rows(`SELECT u.* ${join} WHERE t.id = 4`), [[3, 4]]);
     assert.deepEqual(await ids("EXISTS (SELECT u.* FROM u WHERE u.tid = t.id)"), [1, 4]);
   });
+
+  it("substring with a pattern is refused; split_part with no delimiter does not split", async () => {
+    await refused("SELECT id, substring(s from '[a-z]+') AS v FROM t", /pattern/);
+    await refused("SELECT id, substring(s from '12') AS v FROM t", /pattern/);
+    await refused("SELECT id, substring(s, s) AS v FROM t", /pattern/);
+    assert.deepEqual(await rows("SELECT id, substring(s from 2 for 1) AS v FROM t WHERE id < 4"), [
+      [1, ","],
+      [2, "2"],
+      [3, null],
+    ]);
+    const parts = async (expr: string) =>
+      (await rows(`SELECT ${expr} AS v FROM t WHERE id = 1`))[0]![0];
+    assert.equal(await parts("split_part(s, '', 1)"), "a,b");
+    assert.equal(await parts("split_part(s, '', -1)"), "a,b");
+    assert.equal(await parts("split_part(s, '', 2)"), "");
+    assert.equal(await parts("split_part(s, ',', 2)"), "b");
+  });
 });
