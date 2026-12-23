@@ -24,7 +24,7 @@ it("bounds the pool's Postgres connections", () => {
 it("can be imported in an application's own worker", async () => {
   const url = JSON.stringify(new URL("../src/pg/snapshot-worker.ts", import.meta.url).href);
   const worker = new Worker(
-    `import(${url}).then((m) => require("node:worker_threads").parentPort.postMessage(typeof m.WorkerSnapshotProvider));`,
+    `import(${url}).then((m) => require("node:worker_threads").parentPort.postMessage([typeof m.WorkerSnapshotProvider, require("node:worker_threads").parentPort.listenerCount("message")]));`,
     { eval: true }
   );
   try {
@@ -32,7 +32,7 @@ it("can be imported in an application's own worker", async () => {
       worker.once("message", resolve);
       worker.once("error", reject);
     });
-    assert.equal(answer, "function");
+    assert.deepEqual(answer, ["function", 0], "leaves the messages of that worker alone");
   } finally {
     await worker.terminate();
   }
@@ -111,6 +111,13 @@ describe("snapshot worker queue", { skip: !(await probeLivePostgres()) }, () => 
 
   for (const [workers, syncs] of [[1, 1], [1, 2], [2, 3], [4, 3]] as const) {
     it(`${workers} worker(s): one-row shapes finish while ${syncs} large first sync(s) run`, async () => {
+      // Backends of the pool before this one can outlive its workers for a moment.
+      await within(5_000, "the end of the last pool", (async () => {
+        const count = `SELECT count(*) AS n FROM pg_stat_activity WHERE usename = '${schema}'`;
+        while (Number((await admin.query(count))[0]!.rows[0]!.n) > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      })());
       const provider = new WorkerSnapshotProvider({ databaseUrl: poolUrl.href, poolSize: workers });
       try {
         const big = await stalledSyncs(provider, syncs);
@@ -142,11 +149,16 @@ describe("snapshot worker queue", { skip: !(await probeLivePostgres()) }, () => 
     try {
       const first = await stalledSyncs(provider, 4);
       let answered = false;
+      const unsendable = assert.rejects(
+        provider.queryRows(schema, "tiny", "id = $1", [() => 1] as unknown as string[]),
+        /clone/i
+      );
       const queued = provider.queryTableSnapshot(shape("tiny")).finally(() => (answered = true));
       await new Promise((resolve) => setTimeout(resolve, 200));
       assert.equal(answered, false, "all connections are taken, so it must wait");
       first.release();
       assert.equal((await queued).rows.length, 1);
+      await unsendable;
       await Promise.all(first.done);
 
       const second = await stalledSyncs(provider, 4);

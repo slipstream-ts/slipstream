@@ -745,7 +745,17 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
       }
       slot.worker.ref();
       slot.inflight.set(req.id, call);
-      slot.worker.postMessage(req);
+      try {
+        slot.worker.postMessage(req);
+      } catch (err) {
+        // A parameter that cannot be sent to a worker fails its own request only.
+        slot.inflight.delete(req.id);
+        if (slot.inflight.size === 0) {
+          slot.worker.unref();
+          this.scheduleIdleStop(slot);
+        }
+        call.reject(err instanceof Error ? err : new Error(String(err)));
+      }
     }
   }
 
