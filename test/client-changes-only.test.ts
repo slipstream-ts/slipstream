@@ -9,6 +9,7 @@ const change = (id: number, operation: string, value: object, offset: string) =>
 });
 
 async function rowsAfter(log: "full" | "changes_only", pages: unknown[][]) {
+  let allApplied = false;
   const stream = new ShapeStream({
     url: "http://client.test/v1/shape",
     params: { table: "items", log },
@@ -16,6 +17,7 @@ async function rowsAfter(log: "full" | "changes_only", pages: unknown[][]) {
     fetchClient: async (_url, init) => {
       const messages = pages.shift();
       if (!messages) {
+        allApplied = true;
         return new Promise((_, reject) =>
           init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason)));
       }
@@ -25,8 +27,7 @@ async function rowsAfter(log: "full" | "changes_only", pages: unknown[][]) {
     },
   });
   const shape = new Shape(stream);
-  while (pages.length) await sleep(1);
-  await sleep(5);
+  while (!allApplied) await sleep(1);
   const rows = shape.currentRows;
   shape.unsubscribe();
   return rows;
