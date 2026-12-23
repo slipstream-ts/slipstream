@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
-import { createElectricHttpHandler } from "../src/http/handler.ts";
+import { createSlipstreamHttpHandler } from "../src/http/handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import { createLiveQueryShapeBackend } from "../src/live/shape-adapter.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
@@ -173,7 +173,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       },
     });
     const liveQueryManager = new LiveQueryManager({ store, snapshotProvider });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
 
     try {
       // 1. Initial snapshot with WHERE + $1 param + columns + replica=default
@@ -300,7 +300,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       },
     });
     const liveQueryManager = new LiveQueryManager({ store, snapshotProvider });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
 
     try {
       // 1. Subquery shape (`WHERE project_id IN (SELECT id FROM projects WHERE active = true)`)
@@ -449,7 +449,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       },
     });
     const liveQueryManager = new LiveQueryManager({ store, snapshotProvider });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
 
     try {
       const url =
@@ -629,7 +629,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       },
     });
     const shapeBackend = createLiveQueryShapeBackend(lqm);
-    const handler = createElectricHttpHandler({ liveQueryManager: lqm });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager: lqm });
 
     // 1. Subscribe via HTTP /v1/shape
     const res1 = await handler(
@@ -934,15 +934,74 @@ it("routes ordered changes to both sides of tenant moves and falls back for inco
     toast.unchangedToastColumns.add("title");
     const partial = { ...tx, xid: 103, lsn: 103n, changes: [insert({ ...second, id: "3" }), toast] };
     manager.applyTransaction(partial);
-    assert.equal(b.received[2], partial);
+    assert.deepEqual(a.received[2]?.changes, [toast]);
+    assert.deepEqual(b.received[2]?.changes, [partial.changes[0]]);
+    assert.equal(all.received[2], partial);
     assert.deepEqual(a.rows(), [{ ...first, status: "closed" }]);
 
+    // The changed routing key must reach both tenants even if title is omitted.
+    const closed = { ...first, status: "closed" };
+    const transfer = update(closed, { ...closed, org_id: "20" });
+    delete transfer.newRow.title;
+    transfer.unchangedToastColumns.add("title");
+    const other = insert({ ...first, id: "4" });
+    manager.applyTransaction({ ...tx, xid: 104, lsn: 104n, changes: [transfer, other] });
+    assert.deepEqual(a.received[3]?.changes, [transfer, other]);
+    assert.deepEqual(b.received[3]?.changes, [transfer]);
+    assert.deepEqual(a.rows(), [other.newRow]);
+    assert.deepEqual(b.rows().find(row => row.id === "1"), { ...closed, org_id: "20" });
+
+    // A missing routing column must keep the conservative whole-commit path.
+    const byTitle = await subscribe("title = 'a'");
+    const hiddenKey = update(other.newRow, { ...other.newRow, status: "closed" });
+    delete hiddenKey.newRow.title;
+    hiddenKey.unchangedToastColumns.add("title");
+    const uncertain = { ...tx, xid: 105, lsn: 105n,
+      changes: [hiddenKey, insert({ ...second, id: "5" })] };
+    manager.applyTransaction(uncertain);
+    assert.equal(byTitle.received[0], uncertain);
+    assert.equal(a.received[4], uncertain);
+    assert.equal(b.received[4], uncertain);
+
     manager.applyTransaction({
-      ...tx, xid: 104, lsn: 104n,
+      ...tx, xid: 106, lsn: 106n,
       changes: [insert(first), { kind: "truncate", relations: [itemsRel], cascade: false, restartIdentity: false }],
     });
     assert.equal(manager.getByHandle(a.handle), undefined);
     assert.equal(manager.getByHandle(b.handle), undefined);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
+
+it("routes tenant changes without reading unrelated payloads for absent subscribers", async () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new LiveQueryManager({
+    store,
+    snapshotProvider: createMockSnapshotProvider({ "public.items": { relation: itemsRel, rows: [] } }),
+  });
+  try {
+    const { instance } = await manager.getOrCreateQuery({
+      sql: "SELECT id, title FROM items WHERE org_id = 10",
+      params: [],
+    });
+    let reads = 0;
+    const foreign = {
+      id: "1", org_id: "20", project_id: "1", status: "open",
+      get title() { reads++; return "other"; },
+    };
+    const local = { id: "2", org_id: "10", project_id: "1", status: "open", title: "local" };
+    manager.applyTransaction({
+      xid: 101, lsn: 101n, commitTimestampUs: 1n,
+      changes: [
+        { kind: "insert", relation: itemsRel, newRow: foreign },
+        { kind: "insert", relation: itemsRel, newRow: local },
+        { kind: "delete", relation: itemsRel, oldRow: foreign, keyRow: null },
+      ],
+    });
+    assert.equal(reads, 0);
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 2, title: "local" }]);
   } finally {
     manager.close();
     store.close();

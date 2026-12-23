@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Prepares a local PostgreSQL server (and optionally the upstream client suite)
- * for the `electric-ts` tests. Safe to run more than once.
+ * for the `slipstream-ts` tests. Safe to run more than once.
  *
  *   npm run test:setup                  # database + test role
  *   npm run test:setup -- --upstream    # also fetch the upstream client suite
@@ -16,6 +16,7 @@ import path from "node:path";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { DEFAULT_TEST_DATABASE_URL } from "../test/live-pg.ts";
 import {
+  checkUpstreamSsePatch,
   UPSTREAM_CLIENT_DIR,
   UPSTREAM_CLIENT_TAG,
   UPSTREAM_REPO_DIR,
@@ -136,23 +137,26 @@ function setupUpstream(): void {
   }
 
   if (fs.existsSync(path.join(UPSTREAM_CLIENT_DIR, "node_modules", "vitest"))) {
+    checkUpstreamSsePatch();
     console.log("✔ upstream dependencies installed");
     return;
   }
-  // The upstream monorepo pins pnpm through `packageManager`; corepack ships with Node.
-  const env = { ...process.env, COREPACK_ENABLE_DOWNLOAD_PROMPT: "0" };
-  console.log("$ corepack pnpm install --filter @electric-sql/client... --ignore-scripts");
-  const res = spawnSync(
-    "corepack",
-    ["pnpm", "install", "--filter", "@electric-sql/client...", "--ignore-scripts"],
-    { cwd: UPSTREAM_REPO_DIR, stdio: "inherit", env }
-  );
-  if (res.error || res.status !== 0) {
-    fail(
-      "Installing upstream dependencies failed. Install pnpm (or enable corepack) and run:\n" +
-        `  cd ${UPSTREAM_REPO_DIR} && pnpm install --filter @electric-sql/client... --ignore-scripts`
-    );
+  const args = ["install", "--frozen-lockfile", "--filter", "@electric-sql/client...", "--ignore-scripts"];
+  const result = spawnSync("corepack", ["pnpm", ...args], {
+    cwd: UPSTREAM_REPO_DIR,
+    stdio: "inherit",
+    env: { ...process.env, COREPACK_ENABLE_DOWNLOAD_PROMPT: "0" },
+  });
+  if (result.error && "code" in result.error && result.error.code === "ENOENT") {
+    // Some Node distributions omit Corepack. Use the same pnpm as upstream.
+    const manifest = path.join(UPSTREAM_REPO_DIR, "package.json");
+    const { packageManager } = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    if (!/^pnpm@\d+\.\d+\.\d+$/.test(packageManager)) fail("Expected a pinned pnpm version upstream");
+    run("npm", ["exec", "--yes", "--package", packageManager, "--", "pnpm", ...args], UPSTREAM_REPO_DIR);
+  } else if (result.error || result.status !== 0) {
+    fail("Could not install upstream dependencies with the pinned pnpm. Check the upstream lockfile.");
   }
+  checkUpstreamSsePatch();
 }
 
 async function main(): Promise<void> {

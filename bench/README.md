@@ -42,10 +42,10 @@ Long-running load / soak tests with many shapes and clients live in `load.ts` (s
 npm run load                                    # 60s: 200 shapes, 400 clients, 100 tx/s × 3 rows
 npm run load -- --duration 1800 --check         # 30-minute soak; exit 1 on leaks / errors
 npm run load -- --shapes 2000 --clients 1000 --rate 300 --transport sse --out bench-results/load.json
-npm run load -- --target-url http://10.0.0.2:3000 --slot electric_ts_slot_default --transport h2
+npm run load -- --target-url http://10.0.0.2:3000 --slot slipstream_slot_default --transport h2
 ```
 
-Runs against either a locally spawned `electric-ts` child process or any external `--target-url`
+Runs against either a locally spawned `slipstream-ts` child process or any external `--target-url`
 (separate 512 MB VM, upstream Elixir Electric, or a CDN URL). Uses an **open-loop multi-connection
 writer pool** (eliminates Coordinated Omission), separates Postgres commit time from commit-to-client
 sync latency, samples Postgres `pg_replication_slots` WAL lag every second, supports `h1`, `h2`,
@@ -70,7 +70,7 @@ npm run bench:cliff -- --axis write --target-url http://127.0.0.1:3002 --label e
 
 ## Head-to-head 512 MB Parity Shootout vs. Elixir Electric (`parity.ts`)
 
-Runs the identical workload against `electric-ts` and `electricsql/electric:latest` under identical
+Runs the identical workload against `slipstream-ts` and `electricsql/electric:latest` under identical
 `512 MB / 1 vCPU` (swap disabled) Docker cgroup caps:
 
 ```bash
@@ -85,7 +85,7 @@ docker compose -f bench/docker-compose.parity.yml down -v
 ## Ephemeral 2-VM Hetzner Performance Lab (`hetzner-lab.ts`)
 
 Spins up two Hetzner VMs in a private VPC (`10.10.0.0/16`) — a tiny SUT VM running 512 MB / 1 vCPU
-`electric-ts` + `electricsql/electric:latest` containers and a beefy 8-vCPU LoadGen/Postgres 17 VM —
+`slipstream-ts` + `electricsql/electric:latest` containers and a beefy 8-vCPU LoadGen/Postgres 17 VM —
 runs the suite, downloads results to `bench-results/hetzner`, and auto-destroys both VMs in `finally`:
 
 ```bash
@@ -103,3 +103,35 @@ npm run bench:edge -- --eval restart --clients 100          # SIGTERM & SIGKILL 
 npm run bench:edge -- --eval cdn --clients 200              # request collapsing + auth-bypass audit
 npm run bench:edge -- --eval cdn --target-url https://your-cf-domain.example --clients 200
 ```
+
+### Long-running SSE churn
+
+Use a disposable Postgres database with logical replication and the same DATABASE_URL as the other live benchmarks. Run from the repository root. The CLI runs in a separate process with its own on-disk SQLite, slot and publication. The generator shares the host. Use a dedicated machine for a soak and apply resource limits to the server separately when drawing capacity conclusions.
+
+```sh
+npm run --silent bench:churn -- --seconds 86400 > churn.jsonl
+npm run --silent bench:churn -- --seconds 259200 --restart 21600 > churn-72h.jsonl
+# Quick local smoke, with a shorter grace window and deliberately small quota
+SLIPSTREAM_LIVE_QUERY_GRACE_MS=2000 npm run --silent bench:churn -- --seconds 60 --restart 25 --interval 500 --wave 4 --cap 40
+```
+
+One persistent SSE follower and eight new filtered shapes every five seconds by default. One committed update per wave changes both fixture rows. The generator waits for all followers to converge before disconnecting the new clients. The default cap is 512 queries with a five-second grace period. Every six hours the server restarts on the same port and database. Use `--src /path/to/checkout/src` to exercise a different build. Stop with SIGINT or SIGTERM to finish the current wave and clean up.
+
+Each JSON line records a wave. Check for a plateau in Linux anonymous RSS (null on macOS), SQLite plus WAL and SHM bytes, Postgres slot lag, new-client admission time and delivery after the write acknowledgement. Compare within each restart interval. Admission includes reboot time on restart waves. Persistent retries are cumulative, fresh errors apply to that wave. The 10 ms polling interval limits timing precision. A 30-second admission or delivery timeout, invalid active slot, unexpected handle replacement, refetch or row anomaly fails the run. Review resource trends and retry counts separately. This closed-loop fixture measures retention and recovery. Use bench:load for open-loop throughput.
+
+## Current-row sharing experiment
+
+`node --liftoff-only bench/overlap.ts 50 1024 1000 6` (or `bun bench/overlap.ts 50 1024 1000 6`)
+creates a disposable SQLite store. Arguments are the percentage of each result common to
+all shapes, ASCII body bytes, rows per shape, and number of distinct shape filters.
+The rest of each result is private. A mock snapshot and one update per row populate the
+real engine. Use 0 and 100 for disjoint and fully overlapping results.
+
+After shutdown, the benchmark replaces only current rows with exact shared payloads
+and per-handle memberships in the disposable file. It verifies every reconstructed row.
+`baseline` and `shared` are whole database bytes after vacuum and WAL truncation.
+Positive `savedPercent` means less disk space. The two read timings cover one shuffled
+pass over all memberships returning serialized JSON, median of five warm passes.
+The baseline runs first. This experiment excludes the cost of keeping the alternative
+layout current under writes, reference cleanup, and changes in WAL size. It does not
+modify a running server or accept an existing database path.

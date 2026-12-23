@@ -1,0 +1,72 @@
+name: SSE capacity
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      explore:
+        description: Extend ramps beyond weekly steps (may trigger OOM or timeout)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  capacity:
+    strategy:
+      fail-fast: false
+      matrix:
+        memory: [512, 256]
+        axis: [clients, write]
+    runs-on: jog-max
+    timeout-minutes: 20
+    env:
+      EXPLORE: ${{ inputs.explore && 'true' || 'false' }}
+      CAPACITY_MIB: ${{ matrix.memory }}
+      HEAP_MIB: ${{ matrix.memory == 512 && '256' || '160' }}
+      COMPOSE_FILE: bench/docker-compose.parity.yml:bench/docker-compose.capacity.yml
+      COMPOSE_PROJECT_NAME: capacity-${{ github.run_id }}-${{ matrix.memory }}-${{ matrix.axis }}
+      DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci
+      - name: Start capped server and Postgres 17
+        run: |
+          mkdir -p bench-results
+          docker compose up -d --build slipstream-ts
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:3001/v1/health
+          id=$(docker compose ps -q slipstream-ts)
+          docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.NanoCpus}}' "$id" | tee bench-results/limits.txt
+          bytes=$((CAPACITY_MIB * 1024 * 1024))
+          grep -Fx "$bytes $bytes 1000000000" bench-results/limits.txt
+          docker compose config > bench-results/stack.yml
+          docker exec "$id" node -v > bench-results/server-node.txt
+      - name: Measure highest passing step
+        run: node bench/capacity.ts ${{ matrix.axis }}
+      - name: Check server state
+        if: always()
+        run: |
+          docker compose logs --tail 80 slipstream-ts
+          id=$(docker compose ps -aq slipstream-ts)
+          docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$id" | tee bench-results/state.txt
+          grep -Fx 'true false 0' bench-results/state.txt
+          # Read the kernel high-water mark after the load, before teardown.
+          if peak=$(docker exec "$id" cat /sys/fs/cgroup/memory.peak 2>/dev/null ||
+                    docker exec "$id" cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null) &&
+              [[ "$peak" =~ ^[0-9]+$ ]]; then
+            echo "$peak" > bench-results/peak-bytes.txt
+            awk -v bytes="$peak" 'BEGIN {printf "\nServer cgroup peak across all steps (including file cache): **%.1f MiB**\n", bytes / 1048576}' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Server cgroup peak unavailable on this runner.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: capacity-${{ matrix.memory }}-${{ matrix.axis }}-${{ github.run_attempt }}
+          path: bench-results/
+      - if: always()
+        run: docker compose down -v

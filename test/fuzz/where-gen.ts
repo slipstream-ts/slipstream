@@ -708,7 +708,7 @@ class ClauseBuilder {
   /**
    * One parameter used twice. Where both uses have the same type the shape is served like any
    * other; where they differ (`d = $1 OR ts = $1`) Postgres reads the second use in the type
-   * of the first, and electric-ts answers 400.
+   * of the first, and slipstream-ts answers 400.
    */
   private reusedParam(fam: TypedFamily): { electric: string; pg: string } {
     const r = this.rng;

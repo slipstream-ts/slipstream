@@ -5,58 +5,55 @@
 
 export interface IndexedEqualityEntry {
   readonly col: string;
-  readonly val: string;
+  /** Every value under which the item is registered. */
+  readonly vals: readonly string[];
 }
 
 /**
- * Picks the equality predicate `(col, val)` with the smallest existing value bucket
+ * Picks the equality predicate `(col, vals)` with the smallest existing value buckets
  * (and highest distinct-value cardinality as tiebreaker) and registers `item` under it.
  */
 export function registerEqualityRoute<T>(
   equalityIndex: Map<string, Map<string, Set<T>>>,
-  candidates: Iterable<readonly [string, string]>,
+  candidates: Iterable<readonly [string, readonly string[]]>,
   item: T
 ): IndexedEqualityEntry | null {
-  let bestCol = "";
-  let bestVal = "";
-  let bestValBucketSize = Number.POSITIVE_INFINITY;
+  let best: IndexedEqualityEntry | null = null;
+  let bestBucketSize = Number.POSITIVE_INFINITY;
   let bestColDistinct = -1;
-  let found = false;
 
-  for (const [col, val] of candidates) {
-    found = true;
+  for (const [col, vals] of candidates) {
     const cb = equalityIndex.get(col);
-    const vbSize = cb?.get(val)?.size ?? 0;
+    let size = 0;
+    for (const val of vals) size += cb?.get(val)?.size ?? 0;
     const distinct = cb?.size ?? 0;
-    if (
-      vbSize < bestValBucketSize ||
-      (vbSize === bestValBucketSize && distinct > bestColDistinct)
-    ) {
-      bestCol = col;
-      bestVal = val;
-      bestValBucketSize = vbSize;
+    if (size < bestBucketSize || (size === bestBucketSize && distinct > bestColDistinct)) {
+      best = { col, vals };
+      bestBucketSize = size;
       bestColDistinct = distinct;
     }
   }
 
-  if (!found) return null;
+  if (!best) return null;
 
-  let colBucket = equalityIndex.get(bestCol);
+  let colBucket = equalityIndex.get(best.col);
   if (!colBucket) {
     colBucket = new Map();
-    equalityIndex.set(bestCol, colBucket);
+    equalityIndex.set(best.col, colBucket);
   }
-  let set = colBucket.get(bestVal);
-  if (!set) {
-    set = new Set();
-    colBucket.set(bestVal, set);
+  for (const val of best.vals) {
+    let set = colBucket.get(val);
+    if (!set) {
+      set = new Set();
+      colBucket.set(val, set);
+    }
+    set.add(item);
   }
-  set.add(item);
-  return { col: bestCol, val: bestVal };
+  return best;
 }
 
 /**
- * Removes `item` from its registered `(col, val)` bucket and prunes empty maps/sets.
+ * Removes `item` from its registered `(col, vals)` buckets and prunes empty maps/sets.
  */
 export function unregisterEqualityRoute<T>(
   equalityIndex: Map<string, Map<string, Set<T>>>,
@@ -65,10 +62,11 @@ export function unregisterEqualityRoute<T>(
 ): void {
   const colBucket = equalityIndex.get(entry.col);
   if (!colBucket) return;
-  const set = colBucket.get(entry.val);
-  if (set) {
+  for (const val of entry.vals) {
+    const set = colBucket.get(val);
+    if (!set) continue;
     set.delete(item);
-    if (set.size === 0) colBucket.delete(entry.val);
+    if (set.size === 0) colBucket.delete(val);
   }
   if (colBucket.size === 0) equalityIndex.delete(entry.col);
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Idempotent Always-On Single-Replica Deployer for `electric-ts`:
+ * Idempotent Always-On Single-Replica Deployer for Slipstream:
  *   npm run deploy
  *   npm run deploy:railway
  *   npm run deploy:fly
@@ -49,8 +49,8 @@ const TARGET_LABELS: Record<DeployTarget, string> = {
 
 function parseArgs(argv: string[]): CliOptions {
   const opts: CliOptions = {
-    dbRegion: process.env.ELECTRIC_DB_REGION,
-    region: process.env.ELECTRIC_REGION,
+    dbRegion: process.env.SLIPSTREAM_DB_REGION,
+    region: process.env.SLIPSTREAM_REGION,
     writeConfig: true,
   };
 
@@ -140,7 +140,7 @@ async function promptForDbRegion(
     ? DB_REGIONS.find((r) => r.id === detected.dbRegion) ?? null
     : null;
 
-  console.log("\n🌎 Database Location (colocate electric-ts near Postgres for lowest WAL latency)\n");
+  console.log("\n🌎 Database Location (colocate Slipstream near Postgres for lowest WAL latency)\n");
   if (detected?.provider && detectedOption) {
     console.log(
       `  🔎 Detected ${detected.provider} in ${detected.rawRegion} -> ${detectedOption.label}\n`
@@ -261,7 +261,7 @@ async function main(): Promise<void> {
   try {
     let target = cli.target;
     if (!target) {
-      console.log("\n⚡ electric-ts — Always-On Deployer\n");
+      console.log("\n⚡ Slipstream — Always-On Deployer\n");
       console.log("  1) railway  — Native Node 24 + /data volume (~$2-$3/mo usage)");
       console.log("  2) fly      — 512MB Fly Machine + 3GB NVMe (~$4.14/mo)");
       console.log("  3) render   — Render Starter + 3GB disk (~$7.75/mo)");
@@ -321,10 +321,10 @@ async function main(): Promise<void> {
       );
 
       const secret =
-        process.env.ELECTRIC_SECRET ??
-        existingVars.ELECTRIC_SECRET ??
+        process.env.SLIPSTREAM_SECRET ??
+        existingVars.SLIPSTREAM_SECRET ??
         randomBytes(32).toString("hex");
-      const createdNewSecret = !existingVars.ELECTRIC_SECRET && !process.env.ELECTRIC_SECRET;
+      const createdNewSecret = !existingVars.SLIPSTREAM_SECRET && !process.env.SLIPSTREAM_SECRET;
 
       const volumes = captureJson<unknown[]>("npx", [
         "-y",
@@ -343,8 +343,8 @@ async function main(): Promise<void> {
         "@railway/cli",
         "variable",
         "set",
-        `ELECTRIC_SECRET=${secret}`,
-        "ELECTRIC_STORAGE_DIR=/data",
+        `SLIPSTREAM_SECRET=${secret}`,
+        "SLIPSTREAM_STORAGE_DIR=/data",
         "HOST=0.0.0.0",
         "PORT=3000",
         "RAILWAY_RUN_UID=0",
@@ -359,7 +359,7 @@ async function main(): Promise<void> {
       const code = run("npx", ["-y", "@railway/cli", "up", "--ci"]);
       if (code !== 0) process.exit(code);
       if (createdNewSecret) {
-        console.log(`\n🔑 Generated ELECTRIC_SECRET=${secret}`);
+        console.log(`\n🔑 Generated SLIPSTREAM_SECRET=${secret}`);
       }
       console.log(`\n✅ Live on Railway (${chosenRegion.code} — ${chosenRegion.label})!`);
       return;
@@ -379,7 +379,7 @@ async function main(): Promise<void> {
           "--json",
         ]) ?? [];
       const hasSecret = existingSecrets.some(
-        (s) => (s.Name ?? s.name) === "ELECTRIC_SECRET"
+        (s) => (s.Name ?? s.name) === "SLIPSTREAM_SECRET"
       );
       const hasDb = existingSecrets.some(
         (s) => (s.Name ?? s.name) === "DATABASE_URL"
@@ -425,30 +425,30 @@ async function main(): Promise<void> {
           `   Fly volumes are region-locked. To move regions, create a volume in "${chosenRegion.code}" first:`
         );
         console.warn(
-          `   ${flyBin} volumes create electric_data --region ${chosenRegion.code} --size 3\n`
+          `   ${flyBin} volumes create slipstream_data --region ${chosenRegion.code} --size 3\n`
         );
       }
 
-      run(flyBin, ["apps", "create", "electric-ts"]);
+      run(flyBin, ["apps", "create", "slipstream-ts"]);
 
       const secretPairs: string[] = [];
       if (databaseUrl) secretPairs.push(`DATABASE_URL=${databaseUrl}`);
       let generatedSecret: string | null = null;
-      if (process.env.ELECTRIC_SECRET) {
-        secretPairs.push(`ELECTRIC_SECRET=${process.env.ELECTRIC_SECRET}`);
+      if (process.env.SLIPSTREAM_SECRET) {
+        secretPairs.push(`SLIPSTREAM_SECRET=${process.env.SLIPSTREAM_SECRET}`);
       } else if (!hasSecret) {
         generatedSecret = randomBytes(32).toString("hex");
-        secretPairs.push(`ELECTRIC_SECRET=${generatedSecret}`);
+        secretPairs.push(`SLIPSTREAM_SECRET=${generatedSecret}`);
       }
       if (secretPairs.length > 0) {
         run(flyBin, ["secrets", "set", ...secretPairs]);
       }
 
-      // `fly.toml` [[mounts]] auto-provisions `electric_data` in `primary_region` on first `--ha=false` deploy
+      // `fly.toml` [[mounts]] auto-provisions `slipstream_data` in `primary_region` on first `--ha=false` deploy
       const code = run(flyBin, ["deploy", "--ha=false"]);
       if (code !== 0) process.exit(code);
       if (generatedSecret) {
-        console.log(`\n🔑 Generated ELECTRIC_SECRET=${generatedSecret}`);
+        console.log(`\n🔑 Generated SLIPSTREAM_SECRET=${generatedSecret}`);
       }
       console.log(`\n✅ Live on Fly.io (${chosenRegion.code} — ${chosenRegion.label})!`);
       return;
@@ -481,7 +481,7 @@ async function main(): Promise<void> {
       console.log(`\n🎯 Render Blueprint (\`render.yaml\` — region: ${chosenRegion.code}):`);
       console.log("  1. Commit and push your updated `render.yaml` to GitHub.");
       console.log("  2. Open https://dashboard.render.com/blueprints -> New Blueprint Instance -> select your repo.");
-      console.log("  3. Enter `DATABASE_URL` when prompted (Render auto-creates the 3GB `/data` disk & `ELECTRIC_SECRET`).");
+      console.log("  3. Enter `DATABASE_URL` when prompted (Render auto-creates the 3GB `/data` disk & `SLIPSTREAM_SECRET`).");
       console.log(
         "  ℹ️  Note: Render locks a service's region on creation, so setting `region` before importing ensures it stays colocated with Postgres."
       );
@@ -501,10 +501,10 @@ async function main(): Promise<void> {
     const dbRegion = await promptForDbRegion(rl, databaseUrl, cli.dbRegion);
     const chosenRegion = await promptForProviderRegion(rl, "vps", dbRegion, cli.region);
 
-    const secret = process.env.ELECTRIC_SECRET ?? randomBytes(32).toString("hex");
+    const secret = process.env.SLIPSTREAM_SECRET ?? randomBytes(32).toString("hex");
     const dbPlaceholder = databaseUrl || "postgres://...";
 
-    console.log(`\n🖥️  Linux VPS (\`deploy/electric-ts.service\`) — Target: ${chosenRegion.label}`);
+    console.log(`\n🖥️  Linux VPS (\`deploy/slipstream-ts.service\`) — Target: ${chosenRegion.label}`);
     if (chosenRegion.vpsHints) {
       console.log("\n  Recommended VPS datacenters near your database:");
       if (chosenRegion.vpsHints.hetzner) {
@@ -518,12 +518,12 @@ async function main(): Promise<void> {
       }
     }
     console.log("\n  Provision the VM in that location, then run:");
-    console.log("    sudo git clone <repo-url> /opt/electric-ts && sudo mkdir -p /var/lib/electric-ts");
+    console.log("    sudo git clone <repo-url> /opt/slipstream-ts && sudo mkdir -p /var/lib/slipstream-ts");
     console.log(
-      `    printf 'DATABASE_URL="${dbPlaceholder}"\\nELECTRIC_SECRET="${secret}"\\n' | sudo tee /etc/electric-ts.env >/dev/null`
+      `    printf 'DATABASE_URL="${dbPlaceholder}"\\nSLIPSTREAM_SECRET="${secret}"\\n' | sudo tee /etc/slipstream-ts.env >/dev/null`
     );
-    console.log("    sudo cp /opt/electric-ts/deploy/electric-ts.service /etc/systemd/system/");
-    console.log("    sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts");
+    console.log("    sudo cp /opt/slipstream-ts/deploy/slipstream-ts.service /etc/systemd/system/");
+    console.log("    sudo systemctl daemon-reload && sudo systemctl enable --now slipstream-ts");
   } finally {
     rl.close();
   }

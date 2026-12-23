@@ -12,7 +12,7 @@ FAULT_CHILD_LOG=/tmp/e.log npm run test:fault   # keep the child server's full o
 
 | Test | Fault | Asserts |
 | --- | --- | --- |
-| `replication-disconnect` | Chaos TCP proxy between electric-ts and Postgres: reset all connections, refuse connections for ~1s (PG down), `pg_terminate_backend` on the walsender | Live followers (full table + 2 filtered shapes) converge to Postgres; no duplicate inserts, no orphan updates/deletes, no must-refetch |
+| `replication-disconnect` | Chaos TCP proxy between slipstream-ts and Postgres: reset all connections, refuse connections for ~1s (PG down), `pg_terminate_backend` on the walsender | Live followers (full table + 2 filtered shapes) converge to Postgres; no duplicate inserts, no orphan updates/deletes, no must-refetch |
 | `crash-restart` | `SIGKILL` the server (separate process, real HTTP) N times while a writer commits; kill during a 60k-row initial snapshot; `SIGTERM` with open long-polls | Same convergence checks, shape handles survive crashes, interrupted snapshots are served correctly, graceful shutdown < 10s |
 
 `harness.ts` has the reusable pieces: `ChaosProxy`, `ShapeFollower` (a never-give-up HTTP

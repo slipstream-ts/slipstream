@@ -22,10 +22,10 @@ export function DeployMatrix() {
             OPEN SOURCE · APACHE-2.0
           </div>
           <div className="mt-3 text-[34px] leading-[1.05] font-medium tracking-[-0.035em] sm:text-[44px]">
-            electric-ts
+            Slipstream
           </div>
           <p className="mt-3 max-w-[440px] text-[15px] leading-[1.55] text-white/85">
-            Zero-dependency TypeScript Postgres-to-client sync engine for
+            TypeScript Postgres-to-client sync engine for
             Node.js 24+ and Bun.
           </p>
         </div>
@@ -50,7 +50,7 @@ export function DeployMatrix() {
             <div className="space-y-2.5">
               <div className="text-white/60">LINKS</div>
               <a
-                href="https://electric-ts-demo.vercel.app"
+                href="https://slipstream-ts-demo.vercel.app"
                 target="_blank"
                 rel="noreferrer"
                 className="block hover:underline"
@@ -58,7 +58,7 @@ export function DeployMatrix() {
                 Live Demo ↗
               </a>
               <a
-                href="https://github.com/WattsBros/electric-ts"
+                href="https://github.com/WattsBros/slipstream-ts"
                 target="_blank"
                 rel="noreferrer"
                 className="block hover:underline"
@@ -69,7 +69,7 @@ export function DeployMatrix() {
           </div>
 
           <div className="mt-10 border-t border-white/20 pt-4 font-mono text-[11px] text-white/75">
-            NODE.JS 24+ &amp; BUN · ZERO RUNTIME DEPENDENCIES
+            NODE.JS 24+ &amp; BUN · SINGLE PROCESS
           </div>
         </div>
       </div>

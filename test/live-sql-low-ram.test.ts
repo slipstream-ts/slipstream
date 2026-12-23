@@ -18,7 +18,7 @@ import {
   LiveQueryStream,
   SHAPE_HANDLE_HEADER,
   SqliteShapeLogStore,
-  startElectricServer,
+  startServer,
   type CommittedTransaction,
   type RelationInfo,
   type RowData,
@@ -516,7 +516,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
       },
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -854,7 +854,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
 
   it("shares parameter-free right-hand equijoin B-trees across tenants (1 right-table snapshot, simultaneous ΔA⋈ΔB, TRUNCATE, and 0-resnapshot disk restart)", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-ts-shared-join-")
+      path.join(os.tmpdir(), "slipstream-ts-shared-join-")
     );
     const dbPath = path.join(tmpDir, "shapes.db");
 
@@ -869,6 +869,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
       { id: 103, post_id: 2, approved: true, points: 15 },
     ];
 
+    const pgSnapshot = { xmin: 50n, xmax: 50n, xipList: [], walInsertLsn: 50n };
     let commentsSnapshotCount = 0;
     let postsSnapshotCount = 0;
 
@@ -881,7 +882,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
       async queryTableSnapshot(def) {
         if (def.table === "comments") {
           commentsSnapshotCount++;
-          return { relation: commentsRel, lsn: 50n, rows: commentsData };
+          return { relation: commentsRel, lsn: 50n, pgSnapshot, rows: commentsData };
         }
         postsSnapshotCount++;
         const orgParam =
@@ -1036,9 +1037,10 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
       assert.equal(commentsSnapshotCount, 0);
       assert.equal(postsSnapshotCount, 0);
 
-      // Atomic TRUNCATE comments + post-truncate INSERT for post id=3 in one transaction!
+      // More than half the XID space has passed since the persisted shared
+      // snapshot. Both TRUNCATE and the following insert must still apply.
       await manager2.applyTransaction({
-        xid: 60,
+        xid: 0x80000000 + 50,
         lsn: 60n,
         commitTimestampUs: 3000n,
         changes: [
@@ -1072,4 +1074,148 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+});
+
+it("keeps a persisted shape current past the XID half-range without replaying snapshot rows", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xid-fence-"));
+  const db = path.join(dir, "state.db");
+  let snapshots = 0;
+  const start = () => startServer({
+    listenHttp: false,
+    sqlitePath: db,
+    liveQueryRehydrateMode: "persisted",
+    snapshotProvider: {
+      async queryTableSnapshot() {
+        snapshots++;
+        return {
+          relation: postsRel, rows: [], lsn: 10n,
+          pgSnapshot: { xmin: 100n, xmax: 110n, xipList: [102n], walInsertLsn: 20n },
+        };
+      },
+    },
+  });
+  let server = await start();
+  try {
+    const { handle } = await server.shapeManager.getOrCreateShape({
+      schema: "public", table: "posts", replica: "default",
+    });
+    const insert = (xid: number, lsn: bigint) => server.shapeManager.applyTransaction({
+      xid, lsn, commitTimestampUs: 0n,
+      changes: [{ kind: "insert", relation: postsRel, newRow: { id: String(xid), title: "post", org_id: "1", views: "0" } }],
+    });
+    await insert(101, 15n); // Already visible, despite ending above the WAL write position.
+    await insert(102, 20n); // Still in progress when the snapshot was taken.
+    await insert(0x80000000 + 100, 30n);
+    assert.equal(server.store.getAllRowStates(handle).size, 2);
+    await server.stop();
+    server = await start();
+    await insert(0x80000000 + 101, 40n);
+    assert.equal(snapshots, 1);
+    assert.deepEqual([...server.store.getAllRowStates(handle).values()].map(r => r.id).sort(),
+      ["102", "2147483748", "2147483749"]);
+    assert.equal(server.store.getLastAppliedLsn(), 40n);
+  } finally {
+    await server.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const distance of [0x7fffffffn, 0x80000000n]) {
+  it(`upgrades legacy fences once and keeps handles at XID distance ${distance}`, async () => {
+    let probes = 0;
+    const retry = distance === 0x7fffffffn;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-fence-"));
+    let snapshots = 0;
+    const start = () => startServer({
+      listenHttp: false, sqlitePath: path.join(dir, "state.db"), liveQueryRehydrateMode: "persisted",
+      snapshotProvider: {
+        async getRestoreHorizon() {
+          probes++;
+          if (retry && probes === 1) throw new Error("temporary outage");
+          return { lsn: 20n, xid: 100n + distance };
+        },
+        async queryTableSnapshot() {
+          snapshots++;
+          return {
+            relation: postsRel, rows: [], lsn: 10n,
+            pgSnapshot: { xmin: 100n, xmax: 100n, xipList: [], walInsertLsn: 12n },
+          };
+        },
+      },
+    });
+    let server = await start();
+    try {
+      const handles = [];
+      for (const org of ["1", "2"]) {
+        const shape = await server.shapeManager.getOrCreateShape({
+          schema: "public", table: "posts", replica: "default",
+          where: "org_id = $1", params: { "1": org },
+        });
+        handles.push(shape.handle);
+      }
+      const db = (server.store as SqliteShapeLogStore).getSharedSqliteHandle().db;
+      db.exec(`UPDATE ivm_query_state SET fences_json =
+        json_remove(fences_json, '$[0].walInsertLsn', '$.fences[0].walInsertLsn')`);
+      for (let i = 0; i < 2; i++) {
+        await server.stop();
+        server = await start();
+        for (const handle of handles) assert.ok(server.shapeManager.getShapeByHandle(handle));
+        assert.equal(probes, retry ? 2 : 1);
+        assert.equal(snapshots, distance < 0x80000000n ? 2 : 4);
+      }
+      // A new commit must still reach only the matching tenant after another restart.
+      await server.shapeManager.applyTransaction({
+        xid: 0x80000000 + 101, lsn: 30n, commitTimestampUs: 0n,
+        changes: [{ kind: "insert", relation: postsRel, newRow: { id: "1", title: "post", org_id: "1", views: "0" } }],
+      });
+      assert.deepEqual(handles.map(h => server.store.getAllRowStates(h).size), [1, 0]);
+    } finally {
+      await server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+it("skips stored-row reads only when every input to a direct projection is unchanged", async () => {
+  const row = { id: 1, org_id: 10, title: "a", views: 0 };
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new LiveQueryManager({
+    store, snapshotProvider: {
+      async queryTableSnapshot() { return { relation: postsRel, lsn: 1n, rows: [row] }; },
+    },
+  });
+  try {
+    const { instance } = await manager.getOrCreateQuery({
+      sql: "SELECT id, title AS label FROM posts WHERE org_id > 5",
+    });
+    let reads = 0;
+    const read = store.getRowState.bind(store);
+    store.getRowState = (handle, key) => { reads++; return read(handle, key); };
+    const update = (oldRow: RowData | null, newRow: RowData, toast: string[] = []) => ({
+      kind: "update" as const, relation: postsRel, oldRow, newRow,
+      keyRow: null, unchangedToastColumns: new Set(toast),
+    });
+    const edited = { ...row, views: 1 };
+    manager.applyTransaction({ xid: 2, lsn: 2n, commitTimestampUs: 1n, changes: [update(row, edited)] });
+    assert.equal(reads, 0);
+    const renamed = { ...edited, title: "b" };
+    const again = { ...renamed, views: 2 };
+    manager.applyTransaction({ xid: 3, lsn: 3n, commitTimestampUs: 1n,
+      changes: [update(edited, renamed), update(renamed, again)] });
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, label: "b" }]);
+    const moved = { ...again, id: 2 };
+    manager.applyTransaction({ xid: 4, lsn: 4n, commitTimestampUs: 1n, changes: [update(again, moved)] });
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 2, label: "b" }]);
+    reads = 0;
+    manager.applyTransaction({ xid: 5, lsn: 5n, commitTimestampUs: 1n,
+      changes: [update(moved, { id: 2, org_id: 10, views: 3 }, ["title"])] });
+    assert.ok(reads > 0);
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 2, label: "b" }]);
+    manager.applyTransaction({ xid: 6, lsn: 6n, commitTimestampUs: 1n,
+      changes: [update(moved, { ...moved, org_id: 1 })] });
+    assert.deepEqual(instance.getCurrentOrderedRows(), []);
+  } finally {
+    manager.close();
+    store.close();
+  }
 });

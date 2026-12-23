@@ -105,7 +105,12 @@ export function TelemetrySection({ stats }: TelemetrySectionProps) {
 
         <div className="cell">
           <div className="k-label">
-            <span>LIVE CLIENTS</span>
+            <span
+              className="k-hint"
+              title="Counts active SSE streams and long-poll requests on this server. Multiple tabs can share one stream, and one tab can open several."
+            >
+              ACTIVE STREAMS
+            </span>
             <span className="spark-readout">
               {clientsHover ?? defaultMaxLabel(history, "liveClients", "clients")}
             </span>

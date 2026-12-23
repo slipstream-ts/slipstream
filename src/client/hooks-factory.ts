@@ -1,5 +1,5 @@
 /**
- * Framework-agnostic React 18 / 19 Hook Factory (`createElectricReactHooks`) for
+ * Framework-agnostic React 18 / 19 Hook Factory (`createSlipstreamReactHooks`) for
  * `useLiveQuery` (`/v1/query`), `useShape` (`/v1/shape`), `preloadLiveQuery`, and `preloadShape`.
  *
  * Architecture:
@@ -10,14 +10,15 @@
  * - **Zero-leak unmount & StrictMode coalescing**: Microtask-coalesced ref-counted teardown reuses
  *   in-flight streams across React 18/19 `<StrictMode>` double-mounts, and aborts + evicts the
  *   registry entry immediately when the last subscriber unmounts.
- * - **Zero-dependency `selector` & `isEqual` memoization**: Skips React re-renders when derived
- *   selections (e.g. `s => s.rows.length`) are unchanged, without requiring external npm packages.
+ * - **`selector` & `isEqual` memoization**: Skips React re-renders when derived
+ *   selections (e.g. `s => s.rows.length`) are unchanged.
  * - **Bounded-lease preloading (`preloadLiveQuery` / `preloadShape`)**: Warms shared stores in
  *   route loaders or hover handlers (`0ms` first render on mount) and auto-disposes unused preloads
  *   after `leaseMs` (`default: 10_000ms`) so hover-prefetches never leak background connections.
  */
 
 import type { RowData, ShapeSchema } from "../types.ts";
+import { setOwn } from "../own-keys.ts";
 import {
   LiveQuery,
   type HeaderValueProvider,
@@ -164,7 +165,7 @@ function stableSerializeKey(value: unknown): string {
     if (v && typeof v === "object" && !Array.isArray(v)) {
       const sorted: Record<string, unknown> = {};
       for (const key of Object.keys(v as Record<string, unknown>).sort()) {
-        sorted[key] = (v as Record<string, unknown>)[key];
+        setOwn(sorted, key, (v as Record<string, unknown>)[key]);
       }
       return sorted;
     }
@@ -708,6 +709,45 @@ const liveQueryStores = createSharedStoreRegistry<
   },
 });
 
+type ShapeTable = Pick<ShapeSnapshot<RowData>, "rows" | "value">;
+
+// Capture both arrays now so a delayed read cannot see a newer stream state.
+// Keep the exposed rows array independent: callers can sort it in place.
+function shapeTable(keys: string[], values: RowData[]): ShapeTable {
+  let rows: RowData[] | undefined;
+  let index: Map<string, RowData> | undefined;
+  return {
+    get rows() {
+      return rows ??= values.slice();
+    },
+    get value() {
+      if (!index) {
+        index = new Map();
+        for (let i = 0; i < keys.length; i++) index.set(keys[i]!, values[i]!);
+      }
+      return index;
+    },
+  };
+}
+
+function shapeSnapshot(
+  table: ShapeTable,
+  state: Omit<ShapeSnapshot<RowData>, "rows" | "data" | "value">
+): ShapeSnapshot<RowData> {
+  return {
+    ...state,
+    get rows() {
+      return table.rows;
+    },
+    get data() {
+      return table.rows;
+    },
+    get value() {
+      return table.value;
+    },
+  };
+}
+
 const shapeStores = createSharedStoreRegistry<
   ShapeSnapshot<RowData>,
   ShapeStreamOptions
@@ -730,12 +770,15 @@ const shapeStores = createSharedStoreRegistry<
       offset: opts.offset ?? "-1",
       schema: undefined,
     };
+    let table = shapeTable([], []);
+    let tableVersion = shape.dataVersion;
     const unsub = shape.onStateChange(() => {
-      const rows = shape.currentRows;
-      cached = {
-        rows,
-        data: rows,
-        value: shape.currentValue,
+      // The same arrays while the rows are the same, so that nothing that depends on them runs again.
+      if (shape.dataVersion !== tableVersion) {
+        tableVersion = shape.dataVersion;
+        table = shapeTable(shape.currentKeys, shape.currentRows);
+      }
+      cached = shapeSnapshot(table, {
         isLoading: shape.isLoading,
         isUpToDate: stream.isUpToDate,
         isError: shape.isError,
@@ -744,7 +787,7 @@ const shapeStores = createSharedStoreRegistry<
         handle: stream.shapeHandle,
         offset: stream.lastOffset,
         schema: stream.currentSchema,
-      };
+      });
       notifyChange();
     });
     return {
@@ -874,8 +917,15 @@ function runManagedStoreHook<
   latestOptionsRef.current = options;
 
   if (slotRef.current && prevSelector !== options.selector) {
-    slotRef.current.memoState.hasValue = false;
-    slotRef.current.ssrMemoState.hasValue = false;
+    // Run the new selector, but keep the last result for `isEqual` to compare with: an inline
+    // selector is a new function on every render.
+    for (const memo of [slotRef.current.memoState, slotRef.current.ssrMemoState]) {
+      memo.rawSnap = null;
+      if (!options.selector) {
+        memo.hasValue = false;
+        memo.selected = undefined as unknown as Selection;
+      }
+    }
   }
   if (slotRef.current && prevSignal !== options.signal) {
     slotRef.current = null;
@@ -959,7 +1009,7 @@ function runManagedStoreHook<
   );
 }
 
-export interface ElectricReactHooks {
+export interface SlipstreamReactHooks {
   useLiveQuery<
     T extends RowData = RowData,
     Selection = LiveQuerySnapshot<T>,
@@ -973,9 +1023,9 @@ export interface ElectricReactHooks {
   preloadShape: typeof preloadShape;
 }
 
-export function createElectricReactHooks(
+export function createSlipstreamReactHooks(
   react: MinimalReactRuntime
-): ElectricReactHooks {
+): SlipstreamReactHooks {
   return {
     useLiveQuery<
       T extends RowData = RowData,

@@ -7,8 +7,8 @@ import { TelemetrySection } from "./components/TelemetrySection.tsx";
 import { TopBar } from "./components/TopBar.tsx";
 import type { DashboardStats, PostgresHealth } from "./types.ts";
 
-const SECRET_KEY = "electric_ts_dashboard_secret";
-const THEME_KEY = "electric_ts_dashboard_theme";
+const SECRET_KEY = "slipstream_dashboard_secret";
+const THEME_KEY = "slipstream_dashboard_theme";
 
 function getApiBase(): string {
   return `${window.location.pathname.replace(/\/+$/, "")}/api`;
@@ -68,7 +68,7 @@ export function App() {
     if (res.status === 401) {
       sessionStorage.removeItem(SECRET_KEY);
       setLocked(true);
-      setAuthError(currentSecret ? "Invalid secret. Please try again." : "");
+      setAuthError(currentSecret ? "Invalid dashboard password. Please try again." : "");
       return null;
     }
     return res;
@@ -239,7 +239,7 @@ export function App() {
           <ShapesTable stats={stats} onCompact={handleCompact} onDelete={handleDelete} />
 
           <div className="footer-bar">
-            <span>electric-ts · Built-in Status Console</span>
+            <span>Slipstream · Built-in Status Console</span>
             <span>
               Last updated: {new Date(stats.now).toLocaleTimeString([], { hour12: false })}
             </span>
@@ -247,7 +247,7 @@ export function App() {
         </main>
       ) : (
         <main className="frame">
-          <div className="empty-state">Connecting to electric-ts status API…</div>
+          <div className="empty-state">Connecting to Slipstream status API…</div>
         </main>
       )}
     </>

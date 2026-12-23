@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
@@ -47,12 +47,13 @@ describe("a second instance on old storage waits for the slot before resetting (
     await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
     await admin.query(`DROP PUBLICATION IF EXISTS "${pubName}"`).catch(() => {});
     await admin.query(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
+    await admin.query(`DROP TABLE IF EXISTS ${table}_noise`).catch(() => {});
     await admin.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
 
   const start = (name: string) =>
-    startElectricServer({
+    startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
@@ -63,9 +64,9 @@ describe("a second instance on old storage waits for the slot before resetting (
       initialConnectTimeoutMs: 1_000,
     });
 
-  const base = (s: RunningElectricServer) => s.url.replace(/\/$/, "");
+  const base = (s: RunningSlipstreamServer) => s.url.replace(/\/$/, "");
 
-  async function waitHealthy(s: RunningElectricServer, ms = 15_000): Promise<void> {
+  async function waitHealthy(s: RunningSlipstreamServer, ms = 15_000): Promise<void> {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
       const res = await fetch(`${base(s)}/v1/health`).catch(() => null);
@@ -78,7 +79,7 @@ describe("a second instance on old storage waits for the slot before resetting (
 
   type Mirror = { handle: string; offset: string; ids: Set<string> };
 
-  async function readAll(s: RunningElectricServer): Promise<Mirror> {
+  async function readAll(s: RunningSlipstreamServer): Promise<Mirror> {
     let offset = "-1";
     let handle = "";
     const ids = new Set<string>();
@@ -96,7 +97,7 @@ describe("a second instance on old storage waits for the slot before resetting (
   }
 
   /** Follows until `id` arrives or time runs out; returns the last status. */
-  async function followUntil(s: RunningElectricServer, m: Mirror, id: string, ms = 8_000): Promise<number> {
+  async function followUntil(s: RunningSlipstreamServer, m: Mirror, id: string, ms = 8_000): Promise<number> {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline && !m.ids.has(id)) {
       const res = await fetch(`${base(s)}/v1/shape?table=${table}&handle=${m.handle}&offset=${m.offset}&live=true`);
@@ -120,9 +121,9 @@ describe("a second instance on old storage waits for the slot before resetting (
     return (r[0]?.rows.length ?? 0) > 0;
   }
 
-  it("leaves the serving instance's publication alone, then resets on takeover", async () => {
-    let a: RunningElectricServer | null = await start("a");
-    let b: RunningElectricServer | null = null;
+  it("leaves the serving instance's publication alone, then resets on takeover", { timeout: 60_000 }, async () => {
+    let a: RunningSlipstreamServer | null = await start("a");
+    let b: RunningSlipstreamServer | null = null;
     try {
       await waitHealthy(a);
       const onA = await readAll(a);
@@ -178,15 +179,21 @@ describe("a second instance on old storage waits for the slot before resetting (
       await a?.stop().catch(() => {});
     }
   });
-  it("an instance that loses the slot on a reconnect leaves the new holder alone", async () => {
-    let a: RunningElectricServer | null = null;
-    let b: RunningElectricServer | null = null;
+  it("an instance that loses the slot on a reconnect leaves the new holder alone", { timeout: 60_000 }, async () => {
+    let a: RunningSlipstreamServer | null = null;
+    let b: RunningSlipstreamServer | null = null;
     try {
       a = await start("ra");
       await waitHealthy(a);
       const onA = await readAll(a);
       b = await start("rb");
       await sleep(500);
+      // Writes elsewhere in the database move the slot past the position B recorded
+      // when it started (A confirms idle keepalive positions). B has nothing stored,
+      // so taking the slot over must not log a reset.
+      await admin.query(`CREATE TABLE ${table}_noise (id serial PRIMARY KEY)`);
+      for (let i = 0; i < 20; i++) await admin.query(`INSERT INTO ${table}_noise DEFAULT VALUES`);
+      await sleep(2_500);
 
       // Cut the serving connection until B wins the race for the slot.
       const linesBefore = logLines.length;

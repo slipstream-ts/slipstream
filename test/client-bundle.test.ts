@@ -1,5 +1,5 @@
 /**
- * Browser-Safe `electric-ts/client` & `electric-ts/react` Verification Suite:
+ * Browser-Safe `slipstream-ts` & `slipstream-ts/react` Verification Suite:
  * 1. Transitive import graph audit ensuring zero `node:*`, `Buffer`, `process`, or server-only npm imports
  * 2. `LiveQuery` / `LiveQueryStream` reactive store (`electric-schema` parsing, `POST`, async auth, `ORDER BY`)
  * 3. `useLiveQuery` & `useShape` React 18/19 hooks (`useSyncExternalStore`, `enabled`, param switching, StrictMode remount)
@@ -22,7 +22,7 @@ import {
   advanceOffsetMonotonic,
   clearShapeCaches,
   computeRetryDelayMs,
-  createElectricReactHooks,
+  createSlipstreamReactHooks,
   createLiveQuery,
   preloadLiveQuery,
   preloadShape,
@@ -32,7 +32,7 @@ import {
 } from "../src/client/index.ts";
 import {
   SqliteShapeLogStore,
-  startElectricServer,
+  startServer,
   type CommittedTransaction,
   type RelationInfo,
   type RowData,
@@ -186,17 +186,23 @@ function createTestHookRenderer<Props, Result>(
   };
 }
 
-describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", () => {
+describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () => {
   it("contains zero `node:*`, `Buffer`, `process`, or server-only npm imports in the entire transitive client module graph", () => {
     const pkgJson = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")
     ) as {
-      exports?: Record<string, string>;
+      exports?: Record<string, unknown>;
       peerDependenciesMeta?: Record<string, { optional?: boolean }>;
     };
 
-    assert.equal(pkgJson.exports?.["./client"], "./src/client/index.ts");
-    assert.equal(pkgJson.exports?.["./react"], "./src/client/react.ts");
+    for (const [key, entry] of Object.entries({
+      ".": "client/index", "./react": "client/react", "./server": "index",
+    })) {
+      assert.deepEqual(pkgJson.exports?.[key], {
+        types: `./dist/${entry}.d.ts`,
+        default: `./dist/${entry}.js`,
+      });
+    }
     assert.equal(pkgJson.peerDependenciesMeta?.react?.optional, true);
 
     const entryFiles = [
@@ -346,7 +352,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
 
     const store = new SqliteShapeLogStore(":memory:");
     let tokenCalls = 0;
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       snapshotProvider,
@@ -474,7 +480,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     };
 
     const store = new SqliteShapeLogStore(":memory:");
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       snapshotProvider,
@@ -487,7 +493,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
 
     try {
       // Bind `useLiveQuery` to our deterministic React 18/19 hook test host
-      let boundHooks!: ReturnType<typeof createElectricReactHooks>;
+      let boundHooks!: ReturnType<typeof createSlipstreamReactHooks>;
       const runLiveHook = (props: { orgId: number; enabled: boolean }) =>
         boundHooks.useLiveQuery<{ id: number; label: string }>({
           url: `${server.url}/v1/query`,
@@ -501,7 +507,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
           __bindRuntime: (rt: MinimalReactRuntime) => void;
         }
       ).__bindRuntime = (rt) => {
-        boundHooks = createElectricReactHooks(rt);
+        boundHooks = createSlipstreamReactHooks(rt);
       };
 
       const liveRenderer = createTestHookRenderer(runLiveHook);
@@ -554,7 +560,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       liveRenderer.unmount();
 
       // 6. Verify `useShape` hook against `/v1/shape` as well
-      let shapeHooks!: ReturnType<typeof createElectricReactHooks>;
+      let shapeHooks!: ReturnType<typeof createSlipstreamReactHooks>;
       const runShapeHook = (props: { enabled: boolean }) =>
         shapeHooks.useShape<{ id: number; label: string }>({
           url: `${server.url}/v1/shape`,
@@ -566,7 +572,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
           __bindRuntime: (rt: MinimalReactRuntime) => void;
         }
       ).__bindRuntime = (rt) => {
-        shapeHooks = createElectricReactHooks(rt);
+        shapeHooks = createSlipstreamReactHooks(rt);
       };
 
       const shapeRenderer = createTestHookRenderer(runShapeHook);
@@ -577,6 +583,27 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       assert.equal(shapeSnap.data.length, 1);
       assert.equal(shapeSnap.rows[0]?.label, "Ten-A");
       assert.equal(typeof shapeSnap.lastSyncedAt, "number");
+      assert.equal(shapeSnap.rows, shapeSnap.data);
+      const first = shapeSnap.rows[0];
+      server.shapeManager.applyTransaction({
+        xid: 26,
+        lsn: 26n,
+        commitTimestampUs: 3000n,
+        changes: [{
+          kind: "insert",
+          relation: itemsRel,
+          newRow: { id: 4, org_id: 10, label: "Ten-B", cents: "800" },
+        }],
+      });
+      const next = await shapeRenderer.waitFor((s) => s.rows.length === 2);
+      // First map access after a later update must still reflect the old snapshot.
+      assert.deepEqual([...shapeSnap.value.values()], [first]);
+      assert.equal(shapeSnap.value, shapeSnap.value);
+      next.rows.reverse();
+      assert.equal(next.value.get('"public"."items"/"1"'), first);
+      assert.equal(next.value.get('"public"."items"/"4"')?.label, "Ten-B");
+      shapeSnap.value.clear();
+      assert.equal(next.value.size, 2);
       shapeRenderer.unmount();
       cleanupShape = null;
     } finally {
@@ -1313,7 +1340,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     ];
     let snapshotCalls = 0;
     const store = new SqliteShapeLogStore(":memory:");
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       sseTimeoutMs: 1_500,
@@ -1342,7 +1369,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       assert.equal(snapshotCalls, 1);
 
       // 2. Mount Component A (full rows) and Component B (`selector: s => s.rows.length`)
-      let hooksA!: ReturnType<typeof createElectricReactHooks>;
+      let hooksA!: ReturnType<typeof createSlipstreamReactHooks>;
       let rendersA = 0;
       const compA = () => {
         rendersA++;
@@ -1356,10 +1383,10 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       (
         compA as unknown as { __bindRuntime: (rt: MinimalReactRuntime) => void }
       ).__bindRuntime = (rt) => {
-        hooksA = createElectricReactHooks(rt);
+        hooksA = createSlipstreamReactHooks(rt);
       };
 
-      let hooksB!: ReturnType<typeof createElectricReactHooks>;
+      let hooksB!: ReturnType<typeof createSlipstreamReactHooks>;
       let rendersB = 0;
       const compB = () => {
         rendersB++;
@@ -1374,7 +1401,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       (
         compB as unknown as { __bindRuntime: (rt: MinimalReactRuntime) => void }
       ).__bindRuntime = (rt) => {
-        hooksB = createElectricReactHooks(rt);
+        hooksB = createSlipstreamReactHooks(rt);
       };
 
       const rendererA = createTestHookRenderer(compA);
@@ -1451,7 +1478,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     ];
     let queryRequests = 0;
     const store = new SqliteShapeLogStore(":memory:");
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       sseTimeoutMs: 1_500,
@@ -1524,7 +1551,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       );
       const requestsBeforeScopedMount = queryRequests;
 
-      let scopedHooks!: ReturnType<typeof createElectricReactHooks>;
+      let scopedHooks!: ReturnType<typeof createSlipstreamReactHooks>;
       const runScopedComp = (props: { user: "alice" | "bob" }) =>
         scopedHooks.useLiveQuery<{ id: number; label: string }>({
           url: queryUrl,
@@ -1537,7 +1564,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
           __bindRuntime: (rt: MinimalReactRuntime) => void;
         }
       ).__bindRuntime = (rt) => {
-        scopedHooks = createElectricReactHooks(rt);
+        scopedHooks = createSlipstreamReactHooks(rt);
       };
       const scopedRenderer = createTestHookRenderer(runScopedComp);
       const syncFirstAlice = scopedRenderer.render({ user: "alice" });
@@ -1560,7 +1587,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
 
       // 3. Un-memoized inline `headers` & `parser` closures in a mounted hook must NOT cause
       // infinite re-render / re-fetch loops when `onStoreChange` triggers re-render!
-      let inlineHooks!: ReturnType<typeof createElectricReactHooks>;
+      let inlineHooks!: ReturnType<typeof createSlipstreamReactHooks>;
       let inlineRenders = 0;
       const runInlineComp = () => {
         inlineRenders++;
@@ -1577,7 +1604,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
           __bindRuntime: (rt: MinimalReactRuntime) => void;
         }
       ).__bindRuntime = (rt) => {
-        inlineHooks = createElectricReactHooks(rt);
+        inlineHooks = createSlipstreamReactHooks(rt);
       };
       const inlineRenderer = createTestHookRenderer(runInlineComp);
       inlineRenderer.render(undefined);
@@ -2057,7 +2084,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       );
 
       // Inspect persisted `localStorage` payload: ZERO secrets, tokens, or table names in plaintext!
-      const persistedRaw = backing.get("electric_expired_handles_v1") ?? "";
+      const persistedRaw = backing.get("slipstream_expired_handles_v1") ?? "";
       assert.ok(persistedRaw.length > 0);
       assert.equal(persistedRaw.includes("s3cr3t-electric-key"), false);
       assert.equal(persistedRaw.includes("ephemeral-bearer-123"), false);

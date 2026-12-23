@@ -1,0 +1,11 @@
+# Overlay for docker-compose.parity.yml. Only start slipstream-ts and its Postgres dependency.
+services:
+  slipstream-ts:
+    mem_limit: ${CAPACITY_MIB:?}m
+    memswap_limit: ${CAPACITY_MIB:?}m
+    environment:
+      NODE_OPTIONS: --max-old-space-size=${HEAP_MIB:?}
+      SLIPSTREAM_SNAPSHOT_WORKERS: "1"
+      SLIPSTREAM_SQLITE_CACHE_MB: "8"
+      SLIPSTREAM_SQLITE_MMAP_MB: "0"
+      MALLOC_ARENA_MAX: "2"

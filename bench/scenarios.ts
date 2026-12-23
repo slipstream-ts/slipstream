@@ -1,6 +1,6 @@
 /**
  * Benchmark scenarios. Each `run()` executes ONE sample in a fresh process and returns metrics.
- * Scenarios only use electric-ts's public exports (src/index.ts) so they can be pointed at
+ * Scenarios only use slipstream-ts's public exports (src/index.ts) so they can be pointed at
  * older/newer checkouts with --src for A/B comparisons.
  *
  * Add a scenario: append to SCENARIOS, keep it deterministic (no Math.random without a seed),
@@ -233,6 +233,62 @@ export const SCENARIOS: Scenario[] = [
     run: (ctx) => walIngest(ctx, { shapes: 1000, txs: ctx.quick ? 5 : 20, fanout: 1000, rowsPerShape: 1, broadcast: false, full: true }),
   },
   {
+    name: "wal.membership_and",
+    description: "Move one parent in and out of an IN shape with an additional child predicate",
+    needsPg: false,
+    async run(ctx) {
+      const { LiveQueryManager, SqliteShapeLogStore } = ctx.electric;
+      const relation = (oid: number, table: string, column: string): RelationInfo => ({
+        oid, table, schema: "public", replicaIdentity: "f",
+        columns: [
+          { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0 },
+          { name: column, typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+        ],
+      });
+      const parents = relation(1, "parents", "owner");
+      const children = relation(2, "children", "parent_id");
+      const count = ctx.quick ? 20_000 : 50_000;
+      const { file, cleanup } = tmpStorePath();
+      const store = new SqliteShapeLogStore(file);
+      const manager = new LiveQueryManager({
+        store,
+        snapshotProvider: staticProvider([parents, children], table => table === "parents"
+          ? [{ id: "1", owner: "2" }, { id: "2", owner: "1" }]
+          : Array.from({ length: count }, (_, i) => ({ id: String(i), parent_id: String(1 + Math.floor(i / 20)) }))),
+      });
+      try {
+        const { instance } = await manager.getOrCreateShape({
+          schema: "public", table: "children", replica: "default",
+          where: "parent_id IN (SELECT id FROM parents WHERE owner = 1) AND id >= 5",
+        });
+        const row = (i: number) => ({ id: "1", owner: String(2 - i % 2) });
+        const times: number[] = [];
+        for (let i = 0; i < 12; i++) {
+          const start = performance.now();
+          manager.applyTransaction({
+            xid: 10 + i, lsn: BigInt(10 + i), commitTimestampUs: 1n,
+            changes: [{
+              kind: "update", relation: parents, keyRow: null, unchangedToastColumns: new Set(),
+              oldRow: row(i), newRow: row(i + 1),
+            }],
+          });
+          if (i >= 2) times.push(performance.now() - start);
+          const rows = store.getAllRowStates(instance.handle);
+          const min = i % 2 ? 20 : 5;
+          const ids = new Set([...rows.values()].map(r => Number(r.id)));
+          if (ids.size !== 40 - min || [...ids].some(id => !Number.isInteger(id) || id < min || id >= 40)) {
+            throw new Error("unexpected child membership after parent update");
+          }
+        }
+        return { apply_ms: { value: percentile(times, 50), unit: "ms", better: "lower" } };
+      } finally {
+        manager.close();
+        store.close();
+        cleanup();
+      }
+    },
+  },
+  {
     name: "wal.broadcast_sqlite",
     description: "200 unfiltered shapes on disk; every single-row tx is written to all of them",
     needsPg: false,
@@ -247,7 +303,7 @@ export const SCENARIOS: Scenario[] = [
       const nRows = ctx.quick ? 5000 : 20000;
       const rows = Array.from({ length: nRows }, (_, i) => ({ id: String(i), tenant: `t${i % 50}`, payload: PAYLOAD }));
       const { file, cleanup } = tmpStorePath();
-      const server = await ctx.electric.startElectricServer({
+      const server = await ctx.electric.startServer({
         listenHttp: false,
         sqlitePath: file,
         snapshotProvider: staticProvider([items], () => rows),

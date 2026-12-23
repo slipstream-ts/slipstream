@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { PostgresWireClient, buildOrderedParamList } from "../src/pg/wire.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
@@ -702,7 +702,7 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
     // A cast to a type name the evaluator doesn't know, next to a value it compares by type.
     assert.match(
       problems("j <> ANY(''::intjs)")[0]!,
-      /"!= ANY" between jsonb and a value of a type electric-ts does not know/
+      /"!= ANY" between jsonb and a value of a type Slipstream does not know/
     );
     assert.match(problems("d = ANY('{}'::sometype)")[0]!, /"= ANY" between date and a value of a type/);
     // Non-empty ARRAY[...] over untyped literals resolves to text[] as in Postgres, so jsonb/date
@@ -989,13 +989,13 @@ describe("Typed WHERE values against live Postgres", { skip: !pgOk }, () => {
   const schema = `ets_typed_${tag}`;
   const slotName = `ets_typed_slot_${tag}`;
   const pubName = `ets_typed_pub_${tag}`;
-  const tmpDir = mkdtempSync(path.join(tmpdir(), "electric-ts-typed-"));
+  const tmpDir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-typed-"));
   const sqlitePath = path.join(tmpDir, "shapes.sqlite");
   let admin: PostgresWireClient;
-  let electric: RunningElectricServer;
+  let electric: RunningSlipstreamServer;
 
   const start = () =>
-    startElectricServer({
+    startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
@@ -1205,7 +1205,7 @@ describe("Typed WHERE values against live Postgres", { skip: !pgOk }, () => {
         const [rows] = await admin.query(`SELECT id FROM "${schema}".moods WHERE ${where} ORDER BY id`);
         assert.deepEqual(ids((await res.json()) as Message[]).sort(), rows!.rows.map((r) => r.id!), where);
       }
-      // Postgres takes this one (public's enum); electric-ts can't tell which type it is.
+      // Postgres takes this one (public's enum); slipstream-ts can't tell which type it is.
       const res = await fetch(url("moods_hidden", `t::${name} > 'sad'`));
       assert.equal(res.status, 400);
       const { errors } = (await res.json()) as { errors: Record<string, string[]> };

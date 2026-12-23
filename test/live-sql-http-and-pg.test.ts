@@ -12,16 +12,16 @@ import { after, before, describe, it } from "node:test";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   CHUNK_UP_TO_DATE_HEADER,
-  defineAuth,
+  defineConfig,
   LiveQueryStream,
   PostgresWireClient,
   SHAPE_HANDLE_HEADER,
   SqliteShapeLogStore,
-  startElectricServer,
+  startServer,
   type CommittedTransaction,
   type RelationInfo,
   type RowData,
-  type RunningElectricServer,
+  type RunningSlipstreamServer,
   type SnapshotProvider,
 } from "../src/index.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -93,16 +93,171 @@ function createInMemoryTables() {
 }
 
 describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () => {
+  it("includes transaction visibility on a cold full SQL read", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+    const query = snapshotProvider.queryTableSnapshot;
+    const server = await startServer({ port: 0, snapshotProvider: {
+      ...snapshotProvider,
+      queryTableSnapshot: async def => ({
+        ...await query(def), pgSnapshot: { xmin: 17n, xmax: 23n, xipList: [17n, 21n] },
+      }),
+    } });
+    try {
+      const url = new URL("/v1/query", server.url);
+      url.search = new URLSearchParams({ sql: "SELECT id, name FROM users", offset: "-1" }).toString();
+      const messages = await (await fetch(url)).json();
+      assert.equal(messages.filter((m: { value?: unknown }) => m.value).length, 3);
+      assert.deepEqual(messages.at(-1).headers, {
+        control: "snapshot-end", xmin: "17", xmax: "23", xip_list: ["17", "21"], database_lsn: "50",
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("resumes SQL SSE after all rows of a transaction when the client uses LSN_0", async () => {
+    const { usersRel, snapshotProvider } = createInMemoryTables();
+    const server = await startServer({ port: 0, snapshotProvider });
+    const abort = new AbortController();
+    try {
+      const url = new URL("/v1/query", server.url);
+      url.search = new URLSearchParams({ sql: "SELECT id, name FROM users", offset: "-1" }).toString();
+      const initial = await fetch(url);
+      await initial.text();
+      url.searchParams.set("handle", initial.headers.get(SHAPE_HANDLE_HEADER)!);
+      url.searchParams.set("offset", initial.headers.get(CHUNK_LAST_OFFSET_HEADER)!);
+      const insert = (lsn: bigint, ...ids: number[]) => server.liveQueryManager.applyTransaction({
+        xid: Number(lsn), lsn, commitTimestampUs: 3000n,
+        changes: ids.map(id => ({ kind: "insert", relation: usersRel, newRow: { id, org_id: 100, name: "user" + id } })),
+      });
+      insert(75n, 4, 5, 6);
+      const stream = await fetch(url + "&live=true&live_sse=true", {
+        signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]),
+      });
+      assert.equal(stream.status, 200);
+      const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let frame = "";
+      while (!frame.includes('"up-to-date"') || !frame.endsWith("\n\n")) {
+        const part = await reader.read();
+        assert.ok(!part.done);
+        frame += part.value;
+      }
+      abort.abort();
+      const events = frame.trim().split("\n\n").map(line => JSON.parse(line.slice(6)));
+      assert.equal(events.length, 4);
+      url.searchParams.set("offset", events.at(-1).headers.global_last_seen_lsn + "_0");
+      insert(90n, 7);
+      const next = await (await fetch(url)).json();
+      assert.deepEqual(next.flatMap((m: { value?: { name: string } }) =>
+        m.value ? [m.value.name] : []
+      ), ["user7"]);
+    } finally {
+      abort.abort();
+      await server.stop();
+    }
+  });
+
+  it("reads pre-upgrade SQL snapshots without inventing transaction visibility", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+    const store = new SqliteShapeLogStore(":memory:");
+    const server = await startServer({ port: 0, store, snapshotProvider });
+    try {
+      const sql = "SELECT id FROM users";
+      const { instance } = await server.liveQueryManager.getOrCreateQuery({ sql, params: [] });
+      const { db } = store.getSharedSqliteHandle();
+      const legacy = JSON.stringify({
+        headers: { control: "snapshot-end", database_lsn: "50" }, offset: "0_2",
+      });
+      db.prepare("UPDATE shape_log SET message_json = ? WHERE handle = ? AND operation = 'control'")
+        .run(legacy, instance.handle);
+      const url = new URL("/v1/query", server.url);
+      url.search = new URLSearchParams({ sql, handle: instance.handle, offset: "0_1" }).toString();
+      const response = await fetch(url);
+      assert.equal(response.headers.get(SHAPE_HANDLE_HEADER), instance.handle);
+      assert.equal(response.headers.get(CHUNK_LAST_OFFSET_HEADER), "0_inf");
+      const messages = await response.json();
+      assert.deepEqual(messages.find((m: { headers: { control?: string } }) =>
+        m.headers.control === "snapshot-end").headers, {
+        control: "snapshot-end", database_lsn: "50", xmin: "0", xmax: "0", xip_list: [],
+      });
+      assert.equal(store.readChunkRaw(instance.handle, "0_1", 10)?.rawJsonItems.at(-1), legacy);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("rejects unsupported SQL subsets instead of returning unrelated rows", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+    const server = await startServer({ port: 0, snapshotProvider });
+    try {
+      const url = new URL("/v1/query", server.url);
+      url.search = new URLSearchParams({ sql: "SELECT id FROM users", offset: "-1" }).toString();
+      const get = await fetch(url + "&subset__where=id%3D1");
+      const post = await fetch(url, { method: "POST", body: JSON.stringify({ where: "id=1" }) });
+      for (const response of [get, post]) {
+        assert.equal(response.status, 400);
+        assert.match((await response.json()).message, /subset/i);
+      }
+      assert.equal(server.store.listHandles().length, 0);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("changes_only skips the SQL snapshot without skipping later commits", async () => {
+    const { usersRel, snapshotProvider } = createInMemoryTables();
+    const server = await startServer({ port: 0, snapshotProvider });
+    try {
+      const sql = "SELECT id, name FROM users";
+      const url = new URL(server.url + "/v1/query");
+      url.search = new URLSearchParams({ sql, offset: "-1", log: "changes_only" }).toString();
+      const initial = await fetch(url);
+      const messages = await initial.json();
+      assert.equal(messages.length, 1);
+      assert.equal(messages[0].headers.control, "snapshot-end");
+      assert.ok(Array.isArray(messages[0].headers.xip_list));
+      assert.equal(initial.headers.has(CHUNK_UP_TO_DATE_HEADER), false);
+      const offset = initial.headers.get(CHUNK_LAST_OFFSET_HEADER)!;
+      const handle = initial.headers.get(SHAPE_HANDLE_HEADER)!;
+      const etag = initial.headers.get("etag")!;
+      assert.equal(offset, "0_inf");
+      assert.equal((await fetch(url, { headers: { "If-None-Match": etag } })).status, 304);
+      server.liveQueryManager.applyTransaction({
+        xid: 30, lsn: 75n, commitTimestampUs: 3000n,
+        changes: [{ kind: "insert", relation: usersRel, newRow: { id: 4, org_id: 100, name: "Dan" } }],
+      });
+      const post = await fetch(server.url + "/v1/query", {
+        method: "POST", body: JSON.stringify({ sql, offset: "-1", log: "changes_only" }),
+      });
+      assert.equal(post.headers.get(CHUNK_LAST_OFFSET_HEADER), offset);
+      assert.deepEqual(await post.json(), messages);
+      url.searchParams.set("log", "full");
+      const full = await fetch(url, { headers: { "If-None-Match": etag } });
+      assert.equal(full.status, 200);
+      assert.equal((await full.json()).filter((m: { value?: unknown }) => m.value).length, 3);
+      url.searchParams.set("log", "invalid");
+      assert.equal((await fetch(url)).status, 400);
+      url.searchParams.set("log", "changes_only");
+      url.searchParams.set("handle", handle);
+      url.searchParams.set("offset", offset);
+      const next = await (await fetch(url)).json();
+      assert.equal(next[0].value.name, "Dan");
+      assert.equal(next.at(-1).headers.control, "up-to-date");
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("preserves POST bodies for both auth hooks and response headers on native and Web requests", async () => {
     const { snapshotProvider } = createInMemoryTables();
     const bodies: string[] = [];
     const sql = "SELECT id, name FROM users ORDER BY id ASC";
     const origin = "https://example.test";
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      corsOrigin: origin,
+      cors: { origins: [origin] },
       auth: {
         onRequest: async (request) => {
           bodies.push(await request.text());
@@ -123,6 +278,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
         assert.equal(response.status, 200);
         assert.equal(response.headers.get("x-query"), "users");
         assert.equal(response.headers.get("access-control-allow-origin"), origin);
+        assert.equal(response.headers.get("access-control-allow-credentials"), null);
         assert.match(response.headers.get("vary") ?? "", /Origin/i);
         assert.match(response.headers.get("vary") ?? "", /Authorization/i);
       }
@@ -133,9 +289,9 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     }
   });
 
-  it("enforces Electric HTTP offset=-1 / up-to-date invariants, rejects volatile/DDL SQL, and streams live long-poll & SSE updates", async () => {
+  it("enforces Slipstream HTTP offset=-1 / up-to-date invariants, rejects volatile/DDL SQL, and streams live long-poll & SSE updates", async () => {
     const { tasksRel, state, snapshotProvider } = createInMemoryTables();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -180,6 +336,9 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       const nextOffset = initRes.headers.get(CHUNK_LAST_OFFSET_HEADER);
       assert.ok(handle?.startsWith("lq-"));
       assert.equal(nextOffset, "0_inf");
+      // A join has no single snapshot that could confirm an earlier write.
+      const { xmin, xmax, xip_list } = (await initRes.json()).at(-1).headers;
+      assert.deepEqual([xmin, xmax, xip_list], ["0", "0", []]);
 
       // Second non-live catch-up request MUST emit `electric-up-to-date`
       const catchupRes = await fetch(
@@ -271,7 +430,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
 
   it("integrates directly with built-in authorizeQuery auth (Bearer tokens, named queries, andWhere tenant scoping, and injection breakout resistance)", async () => {
     const { snapshotProvider } = createInMemoryTables();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -324,7 +483,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       // 1. Missing token -> 401 with CORS headers intact!
       const unauthRes = await fetch(`${baseUrl}?name=orgSummary&format=rows`);
       assert.equal(unauthRes.status, 401);
-      assert.equal(unauthRes.headers.get("access-control-allow-origin"), "*");
+      assert.equal(unauthRes.headers.get("access-control-allow-origin"), null);
 
       // 2. Bad token -> 403
       const forbiddenRes = await fetch(`${baseUrl}?name=orgSummary&format=rows`, {
@@ -399,7 +558,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     let savedOffset = "";
 
     // Boot #1: create subscription and persist initial state to disk SQLite
-    const server1 = await startElectricServer({
+    const server1 = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       sqlitePath,
@@ -423,7 +582,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
 
     // Boot #2: restart on the SAME `sqlitePath` and resume client from `(savedHandle, savedOffset)`!
     const store2 = new SqliteShapeLogStore(sqlitePath);
-    const server2 = await startElectricServer({
+    const server2 = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       store: store2,
@@ -458,7 +617,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     const { usersRel, state, snapshotProvider } = createInMemoryTables();
 
     // 1. Public server (no `authorizeQuery` or `secret`): long-lived public `Cache-Control` + `ETag` + `304 Not Modified`
-    const publicServer = await startElectricServer({
+    const publicServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -553,7 +712,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
 
     // 2. Authenticated server (`authorizeQuery`): private `Cache-Control`, `Vary: Authorization`,
     // and handle-scoped ETags that NEVER match across tenants or unauthenticated callers!
-    const authServer = await startElectricServer({
+    const authServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -665,7 +824,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
 
   it("drains active /v1/query long-poll & SSE requests cleanly on stop() and isolates shape/query resets", async () => {
     const { snapshotProvider } = createInMemoryTables();
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -775,7 +934,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       }),
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -884,15 +1043,15 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     }
   });
 
-  it("integrates with defineAuth (tables, shape, query, onRequest, corsOrigin) and fails closed symmetrically across /v1/shape and /v1/query", async () => {
+  it("integrates with defineConfig (tables, shape, query, onRequest, cors) and fails closed symmetrically across /v1/shape and /v1/query", async () => {
     const { snapshotProvider } = createInMemoryTables();
 
-    // 1a. `defineAuth({ tables })` enforces table allowlist + RLS symmetrically across `/v1/shape` and `/v1/query`
-    const tablePolicyServer = await startElectricServer({
+    // 1a. `defineConfig({ tables })` enforces table allowlist + RLS symmetrically across `/v1/shape` and `/v1/query`
+    const tablePolicyServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      auth: defineAuth({
+      auth: defineConfig({
         tables: {
           users: { public: true, where: { org_id: 100 } },
         },
@@ -924,12 +1083,12 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await tablePolicyServer.stop();
     }
 
-    // 1b. Low-level `defineAuth({ shape })` without `tables` or `query` must fail closed (403) on `/v1/query`
-    const shapeOnlyServer = await startElectricServer({
+    // 1b. Low-level `defineConfig({ shape })` without `tables` or `query` must fail closed (403) on `/v1/query`
+    const shapeOnlyServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      auth: defineAuth({
+      auth: defineConfig({
         shape: () => true,
       }),
     });
@@ -947,13 +1106,13 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await shapeOnlyServer.stop();
     }
 
-    // 2. `defineAuth({ query })` without `tables`/`shape` must fail closed (403) on `/v1/shape`
-    const queryOnlyServer = await startElectricServer({
+    // 2. `defineConfig({ query })` without `tables`/`shape` must fail closed (403) on `/v1/shape`
+    const queryOnlyServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      corsOrigin: "https://app.example.com",
-      auth: defineAuth({
+      auth: defineConfig({
+        cors: { origins: ["https://app.example.com"], credentials: true },
         async onRequest(req) {
           if (req.headers.get("x-block") === "1") {
             return Response.json({ blocked: true }, { status: 429 });
@@ -1075,11 +1234,11 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
   it("applies andWhere security-barrier predicates on every base table before client projections, CTEs, subqueries, or column aliases", async () => {
     const { snapshotProvider } = createInMemoryTables();
 
-    const authServer = await startElectricServer({
+    const authServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      auth: defineAuth({
+      auth: defineConfig({
         shape: () => false,
         query: () => ({
           andWhere: { sql: "org_id = $1", params: [100] },
@@ -1161,7 +1320,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
 
   it("rejects Cartesian join work-budget blowups fast with HTTP 400 before materializing cross products", async () => {
     const { snapshotProvider } = createInMemoryTables();
-    const budgetServer = await startElectricServer({
+    const budgetServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -1176,7 +1335,8 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       assert.equal(crossRes.status, 400);
       assert.ok(elapsedMs < 2000, `Expected fast rejection, took ${elapsedMs}ms`);
       const crossText = await crossRes.text();
-      assert.match(crossText, /work budget/i);
+      // Under load the evaluation time limit (#70) can trip before the tuple budget does.
+      assert.match(crossText, /work budget|SLIPSTREAM_LIVE_MAX_EVAL_MS/i);
 
       const lateralStartMs = performance.now();
       const lateralRes = await fetch(
@@ -1195,7 +1355,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
 
   it("deduplicates SQL comment/whitespace variants and enforces per-principal & global persistent live-query quotas with idle LRU eviction", async () => {
     const { snapshotProvider } = createInMemoryTables();
-    const quotaServer = await startElectricServer({
+    const quotaServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -1206,7 +1366,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       // test/live-query-limits.test.ts.
       queryInUseGraceMs: 0,
       livePollTimeoutMs: 2_000,
-      auth: defineAuth({
+      auth: defineConfig({
         shape: () => false,
         query: ({ request }) => {
           const auth = request.headers.get("authorization");
@@ -1317,7 +1477,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     // 4. A server without auth pins every caller to `"anon"`, so rotating unverified
     // `Authorization` headers cannot mint principal buckets. That one identity is the whole
     // deployment, so only the total limit applies to it, not the per-identity one (#90).
-    const openQuotaServer = await startElectricServer({
+    const openQuotaServer = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -1360,7 +1520,7 @@ describe(
     const slotName = `ets_lq_slot_${runTag}`;
     const pubName = `ets_lq_pub_${runTag}`;
     let admin: PostgresWireClient;
-    let electric: RunningElectricServer;
+    let electric: RunningSlipstreamServer;
 
     before(async () => {
       admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -1384,7 +1544,7 @@ describe(
           (12, 2, 'cara', 15);
       `);
 
-      electric = await startElectricServer({
+      electric = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: LIVE_PG_URL,

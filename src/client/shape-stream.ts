@@ -2,7 +2,7 @@
  * `@electric-sql/client`-compatible `ShapeStream` and `Shape` client SDK in TypeScript.
  *
  * Delegates HTTP/SSE transport, silence watchdogs, `Retry-After` jitter, `409` CDN cache-busting,
- * `onError` recovery, and `pause()` / `resume()` to `ElectricSyncEngine` (`./transport.ts`),
+ * `onError` recovery, and `pause()` / `resume()` to `SlipstreamSyncEngine` (`./transport.ts`),
  * while adding structured subset snapshots (`fetchSnapshot` / `requestSnapshot`) and
  * subquery `tags` / `removed_tags` / `event: "move-out"` materialization.
  */
@@ -10,8 +10,9 @@
 import {
   CHUNK_LAST_OFFSET_HEADER,
   SHAPE_HANDLE_HEADER,
-  SHAPE_SCHEMA_HEADER,
+  JSON_BATCH_HEADER,
 } from "../http/headers.ts";
+import { parseConcreteOffset } from "../offset.ts";
 import type { ScalarParserFn } from "../pg/oids.ts";
 import {
   isControlMessage,
@@ -30,10 +31,13 @@ import {
   applyExpiredHandleAndCacheBuster,
   computeCanonicalShapeCacheKey,
   computeRetryDelayMs,
-  ElectricSyncEngine,
+  SlipstreamSyncEngine,
   FetchBackoffError,
   isRetryableHttpStatus,
   parseRetryAfterMs,
+  readJsonBatches,
+  readResponseSchema,
+  isSnapshotMetadata,
   resolveClientUrl,
   resolveHeaderRecord,
   serializeBigIntSafe,
@@ -96,8 +100,9 @@ function formatColumnsParam(columns: string | string[]): string {
 export class ShapeStream {
   public readonly options: ShapeStreamOptions;
   private activeQueryParams: Record<string, unknown> | undefined;
-  private readonly engine: ElectricSyncEngine;
+  private readonly engine: SlipstreamSyncEngine;
   private readonly subscribers = new Set<ShapeStreamSubscriber>();
+  private snapshotQueue: Promise<void> = Promise.resolve();
   private readonly resetListeners = new Set<() => void>();
   private readonly errorListeners = new Set<
     (err: Error | null, isFatal: boolean) => void
@@ -106,8 +111,8 @@ export class ShapeStream {
   constructor(options: ShapeStreamOptions) {
     this.options = options;
     this.activeQueryParams = options.params.params;
-    this.engine = new ElectricSyncEngine({
-      errorPrefix: "Electric",
+    this.engine = new SlipstreamSyncEngine({
+      errorPrefix: "Slipstream",
       initialOffset: options.offset,
       initialHandle: options.handle,
       subscribe: options.subscribe,
@@ -191,6 +196,13 @@ export class ShapeStream {
     };
   }
 
+  onClose(listener: () => void): () => void {
+    const { signal } = this.engine.lifecycleAbort;
+    if (signal.aborted) listener();
+    else signal.addEventListener("abort", listener, { once: true });
+    return () => signal.removeEventListener("abort", listener);
+  }
+
   onReset(listener: () => void): () => void {
     this.resetListeners.add(listener);
     return () => {
@@ -257,7 +269,9 @@ export class ShapeStream {
     url.searchParams.set("offset", args.offset);
     applyExpiredHandleAndCacheBuster(url, args);
 
-    if (args.handle && args.offset !== "-1" && args.offset !== "now") {
+    // Also at offset -1 once a 409 named the new handle: the address then differs from a first
+    // visit even for a cache that leaves `expired_handle` out of its key (issue 302).
+    if (args.handle && args.offset !== "now") {
       url.searchParams.set("handle", args.handle);
     }
     if (args.isLive) {
@@ -279,8 +293,10 @@ export class ShapeStream {
   private async fetchSnapshotInternal(subset: SubsetParams): Promise<{
     metadata: SnapshotMetadata;
     data: ChangeMessage[];
-    responseHandle: string | null;
-    responseOffset: string | null;
+    responseHandle: string;
+    responseOffset: string;
+    schema?: ShapeSchema;
+    restarted: boolean;
   }> {
     const fetchFn = this.options.fetchClient ?? fetch;
     const method = subset.method ?? this.options.subsetMethod ?? "GET";
@@ -349,10 +365,25 @@ export class ShapeStream {
     }
 
     let res!: Response;
+    let restarted = false;
     let attemptBackoff = 200;
     for (let attempt = 0; ; attempt++) {
       try {
+        abortSignal.throwIfAborted();
         res = await fetchFn(url.toString(), init);
+        if (res.status === 409) {
+          void res.body?.cancel().catch(() => {});
+          if (attempt >= 4) throw new FetchBackoffError("Slipstream subset HTTP 409", 409);
+          // A replacement log has its own offsets. Retry from scratch without
+          // mutating the running stream until the new response is validated.
+          restarted = true;
+          const handle = res.headers.get(SHAPE_HANDLE_HEADER) || undefined;
+          url.searchParams.set("offset", "-1");
+          if (handle) url.searchParams.set("handle", handle);
+          else url.searchParams.delete("handle");
+          applyExpiredHandleAndCacheBuster(url, { offset: "-1", handle, forceCacheBuster: true });
+          continue;
+        }
         if (
           isRetryableHttpStatus(res.status) &&
           attempt < 4 &&
@@ -362,7 +393,7 @@ export class ShapeStream {
             attemptBackoffMs: attemptBackoff,
             retryAfterMs: parseRetryAfterMs(res.headers.get("retry-after")),
           });
-          await res.body?.cancel().catch(() => {});
+          void res.body?.cancel().catch(() => {});
           await abortableSleep(waitMs, abortSignal);
           attemptBackoff = Math.min(attemptBackoff * 2, 4_000);
           continue;
@@ -380,44 +411,57 @@ export class ShapeStream {
       const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
       const text = await res.text().catch(() => "");
       throw new FetchBackoffError(
-        `Electric subset HTTP ${res.status}: ${text}`,
+        `Slipstream subset HTTP ${res.status}: ${text}`,
         res.status,
         retryAfterMs
       );
     }
 
-    const payload = (await res.json()) as {
-      metadata: SnapshotMetadata;
-      data: ChangeMessage[];
-    };
-    if (!payload || !Array.isArray(payload.data)) {
+    const responseHandle = res.headers.get(SHAPE_HANDLE_HEADER);
+    const responseOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
+    if (!responseHandle || !responseOffset || !parseConcreteOffset(responseOffset)) {
+      void res.body?.cancel().catch(() => {});
       throw new FetchBackoffError(
-        "Electric subset expected JSON object with `data` array",
+        "Slipstream subset expected electric-handle and a concrete electric-offset",
         res.status
       );
     }
 
-    const respSchema = res.headers.get(SHAPE_SCHEMA_HEADER);
-    const activeSchema = respSchema
-      ? (JSON.parse(respSchema) as ShapeSchema)
-      : this.engine.currentSchema;
-
-    const parsedData = activeSchema
-      ? (this.engine.deserializeMessages(
-          payload.data,
-          activeSchema
-        ) as ChangeMessage[])
-      : payload.data;
-
-    if (activeSchema && !this.engine.currentSchema) {
-      this.engine.currentSchema = activeSchema;
+    const requestedHandle = url.searchParams.get("handle");
+    if (requestedHandle && requestedHandle !== responseHandle) {
+      void res.body?.cancel().catch(() => {});
+      throw new FetchBackoffError("Slipstream subset returned a different handle", res.status);
+    }
+    const activeSchema = readResponseSchema(res) ??
+      (!restarted && responseHandle === this.engine.currentHandle ? this.engine.currentSchema : undefined);
+    const parse = (rows: ChangeMessage[]) => activeSchema
+      ? this.engine.deserializeMessages(rows, activeSchema) as ChangeMessage[]
+      : rows;
+    let payload: { metadata: SnapshotMetadata; data: ChangeMessage[] };
+    if (res.headers.get(JSON_BATCH_HEADER) === "lines-v1" && res.body) {
+      const { metadata, data } = await readJsonBatches(
+        res.body, parse, abortSignal, undefined, this.engine.messageParser.usesDefaultJsonbParser ? activeSchema : undefined
+      );
+      if (!metadata) throw new Error("Expected subset metadata");
+      payload = { metadata, data };
+    } else {
+      payload = await res.json();
+      if (!isSnapshotMetadata(payload?.metadata) || !Array.isArray(payload.data)) {
+        throw new FetchBackoffError(
+          "Slipstream subset expected snapshot metadata and a data array",
+          res.status
+        );
+      }
+      payload.data = parse(payload.data);
     }
 
     return {
+      schema: activeSchema,
+      restarted,
       metadata: payload.metadata,
-      data: parsedData,
-      responseHandle: res.headers.get(SHAPE_HANDLE_HEADER),
-      responseOffset: res.headers.get(CHUNK_LAST_OFFSET_HEADER),
+      data: payload.data,
+      responseHandle,
+      responseOffset,
     };
   }
 
@@ -435,18 +479,31 @@ export class ShapeStream {
   }> {
     this.engine.beginHold();
     try {
-      const { metadata, data, responseHandle, responseOffset } =
-        await this.fetchSnapshotInternal(subset);
+      // Serialize the reads themselves. Delivering parallel results in request
+      // order alone cannot guarantee the database took snapshots in that order.
+      const request = this.snapshotQueue.then(() => this.fetchSnapshotInternal(subset));
+      this.snapshotQueue = request.then(() => {}, () => {});
+      const { metadata, data, responseHandle, responseOffset, schema, restarted } = await request;
       if (this.engine.lifecycleAbort.signal.aborted) {
         return { metadata, data };
       }
 
+      const reset = !!this.engine.currentHandle &&
+        (restarted || this.engine.currentHandle !== responseHandle);
+      if (reset) {
+        this.engine.resetPosition(this.computeCacheKey(), this.engine.currentHandle, responseHandle, false);
+        // A stream opened at "now" must never turn into a full-table load.
+        if (this.options.offset === "now") this.engine.currentOffset = "now";
+        this.engine.lastSyncedAtMs = undefined;
+        for (const listener of this.resetListeners) listener();
+      }
+      this.engine.currentSchema = schema;
       if (this.engine.currentOffset === "now") {
-        if (responseHandle) this.engine.currentHandle = responseHandle;
-        if (responseOffset) this.engine.currentOffset = responseOffset;
+        this.engine.currentHandle = responseHandle;
+        this.engine.currentOffset = responseOffset;
         this.engine.upToDate = true;
         this.engine.lastSyncedAtMs = Date.now();
-      } else if (!this.engine.currentHandle && responseHandle) {
+      } else if (!this.engine.currentHandle) {
         this.engine.currentHandle = responseHandle;
       }
 
@@ -468,7 +525,13 @@ export class ShapeStream {
           },
         },
       ];
-      await this.emit(injected);
+      if (reset) injected.unshift({ headers: { control: "must-refetch" } });
+      // Start delivery to every subscriber before awaiting any of them. A
+      // subscriber can itself request and await the next snapshot.
+      const deliveries = [...this.subscribers].map(async sub => sub(injected));
+      for (const result of await Promise.allSettled(deliveries)) {
+        if (result.status === "rejected") throw result.reason;
+      }
       return { metadata, data };
     } finally {
       this.engine.endHold();
@@ -476,9 +539,17 @@ export class ShapeStream {
   }
 
   private async emit(messages: ShapeLogMessage[]): Promise<void> {
+    // The cursor has already advanced. Deliver the batch to every observer
+    // before reporting the first failure through the existing error handler.
+    let failure: { error: unknown } | undefined;
     for (const sub of Array.from(this.subscribers)) {
-      await sub(messages);
+      try {
+        await sub(messages);
+      } catch (error) {
+        failure ??= { error };
+      }
     }
+    if (failure) throw failure.error;
   }
 }
 
@@ -505,17 +576,30 @@ function createReadyPromise<T>() {
 export class Shape<T extends RowData = RowData> {
   public readonly stream: ShapeStream;
   private readonly data = new Map<string, T>();
+  /** Goes up whenever `data` may have changed. @internal */
+  public dataVersion = 0;
   private readonly rowTags = new Map<string, Set<string>>();
   private readonly subscribers = new Set<ShapeSubscriber<T>>();
   private readonly stateListeners = new Set<() => void>();
   private unsubscribeStream: (() => void) | null = null;
   private unsubscribeError: (() => void) | null = null;
   private readonly unsubscribeReset: () => void;
+  private readonly unsubscribeClose: () => void;
+  private closed = false;
   private ready: ReturnType<typeof createReadyPromise<T>> | undefined = createReadyPromise<T>();
 
   constructor(stream: ShapeStream) {
     this.stream = stream;
+    // The log then also has changes to rows this client never loaded. An update holds only the
+    // changed columns, so as in @electric-sql/client it applies to rows held here and to no others.
+    const onlyHeldRows = stream.options.params.log === "changes_only";
+    this.unsubscribeClose = this.stream.onClose(() => {
+      this.closed = true;
+      this.ready?.reject(new Error("Shape stream closed before initial sync completed"));
+      this.notifyStateListeners();
+    });
     this.unsubscribeReset = this.stream.onReset(() => {
+      this.dataVersion++;
       this.data.clear();
       this.rowTags.clear();
       this.notifyStateListeners();
@@ -531,6 +615,7 @@ export class Shape<T extends RowData = RowData> {
       for (const msg of messages) {
         if (isControlMessage(msg)) {
           if (msg.headers.control === "must-refetch") {
+            this.dataVersion++;
             this.data.clear();
             this.rowTags.clear();
           } else if (msg.headers.control === "up-to-date") {
@@ -539,6 +624,7 @@ export class Shape<T extends RowData = RowData> {
           continue;
         }
 
+        this.dataVersion++;
         if (isEventMessage(msg)) {
           if (msg.headers.event === "move-out") {
             const { patterns } = msg.headers;
@@ -568,6 +654,7 @@ export class Shape<T extends RowData = RowData> {
           }
         } else if (op === "update") {
           const prev = this.data.get(msg.key);
+          if (!prev && onlyHeldRows) continue;
           this.data.set(msg.key, {
             ...(prev ?? ({} as T)),
             ...(msg.value as T),
@@ -611,6 +698,11 @@ export class Shape<T extends RowData = RowData> {
     return Array.from(this.data.values());
   }
 
+  /** Keys in the same insertion order as currentRows. */
+  get currentKeys(): string[] {
+    return Array.from(this.data.keys());
+  }
+
   get currentValue(): Map<string, T> {
     return new Map(this.data);
   }
@@ -624,7 +716,7 @@ export class Shape<T extends RowData = RowData> {
   }
 
   get isLoading(): boolean {
-    return !this.stream.isUpToDate && this.stream.error === null;
+    return !this.closed && !this.stream.isUpToDate && this.stream.error === null;
   }
 
   get lastSyncedAt(): number | undefined {
@@ -660,6 +752,8 @@ export class Shape<T extends RowData = RowData> {
 
   unsubscribe(): void {
     this.ready?.reject(new Error("Shape unsubscribed before initial sync completed"));
+    this.closed = true;
+    this.unsubscribeClose();
     this.unsubscribeReset();
     this.unsubscribeError?.();
     this.unsubscribeError = null;

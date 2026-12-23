@@ -445,7 +445,7 @@ export function canonicalNumberKey(domain: SubqueryKeyDomain, v: unknown, from: 
 const infoMemo = new WeakMap<object, WeakMap<WhereAst, NodeInfo>>();
 const NO_COLUMNS: ColumnMap = new Map();
 
-const INFO = Symbol("electric-ts.nodeInfo");
+const INFO = Symbol("slipstream-ts.nodeInfo");
 type InfoSlot = { key: object; info: NodeInfo };
 
 /** Static type info for `node`, memoized per relation column map. */
@@ -1469,7 +1469,7 @@ export function upperFor(s: string, collation: PgCollationInfo | undefined): str
 /**
  * Lists the parts of a WHERE clause whose result depends on a collation the evaluator can't
  * reproduce: ordering comparisons on text under a non-"C" collation, and any text comparison
- * under a nondeterministic collation. Postgres would select different rows than electric-ts,
+ * under a nondeterministic collation. Postgres would select different rows than Slipstream,
  * so such shapes are rejected (400) instead of silently diverging.
  */
 export function findCollationProblems(
@@ -1511,11 +1511,11 @@ export function findCollationProblems(
     if (!coll) return;
     if (ordering && !coll.byteOrder) {
       report(
-        `${what} on text uses collation "${coll.name}", which electric-ts can't evaluate the way Postgres does. Only the "C" collation is supported for text ordering; give the column COLLATE "C" (or create the database with LC_COLLATE 'C'), or compare a non-text column.`
+        `${what} on text uses collation "${coll.name}", which Slipstream can't evaluate the way Postgres does. Only the "C" collation is supported for text ordering; give the column COLLATE "C" (or create the database with LC_COLLATE 'C'), or compare a non-text column.`
       );
     } else if (!coll.deterministic) {
       report(
-        `${what} on text uses nondeterministic collation "${coll.name}", which electric-ts can't evaluate the way Postgres does.`
+        `${what} on text uses nondeterministic collation "${coll.name}", which Slipstream can't evaluate the way Postgres does.`
       );
     }
   };
@@ -1529,7 +1529,7 @@ export function findCollationProblems(
   const checkJsonOrdering = (what: string, ...operands: WhereAst[]) => {
     if (operands.some((operand) => isJsonNode(operand, colMap))) {
       report(
-        `${what} on jsonb is not supported: electric-ts can't order jsonb values the way Postgres does. Compare with = or @>, or compare a value cast to text or a number.`
+        `${what} on jsonb is not supported: Slipstream can't order jsonb values the way Postgres does. Compare with = or @>, or compare a value cast to text or a number.`
       );
     }
   };
@@ -1812,7 +1812,7 @@ function typeLabel(t: SqlType): string {
 /**
  * Lists the parts of a WHERE clause that involve date/time, interval, uuid, enum, bytea or
  * JSON values in a way the evaluator can't reproduce. Postgres would accept (some of) them for
- * the initial snapshot and then electric-ts would pick different rows from the replication
+ * the initial snapshot and then Slipstream would pick different rows from the replication
  * stream, so such shapes are rejected (400) instead.
  *
  * `restored` is for a shape loaded from disk: its relation metadata may predate enum labels,
@@ -2028,7 +2028,7 @@ export function findTypeProblems(
           // `j = ANY(''::sometype)`: a value of a type the evaluator doesn't know, where the
           // left side needs its elements in a known form to compare them.
           report(
-            `${what} between ${typeLabel(info(node.left).type)} and a value of a type electric-ts does not know is not supported in where clauses. Cast the right side to an array of the left side's type.`
+            `${what} between ${typeLabel(info(node.left).type)} and a value of a type Slipstream does not know is not supported in where clauses. Cast the right side to an array of the left side's type.`
           );
         } else if (domain === "json" || domain === "jsonb") {
           checkComparison(what, domain, ordering, [node.left]);
@@ -2331,7 +2331,7 @@ function findParamTypeConflicts(ast: WhereAst, colMap: ColumnMap): string[] {
       distinct.find(converted)?.replace(/^enum /, "") ??
       (numbers.has("float8") || numbers.has("float4") ? "float8" : "numeric");
     conflicts.push(
-      `Parameter $${index} is used as ${names.slice(0, -1).join(", ")} and as ${names[names.length - 1]}. Postgres reads a parameter as one type everywhere (the first it is used as), which electric-ts can't reproduce for these types. Use a separate parameter for each type, or cast every use to the same type ($${index}::${example}).`
+      `Parameter $${index} is used as ${names.slice(0, -1).join(", ")} and as ${names[names.length - 1]}. Postgres reads a parameter as one type everywhere (the first it is used as), which Slipstream can't reproduce for these types. Use a separate parameter for each type, or cast every use to the same type ($${index}::${example}).`
     );
   }
   return conflicts;

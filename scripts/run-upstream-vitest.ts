@@ -1,5 +1,5 @@
 /**
- * Starts a live `electric-ts` server + HTTP caching proxy against local PostgreSQL
+ * Starts a live `slipstream-ts` server + HTTP caching proxy against local PostgreSQL
  * (`DATABASE_URL` or `postgresql://postgres:password@127.0.0.1:5432/electric`) and runs
  * the upstream `@electric-sql/client` Vitest suite (`/tmp/electric-upstream/packages/typescript-client`).
  *
@@ -13,9 +13,9 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { parsePostgresUrl, PostgresWireClient } from "../src/pg/wire.ts";
-import { UPSTREAM_CLIENT_DIR, UPSTREAM_PG_PORT } from "./upstream-config.ts";
+import { checkUpstreamSsePatch, UPSTREAM_CLIENT_DIR, UPSTREAM_PG_PORT } from "./upstream-config.ts";
 
 interface CachedEntry {
   status: number;
@@ -350,14 +350,15 @@ async function main() {
     );
     process.exit(1);
   }
-  const electricPort = Number(process.env.ELECTRIC_TEST_PORT ?? "3300");
-  const proxyPort = Number(process.env.ELECTRIC_PROXY_PORT ?? "3302");
+  checkUpstreamSsePatch();
+  const electricPort = Number(process.env.SLIPSTREAM_TEST_PORT ?? "3300");
+  const proxyPort = Number(process.env.SLIPSTREAM_PROXY_PORT ?? "3302");
 
   const runId = Date.now().toString(36);
-  const slotName = `electric_vitest_${runId}`;
-  const publicationName = `electric_pub_${runId}`;
+  const slotName = `slipstream_vitest_${runId}`;
+  const publicationName = `slipstream_pub_${runId}`;
 
-  const electric = await startElectricServer({
+  const electric = await startServer({
     port: electricPort,
     hostname: "127.0.0.1",
     databaseUrl: dbUrl,

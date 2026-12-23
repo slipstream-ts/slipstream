@@ -7,8 +7,10 @@ import {
   runOpenLoop,
   slopePerMin,
 } from "../bench/eval-lib.ts";
+import { capacitySteps, evidenceFailures } from "../bench/capacity.ts";
+import type { LoadReport } from "../bench/load.ts";
 import { runCdnCollapseEval } from "../bench/edge-evals.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
 
 const itemsRel: RelationInfo = {
@@ -40,6 +42,15 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
     assert.equal(res.completed, res.scheduled);
     assert.equal(res.errors, 0);
     assert.ok(res.taskLatency.max >= 100, `expected max latency >= 100ms, got ${res.taskLatency.max}`);
+  });
+
+  it("keeps progress latency separate from the full-run reservoir", () => {
+    const lt = new LatencyTracker(2, 3);
+    for (const ms of [1000, 900, 800, 700, 1, 2, 3]) lt.record(ms);
+    assert.equal(lt.recentPercentile(99), 3);
+    assert.equal(lt.recentPercentile(50), 2);
+    assert.equal(lt.summarize().max, 1000);
+    assert.equal(lt.summarize().samples, 7);
   });
 
   it("computes exact latency percentiles, linear slopes, and SLO saturation failures", () => {
@@ -90,8 +101,43 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
     assert.ok(failures.some((f) => f.includes("peak RSS")));
   });
 
+  it("keeps each weekly ramp as the prefix of the corresponding manual probe", () => {
+    for (const memory of [256, 512] as const) {
+      for (const axis of ["clients", "write"] as const) {
+        const weekly = capacitySteps(axis, memory, false);
+        const probe = capacitySteps(axis, memory, true);
+        assert.ok(probe.length > weekly.length);
+        assert.deepEqual(probe.slice(0, weekly.length), weekly);
+      }
+    }
+  });
+
+  it("requires sampled SSE connections, active WAL coverage and clean transport for capacity", () => {
+    const load = {
+      config: { clients: 100, durationS: 30 },
+      timeline: Array.from({ length: 29 }, (_, i) => ({
+        t: (i + 1) * 1000, activeSse: 100, slotActive: true, walLagMb: 0,
+      })),
+      results: {
+        anomalies: { networkErrors: 0, httpErrors: {} },
+        notConvergedClients: 0,
+        walLagMb: { growthMbPerMinSecondHalf: 0 },
+      },
+    } as LoadReport;
+    assert.deepEqual(evidenceFailures(load), []);
+    load.timeline[5]!.activeSse--;
+    load.timeline[7]!.slotActive = false;
+    load.results.anomalies.httpErrors[503] = 1;
+    assert.deepEqual(evidenceFailures(load), [
+      "network or HTTP errors", "incomplete WAL sampling", "missing SSE streams",
+    ]);
+    load.timeline = [];
+    load.results.anomalies.httpErrors = {};
+    assert.deepEqual(evidenceFailures(load), ["incomplete WAL sampling"]);
+  });
+
   it("BenchFollower syncs live mutations across h1 long-poll and sse and forwards electric-cursor", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       livePollTimeoutMs: 400,
@@ -115,7 +161,7 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
 
     try {
       const deadline = Date.now() + 5000;
-      while (fH1.firstUpToDateAt === 0 || fSse.firstUpToDateAt === 0) {
+      while (fH1.firstUpToDateAt === 0 || !fSse.sseConnected) {
         if (Date.now() > deadline) throw new Error("initial sync timeout");
         await new Promise((r) => setTimeout(r, 20));
       }
@@ -158,11 +204,12 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
       await fH1.stop();
       await fSse.stop();
       await server.stop();
+      assert.equal(fSse.sseConnected, false);
     }
   });
 
   it("runCdnCollapseEval achieves >85% cache collapse on clean shared shapes and detects Authorization header bypass", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       cacheMaxAge: 60,

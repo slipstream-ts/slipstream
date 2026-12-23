@@ -1,12 +1,12 @@
 /**
- * React 18 / 19 Hooks Entrypoint (`electric-ts/react`).
+ * React 18 / 19 Hooks Entrypoint (`slipstream-ts/react`).
  *
  * Usage:
  * ```tsx
- * import { useLiveQuery } from "electric-ts/react";
+ * import { useLiveQuery } from "slipstream-ts/react";
  *
  * const { rows, isLoading, error } = useLiveQuery<{ id: number; total: number }>({
- *   url: "/api/electric/v1/query",
+ *   url: "/api/slipstream/v1/query",
  *   sql: "SELECT u.id, COALESCE(SUM(o.amount), 0) AS total FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.org_id = $1 GROUP BY u.id",
  *   params: [orgId],
  * });
@@ -17,10 +17,10 @@
 import * as ReactRuntime from "react";
 import type { RowData } from "../types.ts";
 import {
-  createElectricReactHooks,
+  createSlipstreamReactHooks,
   preloadLiveQuery,
   preloadShape,
-  type ElectricReactHooks,
+  type SlipstreamReactHooks,
   type MinimalReactRuntime,
   type PreloadOptions,
   type ShapeSnapshot,
@@ -30,7 +30,7 @@ import {
 import type { LiveQuerySnapshot } from "./live-query-stream.ts";
 import { clearShapeCaches } from "./transport.ts";
 
-const hooks = createElectricReactHooks(
+const hooks = createSlipstreamReactHooks(
   ReactRuntime as unknown as MinimalReactRuntime
 );
 
@@ -51,7 +51,7 @@ export function useShape<
 export { clearShapeCaches, preloadLiveQuery, preloadShape };
 
 export type {
-  ElectricReactHooks,
+  SlipstreamReactHooks,
   LiveQuerySnapshot,
   PreloadOptions,
   ShapeSnapshot,

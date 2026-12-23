@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Shape, ShapeStream } from "../src/client/shape-stream.ts";
 import { SHAPE_HANDLE_HEADER } from "../src/http/headers.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import {
   isChangeMessage,
   isUpToDateMessage,
@@ -29,7 +29,7 @@ const usersRel: RelationInfo = {
 
 describe("Upstream Port: Electric.Shapes.ApiTest (api_test.exs)", () => {
   it("validates table, offset, handle, live, columns PK inclusion, and 409 handle-mismatch redirects", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot(def) {
@@ -138,7 +138,7 @@ describe("Upstream Port: Electric.Shapes.ApiTest (api_test.exs)", () => {
   });
 
   it("respects sendCacheHeaders=false and allowShapeDeletion=false options", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       sendCacheHeaders: false,
       allowShapeDeletion: false,
@@ -225,7 +225,7 @@ describe("Upstream Port: @electric-sql/client integration.test.ts", () => {
         doubles: "{Infinity,-Infinity,NaN}",
       };
 
-      const server = await startElectricServer({
+      const server = await startServer({
         listenHttp: false,
         livePollTimeoutMs: 250,
         sseHeartbeatIntervalMs: 100,
@@ -337,7 +337,7 @@ describe("Upstream Port: @electric-sql/client integration.test.ts", () => {
       ],
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot() {

@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import type { PgCollationInfo, RelationInfo, RowData } from "../src/types.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
@@ -586,7 +586,7 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
   const slotName = `ets_coll_slot_${tag}`;
   const pubName = `ets_coll_pub_${tag}`;
   let admin: PostgresWireClient;
-  let electric: RunningElectricServer;
+  let electric: RunningSlipstreamServer;
   let icu = false;
 
   before(async () => {
@@ -605,7 +605,7 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     await admin.query(
       `INSERT INTO "${schema}".items VALUES (1, 'a', 1.50, 'a'), (2, 'B', 0.10, 'B')`
     );
-    electric = await startElectricServer({
+    electric = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

@@ -1,14 +1,23 @@
 {
-  "name": "electric-ts",
-  "version": "0.1.0",
-  "description": "Zero-dependency Node.js TypeScript re-implementation of the ElectricSQL v1 Postgres-to-Shape sync engine",
+  "name": "slipstream-ts",
+  "version": "0.1.0-alpha.4",
+  "description": "Slipstream — real-time Postgres sync for TypeScript, with an ElectricSQL v1 compatible server, browser client and React hooks.",
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/client/index.js",
+  "types": "./dist/client/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./client": "./src/client/index.ts",
-    "./react": "./src/client/react.ts",
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./react": {
+      "types": "./dist/client/react.d.ts",
+      "default": "./dist/client/react.js"
+    },
+    "./server": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
     "./package.json": "./package.json"
   },
   "peerDependencies": {
@@ -20,7 +29,7 @@
     }
   },
   "bin": {
-    "electric-ts": "./src/cli.ts"
+    "slipstream-ts": "./dist/cli.js"
   },
   "engines": {
     "node": ">=24.0.0"
@@ -28,7 +37,6 @@
   "scripts": {
     "start": "node src/cli.ts",
     "build:dashboard": "node scripts/build-dashboard.ts",
-    "prepublishOnly": "npm run build:dashboard",
     "deploy": "node scripts/deploy.ts",
     "deploy:railway": "node scripts/deploy.ts railway",
     "deploy:fly": "node scripts/deploy.ts fly",
@@ -45,16 +53,18 @@
     "bench:sqlite": "node scripts/bench.ts",
     "bench:cliff": "node bench/cliff.ts",
     "bench:edge": "node bench/edge-evals.ts",
+    "bench:churn": "node bench/churn.ts",
     "bench:parity": "node bench/parity.ts",
     "bench:hetzner": "node bench/hetzner-lab.ts",
     "load": "node bench/load.ts",
     "test:upstream": "node scripts/run-upstream-vitest.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:package": "npm run build:dashboard && tsc -p tsconfig.package.json",
+    "prepack": "npm run build:package"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.2",
     "@types/node": "^22.13.0",
-    "@types/pg": "^8.23.1",
     "@types/pg-cursor": "^2.7.2",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
@@ -68,6 +78,15 @@
     "@tanstack/db-ivm": "^1.0.0-rc.1.5",
     "libpg-query": "^18.3.0",
     "pg": "^8.23.1",
-    "pg-cursor": "^2.22.1"
+    "pg-cursor": "^2.22.1",
+    "@types/pg": "^8.23.1"
+  },
+  "homepage": "https://slipstream-ts.com",
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "tag": "latest"
   }
 }
