@@ -183,4 +183,15 @@ describe("live SQL gives PostgreSQL's answer", () => {
     assert.equal(await parts("split_part(s, '', 2)"), "");
     assert.equal(await parts("split_part(s, ',', 2)"), "b");
   });
+
+  it("DISTINCT in a collecting aggregate keeps one NULL and sorts", async () => {
+    const one = async (expr: string) => (await rows(`SELECT ${expr} AS v FROM t`))[0]![0];
+    assert.deepEqual(await one("array_agg(DISTINCT i)"), [1, 4, 5, null]);
+    assert.deepEqual(await one("jsonb_agg(DISTINCT i)"), [1, 4, 5, null]);
+    assert.deepEqual(await one("array_agg(DISTINCT i ORDER BY i DESC)"), [null, 5, 4, 1]);
+    assert.deepEqual(await one("array_agg(DISTINCT i) FILTER (WHERE id < 3)"), [5, null]);
+    assert.equal(await one("string_agg(DISTINCT i::text, '-')"), "1-4-5");
+    assert.equal(await one("count(DISTINCT i)"), 3);
+    assert.equal(await one("sum(DISTINCT i)"), 10);
+  });
 });
