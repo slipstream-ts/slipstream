@@ -48,6 +48,11 @@ function crashMidSnapshot(dbFile: string, index: number, ivmFile?: string): void
   assert.equal(child.signal, "SIGKILL", `${child.stdout}\n${child.stderr}`);
 }
 
+/** Bun closes a database only once its statements are collected; until then it stays locked. */
+function collectClosed(): void {
+  (globalThis as { Bun?: { gc(sync: boolean): void } }).Bun?.gc(true);
+}
+
 /** Handles with rows in any operator table, read from the file itself. */
 function handlesOnDisk(file: string): string[] {
   const db = new DatabaseSync(file);
@@ -61,6 +66,7 @@ function handlesOnDisk(file: string): string[] {
     return [...handles].sort();
   } finally {
     db.close();
+    collectClosed();
   }
 }
 
@@ -128,6 +134,7 @@ describe("operator state left by a crash while a query loads", () => {
       const db = new DatabaseSync(dbFile);
       db.exec("UPDATE shapes SET snapshot_end_offset = NULL");
       db.close();
+      collectClosed();
 
       const store = new SqliteShapeLogStore(dbFile);
       const manager = new ShapeManager({ store, snapshotProvider: snapshotProvider(() => 0) });
