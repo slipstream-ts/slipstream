@@ -13,8 +13,9 @@
  * The watcher reads the catalog for every table that a shape or live query was built on,
  * in one query, and reports each relation that no longer matches: the OID is gone (dropped,
  * or dropped and recreated under the same name), the table has another name or schema, or
- * its columns differ in name, order, type, modifier, key membership, nullability or enum
- * labels. The caller drops what was built on it, so clients get `409 must-refetch` and
+ * its columns differ in name, order, type, modifier, key membership, nullability, enum
+ * labels or number (`attnum`: a column dropped and added back looks the same but gets a new
+ * number, and its old values are gone). The caller drops what was built on it, so clients get `409 must-refetch` and
  * start over from what Postgres holds now.
  *
  * It runs once at startup, before requests are served (a change made while the server was
@@ -34,9 +35,12 @@
  * replication ignores row-level security, so its changes would keep reaching clients in
  * full; dropping what was built on it sends clients back to a first sync, which is refused.
  *
- * Not detected, because the catalog looks the same afterwards: a column dropped and added
- * back with the same name and type in the last position, `ALTER COLUMN ... TYPE` to the
- * same type with a `USING` expression, or reordering the same primary-key columns.
+ * A relation whose column numbers are unknown (stored before they were recorded, or read
+ * from a replication message, which leaves them out) takes the catalog's at its first check
+ * and is not reported: a column replaced before that check goes unnoticed.
+ *
+ * Not detected, because the catalog looks the same afterwards: `ALTER COLUMN ... TYPE` to
+ * the same type with a `USING` expression, or reordering the same primary-key columns.
  */
 
 import { sameWireColumn } from "./ingestor.ts";
@@ -55,6 +59,7 @@ export interface CatalogRelation {
     notNull?: boolean;
     isKey?: boolean;
     enumLabels?: string[];
+    attnum?: number;
   }>;
   /** For a partitioned table: every partition below it, at every level. */
   partitions?: Array<{ oid: number; schema: string; table: string }>;
@@ -122,6 +127,11 @@ export interface SchemaWatcherOptions {
    */
   onPartitionsAccepted?: (relation: RelationInfo, added: PartitionRef[]) => void;
   /**
+   * These relations had columns without a number and now hold the catalog's, so that what
+   * was built on them can save it (and a restart can tell a replaced column).
+   */
+  onColumnsNumbered?: (relations: RelationInfo[]) => void;
+  /**
    * Runs after the tables are compared, in the same check and under the same deadline:
    * verifies (and repairs) the publication the tables are replicated through.
    */
@@ -176,6 +186,13 @@ export function compareWithCatalog(
         reason: `column ${i + 1} of ${name} changed from ${col.name}:${col.typeOid}/${col.typeMod} to ${now.name}:${now.typeOid}/${now.typeMod}`,
       };
     }
+    if (col.attnum !== undefined && now.attnum !== undefined && col.attnum !== now.attnum) {
+      return {
+        relation: rel,
+        kind: "columns",
+        reason: `column ${col.name} of ${name} was dropped and added again`,
+      };
+    }
     // Only compare fields that were available when the snapshot was taken.
     const labels = now.enumLabels;
     if (
@@ -194,6 +211,18 @@ export function compareWithCatalog(
     }
   }
   return removedPartitions(rel, catalog, acceptedPartitions);
+}
+
+/** Gives `rel`'s columns the catalog's numbers where they have none. Returns whether any did. */
+function numberColumns(rel: RelationInfo, catalog: CatalogRelation): boolean {
+  let changed = false;
+  rel.columns.forEach((col, i) => {
+    const attnum = catalog.columns[i]?.attnum;
+    if (col.attnum !== undefined || attnum === undefined) return;
+    col.attnum = attnum;
+    changed = true;
+  });
+  return changed;
 }
 
 /**
@@ -368,6 +397,7 @@ export class SchemaWatcher {
     const stillInUse = new Set(this.options.relationsInUse());
     const stale: StaleRelation[] = [];
     const grown: AddedPartitions[] = [];
+    const numbered: RelationInfo[] = [];
     const seen = new Set<RelationInfo>();
     for (const rel of relations) {
       if (!stillInUse.has(rel)) continue;
@@ -380,9 +410,11 @@ export class SchemaWatcher {
         stale.push(problem);
         continue;
       }
+      if (numberColumns(rel, catalog.get(rel.oid)!)) numbered.push(rel);
       const added = addedPartitions(rel, catalog.get(rel.oid), accepted);
       if (added.length > 0) grown.push({ relation: rel, added });
     }
+    if (numbered.length > 0) this.options.onColumnsNumbered?.(numbered);
     if (grown.length > 0) {
       const late = await this.sortAddedPartitions(grown, catalog, bounded);
       // The sizes were read after the in-use check: look again, for the same reason.
@@ -472,7 +504,8 @@ export function catalogQuery(oids: readonly number[]): string {
         SELECT json_agg(e.enumlabel ORDER BY e.enumsortorder)
         FROM pg_catalog.pg_enum e
         WHERE e.enumtypid = CASE WHEN t.typcategory = 'A' THEN t.typelem ELSE t.oid END
-      ) END
+      ) END,
+      a.attnum
     ) ORDER BY a.attnum)
     FROM pg_catalog.pg_attribute a
     JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
@@ -498,18 +531,19 @@ export function parseCatalogRows(
   for (const row of rows) {
     const oid = Number(row.oid);
     const cols = JSON.parse(row.columns ?? "[]") as Array<
-      [string, number, number, boolean, boolean, string[] | null]
+      [string, number, number, boolean, boolean, string[] | null, number?]
     >;
     const entry: CatalogRelation = {
       oid,
       schema: row.schema_name ?? "",
       table: row.rel_name ?? "",
-      columns: cols.map(([name, typeOid, typeMod, notNull, isKey, enumLabels]) => ({
+      columns: cols.map(([name, typeOid, typeMod, notNull, isKey, enumLabels, attnum]) => ({
         name,
         typeOid: Number(typeOid),
         typeMod: Number(typeMod),
         ...(notNull !== undefined && { notNull, isKey }),
         ...(enumLabels && { enumLabels }),
+        ...(attnum != null && { attnum: Number(attnum) }),
       })),
     };
     if (row.row_security === "t" || row.row_security === "true") entry.rowSecurity = true;
@@ -629,6 +663,8 @@ export interface LiveQuerySchemaTarget {
   /** Drops only the queries built on these relation objects; `handleSchemaChange` otherwise. */
   invalidateQueriesBuiltOn?(relations: Iterable<RelationInfo>): void;
   adoptEmptyPartitions?(relation: RelationInfo, added: PartitionRef[]): void;
+  /** Saves relations changed in place (`onColumnsNumbered`). */
+  saveRelations?(relations: Iterable<RelationInfo>): void;
 }
 
 export interface RunningSchemaWatcher {
@@ -703,6 +739,7 @@ export async function startSchemaWatcher(options: {
       options.shapes?.adoptEmptyPartitions(relation, added);
       options.liveQueries.adoptEmptyPartitions?.(relation, added);
     },
+    onColumnsNumbered: (relations) => options.liveQueries.saveRelations?.(relations),
     checkPublication: options.checkPublication
       ? () => options.checkPublication!((sql) => reader.query(sql))
       : undefined,
