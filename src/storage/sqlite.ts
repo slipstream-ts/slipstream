@@ -231,6 +231,8 @@ export interface SqliteStoreOptions {
  */
 export const WAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024;
 
+const MAX_SHARED_JSON = 1024;
+
 export interface SharedSqliteDatabase {
   readonly db: DatabaseSync;
   readonly filename: string;
@@ -250,6 +252,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly metaCache = new Map<string, StoredShapeMeta>();
   private readonly checkpointsCache = new Map<string, ShapeLogOffset[]>();
   private readonly entryCounts = new Map<string, number>();
+  private readonly sharedJson = new Map<string, unknown>();
   private readonly currentChunkBytes = new Map<string, number>();
   // One small incremental page per store, shared by followers of the same change.
   private lastRead?: {
@@ -920,6 +923,21 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return list;
   }
 
+  /**
+   * Parses JSON that many shapes store alike (every shape of a table has the same columns)
+   * into one value they share, which must not be changed.
+   */
+  private parseShared<T>(json: string): T {
+    let value = this.sharedJson.get(json);
+    if (value === undefined) {
+      value = JSON.parse(json) as unknown;
+      // Old versions of altered tables: start over rather than keep them all.
+      if (this.sharedJson.size >= MAX_SHARED_JSON) this.sharedJson.clear();
+      this.sharedJson.set(json, value);
+    }
+    return value as T;
+  }
+
   getShapeMeta(handle: string): StoredShapeMeta | null {
     const cached = this.metaCache.get(handle);
     if (cached) return cached;
@@ -932,10 +950,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       handle: String(row.handle),
       shapeKey: String(row.shape_key),
       definition: JSON.parse(String(row.definition_json)),
+      // The outer object is this shape's own: adopted partitions are set on it.
       relation: row.relation_json
-        ? (JSON.parse(String(row.relation_json)) as RelationInfo)
+        ? { ...this.parseShared<RelationInfo>(String(row.relation_json)) }
         : undefined,
-      schema: JSON.parse(String(row.schema_json)),
+      schema: this.parseShared<StoredShapeMeta["schema"]>(String(row.schema_json)),
       snapshotLsn: BigInt(String(row.snapshot_lsn)),
       pgSnapshot: deserializePgSnapshotJson(row.pg_snapshot_json),
       snapshotEndOffset: row.snapshot_end_offset
