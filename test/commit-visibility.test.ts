@@ -308,6 +308,37 @@ describe("snapshots wait for replicated commits (live Postgres)", { skip: !pgAva
     }
   });
 
+  it("a snapshot that is taken again holds the table lock again", async () => {
+    const provider = new PostgresSnapshotProvider(LIVE_PG_URL);
+    // The lock is what keeps a TRUNCATE from emptying the table between snapshot and read.
+    const internals = provider as unknown as {
+      captureSnapshotContext(client: PostgresWireClient): Promise<unknown>;
+    };
+    const capture = internals.captureSnapshotContext.bind(provider);
+    const locksHeld: number[] = [];
+    internals.captureSnapshotContext = async (client) => {
+      const res = await admin.query(
+        `SELECT count(*)::int AS n FROM pg_locks
+         WHERE relation = 'public."${table}"'::regclass AND mode = 'AccessShareLock' AND granted`
+      );
+      locksHeld.push(Number(res[0]!.rows[0]!.n));
+      return capture(client);
+    };
+    try {
+      const { session, xid } = await openWriter(105);
+      provider.noteReplicatedCommit(xid);
+      const snapshot = provider.queryTableSnapshot(def);
+      await sleep(100);
+      await session.query("COMMIT");
+      assert.deepEqual(ids((await snapshot).rows), [1, 2, 100, 105]);
+      assert.ok(locksHeld.length >= 2, `the snapshot was taken ${locksHeld.length} time(s)`);
+      assert.ok(locksHeld.every((n) => n === 1), `locks held at each snapshot: ${locksHeld}`);
+    } finally {
+      await provider.close();
+      await admin.query(`DELETE FROM "${table}" WHERE id = 105`);
+    }
+  });
+
   it("row queries, streamed snapshots and subset snapshots wait the same way", async () => {
     const provider = new PostgresSnapshotProvider(LIVE_PG_URL);
     try {

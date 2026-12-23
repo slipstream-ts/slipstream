@@ -75,6 +75,11 @@ export interface SlipstreamDeleteAuthContext {
   readonly request: Request;
   readonly url: URL;
   readonly handle?: string;
+  /**
+   * The shape that would be deleted. With a known `handle` this is the definition stored
+   * for it, including any `where` the `shape` hook added, whatever else the request says.
+   * Otherwise it is the definition in the request.
+   */
   readonly shape?: Readonly<ShapeDefinition>;
   readonly hasValidSecret: boolean;
 }

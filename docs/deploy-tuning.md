@@ -209,6 +209,13 @@ to skip that step. The flag is not accepted in `NODE_OPTIONS`. Set `SLIPSTREAM_L
 to keep V8's default tiering on machines with memory to spare. If you embed `startServer`
 in your own process, start Node with `--liftoff-only` yourself. Bun does not have the spike.
 
+The same re-execution turns on Node's compile cache in `compile-cache` inside the storage directory
+(3.3 MB per Node version). A start from source otherwise loads Node's TypeScript compiler: with a warm
+cache idle RSS was 100 MB instead of 120 MB. The first start on an empty directory saves nothing.
+Node runs what it reads there, so the cache is used only when no other account can write to that
+directory or replace it. Otherwise the server starts without one. Set `NODE_COMPILE_CACHE` to use
+another directory, or `NODE_DISABLE_COMPILE_CACHE=1` to turn it off.
+
 To profile your own workload:
 
 ```bash

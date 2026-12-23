@@ -315,6 +315,13 @@ interface RawBackendFrame {
   payload: Uint8Array;
 }
 
+/**
+ * While received WAL is waiting to be applied, commits are confirmed at most this often:
+ * one status update covers every commit before it. Once nothing is waiting, the last
+ * commit is confirmed at once.
+ */
+const COMMIT_STATUS_INTERVAL_MS = 100;
+
 class CopyBothFrameQueue {
   private pendingChunks: Uint8Array[] = [];
   private pendingBytes = 0;
@@ -478,6 +485,11 @@ class CopyBothFrameQueue {
     }
     this.waiters.length = 0;
     this.waiterHead = 0;
+  }
+
+  /** Whether `nextFrame` has a frame already, so it would not wait for the socket. */
+  hasQueued(): boolean {
+    return this.frameHead < this.frameQueue.length;
   }
 
   nextFrame(): Promise<RawBackendFrame> {
@@ -1009,8 +1021,13 @@ export class PostgresWireClient {
 
     let lastReceivedLsn = options.startLsn ?? 0n;
     let lastAppliedLsn = options.startLsn ?? 0n;
+    let lastStatusAt = Number.NEGATIVE_INFINITY;
+    /** A commit was applied since the last status update. */
+    let commitToConfirm = false;
 
     const sendStandbyStatusUpdate = async (replyRequested = false) => {
+      commitToConfirm = false;
+      lastStatusAt = performance.now();
       if (!this.copyBothSocket || this.copyBothSocket.destroyed) return;
       const statusBuf = new Uint8Array(34);
       const view = new DataView(statusBuf.buffer);
@@ -1114,6 +1131,12 @@ export class PostgresWireClient {
         await beginStop();
       }
       while (true) {
+        if (
+          commitToConfirm &&
+          (!frames.hasQueued() || performance.now() - lastStatusAt >= COMMIT_STATUS_INTERVAL_MS)
+        ) {
+          await sendStandbyStatusUpdate(false);
+        }
         const frame = await frames.nextFrame();
 
         if (frame.type === "d") {
@@ -1149,7 +1172,7 @@ export class PostgresWireClient {
               if (lastAppliedLsn > lastReceivedLsn) {
                 lastReceivedLsn = lastAppliedLsn;
               }
-              await sendStandbyStatusUpdate(false);
+              commitToConfirm = true;
             }
             if (options.signal?.aborted && !copyDoneSent) {
               await beginStop();
@@ -1175,6 +1198,7 @@ export class PostgresWireClient {
           if (copyDoneSent) {
             await sendStandbyStatusUpdate(false).catch(() => {});
           } else {
+            if (commitToConfirm) await sendStandbyStatusUpdate(false);
             await writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
           }
           break;
@@ -1489,10 +1513,12 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   private pool: pg.Pool | null = null;
   private poolReadyPromise: Promise<pg.Pool> | null = null;
   private readonly configuredClients = new WeakSet<pg.PoolClient>();
+  /** How long a snapshot waits for another session's lock on the table before it gives up. */
+  private readonly snapshotLockTimeoutMs: number = 10_000;
   private closed = false;
   /**
    * Replicated commits no snapshot has shown as finished yet. Every snapshot this
-   * provider takes waits until it shows them all (see `captureSnapshotContext`).
+   * provider takes waits until it shows them all (see `beginVisibleTableSnapshot`).
    */
   readonly commitVisibility: CommitVisibilityGate;
 
@@ -1688,9 +1714,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
           throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
         }
 
-        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-        const { lsn, pgSnapshot } = await this.captureSnapshotContext(
+        const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
           client,
+          def.schema,
+          def.table,
           visibility
         );
 
@@ -1753,9 +1780,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
 
-      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      const { lsn, pgSnapshot } = await this.captureSnapshotContext(
+      const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
         client,
+        def.schema,
+        def.table,
         visibility
       );
       const meta = { relation, lsn, pgSnapshot };
@@ -1796,9 +1824,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
 
-      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      const { lsn, pgSnapshot } = await this.captureSnapshotContext(
+      const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
         client,
+        def.schema,
+        def.table,
         visibility
       );
 
@@ -1864,12 +1893,13 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         throw new Error(`Relation "${schema}"."${table}" does not exist`);
       }
 
-      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       // A read of rows made in reaction to a delivered commit. A failure usually costs
       // the caller more than a retry, so it always waits the full limit for an
       // invisible commit.
-      const { lsn, pgSnapshot } = await this.captureSnapshotContext(
+      const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
         client,
+        schema,
+        table,
         visibility ?? this.commitVisibility.requirement(true)
       );
 
@@ -1933,52 +1963,121 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   }
 
   /**
-   * Takes the snapshot of the `REPEATABLE READ` transaction the caller has just begun
-   * on `client`, and returns it only once it shows every replicated commit as finished.
+   * `beginTableSnapshot`, repeated until the snapshot shows every replicated commit as
+   * finished.
    *
    * A commit can reach the server through replication before Postgres makes it visible
    * to queries (see `commit-visibility.ts`). A snapshot taken in that window is thrown
-   * away and taken again in a new transaction after a short wait. `visibility` is given
-   * by a caller on another thread (the snapshot worker); otherwise the provider's own
-   * gate is read here, as late as possible before Postgres takes the snapshot.
+   * away, and after a short wait the transaction is opened again from the start, lock
+   * included. `visibility` is given by a caller on another thread (the snapshot worker);
+   * otherwise the provider's own gate is read here. Either way the list is read before
+   * Postgres takes the snapshot, which is what the caller's WAL buffer relies on.
    */
-  private async captureSnapshotContext(
+  private async beginVisibleTableSnapshot(
     client: PostgresWireClient,
+    schema: string,
+    table: string,
     visibility?: SnapshotVisibilityRequirement
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     let required = visibility ?? this.commitVisibility.requirement();
-    const startedAt = Date.now();
+    // The limit counts from the first snapshot that misses a commit, so time spent
+    // waiting for the table lock is not taken for a standby that stays away.
+    let waitingSince: number | undefined;
     let delayMs = 1;
     for (;;) {
-      const res = await client.query(
-        // REPEATABLE READ takes its snapshot before evaluating this SELECT.
-        // Asynchronous commits can already be visible ahead of the WAL write
-        // position, so use the insert position as the visibility upper bound.
-        "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot, pg_current_wal_insert_lsn() AS insert_lsn"
-      );
-      const row = res[0]?.rows[0];
-      const lsn = parseLsn(row?.lsn ?? "0/0");
-      const snapStr = row?.snapshot ?? null;
-      const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
-      if (pgSnapshot && row?.insert_lsn) pgSnapshot.walInsertLsn = parseLsn(row.insert_lsn);
-      if (!pgSnapshot) return { lsn, pgSnapshot };
+      const context = await this.beginTableSnapshot(client, schema, table);
+      const { pgSnapshot } = context;
+      if (!pgSnapshot) return context;
       this.commitVisibility.confirm(pgSnapshot);
       required = required && unmetVisibility(required, pgSnapshot);
-      if (!required) return { lsn, pgSnapshot };
+      if (!required) return context;
 
-      const remainingMs = required.maxWaitMs - (Date.now() - startedAt);
+      waitingSince ??= Date.now();
+      const remainingMs = required.maxWaitMs - (Date.now() - waitingSince);
       if (remainingMs <= 0) {
         this.commitVisibility.noteTimeout(required.maxWaitMs);
         throw new CommitNotVisibleError();
       }
-      // End the transaction before waiting, so the wait holds no snapshot open.
+      // End the transaction before waiting, so the wait holds no snapshot and no lock.
       await client.query("ROLLBACK");
       await new Promise<void>((resolve) =>
         setTimeout(resolve, Math.min(delayMs, remainingMs))
       );
       delayMs = Math.min(delayMs * 2, 50);
-      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     }
+  }
+
+  /**
+   * Opens the `REPEATABLE READ` transaction a table is read in and returns its snapshot,
+   * with the table locked since before the snapshot was taken.
+   *
+   * TRUNCATE is not MVCC-safe: when one commits after the snapshot is taken and before the
+   * table is first read, the table looks empty, although the snapshot says the TRUNCATE is
+   * still to come. Changes in between would then be replayed onto rows that were never read.
+   * `LOCK TABLE` takes no snapshot, so it can go first; reading takes the same lock anyway.
+   */
+  private async beginTableSnapshot(
+    client: PostgresWireClient,
+    schema: string,
+    table: string
+  ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
+    // Without a limit a request on a table that is already published waits for as long as another
+    // session keeps it locked, and holds a connection. 55P03 is answered 503 with Retry-After.
+    const begin = `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '${this.snapshotLockTimeoutMs}ms'`;
+    const name = `${quoteIdent(schema)}.${quoteIdent(table)}`;
+    // Not in one query string with LOCK: when that failed, the pool would not see that a
+    // transaction is open and hand the connection out again without rolling it back.
+    await client.query(begin);
+    try {
+      await client.query(`LOCK TABLE ${name} IN ACCESS SHARE MODE`);
+      return await this.captureSnapshotContext(client);
+    } catch (err) {
+      // A role that may read columns but not the table (`GRANT SELECT (a, b)`) cannot lock it.
+      if (!(err instanceof PostgresQueryError) || err.code !== "42501") throw err;
+    }
+
+    // Then only a statement that already has a snapshot takes the lock. Under the lock, compare
+    // the data files the snapshot knows with the current ones: TRUNCATE gives a table a new one.
+    const relation = quoteLiteral(name);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await client.query("ROLLBACK");
+      await client.query(begin);
+      const context = await this.captureSnapshotContext(client);
+      await client.query(`SELECT 1 FROM ${name} LIMIT 0`);
+      const replaced = await client.query(`
+        WITH RECURSIVE tree(oid) AS (
+          SELECT ${relation}::regclass::oid
+          UNION
+          SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN tree t ON i.inhparent = t.oid
+        )
+        SELECT 1 FROM tree JOIN pg_catalog.pg_class c USING (oid)
+        WHERE c.relkind IN ('r', 'm')
+          AND c.relfilenode IS DISTINCT FROM pg_catalog.pg_relation_filenode(c.oid)
+        LIMIT 1`);
+      if (!replaced[0]?.rows.length) return context;
+    }
+    // As a serialization failure, so that it is answered 503 with Retry-After.
+    throw new PostgresQueryError({
+      C: "40001",
+      M: `Table ${name} was truncated or rewritten during every attempt to read it`,
+    });
+  }
+
+  private async captureSnapshotContext(
+    client: PostgresWireClient
+  ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
+    const res = await client.query(
+      // REPEATABLE READ takes its snapshot before evaluating this SELECT.
+      // Asynchronous commits can already be visible ahead of the WAL write
+      // position, so use the insert position as the visibility upper bound.
+      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot, pg_current_wal_insert_lsn() AS insert_lsn"
+    );
+    const row = res[0]?.rows[0];
+    const lsn = parseLsn(row?.lsn ?? "0/0");
+    const snapStr = row?.snapshot ?? null;
+    const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
+    if (pgSnapshot && row?.insert_lsn) pgSnapshot.walInsertLsn = parseLsn(row.insert_lsn);
+    return { lsn, pgSnapshot };
   }
 
   private normalizeResultRows(

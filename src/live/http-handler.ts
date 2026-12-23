@@ -1323,6 +1323,7 @@ export function createLiveQueryCoreHandler(
           liveQueryManager.getGlobalLastSeenLsn() ||
             instance.getGlobalLastSeenLsn()
         ),
+      getAppliedLsnString: () => String(liveQueryManager.getAppliedLsn()),
       readChunkRaw: (afterOffset, limit) => instance.readChunkRaw(afterOffset, limit),
       waitForChanges: (afterOffset, timeoutMs, signal) =>
         instance.waitForChanges(afterOffset, timeoutMs, signal),

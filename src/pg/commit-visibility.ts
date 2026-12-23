@@ -16,7 +16,7 @@
  * The gate remembers the xid of every commit the server has received until some
  * snapshot shows it as finished. A new snapshot must show all of them as finished;
  * if it does not, the snapshot is taken again after a short wait
- * (`PostgresSnapshotProvider.captureSnapshotContext`), and the request fails with
+ * (`PostgresSnapshotProvider.beginVisibleTableSnapshot`), and the request fails with
  * `CommitNotVisibleError` (HTTP 503, `Retry-After`) when the commit stays invisible
  * past the limit.
  */
