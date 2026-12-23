@@ -1566,7 +1566,36 @@ function evalAExpr(
 
   const l = evalSqlExpr(expr.lexpr, tuple, ctx);
   const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+  if ((opName === "@>" || opName === "<@") && Array.isArray(l) && Array.isArray(r)) {
+    // A NULL array element equals nothing, so an array that has one is contained in no
+    // array. A jsonb array is also held as a JS array, but there null does equal null.
+    const contained = opName === "@>" ? r : l;
+    if (
+      contained.some((item) => item === null || item === undefined) &&
+      (isSqlArrayNode(expr.lexpr, ctx) || isSqlArrayNode(expr.rexpr, ctx))
+    ) {
+      return false;
+    }
+  }
   return evalBinaryOperator(opName, l, r);
+}
+
+/** Whether an expression is known to be a SQL array (`int[]`), as opposed to a jsonb array. */
+function isSqlArrayNode(node: Node | undefined, ctx: EvalContext): boolean {
+  if (!node) return false;
+  if ("A_ArrayExpr" in node) return true;
+  if ("SubLink" in node) return node.SubLink?.subLinkType === "ARRAY_SUBLINK";
+  if ("TypeCast" in node) return (node.TypeCast?.typeName?.arrayBounds?.length ?? 0) > 0;
+  if ("FuncCall" in node && node.FuncCall) {
+    return extractQualifiedNameLast(node.FuncCall.funcname).toLowerCase() === "array_agg";
+  }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const names = extractStringList(node.ColumnRef.fields);
+    const resolved = ctx.layout.resolve(names[names.length - 2], names[names.length - 1] ?? "");
+    if (resolved.kind !== "local" && resolved.kind !== "outer") return false;
+    return /^_|\[\]$/.test(resolved.typeName ?? "");
+  }
+  return false;
 }
 
 function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
@@ -1732,7 +1761,10 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
     case "&&": {
       if (Array.isArray(l) && Array.isArray(r)) {
         const lSet = new Set(l.map(canonicalValueKey));
-        return r.some((item) => lSet.has(canonicalValueKey(item)));
+        // Arrays only (jsonb has no &&): a NULL element overlaps nothing.
+        return r.some(
+          (item) => item !== null && item !== undefined && lSet.has(canonicalValueKey(item))
+        );
       }
       return false;
     }

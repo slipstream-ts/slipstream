@@ -31,17 +31,17 @@ const tables: Record<string, { relation: RelationInfo; rows: RowData[] }> = {
         column("id", 23, "int4", true),
         column("i", 23, "int4"),
         column("s", 25, "text"),
-        column("a", 1007, "_int4"),
+        { ...column("a", 1007, "int4"), dimensions: 1 },
         column("jb", 3802, "jsonb"),
         column("ts", 1184, "timestamptz"),
       ],
     },
     rows: [
-      { id: 1, i: 5, s: "a,b", a: [1, 2], jb: [1, null], ts: "2024-05-15 10:20:30+00" },
-      { id: 2, i: null, s: "12x", a: [1, null], jb: { a: 1 }, ts: "2023-12-31 00:00:00+00" },
-      { id: 3, i: 1, s: null, a: [], jb: null, ts: null },
-      { id: 4, i: 4, s: "", a: null, jb: [2], ts: "2024-01-01 00:00:00+00" },
-      { id: 5, i: 1, s: "zz", a: [null], jb: [null], ts: "2024-01-01 00:00:00.000001+00" },
+      { id: 1, i: 5, s: "a,b", a: "{1,2}", jb: "[1, null]", ts: "2024-05-15 10:20:30+00" },
+      { id: 2, i: null, s: "12x", a: "{1,NULL}", jb: '{"a": 1}', ts: "2023-12-31 00:00:00+00" },
+      { id: 3, i: 1, s: null, a: "{}", jb: null, ts: null },
+      { id: 4, i: 4, s: "", a: null, jb: "[2]", ts: "2024-01-01 00:00:00+00" },
+      { id: 5, i: 1, s: "zz", a: "{NULL}", jb: "[null]", ts: "2024-01-01 00:00:00.000001+00" },
     ],
   },
   u: {
@@ -132,5 +132,17 @@ describe("live SQL gives PostgreSQL's answer", () => {
     assert.deepEqual(await ids("i BETWEEN SYMMETRIC 4 AND 1"), [3, 4, 5]);
     assert.deepEqual(await ids("i NOT BETWEEN SYMMETRIC 4 AND 1"), [1]);
     assert.deepEqual(await ids("i NOT BETWEEN NULL AND 3"), [1, 4]);
+  });
+
+  it("a NULL array element equals nothing in @>, <@ and &&", async () => {
+    assert.deepEqual(await ids("a @> ARRAY[NULL]::int[]"), []);
+    assert.deepEqual(await ids("a @> '{1,NULL}'::int[]"), []);
+    assert.deepEqual(await ids("a && ARRAY[NULL]::int[]"), []);
+    assert.deepEqual(await ids("a && ARRAY[NULL, 1]"), [1, 2]);
+    assert.deepEqual(await ids("a <@ a"), [1, 3]);
+    assert.deepEqual(await ids("a <@ ARRAY[1, 2, NULL]"), [1, 3]);
+    assert.deepEqual(await ids("a @> '{}'::int[]"), [1, 2, 3, 5]);
+    // jsonb null does equal jsonb null.
+    assert.deepEqual(await ids("jb @> '[null]'::jsonb"), [1, 5]);
   });
 });
