@@ -16,21 +16,21 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXAMPLE_ROOT = path.resolve(__dirname, "..");
 
 async function main() {
-  const stack = await startLocalSyncStack();
   const nextPort = process.env.PORT
     ? Number(process.env.PORT)
-    : await findAvailablePort(3000, stack.slipstream.port);
+    : await findAvailablePort(3000, Number(process.env.SLIPSTREAM_PORT));
+  const stack = await startLocalSyncStack({ nextPort });
 
   console.log("");
   console.log("  ⚡ slipstream-ts + Next.js + shadcn/ui Todos");
   console.log(
-    `  ├─ Database : ${stack.databaseUrl} (${
+    `  ├─ Database : ${
       stack.mode === "postgres"
         ? "live PostgreSQL logical replication"
         : "embedded zero-setup SQLite + PG wire"
-    })`
+    }`
   );
-  console.log(`  ├─ Sync API : ${stack.slipstreamUrl}/v1/shape?table=todos`);
+  console.log(`  ├─ Sync API : ${stack.slipstreamUrl}/v1/query`);
   console.log(`  └─ Web App  : http://localhost:${nextPort}`);
   console.log("");
 

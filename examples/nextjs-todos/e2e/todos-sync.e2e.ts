@@ -31,7 +31,7 @@ describe("Next.js Todos: Prisma + Server Actions + TanStack DB + slipstream-ts",
     });
 
     collection = createTodosCollection({
-      shapeUrl: `${stack.slipstreamUrl}/v1/shape`,
+      slipstreamUrl: stack.slipstreamUrl,
     });
     await collection.preload();
   });
@@ -158,7 +158,7 @@ describe("On-disk embedded LSN persistence across restarts", () => {
       });
 
       const col1 = createTodosCollection({
-        shapeUrl: `${stack1.slipstreamUrl}/v1/shape`,
+        slipstreamUrl: stack1.slipstreamUrl,
       });
       await col1.preload();
       assert.equal(col1.size, INITIAL_SEED_TODOS.length);
@@ -175,7 +175,7 @@ describe("On-disk embedded LSN persistence across restarts", () => {
       });
 
       const col2 = createTodosCollection({
-        shapeUrl: `${stack2.slipstreamUrl}/v1/shape`,
+        slipstreamUrl: stack2.slipstreamUrl,
       });
       await col2.preload();
 

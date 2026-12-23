@@ -109,7 +109,7 @@ export function TodosApp({
   slipstreamUrl,
 }: {
   initialTodos: Todo[];
-  slipstreamUrl?: string;
+  slipstreamUrl: string;
 }) {
   const [collection, setCollection] = React.useState<TodosCollection | null>(
     null
@@ -120,10 +120,8 @@ export function TodosApp({
   });
 
   React.useEffect(() => {
-    const resolvedUrl =
-      slipstreamUrl ?? `${window.location.origin}/api/shape`;
     const col = createTodosCollection({
-      shapeUrl: resolvedUrl,
+      slipstreamUrl,
       onSyncActivity: (patch) => {
         setSync((prev) => ({
           ...prev,
@@ -158,7 +156,7 @@ export function TodosApp({
 
   return (
     <LiveTodosBridge
-      key={slipstreamUrl ?? "default"}
+      key={slipstreamUrl}
       collection={collection}
       initialTodos={initialTodos}
       sync={sync}
@@ -855,7 +853,7 @@ function TodosSurface({
             <div className="text-muted-foreground flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
               <div className="flex items-center gap-2 font-mono text-[11px]">
                 <Layers className="size-3.5 shrink-0" />
-                <span>electricCollectionOptions&lt;Todo&gt;</span>
+                <span>Live SQL · /v1/query</span>
               </div>
 
               {counts.completed > 0 ? (
