@@ -11,6 +11,8 @@ import {
   type RowData,
   type RunningSlipstreamServer,
 } from "../src/index.ts";
+import { parseLiveSelect } from "../src/live/pg-ast.ts";
+import { evalSqlExpr, RowLayout } from "../src/live/sql-evaluator.ts";
 
 const column = (name: string, typeOid: number, typeName: string, isKey = false) => ({
   name,
@@ -58,6 +60,14 @@ const tables: Record<string, { relation: RelationInfo; rows: RowData[] }> = {
       { id: 3, tid: 4 },
     ],
   },
+};
+
+/** Evaluates `expr` over one row whose column `x`, of the given type, is `value`. */
+const evaluator = async (expr: string, typeName = "int4"): Promise<(value: unknown) => unknown> => {
+  const { stmt } = await parseLiveSelect(`SELECT ${expr} AS v FROM t`);
+  const target = stmt.targetList![0] as { ResTarget: { val: Parameters<typeof evalSqlExpr>[0] } };
+  const layout = new RowLayout([{ tableAlias: "t", name: "x", index: 0, typeName }]);
+  return (value) => evalSqlExpr(target.ResTarget.val, [value], { layout, params: [] });
 };
 
 describe("live SQL gives PostgreSQL's answer", () => {
@@ -193,5 +203,42 @@ describe("live SQL gives PostgreSQL's answer", () => {
     assert.equal(await one("string_agg(DISTINCT i::text, '-')"), "1-4-5");
     assert.equal(await one("count(DISTINCT i)"), 3);
     assert.equal(await one("sum(DISTINCT i)"), 10);
+  });
+
+  it("a long IN list of constants costs the same per row as a short one", async () => {
+    const list = (n: number) => Array.from({ length: n }, (_, k) => k + 10).join(", ");
+    const cost = async (n: number): Promise<number> => {
+      const evaluate = await evaluator(`x IN (${list(n)})`);
+      let best = Infinity;
+      for (let round = 0; round < 5; round++) {
+        const started = performance.now();
+        for (let k = 0; k < 500; k++) evaluate(5);
+        best = Math.min(best, performance.now() - started);
+      }
+      return best;
+    };
+    // Item by item, the long list costs about 400 times as much.
+    assert.ok((await cost(4000)) < 20 * (await cost(10)));
+  });
+
+  it("a long IN list keeps NULL, bigint, float and mixed-type semantics", async () => {
+    const numbers = await evaluator("x IN (1, 2, 3, 4, 5, 6, 7, 8.5, 9007199254740991)");
+    assert.equal(numbers(3), true);
+    assert.equal(numbers(3n), true);
+    assert.equal(numbers(8.5), true);
+    assert.equal(numbers("3"), true);
+    assert.equal(numbers(9007199254740991n), true);
+    assert.equal(numbers(9007199254740992n), false);
+    assert.equal(numbers(NaN), false);
+    assert.equal(numbers(null), null);
+    const withNull = await evaluator("x NOT IN (1, 2, 3, 4, 5, 6, 7, NULL)");
+    assert.equal(withNull(3), false);
+    assert.equal(withNull(9), null);
+    const text = await evaluator("x IN ('1', '2', '3', '4', '5', '6', '7', 'a')", "text");
+    assert.equal(text("a"), true);
+    assert.equal(text("01"), false);
+    assert.equal(text(1), true);
+    const mixed = await evaluator("x IN (1, '2', 3, 4, 5, 6, 7, 8)");
+    assert.equal(mixed(2), true);
   });
 });
