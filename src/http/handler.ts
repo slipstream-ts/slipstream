@@ -124,7 +124,10 @@ export interface SlipstreamHttpHandlerOptions {
   isReady?: () => boolean;
   auth?: SlipstreamAuthConfig | NormalizedSlipstreamAuth;
   cors?: CorsConfig;
-  /** Responses are `Cache-Control: private` with this set, unless `sendCacheHeaders` is true. */
+  /**
+   * Responses are `Cache-Control: private` with this set, unless `sendCacheHeaders` is true
+   * or `auth` marks the answer public (`cache: "public"`, or a table with `public: true`).
+   */
   authorizeRequest?: (
     req: Request,
     def: ShapeDefinition
@@ -336,7 +339,15 @@ export function createSlipstreamCoreHandler(
           const stored = delHandle && shapeManager.getShapeByHandle(delHandle)?.definition;
           if (stored) {
             const { schema, table, where, params, columns, replica } = stored;
-            delShape = { schema, table, where, params, columns, replica };
+            // Copies: a hook that changes them must not change the live shape.
+            delShape = {
+              schema,
+              table,
+              where,
+              params: params && { ...params },
+              columns: columns && [...columns],
+              replica,
+            };
           }
           let delDecision: unknown;
           try {

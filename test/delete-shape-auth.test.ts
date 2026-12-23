@@ -41,8 +41,11 @@ async function withServer(
     auth: defineConfig({
       shape: ({ request }) => ({ where: "tenant = $1", params: [tenantOf(request)] }),
       onDelete: ({ request, shape }) => {
-        seen.push(shape);
-        return shape?.params?.["1"] === tenantOf(request);
+        seen.push(structuredClone(shape));
+        const allowed = shape?.params?.["1"] === tenantOf(request);
+        // A hook that changes what it was given must not change the live shape.
+        if (shape?.params) shape.params["1"] = "changed by the hook";
+        return allowed;
       },
     }),
   });
