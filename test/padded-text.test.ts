@@ -520,6 +520,20 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueOf("array_position(chs, 'a  ')"),
     valueOf("array_position(chs, 'a')"),
     rowsWhere("array_position(chs, 'a  ') = 1"),
+    // Next to name the common type is name: char(n) values lose their padding converting to
+    // it, a name keeps its spaces. Next to varchar (common type varchar), the char(n) side
+    // still loses its padding.
+    valueOf("array_position(ARRAY[ch], 'a '::name)"),
+    valueOf("array_position(ARRAY[ch], 'a'::name)"),
+    valueOf("array_position(chs, 'a '::name)"),
+    valueOf("array_position(ARRAY['a'::name], ch)"),
+    valueOf("array_position(ARRAY['a '::name], ch)"),
+    // (Rows with NULLs are left out: array_position(ARRAY[NULL], NULL) is 1 in Postgres but
+    // NULL in /v1/query, on main too.)
+    valueQuery("SELECT id, array_position(ARRAY[vc], ch)::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    valueOf("array_position(ARRAY['a'::varchar], ch)"),
+    valueQuery("SELECT id, array_position(ARRAY[ch], vc)::text AS v FROM {t} WHERE vc IS NOT NULL"),
+    valueOf(`array_position('{"a "}', ch::name)`),
     // An array's text keeps the padding of its char(n) elements. (/v1/query does not print
     // arrays cast to text in Postgres's format at all, on main too, so only shapes are checked.)
     shape(`chs::text = '{"a  ","zz "}'`),

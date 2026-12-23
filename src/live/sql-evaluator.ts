@@ -3031,15 +3031,21 @@ function evalScalarFuncCall(
       return args[0].length === 0 ? null : args[0].length;
     }
     case "array_position": {
-      // The search value and the elements take the first typed of (element type, search type):
-      // next to char(n)[] both lose their trailing spaces, as `=` on bpchar does.
-      const ak = arrayStringKind(rawArgs[0], ctx);
-      const sk = stringKindOf(rawArgs[1], ctx);
-      const asBpchar = ak === "bpchar" || (ak === "unknown" && sk === "bpchar");
-      const arr = asBpchar && typeof args[0] === "string" ? pgArrayParser(args[0]) : args[0];
+      // The search value and the elements take the common type of (element type, search type):
+      // the first typed one, except that bpchar and varchar give way to name. A char(n) side
+      // loses its trailing spaces whatever the common type (bpchar `=`, or its conversion to
+      // varchar, text or name), and a name or varchar side keeps them unless the common type
+      // is bpchar: array_position(ARRAY[ch], nm) compares nm's spaces.
+      const ak = resolvedArrayStringKind(rawArgs[0], ctx);
+      const sk = resolvedStringKind(rawArgs[1], ctx);
+      const common = commonKind([ak, sk]);
+      const trimElems = ak === "bpchar" || common === "bpchar";
+      const trimKey = sk === "bpchar" || common === "bpchar";
+      const parse = trimElems || common === "name";
+      const arr = parse && typeof args[0] === "string" ? pgArrayParser(args[0]) : args[0];
       if (!Array.isArray(arr)) return null;
-      const key = canonicalValueKey(asBpchar ? trimBpcharValue(args[1]) : args[1]);
-      const elems = asBpchar ? arr.map(trimBpcharValue) : arr;
+      const key = canonicalValueKey(trimKey ? trimBpcharValue(args[1]) : args[1]);
+      const elems = trimElems ? arr.map(trimBpcharValue) : arr;
       const idx = elems.findIndex((el) => canonicalValueKey(el) === key);
       return idx === -1 ? null : idx + 1;
     }
