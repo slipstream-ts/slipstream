@@ -188,6 +188,7 @@ export function createSlipstreamCoreHandler(
     getGlobalLastSeenLsnString() {
       return shapeManager.getGlobalLastSeenLsnString(this.shape.lastSeenLsn);
     }
+    getAppliedLsnString() { return shapeManager.getAppliedLsnString(); }
     readChunkRaw(afterOffset: string, limit: number) {
       return this.shape.readChunkRaw(afterOffset, limit);
     }

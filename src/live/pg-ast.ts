@@ -419,6 +419,13 @@ function validateAndCollectSelect(
       "FOR UPDATE / FOR SHARE locking clauses are not allowed in live queries"
     );
   }
+  if (stmt.limitOption === "LIMIT_OPTION_WITH_TIES") {
+    throw new LiveSqlValidationError(
+      "FETCH FIRST ... WITH TIES is not supported in live queries; use LIMIT, or rank() in a subquery"
+    );
+  }
+
+  refuseWholeRowExpressions(stmt);
 
   const nextCtes = new Set(visibleCtes);
   if (stmt.withClause?.ctes) {
@@ -535,6 +542,113 @@ function validateAndCollectSelect(
   }
 }
 
+/** Functions that, given `t.*` as their one argument, answer as PostgreSQL if the row exists. */
+const WHOLE_ROW_JSON_FUNCTIONS: ReadonlySet<string> = new Set([
+  "to_json",
+  "to_jsonb",
+  "json_agg",
+  "jsonb_agg",
+]);
+
+/** As {@link WHOLE_ROW_JSON_FUNCTIONS}, for `t.*` as any of the arguments. */
+const JSON_BUILD_FUNCTIONS: ReadonlySet<string> = new Set([
+  "json_build_object",
+  "jsonb_build_object",
+  "json_build_array",
+  "jsonb_build_array",
+]);
+/**
+ * Refuses `t.*` as a value where the answer can differ from PostgreSQL's. The evaluator holds
+ * the row of an outer join's missing side as an object of NULLs, and PostgreSQL as NULL, so
+ * `to_jsonb(u.*)` and `count(u.*)` over such a table were wrong. Kept: `SELECT t.*`, and
+ * `count`, {@link WHOLE_ROW_JSON_FUNCTIONS} and {@link JSON_BUILD_FUNCTIONS} of a table that no
+ * outer join of the query can leave out. Other uses (`t.* IS NULL`, `t.* = u.*`) follow rules for composite values that
+ * the evaluator does not have.
+ *
+ * Covers this SELECT only: each nested SELECT is validated on its own.
+ */
+function refuseWholeRowExpressions(stmt: SelectStmt): void {
+  const alwaysPresent = new Set<string>();
+  // `FROM t AS p(a, b)`: PostgreSQL's whole row keeps the table's own column names. (That of
+  // a derived table, `(SELECT ...) AS q(a, b)`, does take the names in the alias.)
+  const renamed = new Set<string>();
+  const collect = (node: Node | undefined, optional: boolean): void => {
+    if (!node) return;
+    if ("JoinExpr" in node && node.JoinExpr) {
+      const { jointype, larg, rarg } = node.JoinExpr;
+      collect(larg, optional || jointype === "JOIN_RIGHT" || jointype === "JOIN_FULL");
+      collect(rarg, optional || jointype === "JOIN_LEFT" || jointype === "JOIN_FULL");
+      return;
+    }
+    if (optional) return;
+    const source =
+      "RangeVar" in node
+        ? node.RangeVar
+        : "RangeSubselect" in node
+          ? node.RangeSubselect
+          : undefined;
+    const name = source?.alias?.aliasname ?? (source as RangeVar | undefined)?.relname;
+    if (!name) return;
+    alwaysPresent.add(name);
+    if ("RangeVar" in node && source?.alias?.colnames?.length) renamed.add(name);
+  };
+  for (const item of stmt.fromClause ?? []) collect(item, false);
+
+  const starQualifier = (node: unknown): string | null | undefined => {
+    const fields = (node as { ColumnRef?: { fields?: Node[] } } | undefined)?.ColumnRef?.fields;
+    const last = fields?.[fields.length - 1];
+    if (!fields || !last || !("A_Star" in last)) return undefined;
+    return extractPgString(fields[fields.length - 2]);
+  };
+
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if ("SelectStmt" in node) return;
+    if (starQualifier(node) !== undefined) {
+      throw new LiveSqlValidationError(
+        "a whole row (table.*) inside an expression is supported in live queries only as the argument of " +
+          "count, to_json(b), json(b)_agg or json(b)_build_object/array, for a table that no outer join can leave out; " +
+          "name the columns"
+      );
+    }
+    const call = (node as { FuncCall?: FuncCall }).FuncCall;
+    if (call && JSON_BUILD_FUNCTIONS.has(extractQualifiedNameLast(call.funcname).toLowerCase())) {
+      for (const arg of call.args ?? []) {
+        const name = starQualifier(arg);
+        if (!name || !alwaysPresent.has(name) || renamed.has(name)) visit(arg);
+      }
+      return;
+    }
+    const table = call?.args?.length === 1 ? starQualifier(call.args[0]) : undefined;
+    const fnName = table ? extractQualifiedNameLast(call!.funcname).toLowerCase() : "";
+    if (
+      call &&
+      table &&
+      !call.agg_distinct &&
+      alwaysPresent.has(table) &&
+      (fnName === "count" || (WHOLE_ROW_JSON_FUNCTIONS.has(fnName) && !renamed.has(table)))
+    ) {
+      visit(call.agg_order);
+      visit(call.agg_filter);
+      visit(call.over);
+      return;
+    }
+    for (const value of Object.values(node)) visit(value);
+  };
+
+  for (const target of stmt.targetList ?? []) {
+    const val = (target as { ResTarget?: ResTarget }).ResTarget?.val;
+    if (starQualifier(val) === undefined) visit(target);
+  }
+  for (const [key, value] of Object.entries(stmt)) {
+    if (!["targetList", "withClause", "larg", "rarg"].includes(key)) visit(value);
+  }
+}
+
 function collectFromItem(
   node: Node,
   visibleCtes: ReadonlySet<string>,
@@ -634,6 +748,16 @@ function assertSupportedFunction(fc: FuncCall, inFrom: boolean): void {
   throw new LiveSqlValidationError(`Unsupported SQL function "${shown}()"`);
 }
 
+function isTextConstant(node: Node | undefined): boolean {
+  if (!node) return false;
+  if ("A_Const" in node) return node.A_Const !== undefined && "sval" in node.A_Const;
+  if (!("TypeCast" in node) || !node.TypeCast) return false;
+  return (
+    extractQualifiedNameLast(node.TypeCast.typeName?.names) === "text" &&
+    isTextConstant(node.TypeCast.arg)
+  );
+}
+
 function walkExprNode(
   node: unknown,
   visibleCtes: ReadonlySet<string>,
@@ -672,7 +796,18 @@ function walkExprNode(
   }
 
   if ("FuncCall" in rec && rec.FuncCall) {
-    assertSupportedFunction(rec.FuncCall as FuncCall, false);
+    const fc = rec.FuncCall as FuncCall;
+    assertSupportedFunction(fc, false);
+    // A quoted second argument is a pattern to PostgreSQL, even when it is all digits. The
+    // evaluator, which refuses the other patterns, would read it as a start position.
+    if (
+      extractQualifiedNameLast(fc.funcname) === "substring" &&
+      isTextConstant(fc.args?.[1])
+    ) {
+      throw new LiveSqlValidationError(
+        "substring() with a pattern is not supported in live queries; give a start position"
+      );
+    }
   }
 
   if ("ColumnRef" in rec && rec.ColumnRef) {
