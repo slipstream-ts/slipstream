@@ -30,6 +30,7 @@ import type {
 import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
 import { normalizeWireValue, resolvePgTypeOid } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
+import { qualifySubqueryTables } from "../where/parser.ts";
 import { getOwn, setOwn } from "../own-keys.ts";
 
 const textEncoder = new TextEncoder();
@@ -54,7 +55,54 @@ export const PG_DISPLAY_SETTINGS = [
   "SET TimeZone = 'UTC'",
   "SET extra_float_digits = 1",
   "SET IntervalStyle = 'iso_8601'",
+  // An operator may attach a statement timeout to the role or database
+  // (`ALTER ROLE ... SET statement_timeout`) as a safety net for the application.
+  // Our reads are a table's first read, which takes as long as the table is big:
+  // cancelled once, it is cancelled on every retry and the table can never sync
+  // (#132). pg_dump and Postgres's own replication workers lift these too. The
+  // queries we send are our own table reads and catalog lookups, never client SQL
+  // run as is. lock_timeout is left alone: it bounds how long we can block the
+  // application's own statements.
+  "SET statement_timeout = 0",
+  "SET idle_in_transaction_session_timeout = 0",
+  // A name without a schema must not depend on the role's search_path (#133):
+  // `table=t` and live SQL mean `public`, and a type in a cast is looked up here
+  // (src/where/typing.ts). Tables named in a `where` subquery are qualified before
+  // the text is sent (`qualifySubqueryTables`), since the server follows them in
+  // the shape's schema. Listing pg_catalog first also keeps a schema on
+  // the role's path from shadowing the built-in functions, operators and types that
+  // the in-memory evaluator implements.
+  "SET search_path = pg_catalog, public",
 ];
+
+/** The first Postgres major version (as `server_version_num`) that has `transaction_timeout`. */
+const PG_TRANSACTION_TIMEOUT_SINCE = 170000;
+
+/**
+ * The statements every server connection runs after connecting. Postgres 17 adds
+ * `transaction_timeout`, which a role can carry like `statement_timeout` (#132); setting
+ * it on an older server is an error, so it is only sent when the server has it.
+ */
+export function pgSessionSettings(serverVersionNum: number | undefined): string[] {
+  if (serverVersionNum !== undefined && serverVersionNum >= PG_TRANSACTION_TIMEOUT_SINCE) {
+    return [...PG_DISPLAY_SETTINGS, "SET transaction_timeout = 0"];
+  }
+  return PG_DISPLAY_SETTINGS;
+}
+
+/**
+ * `server_version` as Postgres reports it at startup ("16.4 (Ubuntu ...)", "17beta1",
+ * "9.6.24"), as a `server_version_num`-style number, or undefined if it cannot be read.
+ */
+export function parseServerVersionNum(version: string | undefined): number | undefined {
+  const m = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(version ?? "");
+  if (!m) return undefined;
+  const major = Number(m[1]);
+  const minor = Number(m[2] ?? 0);
+  // Before 10 the version had three parts and the first two were the major version.
+  if (major < 10) return major * 10000 + minor * 100 + Number(m[3] ?? 0);
+  return major * 10000 + minor;
+}
 
 /**
  * Identity text type parser so `pg` returns raw PostgreSQL wire text strings
@@ -567,6 +615,8 @@ export class PostgresWireClient {
   private pendingConnectClient: pg.Client | null = null;
   private pendingConnectStream: PgTransportStream | null = null;
   public serverParameters: Record<string, string> = {};
+  /** Wraps a `pg.Pool` client, whose startup parameters were not recorded. */
+  private pooled = false;
   public backendProcessId = 0;
   public backendSecretKey = 0;
   public isTls = false;
@@ -585,6 +635,7 @@ export class PostgresWireClient {
     });
     wrapper.pgClient = poolClient;
     wrapper.ownedClient = false;
+    wrapper.pooled = true;
     return wrapper;
   }
 
@@ -881,13 +932,32 @@ export class PostgresWireClient {
     }
   }
 
+  /** `server_version` from startup as a number (160004 for 16.4), undefined if not reported. */
+  get serverVersionNum(): number | undefined {
+    return parseServerVersionNum(this.serverParameters.server_version);
+  }
+
   async applyDisplaySettings(): Promise<void> {
+    if (this.pooled && this.serverVersionNum === undefined) {
+      // The pool connected this client itself, so its startup parameters were not seen.
+      // Ask once (the settings are applied once per pooled connection): without the
+      // version a Postgres 17 role's transaction_timeout would stay in force (#132).
+      try {
+        const results = await this.query("SHOW server_version");
+        const row = results[results.length - 1]?.rows[0];
+        const version = row ? Object.values(row)[0] : undefined;
+        if (typeof version === "string") this.serverParameters.server_version = version;
+      } catch {
+        // Not reported (mock servers): only the settings every version has are sent.
+      }
+    }
+    const settings = pgSessionSettings(this.serverVersionNum);
     try {
-      await this.query(PG_DISPLAY_SETTINGS.join("; "));
+      await this.query(settings.join("; "));
     } catch {
       // Some servers only accept one statement at a time. Never use a
       // connection if a required setting such as row_security failed.
-      for (const stmt of PG_DISPLAY_SETTINGS) await this.query(stmt);
+      for (const stmt of settings) await this.query(stmt);
     }
   }
 
@@ -1665,7 +1735,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
         let bindParams: unknown[] = [];
         if (def.where) {
-          selectSql += ` WHERE ${def.where}`;
+          selectSql += ` WHERE ${qualifySubqueryTables(def.where, def.schema)}`;
           bindParams = buildOrderedParamList(def.params, def.where);
         }
 
@@ -1724,7 +1794,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
       let bindParams: unknown[] = [];
       if (def.where) {
-        selectSql += ` WHERE ${def.where}`;
+        selectSql += ` WHERE ${qualifySubqueryTables(def.where, def.schema)}`;
         bindParams = buildOrderedParamList(def.params, def.where);
       }
 
@@ -1768,10 +1838,13 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
       const whereParts: string[] = [];
       if (def.where) {
-        whereParts.push(`(${def.where}\n)`);
+        whereParts.push(`(${qualifySubqueryTables(def.where, def.schema)}\n)`);
       }
       if (subset.where) {
-        const shifted = shiftSqlPlaceholders(subset.where, baseParams.length);
+        const shifted = shiftSqlPlaceholders(
+          qualifySubqueryTables(subset.where, def.schema),
+          baseParams.length
+        );
         whereParts.push(`(${shifted}\n)`);
       }
 
@@ -1825,7 +1898,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
       let sql = `SELECT * FROM ${quoteIdent(schema)}.${quoteIdent(table)}`;
       if (whereClause) {
-        sql += ` WHERE ${whereClause}`;
+        sql += ` WHERE ${qualifySubqueryTables(whereClause, schema)}`;
       }
       const dataRes = await client.queryParams(sql, params ?? []);
       await client.query("COMMIT");

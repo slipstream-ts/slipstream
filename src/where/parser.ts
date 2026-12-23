@@ -910,3 +910,71 @@ export function parseWhereClauseWithSubqueries(whereSql: string): {
 export function parseWhereClause(whereSql: string): WhereAst {
   return parseWhereClauseWithSubqueries(whereSql).ast;
 }
+
+/**
+ * Writes the schema in front of every table that a subquery names without one, so Postgres
+ * reads the same table the server follows for later changes (#133). The server resolves such
+ * a table in the shape's own schema (`defaultSchema`), at every nesting level: the live engine
+ * parses the shape with that default (src/live/pg-ast.ts) and the shape checks use it too.
+ * Postgres would look the name up on the connection's search path instead. Everything else
+ * in the text is left as written.
+ */
+export function qualifySubqueryTables(whereSql: string, defaultSchema: string): string {
+  let tokens: Token[];
+  try {
+    tokens = tokenizeWhereClause(whereSql);
+  } catch {
+    // Already parsed once by the shape; text the lexer refuses never reaches Postgres anyway.
+    return whereSql;
+  }
+  const frames: Array<{ depth: number; fromDone: boolean }> = [];
+  const edits: Array<{ at: number; text: string }> = [];
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok.type === "LPAREN") {
+      depth++;
+      const next = tokens[i + 1];
+      if (next?.type === "KEYWORD" && next.value === "SELECT") {
+        frames.push({ depth, fromDone: false });
+      }
+      continue;
+    }
+    if (tok.type === "RPAREN") {
+      if (frames.length > 0 && frames[frames.length - 1]!.depth === depth) frames.pop();
+      depth--;
+      continue;
+    }
+    const frame = frames[frames.length - 1];
+    if (
+      !frame ||
+      frame.fromDone ||
+      depth !== frame.depth ||
+      tok.type !== "KEYWORD" ||
+      tok.value !== "FROM"
+    ) {
+      continue;
+    }
+    // The first FROM at the subquery's own level names its table (a later one is
+    // `IS DISTINCT FROM`; `EXTRACT(x FROM y)` sits inside deeper parentheses).
+    frame.fromDone = true;
+    const name = tokens[i + 1];
+    if (!name || (name.type !== "IDENT" && name.type !== "QUOTED_IDENT")) continue;
+    const dot = tokens[i + 2];
+    const qualifiedTable = tokens[i + 3];
+    if (
+      dot?.type === "DOT" &&
+      (qualifiedTable?.type === "IDENT" || qualifiedTable?.type === "QUOTED_IDENT")
+    ) {
+      continue;
+    }
+    edits.push({ at: name.position, text: `"${defaultSchema.replace(/"/g, '""')}".` });
+  }
+  if (edits.length === 0) return whereSql;
+  let out = whereSql;
+  for (let k = edits.length - 1; k >= 0; k--) {
+    const { at, text } = edits[k]!;
+    out = out.slice(0, at) + text + out.slice(at);
+  }
+  return out;
+}
