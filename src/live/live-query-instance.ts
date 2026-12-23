@@ -2552,6 +2552,7 @@ export class LiveQueryInstance {
         let oldKey: string | null = null;
         let hasOldKey = false;
         let coercedOldRow: RowData | undefined;
+        let oldMatched: boolean | undefined;
         let precomputedNewEvaluated:
           | { key: string; fullRow: RowData }
           | null
@@ -2570,7 +2571,7 @@ export class LiveQueryInstance {
           );
           hasOldKey = true;
           if (!oldKey || !txOverlay.has(oldKey)) {
-            const oldMatched = this.matchesStatelessRow(
+            oldMatched = this.matchesStatelessRow(
               change.oldRow,
               coercedOld,
               fence,
@@ -2654,7 +2655,7 @@ export class LiveQueryInstance {
         // filtered-out row can have arrived here without a trace.
         const identify = hasPk && prevEffective !== undefined && coercedOldRow !== undefined &&
           ((seenInTx && (!sameKey || !!txOverlay.get(oldKey!)!.others?.length)) ||
-            !this.matchesStatelessRow(change.oldRow!, coercedOldRow, fence, plan));
+            !(oldMatched ?? this.matchesStatelessRow(change.oldRow!, coercedOldRow, fence, plan)));
         if (oldKey && prevEffective !== undefined) {
           let left = true;
           if (identify) left = departRow(oldKey, change.oldRow!, coercedOldRow!);
