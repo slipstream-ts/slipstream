@@ -576,6 +576,8 @@ function createReadyPromise<T>() {
 export class Shape<T extends RowData = RowData> {
   public readonly stream: ShapeStream;
   private readonly data = new Map<string, T>();
+  /** Goes up whenever `data` may have changed. @internal */
+  public dataVersion = 0;
   private readonly rowTags = new Map<string, Set<string>>();
   private readonly subscribers = new Set<ShapeSubscriber<T>>();
   private readonly stateListeners = new Set<() => void>();
@@ -597,6 +599,7 @@ export class Shape<T extends RowData = RowData> {
       this.notifyStateListeners();
     });
     this.unsubscribeReset = this.stream.onReset(() => {
+      this.dataVersion++;
       this.data.clear();
       this.rowTags.clear();
       this.notifyStateListeners();
@@ -612,6 +615,7 @@ export class Shape<T extends RowData = RowData> {
       for (const msg of messages) {
         if (isControlMessage(msg)) {
           if (msg.headers.control === "must-refetch") {
+            this.dataVersion++;
             this.data.clear();
             this.rowTags.clear();
           } else if (msg.headers.control === "up-to-date") {
@@ -620,6 +624,7 @@ export class Shape<T extends RowData = RowData> {
           continue;
         }
 
+        this.dataVersion++;
         if (isEventMessage(msg)) {
           if (msg.headers.event === "move-out") {
             const { patterns } = msg.headers;

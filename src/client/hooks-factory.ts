@@ -709,21 +709,15 @@ const liveQueryStores = createSharedStoreRegistry<
   },
 });
 
+type ShapeTable = Pick<ShapeSnapshot<RowData>, "rows" | "value">;
+
 // Capture both arrays now so a delayed read cannot see a newer stream state.
 // Keep the exposed rows array independent: callers can sort it in place.
-function shapeSnapshot(
-  keys: string[],
-  values: RowData[],
-  state: Omit<ShapeSnapshot<RowData>, "rows" | "data" | "value">
-): ShapeSnapshot<RowData> {
+function shapeTable(keys: string[], values: RowData[]): ShapeTable {
   let rows: RowData[] | undefined;
   let index: Map<string, RowData> | undefined;
   return {
-    ...state,
     get rows() {
-      return rows ??= values.slice();
-    },
-    get data() {
       return rows ??= values.slice();
     },
     get value() {
@@ -732,6 +726,24 @@ function shapeSnapshot(
         for (let i = 0; i < keys.length; i++) index.set(keys[i]!, values[i]!);
       }
       return index;
+    },
+  };
+}
+
+function shapeSnapshot(
+  table: ShapeTable,
+  state: Omit<ShapeSnapshot<RowData>, "rows" | "data" | "value">
+): ShapeSnapshot<RowData> {
+  return {
+    ...state,
+    get rows() {
+      return table.rows;
+    },
+    get data() {
+      return table.rows;
+    },
+    get value() {
+      return table.value;
     },
   };
 }
@@ -758,8 +770,15 @@ const shapeStores = createSharedStoreRegistry<
       offset: opts.offset ?? "-1",
       schema: undefined,
     };
+    let table = shapeTable([], []);
+    let tableVersion = shape.dataVersion;
     const unsub = shape.onStateChange(() => {
-      cached = shapeSnapshot(shape.currentKeys, shape.currentRows, {
+      // The same arrays while the rows are the same, so that nothing that depends on them runs again.
+      if (shape.dataVersion !== tableVersion) {
+        tableVersion = shape.dataVersion;
+        table = shapeTable(shape.currentKeys, shape.currentRows);
+      }
+      cached = shapeSnapshot(table, {
         isLoading: shape.isLoading,
         isUpToDate: stream.isUpToDate,
         isError: shape.isError,
