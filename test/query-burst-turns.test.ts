@@ -33,7 +33,9 @@ const relation: RelationInfo = {
     { name: "v", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false, notNull: true },
   ],
 };
-const rows = Array.from({ length: 4000 }, (_, i) => ({ id: String(i), v: String(i % 7) }));
+// Enough rows that a burst takes many times as long as one health check may wait, on a fast
+// machine too: with few rows the ordinary wait of a turn or two is a large part of the burst.
+const rows = Array.from({ length: 20_000 }, (_, i) => ({ id: String(i), v: String(i % 7) }));
 
 const snapshotProvider: SnapshotProvider = {
   async getRelationInfo(_schema, table) {
@@ -213,7 +215,7 @@ describe("a burst of live queries (#368)", () => {
       const result = await burst(
         base,
         Array.from(
-          { length: 10 },
+          { length: 20 },
           (_, i) =>
             `select count(*) as n${i} from generate_series(1, 100000) a, generate_series(1, 100000) b`
         )
