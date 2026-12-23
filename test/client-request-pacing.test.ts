@@ -59,6 +59,8 @@ describe("requests that bring nothing new", () => {
   const cases: Record<string, [(url: URL) => Response, Partial<LiveQueryStreamOptions>?]> = {
     "a stream that is closed right after up-to-date": [(url) =>
       live(url) ? sse(`data: ${JSON.stringify(upToDate)}\n\n`) : first()],
+    "a cached stream that repeats a row": [(url) =>
+      live(url) ? sse(`data: ${JSON.stringify(row(1, "1_0"))}\n\ndata: ${JSON.stringify(upToDate)}\n\n`) : first()],
     "a long poll that is answered at once": [first, { liveSse: false }],
     "a first page that never moves on": [() => page([], "1_0")],
     "204 on live requests": [(url) => (live(url) ? new Response(null, { status: 204 }) : first())],
@@ -156,6 +158,31 @@ describe("a proxy that holds back event streams", () => {
     }, { liveRequestTimeoutMs: 100 });
     await until(() => stream.rows.length === 2, "a row by long polling").finally(() => stream.close());
     assert.equal(requests.filter(isSse).length, 1);
+  });
+
+  for (const slow of ["error handler", "header provider"]) it(`does not take a slow ${slow} for a silent stream`, async () => {
+    let failed = false;
+    let slept = false;
+    const { stream, requests } = start((url) => {
+      if (!live(url)) return first();
+      if (failed) return sse(openBody(": keep-alive\n\n"));
+      failed = true;
+      return new Response("busy", { status: 503 });
+    }, {
+      liveRequestTimeoutMs: 100,
+      onError: () => (slow === "error handler" ? sleep(250) : undefined),
+      headers: {
+        "x-token": async () => {
+          if (failed && !slept && slow === "header provider") {
+            slept = true;
+            await sleep(250);
+          }
+          return "t";
+        },
+      },
+    });
+    await until(() => requests.filter(live).length >= 3, "more live requests").finally(() => stream.close());
+    assert.equal(requests.filter((url) => live(url) && !isSse(url)).length, 0);
   });
 
   it("keeps using streams when one that delivered bytes goes silent", async () => {

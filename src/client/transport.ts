@@ -1509,6 +1509,8 @@ export class SlipstreamSyncEngine {
         !forceLongPollUntilUpToDate &&
         Date.now() >= this.sseBlockedUntilMs;
       let sseDelivered = false;
+      /** An SSE request is out and nothing of its answer has arrived but a success status. */
+      let sseSilent = false;
       let startedAt = Date.now();
       const cacheKey = this.cfg.computeCacheKey();
 
@@ -1552,12 +1554,14 @@ export class SlipstreamSyncEngine {
         const offsetBefore = this.currentOffset;
         const wasUpToDate = this.upToDate;
         startedAt = Date.now();
+        sseSilent = useSse;
         const res = await raceWithWatchdog(fetchFn(reqUrl, init), watchdog);
         if (watchdog.isAborted()) {
           void res.body?.cancel().catch(() => {});
           continue;
         }
         watchdog.rearm();
+        if (res.status !== 200) sseSilent = false;
 
         const respHandle = res.headers.get(SHAPE_HANDLE_HEADER);
         const respCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
@@ -1623,7 +1627,7 @@ export class SlipstreamSyncEngine {
           if (proposedSchema) this.currentSchema = proposedSchema;
 
           let receivedBatch = false;
-          let receivedChanges = false;
+          let progressed = false;
           let sawMustRefetchInStream = false;
           const sseRes = await consumeSseStreamAtomic({
             body: res.body,
@@ -1632,6 +1636,7 @@ export class SlipstreamSyncEngine {
             responseHeaderOffset: respNextOffset,
             onBytes: () => {
               sseDelivered = true;
+              sseSilent = false;
               this.silentSsePauseMs = SILENT_SSE_PAUSE_MS;
             },
             onMustRefetch: async () => {
@@ -1646,7 +1651,6 @@ export class SlipstreamSyncEngine {
             },
             onUpToDateBatch: async (rawBatch, committedOffset) => {
               receivedBatch = true;
-              receivedChanges ||= rawBatch.some((msg) => !isControlMessage(msg));
               backoffMs = 100;
               this.resetsWithoutProgress = 0;
               const deserialized = this.deserializeMessages(
@@ -1657,6 +1661,8 @@ export class SlipstreamSyncEngine {
                 this.currentOffset,
                 committedOffset
               );
+              progressed ||=
+                this.currentOffset !== offsetBefore && rawBatch.some((msg) => !isControlMessage(msg));
               this.upToDate = true;
               this.lastSyncedAtMs = Date.now();
               await this.cfg.onValidatedBatch(deserialized, true);
@@ -1680,7 +1686,7 @@ export class SlipstreamSyncEngine {
             await this.noteResetWithoutProgress(reqUrl);
           } else if (sseRes.outcome === "closed" && !watchdog.isAborted()) {
             watchdog.stop();
-            await this.paceFastAnswers(startedAt, receivedChanges);
+            await this.paceFastAnswers(startedAt, progressed);
           }
           continue;
         }
@@ -1792,6 +1798,8 @@ export class SlipstreamSyncEngine {
         ) {
           continue;
         }
+        // The request is over: the waits below must not count as its silence.
+        watchdog.stop();
 
         const errorObj = err instanceof Error ? err : new Error(String(err));
         let directive;
@@ -1841,7 +1849,7 @@ export class SlipstreamSyncEngine {
         await abortableSleep(waitMs, this.lifecycleAbort.signal);
         backoffMs = Math.min(backoffMs * 2, 15_000);
       } finally {
-        if (useSse && !sseDelivered && watchdog.didTimeout()) this.noteSilentSse();
+        if (sseSilent && watchdog.didTimeout()) this.noteSilentSse();
         watchdog.stop();
         if (this.activeWatchdog === watchdog) {
           this.activeWatchdog = null;
