@@ -409,11 +409,13 @@ export function retryableUnavailablePlan(
  * `08P01` (protocol violation) is in the connection class but is not an outage: Postgres
  * raises it for a message it cannot accept, such as a NUL byte inside a string or a bind
  * with the wrong number of parameters, and sending the same request again fails the same way.
+ * `25P03` and `25P04` are the idle and transaction timeouts, which end the connection as `57014`
+ * (`statement_timeout`) ends a statement.
  * Class `28` (invalid authorization) and `3D000` (database does not exist) only happen while
  * connecting, so they mean the server's own database settings are broken, not the request.
  */
 const TRANSIENT_SQLSTATE =
-  /^(?:08(?!P01)...|28...|3D000|53...|57...|40001|40P01|55P03|55006)$/;
+  /^(?:08(?!P01)...|25P0[34]|28...|3D000|53...|57...|40001|40P01|55P03|55006)$/;
 
 /** `PostgresConnectionError`, also after crossing the snapshot worker as a plain `Error`. */
 const CONNECTION_ERROR_MESSAGE = new RegExp(
