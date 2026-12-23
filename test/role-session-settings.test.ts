@@ -63,7 +63,7 @@ describe("reads under the role's own settings", { skip: !pgAvailable }, () => {
     assert.equal(rows.length, 6);
   });
 
-  it("survives a pause between two batches that is longer than the role's idle timeout", async () => {
+  it("survives a pause after each batch that is longer than the role's idle timeout", async () => {
     let rows = 0;
     await provider.queryTableSnapshotStream(
       { schema: app, table: "items", replica: "default" },
@@ -71,7 +71,7 @@ describe("reads under the role's own settings", { skip: !pgAvailable }, () => {
         rows += batch.length;
         await new Promise((resolve) => setTimeout(resolve, 200));
       },
-      3
+      4 // the last batch is partial: the cursor is then done and the idle timeout runs
     );
     assert.equal(rows, 6);
   });

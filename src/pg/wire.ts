@@ -63,11 +63,11 @@ export const PG_DISPLAY_SETTINGS = [
  * retry and the table never syncs (#132). Subset pages run a client's filter and keep the
  * limit. Run it after the table is locked, because it takes the snapshot (see
  * `beginTableSnapshot`). Read from pg_settings because transaction_timeout only exists since
- * Postgres 17. The idle timeout does not run while a cursor is open.
+ * Postgres 17. The idle timeout runs while the last batch of rows is being stored.
  */
 const LIFT_READ_TIMEOUTS =
   "SELECT set_config(name, '0', true) FROM pg_catalog.pg_settings " +
-  "WHERE name IN ('statement_timeout', 'transaction_timeout')";
+  "WHERE name IN ('statement_timeout', 'transaction_timeout', 'idle_in_transaction_session_timeout')";
 
 /**
  * Identity text type parser so `pg` returns raw PostgreSQL wire text strings
