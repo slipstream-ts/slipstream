@@ -334,3 +334,26 @@ it("leaves checkpoints and resumable pages alone when the head needs no folding"
     store.close();
   }
 });
+
+it("folds sparse escaped keys and rebuilds chunks by UTF-8 bytes", () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  try {
+    initStore(store, 4096);
+    const key = '彩"\\🌊';
+    const rows = Array.from({ length: 32 }, (_, i) => {
+      const id = i === 0 ? key : String(i);
+      return change(1n, i, id, "insert", { id, v: "界".repeat(40) });
+    });
+    store.appendBatch(HANDLE, rows, [], "1_31");
+    store.appendBatch(HANDLE, [change(2n, 0, key, "update", { v: "🌊" })], [], "2_0");
+    assert.deepEqual(store.compact(HANDLE), { removedEntries: 1, remainingEntries: 32 });
+    const last = store.readChunk(HANDLE, "1_31", 1).entries[0]!;
+    assert.deepEqual("value" in last && last.value, { id: key, v: "🌊" });
+    const first = store.readChunkRaw(HANDLE, "-1", 100);
+    const bytes = first.rawJsonItems.reduce((n, json) => n + Buffer.byteLength(json) + 1, 0);
+    assert.ok(first.hasMore && bytes >= 4096);
+    assert.ok(bytes - Buffer.byteLength(first.rawJsonItems.at(-1)!) - 1 < 4096);
+  } finally {
+    store.close();
+  }
+});

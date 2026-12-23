@@ -328,9 +328,10 @@ export class PgOutputTransactionAssembler {
           // Under REPLICA IDENTITY FULL ('f'), pgoutput sets flags=1 on ALL columns.
           // Preserve catalog-inspected PK metadata if we already know the true PKs,
           // and default newly added columns to isKey=false.
+          // A known table without any key column has no primary key: taking the flags would
+          // make its whole row a unique key and merge its duplicate rows.
           const hasTruePrevPk =
             prevRel !== undefined &&
-            prevRel.columns.some((pc) => pc.isKey) &&
             (prevRel.columns.length === 1 ||
               !prevRel.columns.every((pc) => pc.isKey));
 

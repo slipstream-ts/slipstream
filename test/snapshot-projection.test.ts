@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { it } from "node:test";
 import { Client } from "pg";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { parseLiveSelect } from "../src/live/pg-ast.ts";
 import { snapshotProjection } from "../src/live/predicate-pushdown.ts";
 import { PostgresSnapshotProvider } from "../src/pg/wire.ts";
@@ -38,7 +38,7 @@ it("reads narrow Postgres snapshots and falls back for incomplete keys", {
     await db.query(`INSERT INTO ${table} VALUES
       (1, 2, 'ok', true, repeat('x',8192)), (2, 3, 'hidden', false, 'other')`);
     let reads = 0;
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       snapshotProvider: {
         async queryTableSnapshot(def) {

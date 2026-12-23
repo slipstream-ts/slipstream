@@ -44,3 +44,20 @@ describe("snapshot worker pool", { skip: !pgAvailable }, () => {
     }
   });
 });
+
+it("captures the WAL insert bound alongside worker snapshot visibility", { skip: !pgAvailable }, async () => {
+  const provider = new WorkerSnapshotProvider({ databaseUrl: PG_URL, poolSize: 1 });
+  try {
+    const snap = await provider.queryTableSnapshot({
+      schema: "pg_catalog", table: "pg_class", where: "oid = 1259", replica: "default",
+    });
+    assert.equal(snap.rows.length, 1);
+    assert.ok(snap.pgSnapshot?.walInsertLsn);
+    assert.ok(snap.pgSnapshot.walInsertLsn >= snap.lsn);
+    const horizon = await provider.getRestoreHorizon();
+    assert.ok(horizon.lsn >= snap.pgSnapshot.walInsertLsn);
+    assert.ok(horizon.xid >= snap.pgSnapshot.xmax);
+  } finally {
+    await provider.close();
+  }
+});

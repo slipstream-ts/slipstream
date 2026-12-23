@@ -10,11 +10,11 @@ import {
   CHUNK_UP_TO_DATE_HEADER,
   SHAPE_HANDLE_HEADER,
   SqliteShapeLogStore,
-  startElectricServer,
+  startServer as startSlipstreamServer,
   type CommittedTransaction,
   type RelationInfo,
   type RowData,
-  type RunningElectricServer,
+  type RunningSlipstreamServer,
   type SnapshotProvider,
   type WalChange,
 } from "../src/index.ts";
@@ -258,9 +258,9 @@ export async function startServer(
   provider: SnapshotProvider,
   /** Keeps live query state in its own SQLite file instead of the shape store's. */
   ivmSqlitePath?: string
-): Promise<{ server: RunningElectricServer; store: SqliteShapeLogStore }> {
+): Promise<{ server: RunningSlipstreamServer; store: SqliteShapeLogStore }> {
   const store = new SqliteShapeLogStore(dbFile);
-  const server = await startElectricServer({
+  const server = await startSlipstreamServer({
     port: 0,
     store,
     snapshotProvider: provider,

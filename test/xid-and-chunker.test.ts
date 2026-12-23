@@ -77,6 +77,14 @@ describe("Upstream Port: Electric.Postgres.Xid & Snapshot Visibility", () => {
     assert.equal(isAfterSnapshot(120, snap), true);
   });
 
+  it("uses snapshot visibility across real wraparound until the WAL insertion bound", () => {
+    const snap = { ...parsePgSnapshot("4294967293:4294967301:4294967294"), walInsertLsn: 20n };
+    assert.equal(isVisibleInSnapshot(0xfffffffe, snap, 15n), false); // in progress
+    assert.equal(isVisibleInSnapshot(3, snap, 20n), true); // visible after wrap
+    assert.equal(isVisibleInSnapshot(5, snap, 20n), false); // xmax
+    assert.equal(isVisibleInSnapshot(3, snap, 21n), false); // later reuse
+  });
+
   it("handles 32-bit XID modular wraparound arithmetic and 64-bit epoch reconstruction", () => {
     // 32-bit wraparound: 0xFFFFFFFE < 5 in modulo 2^32 signed half-space
     assert.equal(isXidLt(0xfffffffen, 5n), true);

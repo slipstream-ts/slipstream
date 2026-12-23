@@ -309,6 +309,13 @@ interface RawBackendFrame {
   payload: Uint8Array;
 }
 
+/**
+ * While received WAL is waiting to be applied, commits are confirmed at most this often:
+ * one status update covers every commit before it. Once nothing is waiting, the last
+ * commit is confirmed at once.
+ */
+const COMMIT_STATUS_INTERVAL_MS = 100;
+
 class CopyBothFrameQueue {
   private pendingChunks: Uint8Array[] = [];
   private pendingBytes = 0;
@@ -472,6 +479,11 @@ class CopyBothFrameQueue {
     }
     this.waiters.length = 0;
     this.waiterHead = 0;
+  }
+
+  /** Whether `nextFrame` has a frame already, so it would not wait for the socket. */
+  hasQueued(): boolean {
+    return this.frameHead < this.frameQueue.length;
   }
 
   nextFrame(): Promise<RawBackendFrame> {
@@ -1003,8 +1015,13 @@ export class PostgresWireClient {
 
     let lastReceivedLsn = options.startLsn ?? 0n;
     let lastAppliedLsn = options.startLsn ?? 0n;
+    let lastStatusAt = Number.NEGATIVE_INFINITY;
+    /** A commit was applied since the last status update. */
+    let commitToConfirm = false;
 
     const sendStandbyStatusUpdate = async (replyRequested = false) => {
+      commitToConfirm = false;
+      lastStatusAt = performance.now();
       if (!this.copyBothSocket || this.copyBothSocket.destroyed) return;
       const statusBuf = new Uint8Array(34);
       const view = new DataView(statusBuf.buffer);
@@ -1108,6 +1125,12 @@ export class PostgresWireClient {
         await beginStop();
       }
       while (true) {
+        if (
+          commitToConfirm &&
+          (!frames.hasQueued() || performance.now() - lastStatusAt >= COMMIT_STATUS_INTERVAL_MS)
+        ) {
+          await sendStandbyStatusUpdate(false);
+        }
         const frame = await frames.nextFrame();
 
         if (frame.type === "d") {
@@ -1143,7 +1166,7 @@ export class PostgresWireClient {
               if (lastAppliedLsn > lastReceivedLsn) {
                 lastReceivedLsn = lastAppliedLsn;
               }
-              await sendStandbyStatusUpdate(false);
+              commitToConfirm = true;
             }
             if (options.signal?.aborted && !copyDoneSent) {
               await beginStop();
@@ -1169,6 +1192,7 @@ export class PostgresWireClient {
           if (copyDoneSent) {
             await sendStandbyStatusUpdate(false).catch(() => {});
           } else {
+            if (commitToConfirm) await sendStandbyStatusUpdate(false);
             await writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
           }
           break;
@@ -1483,6 +1507,8 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   private pool: pg.Pool | null = null;
   private poolReadyPromise: Promise<pg.Pool> | null = null;
   private readonly configuredClients = new WeakSet<pg.PoolClient>();
+  /** How long a snapshot waits for another session's lock on the table before it gives up. */
+  private readonly snapshotLockTimeoutMs: number = 10_000;
   private closed = false;
 
   constructor(
@@ -1659,8 +1685,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
           throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
         }
 
-        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-        const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+        const { lsn, pgSnapshot } = await this.beginTableSnapshot(client, def.schema, def.table);
 
         let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
         let bindParams: unknown[] = [];
@@ -1717,8 +1742,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
 
-      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+      const { lsn, pgSnapshot } = await this.beginTableSnapshot(client, def.schema, def.table);
       const meta = { relation, lsn, pgSnapshot };
 
       let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
@@ -1756,8 +1780,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
 
-      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+      const { lsn, pgSnapshot } = await this.beginTableSnapshot(client, def.schema, def.table);
 
       const baseParams = def.where
         ? buildOrderedParamList(def.params, def.where)
@@ -1820,8 +1843,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         throw new Error(`Relation "${schema}"."${table}" does not exist`);
       }
 
-      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+      const { lsn, pgSnapshot } = await this.beginTableSnapshot(client, schema, table);
 
       let sql = `SELECT * FROM ${quoteIdent(schema)}.${quoteIdent(table)}`;
       if (whereClause) {
@@ -1837,6 +1859,19 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         pgSnapshot: pgSnapshot ?? { xmin: 0n, xmax: 0n, xipList: [] },
         rows,
       };
+    });
+  }
+
+  async getRestoreHorizon(): Promise<{ lsn: bigint; xid: bigint }> {
+    return this.withClient(async (client) => {
+      // Allocate a fresh xid8 *after* reading the insert position. Every
+      // commit through that position must have an earlier transaction ID.
+      const result = await client.query(`
+        WITH position AS MATERIALIZED (SELECT pg_current_wal_insert_lsn() AS lsn)
+        SELECT lsn, pg_current_xact_id()::text AS xid FROM position
+      `);
+      const row = result[0]!.rows[0]!;
+      return { lsn: parseLsn(row.lsn!), xid: BigInt(row.xid!) };
     });
   }
 
@@ -1869,16 +1904,76 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     });
   }
 
+  /**
+   * Opens the `REPEATABLE READ` transaction a table is read in and returns its snapshot,
+   * with the table locked since before the snapshot was taken.
+   *
+   * TRUNCATE is not MVCC-safe: when one commits after the snapshot is taken and before the
+   * table is first read, the table looks empty, although the snapshot says the TRUNCATE is
+   * still to come. Changes in between would then be replayed onto rows that were never read.
+   * `LOCK TABLE` takes no snapshot, so it can go first; reading takes the same lock anyway.
+   */
+  private async beginTableSnapshot(
+    client: PostgresWireClient,
+    schema: string,
+    table: string
+  ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
+    // Without a limit a request on a table that is already published waits for as long as another
+    // session keeps it locked, and holds a connection. 55P03 is answered 503 with Retry-After.
+    const begin = `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '${this.snapshotLockTimeoutMs}ms'`;
+    const name = `${quoteIdent(schema)}.${quoteIdent(table)}`;
+    // Not in one query string with LOCK: when that failed, the pool would not see that a
+    // transaction is open and hand the connection out again without rolling it back.
+    await client.query(begin);
+    try {
+      await client.query(`LOCK TABLE ${name} IN ACCESS SHARE MODE`);
+      return await this.captureSnapshotContext(client);
+    } catch (err) {
+      // A role that may read columns but not the table (`GRANT SELECT (a, b)`) cannot lock it.
+      if (!(err instanceof PostgresQueryError) || err.code !== "42501") throw err;
+    }
+
+    // Then only a statement that already has a snapshot takes the lock. Under the lock, compare
+    // the data files the snapshot knows with the current ones: TRUNCATE gives a table a new one.
+    const relation = quoteLiteral(name);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await client.query("ROLLBACK");
+      await client.query(begin);
+      const context = await this.captureSnapshotContext(client);
+      await client.query(`SELECT 1 FROM ${name} LIMIT 0`);
+      const replaced = await client.query(`
+        WITH RECURSIVE tree(oid) AS (
+          SELECT ${relation}::regclass::oid
+          UNION
+          SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN tree t ON i.inhparent = t.oid
+        )
+        SELECT 1 FROM tree JOIN pg_catalog.pg_class c USING (oid)
+        WHERE c.relkind IN ('r', 'm')
+          AND c.relfilenode IS DISTINCT FROM pg_catalog.pg_relation_filenode(c.oid)
+        LIMIT 1`);
+      if (!replaced[0]?.rows.length) return context;
+    }
+    // As a serialization failure, so that it is answered 503 with Retry-After.
+    throw new PostgresQueryError({
+      C: "40001",
+      M: `Table ${name} was truncated or rewritten during every attempt to read it`,
+    });
+  }
+
   private async captureSnapshotContext(
     client: PostgresWireClient
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     const res = await client.query(
-      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot"
+      // REPEATABLE READ takes its snapshot before evaluating this SELECT.
+      // Asynchronous commits can already be visible ahead of the WAL write
+      // position, so use the insert position as the visibility upper bound.
+      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot, pg_current_wal_insert_lsn() AS insert_lsn"
     );
     const row = res[0]?.rows[0];
     const lsn = parseLsn(row?.lsn ?? "0/0");
     const snapStr = row?.snapshot ?? null;
     const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
+    if (pgSnapshot && row?.insert_lsn) pgSnapshot.walInsertLsn = parseLsn(row.insert_lsn);
     return { lsn, pgSnapshot };
   }
 
@@ -1906,7 +2001,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     table: string
   ): Promise<RelationInfo | null> {
     const relSql = `
-      SELECT c.oid, c.relreplident, c.relkind
+      SELECT c.oid, c.relreplident, c.relkind, c.relpersistence
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = ${quoteLiteral(schema)}
@@ -1918,6 +2013,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     if (!relRow) return null;
 
     const oid = Number(relRow.oid ?? "0");
+    const notSyncable = notSyncableReason(oid, relRow.relpersistence);
     const replChar = relRow.relreplident ?? "d";
     const replicaIdentity =
       replChar === "d" || replChar === "n" || replChar === "f" || replChar === "i"
@@ -1930,6 +2026,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     const colSql = `
       SELECT
         a.attname AS name,
+        a.attnum AS attnum,
         a.atttypid AS type_oid,
         a.atttypmod AS type_mod,
         a.attnotnull AS not_null,
@@ -2006,6 +2103,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         dimensions: dims,
         isBuiltinType,
         ...(dims === 0 && r.typtype === "e" ? { isEnum: true } : {}),
+        ...(r.attnum ? { attnum: Number(r.attnum) } : {}),
       };
       const collation = r.coll_json
         ? collationFromCatalog(r.coll_json, defaultCollation)
@@ -2107,6 +2205,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       children,
       columns,
       ...(defaultCollation ? { defaultCollation } : {}),
+      ...(notSyncable ? { notSyncable } : {}),
       catalogVersion: RELATION_CATALOG_VERSION,
     };
   }
@@ -2230,4 +2329,20 @@ export function collationFromCatalog(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Why Postgres would refuse to publish this table, if it would (`is_publishable_class`):
+ * its changes never reach logical replication, so no shape or live query can follow it.
+ * Objects created by initdb (system catalogs, information_schema) have OIDs below
+ * FirstNormalObjectId (16384).
+ */
+export function notSyncableReason(
+  oid: number,
+  relpersistence: string | null | undefined
+): RelationInfo["notSyncable"] {
+  if (oid > 0 && oid < 16384) return "system";
+  if (relpersistence === "u") return "unlogged";
+  if (relpersistence === "t") return "temporary";
+  return undefined;
 }

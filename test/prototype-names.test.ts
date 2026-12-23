@@ -13,7 +13,7 @@
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/index.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/index.ts";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   CHUNK_UP_TO_DATE_HEADER,
@@ -184,7 +184,7 @@ describe("/v1/query tablePolicies only match tables they name", () => {
   };
 
   it("a table named like an Object.prototype member is refused, not served unfiltered", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -221,7 +221,7 @@ describe("prototype names against Postgres (issue 306)", { skip: !pgAvailable },
   const slotName = `proto_slot_${tag}`;
   const pubName = `proto_pub_${tag}`;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   const sql = async (text: string) => {
     await admin.query(text);
   };
@@ -244,7 +244,7 @@ describe("prototype names against Postgres (issue 306)", { skip: !pgAvailable },
       CREATE TABLE ${S}.d (id int PRIMARY KEY, j jsonb);
       INSERT INTO ${S}.d VALUES (1, '{"a": 1}');
     `);
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

@@ -53,6 +53,7 @@ import type {
 import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
 import { getOwn, setOwn } from "../own-keys.ts";
+import { chargeEvalSteps } from "./eval-limits.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -595,6 +596,10 @@ interface CompilerEnv extends OperatorBackend {
   readonly chargeWork: (units: number) => void;
 }
 
+// PostgreSQL identifiers cannot contain NUL. Keyless shapes carry their
+// original text alongside typed values through SELECT * and subquery moves.
+export const SHAPE_TEXT = "\0shape-text";
+
 export function compileLiveSqlCircuit(options: {
   sql: string;
   params?: readonly unknown[];
@@ -614,6 +619,7 @@ export function compileLiveSqlCircuit(options: {
   let totalMaterializedStateUnits = 0;
 
   const chargeWork = (units: number): void => {
+    if (units > 0) chargeEvalSteps(units);
     if (units <= 0 || maxWorkBudget <= 0) return;
     stepWorkUnits += units;
     if (stepWorkUnits > maxWorkBudget) {
@@ -703,6 +709,12 @@ export function compileLiveSqlCircuit(options: {
 
   const compiled = compileSelectStmt(parsed.stmt, env, true);
 
+  // A keyless shape always selects the entire primary row. Predicates and
+  // joins need typed values, but its output identity is the exact Postgres
+  // text. Consolidate on that text only, including changes like 1.50 → 1.500.
+  const keylessShape = compiled.outputColumns.at(-1)?.name === SHAPE_TEXT;
+  const columns = keylessShape ? compiled.outputColumns.slice(0, -1) : compiled.outputColumns;
+
   // Maintain live consolidated multiset of output tuples (in SQLite when `ivmState` is active, else in-memory Map)
   const activeCounts = new Map<
     string,
@@ -717,8 +729,11 @@ export function compileLiveSqlCircuit(options: {
     output((ms) => {
       const inner = ms.getInner();
       chargeWork(inner.length);
-      for (const [[_corrKey, tuple], delta] of inner) {
+      for (const [[_corrKey, values], delta] of inner) {
         if (delta === 0) continue;
+        const tuple = keylessShape ? values[columns.length] as TupleValues : values;
+        // Each output tuple is also written to the IVM store, in this same slice.
+        chargeEvalSteps(16);
         const tKey = canonicalTupleKey(tuple);
         let prevMult: number;
         let nextMult: number;
@@ -794,9 +809,9 @@ export function compileLiveSqlCircuit(options: {
   }
   lastTickTouched.clear();
 
-  const colNames = compiled.outputColumns.map((c) => c.name);
-  const colIsScalarJson = compiled.outputColumns.map(
-    (c) => c.typeName === "json" || c.typeName === "jsonb"
+  const colNames = columns.map((c) => c.name);
+  const colIsScalarJson = columns.map(
+    (c) => !keylessShape && (c.typeName === "json" || c.typeName === "jsonb")
   );
   const semanticIndices = compiled.semanticKeyIndices;
   const outComparator = compiled.outputComparator;
@@ -823,6 +838,12 @@ export function compileLiveSqlCircuit(options: {
     }
     lastTickTouched.clear();
     return null;
+  }
+
+  // Identical copies share one shape key. Emit only the first insert and last
+  // delete, while retaining full multiplicity in the circuit.
+  function visibleCount(count: number): number {
+    return keylessShape ? Number(count > 0) : Math.max(0, count);
   }
 
   function buildKeyedOutput(): Map<string, KeyedOutputRow> {
@@ -864,7 +885,7 @@ export function compileLiveSqlCircuit(options: {
         });
       } else {
         const baseHash = hashLiveRowKeyShort(entry.tKey);
-        for (let c = 0; c < entry.count; c++) {
+        for (let c = 0, n = visibleCount(entry.count); c < n; c++) {
           mapOut.set(`live/r/${baseHash}#${c}`, {
             row: c === 0 ? rowObj : { ...rowObj },
             sortKey,
@@ -941,7 +962,7 @@ export function compileLiveSqlCircuit(options: {
   return {
     sql: parsed.sql,
     graph,
-    columns: compiled.outputColumns,
+    columns,
     hasOrderBy: Boolean(outComparator),
     // The suffix marks stored logs whose ordered rows carry `sort_key` and not the
     // `op_position` of before #304: state saved without it is rebuilt at restart, and
@@ -1035,8 +1056,8 @@ export function compileLiveSqlCircuit(options: {
       if (!semanticIndices || semanticIndices.length === 0) {
         const ops: IncrementalChangeOp[] = [];
         for (const [tKey, info] of lastTickTouched) {
-          const oldC = Math.max(0, info.startMult);
-          const newC = Math.max(0, info.endMult);
+          const oldC = visibleCount(info.startMult);
+          const newC = visibleCount(info.endMult);
           if (oldC === newC) continue;
           const baseHash = hashLiveRowKeyShort(tKey);
           if (newC < oldC) {
@@ -3892,9 +3913,9 @@ function tryIndexedMembership(
   if (!("SubLink" in where) || !where.SubLink || !left.directBaseTable ||
       !env.ivmBinding?.enableSharedRightJoin || env.ctes.size ||
       env.physicalTableOccurrences.get(left.directBaseTable.tableKey) !== 1) return null;
-  // Shared indexes skip per-shape capture of exact numeric wire values.
+  // Shared indexes omit per-shape numeric and keyless row text.
   const outer = left.directBaseTable.relation;
-  if (outer.columns.some(c => c.typeName === "numeric") ||
+  if (outer.columns.some(c => c.typeName === "numeric" || c.name === SHAPE_TEXT) ||
       outer.schema.includes(".") || outer.table.includes(".")) return null;
 
   // Older handles keep using their persisted set summary until the next

@@ -16,10 +16,10 @@
 export const LIFTOFF_FLAG = "--liftoff-only";
 
 /** Set on the re-executed process so that a refused flag can never cause a loop. */
-export const LIFTOFF_RELAUNCH_MARKER = "ELECTRIC_TS_LIFTOFF_RELAUNCHED";
+export const LIFTOFF_RELAUNCH_MARKER = "SLIPSTREAM_LIFTOFF_RELAUNCHED";
 
-/** `ELECTRIC_LIFTOFF_ONLY=false` (or `0`) keeps V8's default WebAssembly tiering. */
-export const LIFTOFF_OPT_OUT_ENV = "ELECTRIC_LIFTOFF_ONLY";
+/** `SLIPSTREAM_LIFTOFF_ONLY=false` (or `0`) keeps V8's default WebAssembly tiering. */
+export const LIFTOFF_OPT_OUT_ENV = "SLIPSTREAM_LIFTOFF_ONLY";
 
 export type LiftoffPlan =
   | { action: "keep"; reason: "not-node" | "already-set" | "opted-out" | "relaunched" }
@@ -73,7 +73,11 @@ type Execve = (file: string, args?: readonly string[], env?: Record<string, stri
  * Re-executes the current process with `--liftoff-only` when needed. Returns only when the
  * process keeps running as it is (flag already set, opted out, Bun, or re-exec unavailable).
  */
-export function ensureLiftoffOnly(log: (line: string) => void = (line) => console.error(line)): void {
+export function ensureLiftoffOnly(
+  log: (line: string) => void = (line) => console.error(line),
+  /** More environment for the re-executed process, asked for only when there is one. */
+  relaunchEnv: () => Record<string, string> = () => ({})
+): void {
   const execve = (process as unknown as { execve?: Execve }).execve;
   const plan = planLiftoff({
     execPath: process.execPath,
@@ -89,7 +93,7 @@ export function ensureLiftoffOnly(log: (line: string) => void = (line) => consol
   }
   if (plan.action !== "relaunch") return;
   try {
-    execve!.call(process, plan.file, plan.args, plan.env);
+    execve!.call(process, plan.file, plan.args, { ...plan.env, ...relaunchEnv() });
   } catch (err) {
     log(
       JSON.stringify({

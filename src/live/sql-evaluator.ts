@@ -3,6 +3,7 @@
  * and Window Function Evaluator over `libpg-query` AST nodes.
  */
 
+import { createHash } from "node:crypto";
 import type {
   A_Expr,
   FuncCall,
@@ -22,6 +23,8 @@ import {
   trimSpaces,
 } from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
+import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
+import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -128,18 +131,65 @@ export function findColumnIndex(
   return found;
 }
 
-export class RowLayout {
-  public readonly slots: readonly ColumnSlot[];
-  public readonly parent?: RowLayout;
-  private readonly byQualified = new Map<string, number[]>();
-  private readonly byUnqualified = new Map<string, number[]>();
+/** Column positions by name. `RowLayout`s with the same columns share one. */
+interface LayoutNames {
+  readonly byQualified: ReadonlyMap<string, number[]>;
+  readonly byUnqualified: ReadonlyMap<string, number[]>;
   /**
    * The same, keyed by the exact column name. Postgres has already folded unquoted names
    * to lower case, so `"Id"` and `id` are different columns: an exact match wins over one
    * that only differs by case (#118).
    */
-  private readonly byQualifiedExact = new Map<string, number[]>();
-  private readonly byUnqualifiedExact = new Map<string, number[]>();
+  readonly byQualifiedExact: ReadonlyMap<string, number[]>;
+  readonly byUnqualifiedExact: ReadonlyMap<string, number[]>;
+}
+
+/**
+ * Every live query keeps several layouts over the same few tables, and these maps were
+ * almost half of its heap. Held weakly: they go away with the last layout that uses them.
+ */
+const sharedLayoutNames = new Map<string, WeakRef<LayoutNames>>();
+const droppedLayoutNames = new FinalizationRegistry<string>((key) => {
+  if (!sharedLayoutNames.get(key)?.deref()) sharedLayoutNames.delete(key);
+});
+
+function layoutNames(slots: readonly ColumnSlot[]): LayoutNames {
+  const parts: unknown[] = [];
+  for (const slot of slots) {
+    if (slot.internal) continue;
+    parts.push(slot.index, slot.tableAlias, slot.name, !slot.qualifiedOnly && !slot.usingMerged);
+  }
+  const key = createHash("sha256").update(JSON.stringify(parts)).digest("base64");
+  const shared = sharedLayoutNames.get(key)?.deref();
+  if (shared) return shared;
+
+  const byQualified = new Map<string, number[]>();
+  const byUnqualified = new Map<string, number[]>();
+  const byQualifiedExact = new Map<string, number[]>();
+  const byUnqualifiedExact = new Map<string, number[]>();
+  for (const slot of slots) {
+    if (slot.internal) continue;
+    const colLower = slot.name.toLowerCase();
+    if (slot.tableAlias) {
+      const alias = slot.tableAlias.toLowerCase();
+      pushIndex(byQualified, `${alias}.${colLower}`, slot.index);
+      pushIndex(byQualifiedExact, `${alias}.${slot.name}`, slot.index);
+    }
+    if (!slot.qualifiedOnly && !slot.usingMerged) {
+      pushIndex(byUnqualified, colLower, slot.index);
+      pushIndex(byUnqualifiedExact, slot.name, slot.index);
+    }
+  }
+  const names = { byQualified, byUnqualified, byQualifiedExact, byUnqualifiedExact };
+  sharedLayoutNames.set(key, new WeakRef(names));
+  droppedLayoutNames.register(names, key);
+  return names;
+}
+
+export class RowLayout {
+  public readonly slots: readonly ColumnSlot[];
+  public readonly parent?: RowLayout;
+  private readonly names: LayoutNames;
   /** USING columns by exact name, and by lower-cased name as a fallback. */
   private readonly mergedUsingByCol = new Map<string, number>();
   private readonly mergedUsingByColLower = new Map<string, number>();
@@ -160,33 +210,7 @@ export class RowLayout {
       }
     }
 
-    for (const slot of slots) {
-      if (slot.internal) continue;
-      const colLower = slot.name.toLowerCase();
-      if (slot.tableAlias) {
-        const qKey = `${slot.tableAlias.toLowerCase()}.${colLower}`;
-        let qList = this.byQualified.get(qKey);
-        if (!qList) {
-          qList = [];
-          this.byQualified.set(qKey, qList);
-        }
-        qList.push(slot.index);
-        pushIndex(
-          this.byQualifiedExact,
-          `${slot.tableAlias.toLowerCase()}.${slot.name}`,
-          slot.index
-        );
-      }
-      if (!slot.qualifiedOnly && !slot.usingMerged) {
-        let uList = this.byUnqualified.get(colLower);
-        if (!uList) {
-          uList = [];
-          this.byUnqualified.set(colLower, uList);
-        }
-        uList.push(slot.index);
-        pushIndex(this.byUnqualifiedExact, slot.name, slot.index);
-      }
-    }
+    this.names = layoutNames(slots);
   }
 
   public get width(): number {
@@ -209,8 +233,8 @@ export class RowLayout {
     if (qualifier) {
       const qKey = `${qualifier.toLowerCase()}.${colLower}`;
       const hits =
-        this.byQualifiedExact.get(`${qualifier.toLowerCase()}.${colName}`) ??
-        this.byQualified.get(qKey);
+        this.names.byQualifiedExact.get(`${qualifier.toLowerCase()}.${colName}`) ??
+        this.names.byQualified.get(qKey);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
@@ -231,7 +255,7 @@ export class RowLayout {
         };
       }
     } else {
-      const exactHits = this.byUnqualifiedExact.get(colName);
+      const exactHits = this.names.byUnqualifiedExact.get(colName);
       const mergedIdx =
         this.mergedUsingByCol.get(colName) ??
         (exactHits ? undefined : this.mergedUsingByColLower.get(colLower));
@@ -247,7 +271,7 @@ export class RowLayout {
               typeName,
             };
       }
-      const hits = exactHits ?? this.byUnqualified.get(colLower);
+      const hits = exactHits ?? this.names.byUnqualified.get(colLower);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
@@ -683,13 +707,33 @@ export function parsePgTimestampMicros(raw: string): ParsedPgTimestamp | null {
   };
 }
 
+/**
+ * Recently parsed texts. A query compares or casts the same constant for every row, and
+ * parsing it took ten times as long as the comparison. Parsing depends on the text alone and
+ * the result is immutable. The map is emptied when full: it is for a few constants, not for
+ * the values of a column.
+ */
+const parsedTemporalTexts = new Map<string, ParsedPgTimestamp>();
+const MAX_PARSED_TEMPORAL_TEXTS = 256;
+
+function parseTemporalTextCached(raw: string): ParsedPgTimestamp | null {
+  const cached = parsedTemporalTexts.get(raw);
+  if (cached) return cached;
+  const parsed = parsePgTimestampMicros(raw);
+  if (parsed && raw.length <= 64) {
+    if (parsedTemporalTexts.size >= MAX_PARSED_TEMPORAL_TEXTS) parsedTemporalTexts.clear();
+    parsedTemporalTexts.set(raw, parsed);
+  }
+  return parsed;
+}
+
 function extractTemporalMicros(val: unknown): bigint | null {
   if (val instanceof SqlTimestamp) return val.micros;
   if (val instanceof Date) {
     const ms = val.getTime();
     return Number.isNaN(ms) ? null : BigInt(ms) * 1000n;
   }
-  const parsed = parsePgTimestampMicros(String(val));
+  const parsed = parseTemporalTextCached(String(val));
   if (!parsed) {
     throw new LiveSqlValidationError(
       `invalid input syntax for type timestamp: "${String(val)}"`
@@ -986,7 +1030,7 @@ function castScalarType(val: unknown, baseType: string): unknown {
         );
       }
       const rawStr = String(val);
-      const parsed = parsePgTimestampMicros(rawStr);
+      const parsed = parseTemporalTextCached(rawStr);
       if (!parsed) {
         throw new LiveSqlValidationError(
           `invalid input syntax for type ${baseType}: "${rawStr}"`
@@ -1000,7 +1044,13 @@ function castScalarType(val: unknown, baseType: string): unknown {
     case "jsonb": {
       if (val === JSON_NULL) return JSON_NULL;
       if (typeof val === "string") {
-        const parsed: unknown = JSON.parse(val);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(val);
+        } catch {
+          // As Postgres (22P02): the value, not the server, is at fault (#313).
+          throw new LiveSqlValidationError(`invalid input syntax for type ${baseType}`);
+        }
         return parsed === null ? JSON_NULL : parsed;
       }
       return val;
@@ -1034,6 +1084,7 @@ export function evalSqlExpr(
   ctx: EvalContext
 ): unknown {
   if (!node) return null;
+  chargeEvalSteps();
 
   if (ctx.precomputedNodeValues?.has(node)) {
     return ctx.precomputedNodeValues.get(node);
@@ -1403,6 +1454,50 @@ function normalizeComparisonOp(
   }
 }
 
+const IN_SET_MIN_ITEMS = 8;
+
+interface ConstantInList {
+  readonly type: "number" | "string";
+  readonly values: ReadonlySet<unknown>;
+  readonly hasNull: boolean;
+}
+
+/** Keyed by the parsed list, so an entry lives as long as the compiled query. */
+const constantInLists = new WeakMap<readonly Node[], ConstantInList | null>();
+
+/**
+ * The items of a long `x IN (...)` list as a set, when all are literals of one type for which
+ * set membership is the same as `=`: strings, or numbers below 2^53. NULL items are noted
+ * apart. Null for any other list; those are compared item by item, with the coercions of
+ * {@link sqlCompareNonNull}.
+ */
+function constantInList(items: readonly Node[]): ConstantInList | null {
+  const cached = constantInLists.get(items);
+  if (cached !== undefined) return cached;
+  let result: ConstantInList | null = null;
+  const values = new Set<unknown>();
+  let hasNull = false;
+  let type: string | undefined;
+  for (const item of items) {
+    const value = "A_Const" in item && item.A_Const ? decodeAConst(item.A_Const) : undefined;
+    if (value === null) {
+      hasNull = true;
+      continue;
+    }
+    const usable =
+      typeof value === "string" || (typeof value === "number" && Math.abs(value) < 2 ** 53);
+    if (!usable || (type !== undefined && type !== typeof value)) {
+      type = undefined;
+      break;
+    }
+    type = typeof value;
+    values.add(value);
+  }
+  if (type === "number" || type === "string") result = { type, values, hasNull };
+  constantInLists.set(items, result);
+  return result;
+}
+
 function evalAExpr(
   expr: A_Expr,
   tuple: TupleValues,
@@ -1431,6 +1526,17 @@ function evalAExpr(
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
     if (items.length === 0) return isNotIn;
 
+    const constants = items.length >= IN_SET_MIN_ITEMS ? constantInList(items) : null;
+    if (constants) {
+      if (lhs === null || lhs === undefined) return null;
+      if (constants.type === typeof lhs || (constants.type === "number" && typeof lhs === "bigint")) {
+        // No item is beyond 2^53, so a bigint that is equal to one converts exactly, and one
+        // that rounds to 2^53 or more is equal to none.
+        if (constants.values.has(typeof lhs === "bigint" ? Number(lhs) : lhs)) return !isNotIn;
+        return constants.hasNull ? null : isNotIn;
+      }
+    }
+
     let sawNull = false;
     for (const item of items) {
       const rhs = evalSqlExpr(item, tuple, ctx);
@@ -1451,26 +1557,23 @@ function evalAExpr(
     const val = evalSqlExpr(expr.lexpr, tuple, ctx);
     const items =
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
-    let lo = evalSqlExpr(items[0], tuple, ctx);
-    let hi = evalSqlExpr(items[1], tuple, ctx);
+    const lo = evalSqlExpr(items[0], tuple, ctx);
+    const hi = evalSqlExpr(items[1], tuple, ctx);
     const isSym =
       kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
-    if (
-      isSym &&
-      lo !== null &&
-      lo !== undefined &&
-      hi !== null &&
-      hi !== undefined &&
-      sqlCompareNonNull(lo, hi) > 0
-    ) {
-      [lo, hi] = [hi, lo];
+    const within = (low: unknown, high: unknown): boolean | null => {
+      const ge = sqlCompareTriBool(">=", val, low);
+      const le = sqlCompareTriBool("<=", val, high);
+      if (ge === false || le === false) return false;
+      return ge === null || le === null ? null : true;
+    };
+    let between = within(lo, hi);
+    if (isSym && between !== true) {
+      // SYMMETRIC is `within(lo, hi) OR within(hi, lo)`. With a NULL bound the order of
+      // the bounds is unknown, so one false side does not make the whole false.
+      const swapped = within(hi, lo);
+      between = swapped === true ? true : between === null || swapped === null ? null : false;
     }
-    const ge = sqlCompareTriBool(">=", val, lo);
-    const le = sqlCompareTriBool("<=", val, hi);
-    let between: boolean | null;
-    if (ge === false || le === false) between = false;
-    else if (ge === null || le === null) between = null;
-    else between = true;
 
     const negated =
       kind === "AEXPR_NOT_BETWEEN" || kind === "AEXPR_NOT_BETWEEN_SYM";
@@ -1538,7 +1641,51 @@ function evalAExpr(
 
   const l = evalSqlExpr(expr.lexpr, tuple, ctx);
   const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+  if ((opName === "@>" || opName === "<@") && Array.isArray(l) && Array.isArray(r)) {
+    // A NULL array element equals nothing, so an array that has one is contained in no
+    // array. A jsonb array is also held as a JS array, but there null does equal null.
+    const contained = opName === "@>" ? r : l;
+    if (
+      contained.some((item) => item === null || item === undefined) &&
+      (isSqlArrayNode(expr.lexpr, ctx) || isSqlArrayNode(expr.rexpr, ctx))
+    ) {
+      return false;
+    }
+  }
   return evalBinaryOperator(opName, l, r);
+}
+
+/** Whether all non-NULL values are numbers, all are strings, all booleans, or all timestamps. */
+function isOneScalarKind(items: Array<{ val: unknown }>): boolean {
+  let kind: string | undefined;
+  for (const { val } of items) {
+    if (val === null || val === undefined) continue;
+    let own: string = typeof val;
+    if (own === "bigint") own = "number";
+    if (val instanceof SqlTimestamp || val instanceof Date) own = "timestamp";
+    else if (own !== "number" && own !== "string" && own !== "boolean") return false;
+    kind ??= own;
+    if (own !== kind) return false;
+  }
+  return true;
+}
+
+/** Whether an expression is known to be a SQL array (`int[]`), as opposed to a jsonb array. */
+function isSqlArrayNode(node: Node | undefined, ctx: EvalContext): boolean {
+  if (!node) return false;
+  if ("A_ArrayExpr" in node) return true;
+  if ("SubLink" in node) return node.SubLink?.subLinkType === "ARRAY_SUBLINK";
+  if ("TypeCast" in node) return (node.TypeCast?.typeName?.arrayBounds?.length ?? 0) > 0;
+  if ("FuncCall" in node && node.FuncCall) {
+    return extractQualifiedNameLast(node.FuncCall.funcname).toLowerCase() === "array_agg";
+  }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const names = extractStringList(node.ColumnRef.fields);
+    const resolved = ctx.layout.resolve(names[names.length - 2], names[names.length - 1] ?? "");
+    if (resolved.kind !== "local" && resolved.kind !== "outer") return false;
+    return /^_|\[\]$/.test(resolved.typeName ?? "");
+  }
+  return false;
 }
 
 function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
@@ -1553,16 +1700,28 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
 
   switch (op) {
     case "||": {
+      if (Array.isArray(l) || Array.isArray(r)) {
+        chargeBuiltValue(approxValueBytes(l) + approxValueBytes(r), "the || operator");
+      }
       if (Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
       if (Array.isArray(l)) return [...l, r];
       if (Array.isArray(r)) return [l, ...r];
       if (isPlainJsonObject(l) && isPlainJsonObject(r)) {
         // jsonb || jsonb on two objects: the members of both, the right one winning.
+        // Members the right object replaces are not part of the result.
+        let mergedBytes = approxValueBytes(l) + approxValueBytes(r) - 8;
+        for (const k of Object.keys(r)) {
+          if (Object.hasOwn(l, k)) mergedBytes -= k.length + approxValueBytes(l[k]);
+        }
+        chargeBuiltValue(mergedBytes, "the || operator");
         const merged: Record<string, unknown> = { ...l };
         for (const k of Object.keys(r)) setOwn(merged, k, r[k]);
         return merged;
       }
-      return `${operandText(l)}${operandText(r)}`;
+      const ls = operandText(l);
+      const rs = operandText(r);
+      chargeBuiltValue(ls.length + rs.length, "the || operator");
+      return `${ls}${rs}`;
     }
     case "+":
     case "-":
@@ -1586,14 +1745,15 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
     case "!~~*":
       return !matchSqlLike(operandText(l), operandText(r), true);
 
+    // Client patterns never reach `RegExp`: it backtracks without limit (#70).
     case "~":
-      return new RegExp(String(r)).test(String(l));
+      return regexTest(String(l), String(r), false);
     case "!~":
-      return !new RegExp(String(r)).test(String(l));
+      return !regexTest(String(l), String(r), false);
     case "~*":
-      return new RegExp(String(r), "i").test(String(l));
+      return regexTest(String(l), String(r), true);
     case "!~*":
-      return !new RegExp(String(r), "i").test(String(l));
+      return !regexTest(String(l), String(r), true);
 
     // JSON / JSONB extraction & containment operators
     case "->": {
@@ -1674,7 +1834,16 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       }
       const jlText = typeof l === "string" ? l : JSON.stringify(l);
       const jrText = typeof r === "string" ? r : JSON.stringify(r);
-      return pgJsonbContains(jlText, jrText) === true;
+      try {
+        return pgJsonbContains(jlText, jrText) === true;
+      } catch (err) {
+        // A value that is not jsonb (a range, for one: `ir @> 3`). Containment is modelled
+        // for jsonb and arrays only, so the query cannot be answered: 400, not 500 (#313).
+        throw new LiveSqlValidationError(
+          `${err instanceof Error ? err.message : String(err)} ` +
+            "(operator @> in a live query compares jsonb or arrays only)"
+        );
+      }
     }
     case "<@": {
       return evalBinaryOperator("@>", r, l);
@@ -1682,7 +1851,10 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
     case "&&": {
       if (Array.isArray(l) && Array.isArray(r)) {
         const lSet = new Set(l.map(canonicalValueKey));
-        return r.some((item) => lSet.has(canonicalValueKey(item)));
+        // Arrays only (jsonb has no &&): a NULL element overlaps nothing.
+        return r.some(
+          (item) => item !== null && item !== undefined && lSet.has(canonicalValueKey(item))
+        );
       }
       return false;
     }
@@ -1738,15 +1910,34 @@ function operandNumber(v: unknown): number {
   return Number(v);
 }
 
+/** PostgreSQL's numeric holds at most 131072 digits before the decimal point. */
+const NUMERIC_LIMIT = 10n ** 131072n;
+
 function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
+  // int8 shifts keep 64 bits and use the low 6 bits of the count, as PostgreSQL does. An
+  // unbounded BigInt shift would build a number of `r` bits: gigabytes for one row.
+  if (
+    typeof l === "bigint" &&
+    (op === "<<" || op === ">>") &&
+    (typeof r === "bigint" || Number.isInteger(r))
+  ) {
+    const count = BigInt(r as number | bigint) & 63n;
+    return op === "<<" ? BigInt.asIntN(64, l << count) : BigInt.asIntN(64, l) >> count;
+  }
   if (typeof l === "bigint" && typeof r === "bigint") {
     switch (op) {
       case "+":
         return l + r;
       case "-":
         return l - r;
-      case "*":
-        return l * r;
+      case "*": {
+        // Repeated squaring doubles the digits each time, so it needs a bound too.
+        const product = l * r;
+        if (product >= NUMERIC_LIMIT || product <= -NUMERIC_LIMIT) {
+          throw new LiveSqlValidationError("value overflows numeric format");
+        }
+        return product;
+      }
       case "/":
         if (r === 0n) throw new LiveSqlValidationError("division by zero");
         return l / r;
@@ -1759,10 +1950,6 @@ function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
         return l | r;
       case "#":
         return l ^ r;
-      case "<<":
-        return l << r;
-      case ">>":
-        return l >> r;
     }
   }
 
@@ -1842,16 +2029,24 @@ function evalScalarFuncCall(
 
   // Non-strict functions (handle NULL args themselves)
   switch (fnName) {
-    case "concat":
-      return args.map((a) => (a === null || a === undefined ? "" : operandText(a))).join("");
+    case "concat": {
+      const parts = args.map((a) => (a === null || a === undefined ? "" : operandText(a)));
+      chargeBuiltValue(totalLength(parts), "concat()");
+      return parts.join("");
+    }
     case "concat_ws": {
       const sep = args[0];
       if (sep === null || sep === undefined) return null;
-      return args
+      const parts = args
         .slice(1)
         .filter((a) => a !== null && a !== undefined)
-        .map(operandText)
-        .join(operandText(sep));
+        .map(operandText);
+      const sepText = operandText(sep);
+      chargeBuiltValue(
+        totalLength(parts) + sepText.length * Math.max(0, parts.length - 1),
+        "concat_ws()"
+      );
+      return parts.join(sepText);
     }
     case "json_build_object":
     case "jsonb_build_object": {
@@ -1914,8 +2109,14 @@ function evalScalarFuncCall(
     }
     case "substr":
     case "substring": {
-      const chars = [...String(args[0])];
       const start1 = Number(args[1]);
+      if (Number.isNaN(start1) || Number.isNaN(Number(args[2] ?? 0))) {
+        // `substring(s from 'regex')`, `substring(s similar p escape e)`
+        throw new LiveSqlValidationError(
+          `${fnName}() with a pattern is not supported in live queries; give a start position`
+        );
+      }
+      const chars = [...String(args[0])];
       const startIdx = Math.max(0, start1 - 1);
       if (args.length >= 3) {
         const len = Math.max(0, Number(args[2]) + Math.min(0, start1 - 1));
@@ -1935,14 +2136,27 @@ function evalScalarFuncCall(
       if (n > 0) return chars.slice(-n).join("");
       return chars.slice(Math.min(chars.length, -n)).join("");
     }
-    case "replace":
-      return String(args[0]).split(String(args[1])).join(String(args[2]));
+    case "replace": {
+      const source = String(args[0]);
+      const search = String(args[1]);
+      // PostgreSQL returns the string unchanged when it or the search string is empty.
+      if (source.length === 0 || search.length === 0) return source;
+      const parts = source.split(search);
+      const replacement = String(args[2]);
+      chargeBuiltValue(
+        totalLength(parts) + replacement.length * (parts.length - 1),
+        "replace()"
+      );
+      return parts.join(replacement);
+    }
     case "split_part": {
-      const parts = String(args[0]).split(String(args[1]));
+      const delimiter = String(args[1]);
       const idx = Number(args[2]);
       if (idx === 0) {
         throw new LiveSqlValidationError("field position must not be zero");
       }
+      // An empty delimiter does not split: the whole string is the only field.
+      const parts = delimiter === "" ? [String(args[0])] : String(args[0]).split(delimiter);
       const resolved = idx > 0 ? idx - 1 : parts.length + idx;
       return parts[resolved] ?? "";
     }
@@ -1959,44 +2173,35 @@ function evalScalarFuncCall(
       return String(args[0]).startsWith(String(args[1]));
     case "reverse":
       return [...String(args[0])].reverse().join("");
-    case "repeat":
-      return String(args[0]).repeat(Math.max(0, Number(args[1])));
-    case "lpad": {
-      const chars = [...String(args[0])];
-      const len = Math.max(0, Number(args[1]));
-      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
-      if (chars.length >= len) return chars.slice(0, len).join("");
-      if (fillChars.length === 0) return chars.join("");
-      const needed = len - chars.length;
-      const prefix: string[] = [];
-      for (let i = 0; i < needed; i++) {
-        prefix.push(fillChars[i % fillChars.length]!);
-      }
-      return prefix.join("") + chars.join("");
+    case "repeat": {
+      const unit = String(args[0]);
+      const times = Math.max(0, Math.floor(Number(args[1])) || 0);
+      chargeBuiltValue(unit.length * times, "repeat()");
+      return unit.repeat(times);
     }
+    case "lpad":
     case "rpad": {
-      const chars = [...String(args[0])];
-      const len = Math.max(0, Number(args[1]));
-      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
-      if (chars.length >= len) return chars.slice(0, len).join("");
-      if (fillChars.length === 0) return chars.join("");
-      const needed = len - chars.length;
-      const suffix: string[] = [];
-      for (let i = 0; i < needed; i++) {
-        suffix.push(fillChars[i % fillChars.length]!);
+      const len = Math.max(0, Math.floor(Number(args[1])) || 0);
+      const str = String(args[0]);
+      const fill = args.length >= 3 ? String(args[2]) : " ";
+      // PostgreSQL counts code points. Budget the UTF-16 units before repeating.
+      const input = textPrefix(str, len);
+      const needed = len - input.count;
+      if (!needed || !fill) {
+        chargeBuiltValue(input.end, `${fnName}()`);
+        return str.slice(0, input.end);
       }
-      return chars.join("") + suffix.join("");
+      const prefix = textPrefix(fill, needed);
+      const copies = Math.floor(needed / prefix.count);
+      const tail = textPrefix(fill, needed % prefix.count).end;
+      chargeBuiltValue(str.length + copies * prefix.end + tail, `${fnName}()`);
+      const pad = fill.slice(0, prefix.end).repeat(copies) + fill.slice(0, tail);
+      return fnName === "lpad" ? pad + str : str + pad;
     }
     case "regexp_replace": {
-      const s = String(args[0]);
-      const pat = String(args[1]);
-      const rep = String(args[2]);
+      // PostgreSQL semantics: `\1`..`\9` and `\&` in the replacement, flags g i c n m s p w q.
       const flagsRaw = args.length >= 4 ? String(args[3]) : "";
-      let jsFlags = "";
-      if (flagsRaw.includes("g")) jsFlags += "g";
-      if (flagsRaw.includes("i")) jsFlags += "i";
-      if (flagsRaw.includes("m") || flagsRaw.includes("n")) jsFlags += "m";
-      return s.replace(new RegExp(pat, jsFlags), rep);
+      return regexReplace(String(args[0]), String(args[1]), String(args[2]), flagsRaw);
     }
 
     // Math functions
@@ -2124,6 +2329,22 @@ function evalScalarFuncCall(
   }
 }
 
+function textPrefix(s: string, limit: number): { count: number; end: number } {
+  let count = 0, end = 0;
+  for (const ch of s) {
+    if (count === limit) break;
+    count++;
+    end += ch.length;
+  }
+  return { count, end };
+}
+
+function totalLength(parts: readonly string[]): number {
+  let n = 0;
+  for (const p of parts) n += p.length;
+  return n;
+}
+
 // ============================================================================
 // PostgreSQL Aggregate & Window Function Evaluators
 // ============================================================================
@@ -2224,13 +2445,21 @@ export function evaluateAggregateCall(
   if (isDistinct) {
     const seen = new Set<string>();
     const deduped: Array<{ val: unknown; tuple: TupleValues }> = [];
+    const collects = /^(array|json|jsonb|string)_agg$/.test(fnName);
     for (const item of values) {
-      if (item.val === null || item.val === undefined) continue;
+      // The collecting aggregates keep one NULL; the others skip NULLs in any case.
+      if (!collects && (item.val === null || item.val === undefined)) continue;
       const k = canonicalValueKey(item.val);
       if (!seen.has(k)) {
         seen.add(k);
         deduped.push(item);
       }
+    }
+    // PostgreSQL finds duplicates by sorting, so without an ORDER BY of its own the result
+    // is in ascending order, NULL last. jsonb values of several kinds have an order of
+    // their own, which the comparison here does not know: they stay as they came.
+    if (collects && orderNodes.length === 0 && isOneScalarKind(deduped)) {
+      deduped.sort((x, y) => sqlCompareTotalOrder(x.val, y.val));
     }
     values = deduped;
   }
@@ -2325,12 +2554,12 @@ export function evaluateAggregateCall(
     case "jsonb_agg": {
       // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
       if (matchingTuples.length === 0) return null;
-      if (isDistinct) {
-        return values.map((v) => v.val ?? null);
-      }
-      return matchingTuples.map((t) =>
-        firstArg ? (evalSqlExpr(firstArg, t, ctx) ?? null) : null
-      );
+      // `values` holds each matching row's argument (deduplicated under DISTINCT).
+      const items = values.map((v) => v.val ?? null);
+      let bytes = 8;
+      for (const item of items) bytes += approxValueBytes(item);
+      chargeBuiltValue(bytes, `${fnName}()`);
+      return items;
     }
     case "string_agg": {
       const secondArg = argExprs[1];
@@ -2342,6 +2571,7 @@ export function evaluateAggregateCall(
         if (pieces.length > 0) pieces.push(String(sep));
         pieces.push(String(item.val));
       }
+      chargeBuiltValue(totalLength(pieces), "string_agg()");
       return pieces.length === 0 && values.every((v) => v.val === null || v.val === undefined)
         ? null
         : pieces.join("");
@@ -2426,6 +2656,97 @@ const FRAMEOPTION_EXCLUDE_TIES = 0x20000;
  * Evaluates a PostgreSQL window function (`fc` with `WindowDef`) across an ordered
  * partition of tuples `orderedTuples`, returning one computed value per row index `0..N-1`.
  */
+interface RunningAggregate {
+  add(val: unknown): void;
+  result(): unknown;
+}
+
+/**
+ * An aggregate that takes one value at a time, for window frames that only grow. After each
+ * `add`, `result` is what {@link evaluateAggregateCall} returns for the values so far: both
+ * take the values in the same order with the same arithmetic, so float sums are equal to the
+ * last bit too. Null for an aggregate that has no such form here.
+ */
+function createRunningAggregate(fnName: string): RunningAggregate | null {
+  let count = 0;
+  switch (fnName) {
+    case "count":
+      return {
+        add: (val) => {
+          if (val !== null && val !== undefined) count++;
+        },
+        result: () => count,
+      };
+    case "sum": {
+      let bigSum = 0n;
+      let useFloat = false;
+      let floatSum = 0;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          count++;
+          if (!useFloat && typeof val === "bigint") {
+            bigSum += val;
+          } else if (!useFloat && typeof val === "number" && Number.isSafeInteger(val)) {
+            bigSum += BigInt(val);
+          } else {
+            if (!useFloat) {
+              useFloat = true;
+              floatSum = Number(bigSum);
+            }
+            floatSum += Number(val);
+          }
+        },
+        result: () => {
+          if (count === 0) return null;
+          if (useFloat) return floatSum;
+          const asNum = Number(bigSum);
+          return Number.isSafeInteger(asNum) ? asNum : bigSum;
+        },
+      };
+    }
+    case "avg": {
+      let total = 0;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          count++;
+          total += Number(val);
+        },
+        result: () => (count === 0 ? null : total / count),
+      };
+    }
+    case "min":
+    case "max": {
+      const sign = fnName === "min" ? -1 : 1;
+      let best: unknown = null;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          if (best === null || sqlCompareNonNull(val, best) * sign > 0) best = val;
+        },
+        result: () => best,
+      };
+    }
+    case "bool_and":
+    case "every":
+    case "bool_or": {
+      const decisive = fnName === "bool_or";
+      let decided = false;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          count++;
+          if (coerceToBool(val) === decisive) decided = true;
+        },
+        result: () => (count === 0 ? null : decided ? decisive : !decisive),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
 export function evaluateWindowCallForPartition(
   fc: FuncCall,
   winDef: WindowDef,
@@ -2485,12 +2806,17 @@ export function evaluateWindowCallForPartition(
       return Array.from({ length: n }, (_, i) => (peerEnd[i]! + 1) / n);
     case "ntile": {
       const bucketsRaw = evalSqlExpr(args[0], orderedTuples[0]!, ctx);
-      const buckets = Math.max(1, Number(bucketsRaw ?? 1));
+      if (bucketsRaw === null || bucketsRaw === undefined) return new Array<null>(n).fill(null);
+      const buckets = Number(bucketsRaw);
+      if (!(buckets > 0)) {
+        throw new LiveSqlValidationError("argument of ntile must be greater than zero");
+      }
       const base = Math.floor(n / buckets);
       const rem = n % buckets;
       const out = new Array<number>(n);
       let idx = 0;
-      for (let b = 1; b <= buckets; b++) {
+      // Buckets after the last row are empty: a client may ask for any number of them.
+      for (let b = 1; idx < n; b++) {
         const count = base + (b <= rem ? 1 : 0);
         for (let c = 0; c < count && idx < n; c++) {
           out[idx++] = b;
@@ -2528,6 +2854,41 @@ export function evaluateWindowCallForPartition(
   const hasOrder = orderNodes.length > 0;
 
   const out = new Array<unknown>(n);
+
+  // A frame that starts at the first row only ever grows, so one pass over the partition
+  // gives every row its value. Taking each row's frame by itself is quadratic.
+  const excludes =
+    FRAMEOPTION_EXCLUDE_CURRENT_ROW | FRAMEOPTION_EXCLUDE_GROUP | FRAMEOPTION_EXCLUDE_TIES;
+  const endsAtCurrentRow = isNonDefault
+    ? !(frameOpts & FRAMEOPTION_BETWEEN) || (frameOpts & FRAMEOPTION_END_CURRENT_ROW) !== 0
+    : hasOrder;
+  const running =
+    (!isNonDefault || (frameOpts & FRAMEOPTION_START_UNBOUNDED_PRECEDING) !== 0) &&
+    (frameOpts & excludes) === 0 &&
+    (endsAtCurrentRow || !isNonDefault || (frameOpts & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) !== 0) &&
+    !fc.agg_distinct &&
+    !fc.agg_order?.length
+      ? createRunningAggregate(fnName)
+      : null;
+  if (running) {
+    let next = 0;
+    for (let i = 0; i < n; i++) {
+      const end = !endsAtCurrentRow ? n - 1 : isRowsMode ? i : peerEnd[i]!;
+      if (next > end) {
+        // A peer of the previous row has the same frame.
+        out[i] = out[i - 1];
+        continue;
+      }
+      for (; next <= end; next++) {
+        const tuple = orderedTuples[next]!;
+        if (fc.agg_filter && !evalSqlPredicate(fc.agg_filter, tuple, ctx)) continue;
+        running.add(fc.agg_star ? true : args[0] ? evalSqlExpr(args[0], tuple, ctx) : null);
+      }
+      out[i] = running.result();
+    }
+    return out;
+  }
+
   for (let i = 0; i < n; i++) {
     let fStart = 0;
     let fEnd = n - 1;

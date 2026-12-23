@@ -12,8 +12,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import {
   PostgresWireClient,
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/index.ts";
 import { findShapeSubqueryProblems } from "../src/live/shape-subquery-checks.ts";
 import { parseWhereClauseWithSubqueries } from "../src/where/parser.ts";
@@ -160,7 +160,7 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
   const tag = `${Date.now().toString(36)}_sq`;
   const S = `ets_${tag}`;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let hasCitext = false;
 
   const shapeUrl = (table: string, where: string, extra = "") =>
@@ -242,7 +242,7 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
         INSERT INTO "${S}".cc VALUES (1, 'alice'), (2, 'ALICE'), (3, 'Bob');
       `);
     }
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

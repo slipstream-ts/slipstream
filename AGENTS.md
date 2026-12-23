@@ -1,10 +1,10 @@
 # AGENTS.md
 
-`electric-ts` is a zero-runtime-dependency TypeScript/Node 24+ (and Bun) re-implementation of ElectricSQL's v1 HTTP Shape Sync Engine (`WattsBros/electric-ts`).
+Slipstream implements ElectricSQL's v1 HTTP Shape Sync Engine in TypeScript for Node 24+ and Bun (`WattsBros/slipstream-ts`).
 
 ## Product Direction & Non-Negotiables
 - **Performance parity** with upstream Elixir ElectricSQL on **as small a machine as possible** (low RAM/CPU footprint, cheap single-node VPS / tiny containers).
-- **Pure Node direct run** — zero external runtime dependencies (`package.json` `dependencies` stays empty), no build step, and no required Docker or reverse-proxy sidecar to run.
+- **Direct execution** — after installing dependencies, run the TypeScript source on Node 24+ or Bun without a separate build step, Docker, or a reverse proxy.
 - **Zero-downtime deploys** — preserve SQLite shape state/handles/offsets across restarts so clients resume cleanly without `409 must-refetch` storms.
 - **Planned surfaces**: built-in dashboard, provider-specific entrypoints, and deployment scripts.
 

@@ -25,8 +25,8 @@ import {
   type PublishedRelation,
 } from "../src/pg/publication-manager.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -328,7 +328,7 @@ describe("HTTP: tables the server will not publish are a 400 (#110)", { skip: !p
   const slotName = `childtables_slot_${tag}`;
   const publicationName = `childtables_httppub_${tag}`;
   let admin: PostgresWireClient;
-  let electric: RunningElectricServer;
+  let electric: RunningSlipstreamServer;
 
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -338,7 +338,7 @@ describe("HTTP: tables the server will not publish are a 400 (#110)", { skip: !p
     await admin.query(`INSERT INTO "${parent}_kid" VALUES (1, 'a', 'x')`);
     await admin.query(`CREATE TABLE "${parted}" (id int, region text) PARTITION BY LIST (region)`);
     await admin.query(`CREATE TABLE "${parted}_eu" PARTITION OF "${parted}" FOR VALUES IN ('eu')`);
-    electric = await startElectricServer({
+    electric = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

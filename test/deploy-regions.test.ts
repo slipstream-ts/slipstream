@@ -145,8 +145,8 @@ describe("config file region updaters", () => {
     assert.match(updated, /^primary_region = "fra"$/m);
     assert.ok(!updated.includes('primary_region = "iad"'));
 
-    const inserted = updateFlyTomlRegion('app = "electric-ts"\n', "sin");
-    assert.equal(inserted, 'app = "electric-ts"\nprimary_region = "sin"\n');
+    const inserted = updateFlyTomlRegion('app = "slipstream-ts"\n', "sin");
+    assert.equal(inserted, 'app = "slipstream-ts"\nprimary_region = "sin"\n');
   });
 
   it("updates deploy.multiRegionConfig in railway.json", () => {
@@ -180,8 +180,8 @@ describe("config file region updaters", () => {
 describe("deploy.ts interactive region flow", () => {
   const cleanEnv = { ...process.env };
   delete cleanEnv.DATABASE_URL;
-  delete cleanEnv.ELECTRIC_DB_REGION;
-  delete cleanEnv.ELECTRIC_REGION;
+  delete cleanEnv.SLIPSTREAM_DB_REGION;
+  delete cleanEnv.SLIPSTREAM_REGION;
 
   it("auto-detects Neon Frankfurt DB and recommends Render frankfurt", () => {
     const res = spawnSync(

@@ -9,6 +9,7 @@ import {
   scanSync,
   type A_Const,
   type CommonTableExpr,
+  type FuncCall,
   type Node,
   type ParseResult,
   type RangeVar,
@@ -39,6 +40,32 @@ export class LiveSqlValidationError extends Error {
 
 let wasmLoaded = false;
 let wasmLoadPromise: Promise<void> | null = null;
+
+/**
+ * Longest live SQL statement accepted, in UTF-8 bytes. Parsing and planning cost grows
+ * with the statement and runs on the event loop: a 100,000-item `IN` list (600 kB)
+ * held it for seconds (#70). Env: `SLIPSTREAM_LIVE_MAX_SQL_BYTES` (default 256 KiB).
+ */
+export const MAX_LIVE_SQL_BYTES = (() => {
+  const raw = Number(process.env.SLIPSTREAM_LIVE_MAX_SQL_BYTES?.trim() || NaN);
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : 256 * 1024;
+})();
+/** Most parse-tree nodes in one statement. */
+const MAX_LIVE_SQL_NODES = 100_000;
+/** Most entries in one SELECT list, PostgreSQL's own limit (`MaxTupleAttributeNumber`). */
+const MAX_LIVE_SQL_TARGETS = 1_664;
+
+/** Throws a 400 when `sql` is longer than {@link MAX_LIVE_SQL_BYTES}. */
+export function assertLiveSqlLength(sql: string): void {
+  // Each UTF-16 unit is at most 3 UTF-8 bytes, so most statements need no count.
+  if (sql.length * 3 <= MAX_LIVE_SQL_BYTES) return;
+  const bytes = Buffer.byteLength(sql, "utf8");
+  if (bytes > MAX_LIVE_SQL_BYTES) {
+    throw new LiveSqlValidationError(
+      `SQL statement is ${bytes} bytes; the limit is ${MAX_LIVE_SQL_BYTES} (SLIPSTREAM_LIVE_MAX_SQL_BYTES)`
+    );
+  }
+}
 
 /**
  * Initializes the `libpg-query` WebAssembly module once per process.
@@ -170,6 +197,7 @@ export function parseLiveSelectSync(
   if (!trimmed) {
     throw new LiveSqlSyntaxError("SQL query must not be empty");
   }
+  assertLiveSqlLength(trimmed);
 
   let parsed: ParseResult;
   try {
@@ -188,7 +216,7 @@ export function parseLiveSelectSync(
     throw new LiveSqlSyntaxError(msg, pos);
   }
 
-  assertLiveSqlNestingWithinLimit(parsed);
+  assertLiveSqlLimits(parsed);
 
   const stmts = parsed.stmts ?? [];
   if (stmts.length === 0) {
@@ -241,12 +269,12 @@ export function parseLiveSelectSync(
 export const MAX_LIVE_SQL_NESTING_DEPTH = 512;
 
 /**
- * Throws a `LiveSqlValidationError` when the statement nests deeper than
- * `MAX_LIVE_SQL_NESTING_DEPTH`. Iterative, so it cannot overflow the stack itself, and
+ * Check size and SELECT width while resolving CTEs, then bound nesting depth.
+ * Iterative, so it cannot overflow the stack itself, and
  * linear in the size of the tree: each reference links to the one CTE it resolves to,
  * and each subtree's height is computed once.
  */
-function assertLiveSqlNestingWithinLimit(root: ParseResult): void {
+function assertLiveSqlLimits(root: ParseResult): void {
   const limit = MAX_LIVE_SQL_NESTING_DEPTH;
   const tooDeep = (): LiveSqlValidationError =>
     new LiveSqlValidationError(
@@ -260,6 +288,7 @@ function assertLiveSqlNestingWithinLimit(root: ParseResult): void {
   const cteFor = new Map<object, object>();
   const visible = new Map<string, object[]>();
   type Step = { value: unknown } | { leave: string[] };
+  let nodes = 0;
   const steps: Step[] = [{ value: root }];
   while (steps.length > 0) {
     const step = steps.pop()!;
@@ -269,11 +298,21 @@ function assertLiveSqlNestingWithinLimit(root: ParseResult): void {
     }
     const value = step.value;
     if (!value || typeof value !== "object") continue;
+    if (value !== root && ++nodes > MAX_LIVE_SQL_NODES) {
+      throw new LiveSqlValidationError(
+        `SQL statement is too large (more than ${MAX_LIVE_SQL_NODES} parse nodes)`
+      );
+    }
     if (Array.isArray(value)) {
       for (const item of value) steps.push({ value: item });
       continue;
     }
     const rec = value as Record<string, unknown>;
+    if (Array.isArray(rec.targetList) && rec.targetList.length > MAX_LIVE_SQL_TARGETS) {
+      throw new LiveSqlValidationError(
+        `target lists can have at most ${MAX_LIVE_SQL_TARGETS} entries`
+      );
+    }
     const ctes = (rec.withClause as { ctes?: unknown } | undefined)?.ctes;
     if (Array.isArray(ctes)) {
       const names: string[] = [];
@@ -374,6 +413,13 @@ function validateAndCollectSelect(
       "FOR UPDATE / FOR SHARE locking clauses are not allowed in live queries"
     );
   }
+  if (stmt.limitOption === "LIMIT_OPTION_WITH_TIES") {
+    throw new LiveSqlValidationError(
+      "FETCH FIRST ... WITH TIES is not supported in live queries; use LIMIT, or rank() in a subquery"
+    );
+  }
+
+  refuseWholeRowExpressions(stmt);
 
   const nextCtes = new Set(visibleCtes);
   if (stmt.withClause?.ctes) {
@@ -490,6 +536,113 @@ function validateAndCollectSelect(
   }
 }
 
+/** Functions that, given `t.*` as their one argument, answer as PostgreSQL if the row exists. */
+const WHOLE_ROW_JSON_FUNCTIONS: ReadonlySet<string> = new Set([
+  "to_json",
+  "to_jsonb",
+  "json_agg",
+  "jsonb_agg",
+]);
+
+/** As {@link WHOLE_ROW_JSON_FUNCTIONS}, for `t.*` as any of the arguments. */
+const JSON_BUILD_FUNCTIONS: ReadonlySet<string> = new Set([
+  "json_build_object",
+  "jsonb_build_object",
+  "json_build_array",
+  "jsonb_build_array",
+]);
+/**
+ * Refuses `t.*` as a value where the answer can differ from PostgreSQL's. The evaluator holds
+ * the row of an outer join's missing side as an object of NULLs, and PostgreSQL as NULL, so
+ * `to_jsonb(u.*)` and `count(u.*)` over such a table were wrong. Kept: `SELECT t.*`, and
+ * `count`, {@link WHOLE_ROW_JSON_FUNCTIONS} and {@link JSON_BUILD_FUNCTIONS} of a table that no
+ * outer join of the query can leave out. Other uses (`t.* IS NULL`, `t.* = u.*`) follow rules for composite values that
+ * the evaluator does not have.
+ *
+ * Covers this SELECT only: each nested SELECT is validated on its own.
+ */
+function refuseWholeRowExpressions(stmt: SelectStmt): void {
+  const alwaysPresent = new Set<string>();
+  // `FROM t AS p(a, b)`: PostgreSQL's whole row keeps the table's own column names. (That of
+  // a derived table, `(SELECT ...) AS q(a, b)`, does take the names in the alias.)
+  const renamed = new Set<string>();
+  const collect = (node: Node | undefined, optional: boolean): void => {
+    if (!node) return;
+    if ("JoinExpr" in node && node.JoinExpr) {
+      const { jointype, larg, rarg } = node.JoinExpr;
+      collect(larg, optional || jointype === "JOIN_RIGHT" || jointype === "JOIN_FULL");
+      collect(rarg, optional || jointype === "JOIN_LEFT" || jointype === "JOIN_FULL");
+      return;
+    }
+    if (optional) return;
+    const source =
+      "RangeVar" in node
+        ? node.RangeVar
+        : "RangeSubselect" in node
+          ? node.RangeSubselect
+          : undefined;
+    const name = source?.alias?.aliasname ?? (source as RangeVar | undefined)?.relname;
+    if (!name) return;
+    alwaysPresent.add(name);
+    if ("RangeVar" in node && source?.alias?.colnames?.length) renamed.add(name);
+  };
+  for (const item of stmt.fromClause ?? []) collect(item, false);
+
+  const starQualifier = (node: unknown): string | null | undefined => {
+    const fields = (node as { ColumnRef?: { fields?: Node[] } } | undefined)?.ColumnRef?.fields;
+    const last = fields?.[fields.length - 1];
+    if (!fields || !last || !("A_Star" in last)) return undefined;
+    return extractPgString(fields[fields.length - 2]);
+  };
+
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if ("SelectStmt" in node) return;
+    if (starQualifier(node) !== undefined) {
+      throw new LiveSqlValidationError(
+        "a whole row (table.*) inside an expression is supported in live queries only as the argument of " +
+          "count, to_json(b), json(b)_agg or json(b)_build_object/array, for a table that no outer join can leave out; " +
+          "name the columns"
+      );
+    }
+    const call = (node as { FuncCall?: FuncCall }).FuncCall;
+    if (call && JSON_BUILD_FUNCTIONS.has(extractQualifiedNameLast(call.funcname).toLowerCase())) {
+      for (const arg of call.args ?? []) {
+        const name = starQualifier(arg);
+        if (!name || !alwaysPresent.has(name) || renamed.has(name)) visit(arg);
+      }
+      return;
+    }
+    const table = call?.args?.length === 1 ? starQualifier(call.args[0]) : undefined;
+    const fnName = table ? extractQualifiedNameLast(call!.funcname).toLowerCase() : "";
+    if (
+      call &&
+      table &&
+      !call.agg_distinct &&
+      alwaysPresent.has(table) &&
+      (fnName === "count" || (WHOLE_ROW_JSON_FUNCTIONS.has(fnName) && !renamed.has(table)))
+    ) {
+      visit(call.agg_order);
+      visit(call.agg_filter);
+      visit(call.over);
+      return;
+    }
+    for (const value of Object.values(node)) visit(value);
+  };
+
+  for (const target of stmt.targetList ?? []) {
+    const val = (target as { ResTarget?: ResTarget }).ResTarget?.val;
+    if (starQualifier(val) === undefined) visit(target);
+  }
+  for (const [key, value] of Object.entries(stmt)) {
+    if (!["targetList", "withClause", "larg", "rarg"].includes(key)) visit(value);
+  }
+}
+
 function collectFromItem(
   node: Node,
   visibleCtes: ReadonlySet<string>,
@@ -551,6 +704,16 @@ function collectFromItem(
   }
 }
 
+function isTextConstant(node: Node | undefined): boolean {
+  if (!node) return false;
+  if ("A_Const" in node) return node.A_Const !== undefined && "sval" in node.A_Const;
+  if (!("TypeCast" in node) || !node.TypeCast) return false;
+  return (
+    extractQualifiedNameLast(node.TypeCast.typeName?.names) === "text" &&
+    isTextConstant(node.TypeCast.arg)
+  );
+}
+
 function walkExprNode(
   node: unknown,
   visibleCtes: ReadonlySet<string>,
@@ -594,6 +757,13 @@ function walkExprNode(
     if (VOLATILE_FUNCTIONS.has(fnName)) {
       throw new LiveSqlValidationError(
         `Volatile/non-deterministic function "${fnName}()" is not allowed in live queries`
+      );
+    }
+    // A quoted second argument is a pattern to PostgreSQL, even when it is all digits. The
+    // evaluator, which refuses the other patterns, would read it as a start position.
+    if (fnName === "substring" && isTextConstant((rec.FuncCall as FuncCall).args?.[1])) {
+      throw new LiveSqlValidationError(
+        "substring() with a pattern is not supported in live queries; give a start position"
       );
     }
   }
