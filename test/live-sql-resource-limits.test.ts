@@ -419,6 +419,20 @@ describe("the size of an exact number is the size of its digits", () => {
     assert.ok(approxValueBytes(PgNumeric.parse("1.50")!.add(PgNumeric.parse("1")!)) < 64);
   });
 
+  it("counts the zeros a small decimal prints after its decimal point", () => {
+    // One digit of coefficient, a thousand digits of text.
+    const read = PgNumeric.parse("1e-1000")!;
+    const computed = read.add(PgNumeric.parse("0")!);
+    assert.equal(computed.toString().length, 1002);
+    assert.ok(approxValueBytes(read) >= 1000, String(approxValueBytes(read)));
+    assert.ok(approxValueBytes(computed) >= 1000, String(approxValueBytes(computed)));
+    assert.ok(approxValueBytes(PgNumeric.parse(`0.${"0".repeat(999)}1`)!) >= 1000);
+    assert.ok(approxValueBytes([computed, { a: computed }]) >= 2000);
+    // A product adds the scales: 2,000 zeros from two factors of one digit each.
+    assert.ok(approxValueBytes(read.mul(read)) >= 2000);
+    assert.ok(approxValueBytes(PgNumeric.parse("0.05")!) < 64);
+  });
+
   it("counts a wide integer inside a document by its digits, and an int8 as before", () => {
     assert.equal(approxValueBytes(9007199254740993n), 16);
     assert.ok(approxValueBytes(10n ** 50_000n) >= 50_000);
@@ -542,6 +556,9 @@ describe("one /v1/query request cannot take the server down", () => {
     ["string_agg over 100,000 rows", "select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
     ["array_agg over 100,000 rows", "select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
     ["array_agg of computed 60,000-digit decimals", "select array_agg(n + 0) as s from (select repeat('9', 60000)::numeric as n from generate_series(1, 20) g) q", /array_agg\(\) would build/],
+    ["array_agg of 1,100 decimals of 1,000 zeros each", "select array_agg(1e-1000 + 0) as s from generate_series(1, 1100) g", /array_agg\(\) would build/],
+    ["jsonb_agg of 1,100 decimals of 1,000 zeros each", "select jsonb_agg(n * 1) as s from (select 1e-1000::numeric as n from generate_series(1, 1100) g) q", /jsonb_agg\(\) would build/],
+    ["string_agg of 1,100 decimals of 1,000 zeros each", "select length(string_agg((1e-1000 + g)::text, ',')) as n from generate_series(1, 1100) g", /string_agg\(\) would build/],
     ["jsonb_agg of computed 60,000-digit decimals", "select jsonb_agg(n * 1) as s from (select repeat('9', 60000)::numeric as n from generate_series(1, 20) g) q", /jsonb_agg\(\) would build/],
     ["recursive CTE doubling a string", "with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget/],
     // Every form of || is charged before it builds: arrays, bytea and the text of a JSON value.

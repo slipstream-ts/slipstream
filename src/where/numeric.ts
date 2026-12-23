@@ -180,12 +180,13 @@ export class PgNumeric {
   }
 
   /**
-   * About how many decimal digits the value holds, for size limits. A parsed value is not
-   * converted for it, and a computed one is measured in time linear in its length.
+   * About how many decimal digits the value prints, for size limits. A parsed value is not
+   * converted for it, and a computed one is measured in time linear in its length. The scale
+   * counts too: 1e-1000 has a coefficient of one digit and prints a thousand zeros before it.
    */
   get approxDigits(): number {
-    if (this.digits !== undefined) return this.digits.length;
-    return approxBigIntDigits(this.coefValue ?? 0n);
+    const held = this.digits !== undefined ? this.digits.length : approxBigIntDigits(this.coefValue ?? 0n);
+    return Math.max(held, this.scale + 1);
   }
 
   get coef(): bigint {
