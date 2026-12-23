@@ -8,7 +8,7 @@ Connects directly to PostgreSQL logical replication (`wal_level = logical`) over
 
 ## Install
 
-Slipstream is in alpha. The default install follows the current release. If you previously installed `slipstream-ts@alpha`, run the command below to switch to the default.
+Slipstream is in alpha.
 
 ```sh
 npm install slipstream-ts
@@ -26,13 +26,11 @@ const stream = new ShapeStream({
 stream.subscribe(messages => console.log(messages))
 ```
 
-If the app runs on another origin, add its URL to `cors.origins` in `slipstream.config.ts`. A same-origin proxy needs no CORS configuration.
+If the app runs on another origin, add its URL to `cors.origins` in [`slipstream.config.ts`](https://slipstream-ts.com/docs/configuration). A same-origin proxy needs no CORS configuration.
 
 - React 18+ apps can import `useShape` and `useLiveQuery` from `slipstream-ts/react`.
 - Servers can import `startServer` and `defineConfig` from `slipstream-ts/server`.
 - Run `npx slipstream-ts --help` for CLI options. Use `SLIPSTREAM_*` environment variables and `slipstream.config.ts` for access policies, dashboard settings and event hooks.
-
-**Upgrading from 0.1.0-alpha.2 or earlier** — Rename your environment variables and config file before starting the new server. Previous names are ignored. The default replication slot and publication are now `slipstream_slot_default` and `slipstream_publication_default`. To resume an existing stream, set `SLIPSTREAM_REPLICATION_SLOT` and `SLIPSTREAM_PUBLICATION_NAME` to its current names and keep the same storage directory. If you start a fresh stream, retire the unused slot after verifying sync so it stops retaining WAL.
 
 ### Lower peak memory for large sync responses
 
@@ -250,8 +248,6 @@ The dashboard is off by default. Set `dashboard.enabled` to `true` and supply `d
 
 Optional `limits` settings override the corresponding live-query environment defaults. Use `maxQueries` for the total cap and `queriesPerIdentity` for callers identified by an auth hook. Shared-secret callers count only toward the total. Use `idleMs`, `expireMs` and `queryGraceMs` for query lifetime, and `maxEvaluationMs`, `maxValueBytes` and `maxBuiltBytes` for evaluation budgets. Values must be nonnegative whole numbers.
 
-**Migration from alpha.3** — Replace `corsOrigin` or `SLIPSTREAM_CORS_ORIGIN` with `cors.origins`. Replace `dashboardPassword`, `dashboard.secret`, `SLIPSTREAM_DASHBOARD` and `SLIPSTREAM_DASHBOARD_SECRET` with the nested dashboard settings. You can still read an existing secret explicitly with `process.env.SLIPSTREAM_DASHBOARD_SECRET`.
-
 ### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
 
 Point `ShapeStream` (or `useShape`) straight at your Slipstream URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
@@ -348,8 +344,6 @@ Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables 
 | `SLIPSTREAM_LIVE_MAX_VALUE_BYTES` | `1048576` | Estimated size limit for one value built by a live SQL expression (`repeat`, `lpad`, `\|\|`, `string_agg`, ...) |
 | `SLIPSTREAM_LIVE_MAX_BUILT_BYTES` | `67108864` | Total estimated size of values built during one live SQL evaluation step |
 | `SLIPSTREAM_LIVE_MAX_SQL_BYTES` | `262144` | Maximum SQL statement length in UTF-8 bytes |
-
-**Upgrading an existing deployment.** Startup now rejects replication names longer than 63 bytes. If Postgres previously shortened a name, compare the suggested values in the startup error with the existing slot and publication in Postgres. Set `SLIPSTREAM_REPLICATION_SLOT` and `SLIPSTREAM_PUBLICATION_NAME` to the verified names so the server resumes on the same slot.
 
 The evaluation limits use whole numbers. Set either value limit to `0` to disable it. Value sizes are estimates based on JavaScript string lengths and collection contents. They do not cap process memory.
 

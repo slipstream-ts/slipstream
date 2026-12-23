@@ -117,82 +117,18 @@ export default defineConfig({
           type: "heading",
           id: "config-and-defaults",
           level: 2,
-          text: "Configuration & security defaults",
+          text: "Security defaults",
         },
         {
           type: "list",
           items: [
-            "**File discovery**: Auto-loads `slipstream.config.ts` (or `.mts` / `.js` / `.mjs`) from the working directory. Override with `--config <path>` or `SLIPSTREAM_CONFIG=<path>`, or disable with `SLIPSTREAM_CONFIG=false`.",
-            "By default, browsers can read responses only from the same origin. For a separate frontend, add its exact origin (scheme, host and port, without a trailing slash) to `cors.origins`. Leave the array empty for a same-origin proxy. Set `cors.credentials` to `true` for cookies. An explicit `[\"*\"]` allows all origins and cannot be combined with credentials. CORS does not authorize sync requests.",
             "**Private caching**: Authenticated responses default to `Cache-Control: private` so CDNs never mix tenant data.",
             "**Token refresh & handle isolation**: `401`/`403` responses preserve CORS headers for client token refresh, and cross-user `handle` reuse is rejected.",
           ],
         },
         {
-          type: "heading",
-          id: "dashboard-and-events",
-          level: 2,
-          text: "Browser access, dashboard, limits and event webhooks",
-        },
-        {
           type: "paragraph",
-          text: "Add only the options you need to `defineConfig`. Keep your existing sync authorization. The example uses `SLIPSTREAM_SECRET` for sync and requires a separate `DASHBOARD_PASSWORD` environment variable.",
-        },
-        {
-          type: "code",
-          language: "ts",
-          filename: "slipstream.config.ts",
-          code: `import { defineConfig } from "slipstream-ts/server";
-
-export default defineConfig({
-  // Keep your existing authenticate and tables options here.
-  cors: { origins: ["https://app.example.com"], credentials: false },
-  dashboard: { enabled: true, password: process.env.DASHBOARD_PASSWORD },
-  limits: { queriesPerIdentity: 512, maxEvaluationMs: 500 },
-  async onEvent(event) {
-    const url = process.env.OPERATIONS_WEBHOOK;
-    if (!url) return;
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(event),
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!response.ok) throw new Error("Webhook delivery failed");
-  },
-});`,
-        },
-        {
-          type: "paragraph",
-          text: "The server exports `SlipstreamEvent` from `slipstream-ts/server`. Check `event.type` to narrow the TypeScript type. Every event has an ISO `timestamp`. Payloads omit raw errors, credentials, SQL and row data.",
-        },
-        {
-          type: "table",
-          headers: ["Event", "When it fires", "Details"],
-          rows: [
-            ["`memory_pressure`, `disk_pressure`", "A pressure level changes.", "`previousLevel`, `level` (normal, high or critical), `queryCount`, `rssBytes`, `heapUsedBytes` and `memorySource` (cgroup, host, macos, runtime or heap). `availableMemoryBytes` and `availableDiskBytes` come from the admission checks when known. macOS pressure levels have no byte estimate."],
-            ["`replication_disconnected`", "An established replication stream drops.", "One alert per outage. Initial startup and intentional shutdown are excluded."],
-            ["`replication_reconnected`", "Replication resumes after an outage.", "`downtimeMs`. After a storage failure, recovery waits for a successful commit."],
-            ["`replication_lag`", "Unconfirmed WAL reaches 64 MiB or falls back to 16 MiB.", "`level` (high or normal) and `lagBytes`."],
-            ["`storage_error`", "SQLite reports a full disk or an I/O error.", "`source` (request, replication or maintenance). Repeated errors within 10 seconds of each other share one alert."],
-            ["`snapshot_failed`", "An initial snapshot fails during loading or WAL replay.", "`target` (shape or query) and `reason` (storage, wal_buffer or snapshot). At most one alert per 10 seconds."],
-          ],
-        },
-        {
-          type: "paragraph",
-          text: "With `onEvent` enabled, the server checks the active replication slot on the schema check connection (every five seconds by default). `lagBytes` measures the gap between the current PostgreSQL WAL position and the slot’s confirmed flush position. Disabling schema checks also disables lag sampling.",
-        },
-        {
-          type: "paragraph",
-          text: "Use the data for your own metrics, logs or alerts. The server never waits for the returned promise. Keep synchronous work short. Delivery is best effort with no retries. If eight calls are still pending, further notifications are dropped until a call finishes.",
-        },
-        {
-          type: "paragraph",
-          text: "The dashboard is off by default. Set `dashboard.enabled` to `true` and supply `dashboard.password` through your secret manager. Use a nonempty printable ASCII password without surrounding spaces. The sync secret never enables the dashboard. Set `dashboard.path` to change the default `/dashboard` route.",
-        },
-        {
-          type: "paragraph",
-          text: "Optional `limits` settings override the corresponding live-query environment defaults. Use `maxQueries` for the total cap and `queriesPerIdentity` for callers identified by an auth hook. Shared-secret callers count only toward the total. Use `idleMs`, `expireMs` and `queryGraceMs` for query lifetime, and `maxEvaluationMs`, `maxValueBytes` and `maxBuiltBytes` for evaluation budgets. Values must be nonnegative whole numbers.",
+          text: "See [Configuration](/docs/configuration) for browser origins, dashboard access, live query limits and event webhooks.",
         },
         {
           type: "heading",
@@ -315,7 +251,7 @@ export default defineConfig({
         },
         {
           type: "paragraph",
-          text: "Run Slipstream without a `slipstream.config.ts` file (or set `SLIPSTREAM_CONFIG=false`) and provide a strong `SLIPSTREAM_SECRET`. Every request to `/v1/query` and `/v1/shape` will then require `Authorization: Bearer <secret>` or `?secret=<secret>`:",
+          text: "Set a strong `SLIPSTREAM_SECRET` on Slipstream and your proxy. You can still use [Configuration](/docs/configuration) for dashboard access and query limits. Every request to `/v1/query` and `/v1/shape` will then require `Authorization: Bearer <secret>` or `?secret=<secret>`:",
         },
         {
           type: "code",

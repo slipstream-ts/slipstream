@@ -31,7 +31,7 @@ export const REFERENCE_GROUP: DocGroup = {
           rows: [
             [
               "`--config <file>`",
-              "Path to in-process server configuration file (auto-discovers `slipstream.config.ts` if omitted).",
+              "Path to the [server configuration file](/docs/configuration) (auto-discovers `slipstream.config.ts` if omitted).",
             ],
             [
               "`--https`",
@@ -425,7 +425,7 @@ process.on("SIGTERM", async () => {
             ["`secret`", "`undefined`", "Shared secret for `?secret=` / `Bearer` and `DELETE`."],
             ["`cors`", "Same origin", "List exact origins in `origins`. Set `credentials: true` for cookies."],
             ["`dashboard`", "Off", "Set `enabled: true` and supply a dedicated `password`. Optional `path` defaults to `/dashboard`."],
-            ["`limits`", "Live query defaults", "Configure query counts, lifetime and evaluation budgets in [server settings](/docs/integrated-auth#dashboard-and-events)."],
+            ["`limits`", "Live query defaults", "Configure query counts, lifetime and evaluation budgets in [server settings](/docs/configuration#limits)."],
             ["`useSnapshotWorkerPool`", "`true`", "Run initial Postgres snapshots on worker threads."],
             ["`snapshotBatchSize`", "`2000`", "Rows per snapshot batch."],
             ["`livePollTimeoutMs`", "`20000`", "Long-poll timeout before returning `204`."],
