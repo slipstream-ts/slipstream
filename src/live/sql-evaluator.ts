@@ -4755,8 +4755,19 @@ function evalScalarFuncCall(
     }
     case "substr":
     case "substring": {
-      const chars = [...sqlValueToText(args[0])];
       const start1 = toPlainNumber(args[1]);
+      if (
+        (fnName === "substring" && (typeof args[1] === "string" || typeof args[2] === "string")) ||
+        Number.isNaN(start1) ||
+        (args.length >= 3 && Number.isNaN(toPlainNumber(args[2])))
+      ) {
+        // `substring(s from 'regex')`, `substring(s similar p escape e)`. A quoted second
+        // argument is a pattern to Postgres, also when it holds digits.
+        throw new LiveSqlValidationError(
+          `${fnName}() with a pattern is not supported in live queries; give a start position`
+        );
+      }
+      const chars = [...sqlValueToText(args[0])];
       const startIdx = Math.max(0, start1 - 1);
       if (args.length >= 3) {
         const len = Math.max(0, toPlainNumber(args[2]) + Math.min(0, start1 - 1));
@@ -4790,11 +4801,14 @@ function evalScalarFuncCall(
       return parts.join(replacement);
     }
     case "split_part": {
-      const parts = sqlValueToText(args[0]).split(sqlValueToText(args[1]));
+      const delimiter = sqlValueToText(args[1]);
       const idx = toPlainNumber(args[2]);
       if (idx === 0) {
         throw new LiveSqlValidationError("field position must not be zero");
       }
+      // An empty delimiter does not split: the whole string is the only field.
+      const source = sqlValueToText(args[0]);
+      const parts = delimiter === "" ? [source] : source.split(delimiter);
       const resolved = idx > 0 ? idx - 1 : parts.length + idx;
       return parts[resolved] ?? "";
     }
