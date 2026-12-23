@@ -1,6 +1,6 @@
 # Commit & Architecture Changelog (`electric-ts`)
 
-This document records the architecture, upstream parity features, protocol edge cases, and production-hardening changes implemented in `electric-ts` (zero external runtime dependencies, native Node.js 24+ & Bun).
+This document records the architecture, upstream parity features, protocol edge cases, and production-hardening changes implemented in `electric-ts` (Node.js 24+ and Bun).
 
 ---
 

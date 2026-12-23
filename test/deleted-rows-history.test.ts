@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { Shape, ShapeStream } from "../src/client/shape-stream.ts";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import type { PostgresWireClient } from "../src/pg/wire.ts";
 import type { ShapeLogStore } from "../src/storage/interface.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
@@ -95,7 +95,7 @@ interface QueueConfig {
 
 /** An in-process server over two tables kept in memory, written to as the WAL would. */
 class Queue {
-  server!: RunningElectricServer;
+  server!: RunningSlipstreamServer;
   lsn = 100n;
   nextId = 1000;
   readonly db: Record<Table, { rel: RelationInfo; rows: Map<string, RowData> }> = {
@@ -118,7 +118,7 @@ class Queue {
         for (const [id, row] of config.after.db[table].rows) world.db[table].rows.set(id, { ...row });
       }
     }
-    world.server = await startElectricServer({
+    world.server = await startServer({
       listenHttp: false,
       livePollTimeoutMs: 100,
       autoCompactThreshold: config.autoCompactThreshold,
@@ -693,7 +693,7 @@ describe("rows that come and go, against Postgres", { skip: !pgOk }, () => {
       sqlitePath: path.join(dir, "shapes.sqlite"),
       slotName: slot,
       publicationName: pub,
-      env: { ELECTRIC_AUTO_COMPACT_THRESHOLD: String(LIMIT) },
+      env: { SLIPSTREAM_AUTO_COMPACT_THRESHOLD: String(LIMIT) },
     });
     await server.start();
   });

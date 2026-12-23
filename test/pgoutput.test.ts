@@ -50,7 +50,7 @@ describe("pgoutput binary codec & transaction assembler", () => {
         relationOid: 16384,
         newTuple: [
           { kind: "text", value: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" },
-          { kind: "text", value: "Ship electric-ts" },
+          { kind: "text", value: "Ship slipstream-ts" },
           { kind: "text", value: "f" },
           { kind: "text", value: "in_progress" },
           { kind: "text", value: "{sync,postgres}" },
@@ -63,7 +63,7 @@ describe("pgoutput binary codec & transaction assembler", () => {
         oldTupleType: "O",
         oldTuple: [
           { kind: "text", value: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" },
-          { kind: "text", value: "Ship electric-ts" },
+          { kind: "text", value: "Ship slipstream-ts" },
           { kind: "text", value: "f" },
           { kind: "text", value: "in_progress" },
           { kind: "text", value: "{sync,postgres}" },

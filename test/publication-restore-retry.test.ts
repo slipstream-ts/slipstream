@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import type { PublicationManager } from "../src/pg/publication-manager.ts";
 import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
 
@@ -57,9 +57,9 @@ describe("publication restore at startup", () => {
   let handle: string;
 
   before(async () => {
-    dir = mkdtempSync(path.join(tmpdir(), "electric-ts-pubretry-"));
+    dir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-pubretry-"));
     sqlitePath = path.join(dir, "shapes.sqlite");
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       sqlitePath,
       snapshotProvider: provider,
@@ -76,7 +76,7 @@ describe("publication restore at startup", () => {
 
   it("retries a transient failure and registers the persisted shape", async () => {
     const { pm, calls } = fakePublicationManager(2);
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       sqlitePath,
       snapshotProvider: provider,
@@ -94,7 +94,7 @@ describe("publication restore at startup", () => {
     const { pm } = fakePublicationManager(Number.POSITIVE_INFINITY);
     await assert.rejects(
       () =>
-        startElectricServer({
+        startServer({
           listenHttp: false,
           sqlitePath,
           snapshotProvider: provider,
@@ -103,7 +103,7 @@ describe("publication restore at startup", () => {
       /Could not restore publication tables/
     );
     // The file lock was released, so the next start works at once.
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       sqlitePath,
       snapshotProvider: provider,
@@ -113,10 +113,10 @@ describe("publication restore at startup", () => {
   });
 
   it("invalidates a persisted shape when its published table was recreated under a new OID while offline", async () => {
-    const subDir = mkdtempSync(path.join(tmpdir(), "electric-ts-puboid-"));
+    const subDir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-puboid-"));
     const subSqlite = path.join(subDir, "shapes.sqlite");
     try {
-      const s1 = await startElectricServer({
+      const s1 = await startServer({
         listenHttp: false,
         sqlitePath: subSqlite,
         snapshotProvider: provider,
@@ -152,7 +152,7 @@ describe("publication restore at startup", () => {
         async close() {},
       } as unknown as PublicationManager;
 
-      const s2 = await startElectricServer({
+      const s2 = await startServer({
         listenHttp: false,
         sqlitePath: subSqlite,
         snapshotProvider: provider,

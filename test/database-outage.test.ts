@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { duplexPair } from "node:stream";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import {
   PostgresConnectionError,
   PostgresQueryError,
@@ -102,7 +102,7 @@ describe("both routes answer an unreachable database with 503", () => {
 
   for (const [name, failure] of failures) {
     it(name, async () => {
-      const server = await startElectricServer({
+      const server = await startServer({
         listenHttp: false,
         snapshotProvider: {
           getRelationInfo: async () => {
@@ -133,7 +133,7 @@ describe("both routes answer an unreachable database with 503", () => {
   }
 
   it("still answers 400 for a mistake in the query", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         getRelationInfo: async () => relation,
@@ -236,7 +236,7 @@ describe("live Postgres outage behind a proxy", { skip: !pgAvailable }, () => {
   const proxy = new OutageProxy();
   let tls = false;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let tableCount = 0;
 
   before(async () => {
@@ -247,7 +247,7 @@ describe("live Postgres outage behind a proxy", { skip: !pgAvailable }, () => {
     const url = new URL(LIVE_PG_URL);
     url.host = `127.0.0.1:${proxy.port}`;
     if (tls) url.searchParams.set("sslmode", "require");
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: url.toString(),

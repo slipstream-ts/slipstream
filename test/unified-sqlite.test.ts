@@ -11,7 +11,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   SqliteShapeLogStore,
-  startElectricServer,
+  startServer,
   type RelationInfo,
   type RowData,
   type SnapshotProvider,
@@ -63,7 +63,7 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
     let queryHandle: string;
     let queryOffset: string;
 
-    const s1 = await startElectricServer({
+    const s1 = await startServer({
       listenHttp: false,
       sqlitePath: dbPath,
       liveQueryRehydrateMode: "persisted",
@@ -97,7 +97,7 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
     }
 
     // Restart over the exact same single SQLite file -> both shape and stateful IVM query rehydrate cleanly!
-    const s2 = await startElectricServer({
+    const s2 = await startServer({
       listenHttp: false,
       sqlitePath: dbPath,
       liveQueryRehydrateMode: "persisted",
@@ -132,7 +132,7 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
     const dbPath = path.join(dir, "shapes.sqlite");
     const { snapshotProvider } = makeProvider();
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       sqlitePath: dbPath,
       snapshotProvider,
@@ -170,7 +170,7 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
     const dbPath = path.join(dir, "shapes.sqlite");
     const { snapshotProvider } = makeProvider();
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       sqlitePath: dbPath,
       snapshotProvider,

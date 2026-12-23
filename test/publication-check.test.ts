@@ -17,7 +17,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { isPublicationMissingError } from "../src/pg/replication-control.ts";
 import {
   describePublicationProblems,
@@ -112,8 +112,8 @@ describe("inspectPublication", () => {
 describe("isPublicationMissingError", () => {
   it("matches pgoutput's error for our publication only", () => {
     const msg = (name: string) => `ERROR 42704: publication "${name}" does not exist`;
-    assert.equal(isPublicationMissingError(msg("electric_publication"), "electric_publication"), true);
-    assert.equal(isPublicationMissingError(msg("other"), "electric_publication"), false);
+    assert.equal(isPublicationMissingError(msg("slipstream_publication"), "slipstream_publication"), true);
+    assert.equal(isPublicationMissingError(msg("other"), "slipstream_publication"), false);
     assert.equal(isPublicationMissingError(msg('a""b'), 'a"b'), true);
     assert.equal(isPublicationMissingError("replication slot is active", "p"), false);
   });
@@ -279,7 +279,7 @@ describe("PublicationManager.verifyPublication", { skip: !pgAvailable }, () => {
       const repair = await manual.verifyPublication();
       assert.equal(repair.problems.length, 1);
       assert.equal(repair.unrepaired.length, 1);
-      assert.match(repair.unrepaired[0]!, /ELECTRIC_MANUAL_TABLE_PUBLISHING/);
+      assert.match(repair.unrepaired[0]!, /SLIPSTREAM_MANUAL_TABLE_PUBLISHING/);
       assert.deepEqual(repair.stale.map((r) => r.table), ["a"]);
       assert.equal((await state()).pub.pubdelete, "f");
     } finally {
@@ -476,12 +476,12 @@ describe("The publication changed under the running server (#117)", { skip: !pgA
   const holderPub = `${pubName}_holder`;
   const dir = mkdtempSync(path.join(tmpdir(), "ets-pubsrv-"));
   let admin: PostgresWireClient;
-  let server: RunningElectricServer | undefined;
+  let server: RunningSlipstreamServer | undefined;
   const q = (sql: string) => admin.query(sql);
   const shape = (table: string) => `/v1/shape?table=${schema}.${table}`;
 
   const start = async (schemaCheckIntervalMs: number) => {
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
@@ -637,11 +637,11 @@ describe("The publication changed under the running server (#117)", { skip: !pgA
     const missing = `${pubName}_never`;
     const logs = captureLogs();
     const quietSlot = `${slotName}_q`;
-    let s: RunningElectricServer | undefined;
+    let s: RunningSlipstreamServer | undefined;
     try {
       // Nothing manages this publication and it does not exist: once a change is
       // written, Postgres fails the stream on it at every attempt.
-      s = await startElectricServer({
+      s = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: LIVE_PG_URL,
@@ -760,9 +760,9 @@ describe("A publication recreated while the stream is reconnecting (#117)", { sk
 
   it("starts over from a fresh slot when the reset came before the connection was made", { timeout: SERVER_TEST_TIMEOUT_MS }, async () => {
     const proxy = await holdingProxy(LIVE_PG_URL);
-    let server: RunningElectricServer | undefined;
+    let server: RunningSlipstreamServer | undefined;
     try {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: proxy.url,

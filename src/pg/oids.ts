@@ -4,6 +4,7 @@
  */
 
 import type { ColumnSchema, ShapeSchema } from "../types.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 
 export interface PgTypeInfo {
   oid: number;
@@ -261,6 +262,8 @@ export class ParserNullValueError extends Error {
 
 export type ScalarParserFn = (val: string) => unknown;
 
+const parseJsonb: ScalarParserFn = (v) => JSON.parse(v);
+
 export const defaultParser: Record<string, ScalarParserFn> = {
   int2: (v) => Number(v),
   int4: (v) => Number(v),
@@ -269,7 +272,7 @@ export const defaultParser: Record<string, ScalarParserFn> = {
   float4: (v) => Number(v),
   float8: (v) => Number(v),
   json: (v) => JSON.parse(v),
-  jsonb: (v) => JSON.parse(v),
+  jsonb: parseJsonb,
 };
 
 /**
@@ -367,7 +370,7 @@ export function parsePgArrayLiteral(
   input: string,
   elementTypeName = "text"
 ): unknown[] {
-  const elemParser = defaultParser[elementTypeName];
+  const elemParser = getOwn(defaultParser, elementTypeName);
   return pgArrayParser(input, (val) => {
     if (val === null) return null;
     return elemParser ? elemParser(val) : val;
@@ -383,6 +386,10 @@ export class MessageParser {
 
   constructor(customParsers?: Record<string, ScalarParserFn>) {
     this.parsers = { ...defaultParser, ...(customParsers ?? {}) };
+  }
+
+  get usesDefaultJsonbParser(): boolean {
+    return this.parsers.jsonb === parseJsonb;
   }
 
   parse<T = unknown>(jsonText: string, schema: ShapeSchema): T {
@@ -405,9 +412,9 @@ export class MessageParser {
   ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     for (const [colName, rawVal] of Object.entries(row)) {
-      const colInfo = schema[colName];
+      const colInfo = getOwn(schema, colName);
       if (!colInfo) {
-        out[colName] = rawVal;
+        setOwn(out, colName, rawVal);
         continue;
       }
       const isNullable = !(colInfo.not_null ?? false);
@@ -415,20 +422,22 @@ export class MessageParser {
         if (!isNullable) {
           throw new ParserNullValueError(colName);
         }
-        out[colName] = null;
+        setOwn(out, colName, null);
         continue;
       }
       if (typeof rawVal !== "string") {
-        out[colName] = rawVal;
+        setOwn(out, colName, rawVal);
         continue;
       }
-      const scalarParser = this.parsers[colInfo.type] ?? ((v: string) => v);
+      const scalarParser = getOwn(this.parsers, colInfo.type) ?? ((v: string) => v);
       if (colInfo.dims && colInfo.dims > 0) {
-        out[colName] = pgArrayParser(rawVal, (elem) =>
-          elem === null ? null : scalarParser(elem)
+        setOwn(
+          out,
+          colName,
+          pgArrayParser(rawVal, (elem) => (elem === null ? null : scalarParser(elem)))
         );
       } else {
-        out[colName] = scalarParser(rawVal);
+        setOwn(out, colName, scalarParser(rawVal));
       }
     }
     return out;

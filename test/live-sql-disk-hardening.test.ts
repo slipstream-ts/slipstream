@@ -18,7 +18,7 @@ import {
   LiveQueryManager,
   SHAPE_HANDLE_HEADER,
   SqliteShapeLogStore,
-  startElectricServer,
+  startServer,
   type RelationInfo,
   type RowData,
   type SnapshotProvider,
@@ -41,7 +41,7 @@ const metricsRel: RelationInfo = {
 describe("Live SQL Disk & Write-Amplification Hardening", () => {
   it("auto-compacts ShapeLogStore history with hysteresis and enforces 409 must-refetch on purged tombstone offsets", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-ts-live-compact-")
+      path.join(os.tmpdir(), "slipstream-ts-live-compact-")
     );
     const dbPath = path.join(tmpDir, "shapes.db");
     const store = new SqliteShapeLogStore(dbPath);
@@ -60,7 +60,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       },
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       snapshotProvider,
@@ -180,7 +180,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
 
   it("evicts abandoned queries completely from ShapeLogStore on disk while protecting active waiters and issuing 409 on late reconnect", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-ts-live-evict-")
+      path.join(os.tmpdir(), "slipstream-ts-live-evict-")
     );
     const dbPath = path.join(tmpDir, "shapes.db");
     const store = new SqliteShapeLogStore(dbPath);
@@ -205,7 +205,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       },
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       snapshotProvider,
@@ -439,7 +439,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
 
   it("scales automatic compaction hysteresis geometrically with retained log cardinality (O(1) amortized cost)", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-ts-live-geom-compact-")
+      path.join(os.tmpdir(), "slipstream-ts-live-geom-compact-")
     );
     const dbPath = path.join(tmpDir, "shapes.db");
     const store = new SqliteShapeLogStore(dbPath);
@@ -558,7 +558,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
   it("recovers atomically across SQLite restarts if a process crashes mid-way through compact(..., { purgeTombstones: true })", async () => {
     for (const crashPoint of ["after-delete-target", "mid-target-batches"] as const) {
       const tmpDir = fs.mkdtempSync(
-        path.join(os.tmpdir(), `electric-ts-purge-crash-${crashPoint}-`)
+        path.join(os.tmpdir(), `slipstream-ts-purge-crash-${crashPoint}-`)
       );
       const dbPath = path.join(tmpDir, "shapes.db");
 
@@ -677,7 +677,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       };
 
       const store2 = new SqliteShapeLogStore(dbPath);
-      const server2 = await startElectricServer({
+      const server2 = await startServer({
         port: 0,
         store: store2,
         snapshotProvider: failingSnapshotProvider,
@@ -751,7 +751,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       },
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       listenHttp: false,
       snapshotProvider,

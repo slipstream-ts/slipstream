@@ -9,6 +9,7 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { preparePrivateDatabaseFile } from "./private-file.ts";
 import { SqliteTransactionLostError } from "./errors.ts";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
@@ -119,6 +120,8 @@ function foldChange(
 }
 
 const SQLITE_INF_OP = Number.MAX_SAFE_INTEGER;
+/** `replication_meta` key of a shape's rebuilding mark; see `ShapeLogStore.setShapeRebuilding`. */
+const REBUILDING_KEY_PREFIX = "rebuilding:";
 
 function encodeSortableTx(txOffset: bigint): string {
   return txOffset.toString(10).padStart(20, "0");
@@ -260,6 +263,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.filename = filename;
+    preparePrivateDatabaseFile(filename);
     this.db = new DatabaseSync(filename);
     const cacheKib = Math.round((options.cacheSizeMb ?? 64) * 1024);
     const mmapBytes = Math.round((options.mmapSizeMb ?? 256) * 1024 * 1024);
@@ -287,7 +291,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         const msg = err instanceof Error ? err.message : String(err);
         if (/locked|busy/i.test(msg)) {
           throw new Error(
-            `SQLite file "${filename}" is still in use by another electric-ts process ` +
+            `SQLite file "${filename}" is still in use by another slipstream-ts process ` +
               `(waited ${lockTimeoutMs} ms for it to stop)`
           );
         }
@@ -522,11 +526,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         WHERE handle = ?
           AND operation IN ('insert', 'update', 'delete')
           AND (tx_sort, op_offset, seq) <= (?, ?, ?)
+          AND (? OR row_key IN (SELECT value FROM json_each(?)))
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
+      // Read encoded byte lengths without loading overflow pages for wide JSON.
       scanLogSizesForChunks: this.db.prepare(`
         SELECT tx_sort, op_offset, offset_str,
-          length(CAST(message_json AS BLOB)) AS bytes
+          octet_length(message_json) AS bytes
         FROM shape_log
         WHERE handle = ?
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
@@ -593,6 +599,14 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         `ALTER TABLE shapes ADD COLUMN chunk_bytes_threshold INTEGER`
       );
     }
+    // A rebuilding mark without a shape: the process stopped while a query whose rows
+    // are only stored at the end of its first snapshot was loading. Nothing refers to it.
+    this.db
+      .prepare(
+        `DELETE FROM replication_meta
+          WHERE key LIKE ? AND substr(key, ?) NOT IN (SELECT handle FROM shapes)`
+      )
+      .run(`${REBUILDING_KEY_PREFIX}%`, REBUILDING_KEY_PREFIX.length + 1);
   }
 
   /**
@@ -824,6 +838,22 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     } else {
       this.stmts.setPendingDependencyFlush.run(JSON.stringify(handles));
     }
+  }
+
+  setShapeRebuilding(handle: string, rebuilding: boolean): void {
+    // Through `withWriteTx`, so that inside a store transaction or lazy batch the mark
+    // commits or rolls back with the writes around it.
+    this.withWriteTx(() => {
+      if (rebuilding) {
+        this.stmts.setMetaValue.run(REBUILDING_KEY_PREFIX + handle, "1");
+      } else {
+        this.stmts.deleteMetaValue.run(REBUILDING_KEY_PREFIX + handle);
+      }
+    });
+  }
+
+  isShapeRebuilding(handle: string): boolean {
+    return this.stmts.getMetaValue.get(REBUILDING_KEY_PREFIX + handle) !== undefined;
   }
 
   initShape(meta: StoredShapeMeta): void {
@@ -1447,6 +1477,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     // Singleton inserts already have their final form, as do singleton
     // deletes unless this compaction explicitly purges tombstones.
     const pendingCounts = new Map<string, number>();
+    let keyChars = 0;
     for (const r of this.stmts.selectCompactCandidateKeys.iterate(
       handle,
       boundTx,
@@ -1455,6 +1486,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       purgeTombstones ? 1 : 0
     ) as Iterable<{ row_key: string; cnt: number }>) {
       pendingCounts.set(r.row_key, Number(r.cnt));
+      keyChars += r.row_key.length + 3;
+    }
+
+    // With no entries to fold the log and its chunk boundaries are unchanged.
+    // Explicit purges must still advance the minimum resumable offset.
+    if (!purgeTombstones && pendingCounts.size === 0) {
+      return { removedEntries: 0, remainingEntries: total };
     }
 
     // Fold as the cursor advances. Keep one value per unfinished key, even
@@ -1464,8 +1502,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const compacted = new Map<number, { operation: StoredEntryOperation; json: string }>();
     if (pendingCounts.size > 0) {
       const open = new Map<string, ChangeMessage>();
+      // For sparse changes let SQLite skip unrelated JSON before it crosses
+      // into JS. Bound the key list and keep dense folds on the plain scan.
+      const sparse = pendingCounts.size * 8 < compactCount && keyChars <= 64 * 1024;
       for (const r of this.stmts.scanHeadForCompact.iterate(
-        handle, boundTx, boundOp, boundSeq
+        handle, boundTx, boundOp, boundSeq,
+        sparse ? 0 : 1, sparse ? JSON.stringify([...pendingCounts.keys()]) : null
       ) as Iterable<{
         seq: number;
         row_key: string;
@@ -1590,6 +1632,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.stmts.deleteChunksByHandle.run(handle);
       this.stmts.deleteRowsByHandle.run(handle);
       this.stmts.deleteShapeByHandle.run(handle);
+      this.stmts.deleteMetaValue.run(REBUILDING_KEY_PREFIX + handle);
     });
     this.metaCache.delete(handle);
     this.checkpointsCache.delete(handle);
