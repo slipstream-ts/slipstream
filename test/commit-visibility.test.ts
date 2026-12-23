@@ -413,6 +413,29 @@ describe("snapshots wait for replicated commits (live Postgres)", { skip: !pgAva
     }
   });
 
+  it("snapshots that queue for a worker wait too", async () => {
+    // One worker runs four requests at once; the other two wait in the provider's queue.
+    const provider = new WorkerSnapshotProvider({ databaseUrl: LIVE_PG_URL, poolSize: 1 });
+    try {
+      const { session, xid } = await openWriter(135);
+      provider.noteReplicatedCommit(xid);
+      const all = Promise.all(
+        Array.from({ length: 6 }, () => provider.queryTableSnapshot(def))
+      );
+      const state = settled(all);
+      await sleep(200);
+      assert.equal(state.done(), false, "a snapshot was returned while the commit was invisible");
+      await session.query("COMMIT");
+      for (const snapshot of await all) {
+        assert.deepEqual(ids(snapshot.rows), [1, 2, 100, 110, 130, 135, 140]);
+      }
+      assert.equal(provider.commitVisibility.requirement(), undefined);
+    } finally {
+      await provider.close();
+      await admin.query(`DELETE FROM "${table}" WHERE id = 135`);
+    }
+  });
+
   it("forgets finished commits by asking Postgres when none of its snapshots did", async () => {
     const provider = new PostgresSnapshotProvider(LIVE_PG_URL);
     try {
