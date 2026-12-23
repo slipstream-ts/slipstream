@@ -120,6 +120,25 @@ for (const [name, use] of Object.entries(sources)) {
       all.unmount();
       selected.unmount();
     });
+
+    it("an inline selector with isEqual keeps its result when the parent renders again", async () => {
+      const { push, fetchClient } = fakeServer();
+      let minimum = 0;
+      const component = mount((hooks) => use(hooks, {
+        fetchClient,
+        selector: (snapshot: any) => snapshot.rows.map((row: any) => row.id).filter((id: number) => id > minimum),
+        isEqual: (a: number[], b: number[]) => a.join() === b.join(),
+      }));
+      await push(change(1, "insert", "one"), change(2, "insert", "two"));
+      const before = component.last();
+      assert.deepEqual(before, [1, 2]);
+      assert.equal(component.render(), before);
+      assert.equal(component.render(), before);
+      // The new selector is used, not the one from the first render.
+      minimum = 1;
+      assert.deepEqual(component.render(), [2]);
+      component.unmount();
+    });
   });
 }
 
