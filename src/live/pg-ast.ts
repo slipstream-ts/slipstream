@@ -9,6 +9,7 @@ import {
   scanSync,
   type A_Const,
   type CommonTableExpr,
+  type FuncCall,
   type Node,
   type ParseResult,
   type RangeVar,
@@ -418,6 +419,8 @@ function validateAndCollectSelect(
     );
   }
 
+  refuseWholeRowExpressions(stmt);
+
   const nextCtes = new Set(visibleCtes);
   if (stmt.withClause?.ctes) {
     const isRecursive = Boolean(stmt.withClause.recursive);
@@ -530,6 +533,78 @@ function validateAndCollectSelect(
   }
   if (stmt.limitOffset) {
     walkExprNode(stmt.limitOffset, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+  }
+}
+
+/**
+ * Refuses `t.*` as a value (`to_jsonb(t.*)`, `t.* IS NULL`). The evaluator holds the row of
+ * an outer join's missing side as an object of NULLs, and PostgreSQL as NULL, so such an
+ * expression got a different answer. Kept: `SELECT t.*`, and `count(t.*)` over a table that
+ * no outer join of the query can leave out, which counts every row.
+ *
+ * Covers this SELECT only: each nested SELECT is validated on its own.
+ */
+function refuseWholeRowExpressions(stmt: SelectStmt): void {
+  const alwaysPresent = new Set<string>();
+  const collect = (node: Node | undefined, optional: boolean): void => {
+    if (!node) return;
+    if ("JoinExpr" in node && node.JoinExpr) {
+      const { jointype, larg, rarg } = node.JoinExpr;
+      collect(larg, optional || jointype === "JOIN_RIGHT" || jointype === "JOIN_FULL");
+      collect(rarg, optional || jointype === "JOIN_LEFT" || jointype === "JOIN_FULL");
+      return;
+    }
+    if (optional) return;
+    const name =
+      "RangeVar" in node
+        ? (node.RangeVar?.alias?.aliasname ?? node.RangeVar?.relname)
+        : "RangeSubselect" in node
+          ? node.RangeSubselect?.alias?.aliasname
+          : undefined;
+    if (name) alwaysPresent.add(name);
+  };
+  for (const item of stmt.fromClause ?? []) collect(item, false);
+
+  const starQualifier = (node: unknown): string | null | undefined => {
+    const fields = (node as { ColumnRef?: { fields?: Node[] } } | undefined)?.ColumnRef?.fields;
+    const last = fields?.[fields.length - 1];
+    if (!fields || !last || !("A_Star" in last)) return undefined;
+    return extractPgString(fields[fields.length - 2]);
+  };
+
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if ("SelectStmt" in node) return;
+    if (starQualifier(node) !== undefined) {
+      throw new LiveSqlValidationError(
+        "a whole row (table.*) is not supported inside an expression in live queries; name the columns"
+      );
+    }
+    const call = (node as { FuncCall?: FuncCall }).FuncCall;
+    if (
+      call?.args?.length === 1 &&
+      !call.agg_distinct &&
+      !call.agg_order?.length &&
+      extractQualifiedNameLast(call.funcname).toLowerCase() === "count" &&
+      alwaysPresent.has(starQualifier(call.args[0]) ?? "")
+    ) {
+      visit(call.agg_filter);
+      visit(call.over);
+      return;
+    }
+    for (const value of Object.values(node)) visit(value);
+  };
+
+  for (const target of stmt.targetList ?? []) {
+    const val = (target as { ResTarget?: ResTarget }).ResTarget?.val;
+    if (starQualifier(val) === undefined) visit(target);
+  }
+  for (const [key, value] of Object.entries(stmt)) {
+    if (!["targetList", "withClause", "larg", "rarg"].includes(key)) visit(value);
   }
 }
 
