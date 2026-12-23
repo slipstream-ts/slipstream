@@ -224,6 +224,13 @@ export interface SqliteStoreOptions {
   lockTimeoutMs?: number;
 }
 
+/**
+ * What the WAL file is cut back to once a checkpoint has emptied it: what 4000 pages
+ * (`wal_autocheckpoint`) take. Without it the file keeps the size of the largest
+ * transaction, such as a compaction, until the process stops.
+ */
+export const WAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024;
+
 export interface SharedSqliteDatabase {
   readonly db: DatabaseSync;
   readonly filename: string;
@@ -310,6 +317,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       PRAGMA cache_size = -${cacheKib};
       PRAGMA mmap_size = ${mmapBytes};
       PRAGMA wal_autocheckpoint = 4000;
+      PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};
 
       CREATE TABLE IF NOT EXISTS replication_meta (
         key TEXT PRIMARY KEY,

@@ -19,7 +19,7 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
+import { WAL_SIZE_LIMIT_BYTES, type SharedSqliteDatabase } from "../storage/sqlite.ts";
 import { IdleVacuum } from "../storage/idle-vacuum.ts";
 import { preparePrivateDatabaseFile } from "../storage/private-file.ts";
 import {
@@ -846,6 +846,7 @@ export class SqliteIvmStateStore {
         PRAGMA cache_size = -${cacheKib};
         PRAGMA mmap_size = ${mmapBytes};
         PRAGMA wal_autocheckpoint = 4000;
+        PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};
       `);
     } else {
       this.filename = filenameOrShared.filename;
