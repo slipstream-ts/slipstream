@@ -706,7 +706,8 @@ export async function startServer(
     if (initialConnectPromise) {
       await Promise.race([
         initialConnectPromise,
-        sleepWithAbort(initialConnectTimeoutMs, abortController.signal),
+        // Ref'd for the same reason as the listening path below.
+        sleepWithAbort(initialConnectTimeoutMs, abortController.signal, true),
       ]);
     }
     return {
@@ -2547,7 +2548,7 @@ export function replicationErrorHint(err: unknown): string | undefined {
   if (/\(53400\)/.test(msg) && /replication slots/i.test(msg)) {
     return "No free replication slots: raise max_replication_slots or drop unused slots.";
   }
-  if (/self[- ]signed|unable to verify|altnames|UNABLE_TO_GET_ISSUER_CERT/i.test(msg)) {
+  if (/self[- ]signed|unable to verify|unable to get (local )?issuer certificate|altnames|UNABLE_TO_GET_ISSUER_CERT/i.test(msg)) {
     return "TLS verification failed: pass the provider's CA with sslrootcert=/path/ca.pem (or sslmode=require to skip verification).";
   }
   return undefined;

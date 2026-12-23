@@ -52,7 +52,7 @@ function issue(name: string, san: string): { key: string; cert: string } {
 /** Accepts SSLRequest, upgrades to TLS, answers the startup with AuthOk + ReadyForQuery. */
 async function mockTlsPostgres(
   creds: { key: string; cert: string },
-  opts: { requestCert?: boolean; maxVersion?: tls.SecureVersion } = {}
+  opts: { requestCert?: boolean; maxVersion?: tls.SecureVersion; authReply?: Buffer } = {}
 ): Promise<{
   port: number;
   close: () => Promise<void>;
@@ -79,7 +79,8 @@ async function mockTlsPostgres(
         });
         t.once("data", () => {
           t.write(
-            Buffer.concat([frame("R", Buffer.from([0, 0, 0, 0])), frame("Z", Buffer.from("I"))])
+            opts.authReply ??
+              Buffer.concat([frame("R", Buffer.from([0, 0, 0, 0])), frame("Z", Buffer.from("I"))])
           );
         });
         sock.resume();
@@ -317,6 +318,68 @@ describe("Postgres TLS verification modes", () => {
       await assert.rejects(connect(`${url}&ssl_min_protocol_version=TLSv1.3`));
     } finally {
       await pg.close();
+    }
+  });
+
+  it("uses TLS for sslrootcert or a protocol version given without sslmode", async () => {
+    const pg = await mockTlsPostgres(ipCert);
+    try {
+      const base = `postgresql://u:p@127.0.0.1:${pg.port}/db`;
+      // connect() asserts the connection is TLS.
+      await connect(`${base}?sslrootcert=${encodeURIComponent(caPath)}`);
+      await connect(`${base}?ssl_min_protocol_version=TLSv1.2`);
+      await assert.rejects(
+        connect(`${base}?sslrootcert=${encodeURIComponent(otherCaPath)}`),
+        /self[- ]signed|unable to verify|certificate/i
+      );
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("channel_binding=require refuses logins without SCRAM-SHA-256-PLUS", async () => {
+    // A server that skips authentication ("none").
+    let pg = await mockTlsPostgres(ipCert);
+    try {
+      await assert.rejects(
+        connect(`postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=require&channel_binding=require`),
+        /channel_binding=require.*"none"/
+      );
+      await connect(`postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=require&channel_binding=prefer`);
+    } finally {
+      await pg.close();
+    }
+    // A server that offers SCRAM without channel binding.
+    const mechanisms = Buffer.from("SCRAM-SHA-256\0\0");
+    const sasl = Buffer.concat([Buffer.from([0, 0, 0, 10]), mechanisms]);
+    pg = await mockTlsPostgres(ipCert, { authReply: frame("R", sasl) });
+    try {
+      await assert.rejects(
+        connect(`postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=require&channel_binding=require`),
+        /does not offer SCRAM-SHA-256-PLUS/
+      );
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("sslrootcert=system refuses an empty OS certificate store", () => {
+    const mod = tls as { getCACertificates?: (type?: string) => string[] };
+    const original = mod.getCACertificates;
+    if (!original) return;
+    try {
+      mod.getCACertificates = (type?: string) => (type === "system" ? [] : original(type));
+    } catch {
+      return; // read-only binding in this runtime
+    }
+    try {
+      if (mod.getCACertificates("system").length !== 0) return;
+      assert.throws(
+        () => buildPgSslOption(parsePostgresUrl("postgres://u@h/db?sslrootcert=system")),
+        /certificate store is empty/
+      );
+    } finally {
+      mod.getCACertificates = original;
     }
   });
 

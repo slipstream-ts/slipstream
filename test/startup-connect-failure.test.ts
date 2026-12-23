@@ -104,6 +104,57 @@ describe("startup when replication is refused", () => {
     }
   });
 
+  it("startServer({ listenHttp: false }) returns instead of exiting early", { skip: !pgAvailable, timeout: 60_000 }, async () => {
+    // The embedded path waited on an unref'd timer, so with replication refused the
+    // process ran out of work and exited (code 13, top-level await never settled).
+    const tag = Date.now().toString(36);
+    const role = `ets_norepl_embed_${tag}`;
+    const admin = PostgresWireClient.fromUrl(LIVE_PG_URL);
+    await admin.connect();
+    const dbName = (await admin.query("SELECT current_database() AS d"))[0]!.rows[0]!.d as string;
+    await admin.query(`CREATE ROLE ${role} LOGIN PASSWORD 'password' NOREPLICATION`);
+    await admin.query(`GRANT CREATE ON DATABASE "${dbName}" TO ${role}`);
+    const url = new URL(LIVE_PG_URL);
+    url.username = role;
+    url.password = "password";
+    const dir = mkdtempSync(path.join(tmpdir(), "ets-embed-fail-"));
+    const script = `
+      const { startServer } = await import(process.argv[process.argv.length - 1]);
+      const server = await startServer({
+        databaseUrl: process.env.DATABASE_URL,
+        sqlitePath: process.env.SQLITE_PATH,
+        listenHttp: false,
+        initialConnectTimeoutMs: 1000,
+      });
+      console.log("STARTED");
+      await server.stop();
+    `;
+    const serverModule = path.join(path.dirname(CLI), "http/server.ts");
+    const logs: string[] = [];
+    const proc = spawn(process.execPath, ["--input-type=module", "-e", script, serverModule], {
+      env: {
+        ...process.env,
+        DATABASE_URL: url.toString(),
+        SLIPSTREAM_PUBLICATION_NAME: `ets_embed_pub_${tag}`,
+        SLIPSTREAM_REPLICATION_SLOT: `ets_embed_slot_${tag}`,
+        SQLITE_PATH: path.join(dir, "shapes.sqlite"),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    proc.stdout!.on("data", (d) => logs.push(String(d)));
+    proc.stderr!.on("data", (d) => logs.push(String(d)));
+    const code = await new Promise<number | null>((r) => proc.once("exit", (c) => r(c)));
+    try {
+      assert.match(logs.join(""), /STARTED/, `exited with ${code} before startServer returned:\n${logs.join("")}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await admin.query(`DROP PUBLICATION IF EXISTS ets_embed_pub_${tag}`).catch(() => {});
+      await admin.query(`REVOKE CREATE ON DATABASE "${dbName}" FROM ${role}`).catch(() => {});
+      await admin.query(`DROP ROLE IF EXISTS ${role}`).catch(() => {});
+      await admin.close();
+    }
+  });
+
   it("explains permission and configuration errors that retrying won't fix", () => {
     assert.match(
       replicationErrorHint(new Error("Postgres connection error (42501): permission denied to start WAL sender")) ?? "",
@@ -119,6 +170,10 @@ describe("startup when replication is refused", () => {
     );
     assert.match(
       replicationErrorHint(new Error("Hostname/IP does not match certificate's altnames")) ?? "",
+      /sslrootcert/
+    );
+    assert.match(
+      replicationErrorHint(new Error("PostgreSQL connection failed: unable to get local issuer certificate")) ?? "",
       /sslrootcert/
     );
     assert.equal(replicationErrorHint(new Error("connect ECONNREFUSED 127.0.0.1:5432")), undefined);
