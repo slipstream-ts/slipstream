@@ -4,7 +4,9 @@
  * Moves stateful Incremental View Maintenance (IVM) operator indexes out of V8 JS `Map`s
  * into native C++ SQLite `WITHOUT ROWID` B-trees (paged to disk or off-heap `:memory:`):
  * - Zero-copy C++ `JSON.stringify`/`JSON.parse` fast-path codec + pure-JS 128-bit compact hashing
- * - Single-pass SQLite `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` statements
+ * - Counts read first and then written with `INSERT ... ON CONFLICT DO UPDATE`. Not `RETURNING`:
+ *   it makes SQLite open a statement journal, and closing one inside a savepoint walks the whole
+ *   in-memory savepoint journal, so each row would cost more the more the commit has written
  * - **True `O(1)` Algebraic Ring Group-By (`ivm_group_acc`)** for `COUNT`, `SUM`, `AVG`,
  *   `BOOL_AND`/`EVERY`, `BOOL_OR` (1 accumulator row per group instead of storing/scanning `N` input rows!)
  * - **True `O(1)` Integer-Counter `EXISTS` Summary** (`createSqliteExistsSummaryOperator`)
@@ -750,12 +752,14 @@ interface IvmPreparedStmts {
 
   getBaseRow: StatementSync;
   putPkBaseRow: StatementSync;
+  getBaseRowMult: StatementSync;
   addBagBaseRowDelta: StatementSync;
   deleteBaseRow: StatementSync;
   scanBaseRowsForTable: StatementSync;
   clearBaseRowsForTable: StatementSync;
   deleteBaseRowsByHandle: StatementSync;
 
+  getIndexEntryMult: StatementSync;
   addIndexEntryDelta: StatementSync;
   deleteIndexEntry: StatementSync;
   scanIndexEntriesByKey: StatementSync;
@@ -776,6 +780,7 @@ interface IvmPreparedStmts {
   deleteDistinctEntry: StatementSync;
   deleteDistinctByHandle: StatementSync;
 
+  getTopKEntryMult: StatementSync;
   addTopKEntryDelta: StatementSync;
   deleteTopKEntry: StatementSync;
   scanTopKByCorr: StatementSync;
@@ -783,6 +788,7 @@ interface IvmPreparedStmts {
   getFirstTopKEntry: StatementSync;
   deleteTopKByHandle: StatementSync;
 
+  getOutputEntryMult: StatementSync;
   addOutputEntryDelta: StatementSync;
   deleteOutputEntry: StatementSync;
   scanPositiveOutputs: StatementSync;
@@ -821,6 +827,10 @@ export interface SqliteIvmStoreOptions {
   cacheSizeMb?: number;
   /** SQLite mmap window in MB for standalone on-disk IVM databases (default 64; 0 for :memory:). */
   mmapSizeMb?: number;
+}
+
+function readMult(row: unknown): number {
+  return (row as { mult: number } | undefined)?.mult ?? 0;
 }
 
 export class SqliteIvmStateStore {
@@ -1001,13 +1011,16 @@ export class SqliteIvmStateStore {
         INSERT OR REPLACE INTO ivm_base_rows (handle, table_key, row_id, row_json, mult)
         VALUES (?, ?, ?, ?, 1)
       `),
+      getBaseRowMult: this.db.prepare(`
+        SELECT mult FROM ivm_base_rows
+        WHERE handle = ? AND table_key = ? AND row_id = ?
+      `),
       addBagBaseRowDelta: this.db.prepare(`
         INSERT INTO ivm_base_rows (handle, table_key, row_id, row_json, mult)
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (handle, table_key, row_id) DO UPDATE SET
           mult = ivm_base_rows.mult + excluded.mult,
           row_json = CASE WHEN excluded.mult > 0 THEN excluded.row_json ELSE ivm_base_rows.row_json END
-        RETURNING mult
       `),
       deleteBaseRow: this.db.prepare(`
         DELETE FROM ivm_base_rows
@@ -1024,13 +1037,16 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_base_rows WHERE handle = ?
       `),
 
+      getIndexEntryMult: this.db.prepare(`
+        SELECT mult FROM ivm_index_entries
+        WHERE handle = ? AND index_id = ? AND idx_key = ? AND val_hash = ?
+      `),
       addIndexEntryDelta: this.db.prepare(`
         INSERT INTO ivm_index_entries (handle, index_id, idx_key, val_hash, val_json, mult)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (handle, index_id, idx_key, val_hash) DO UPDATE SET
           mult = ivm_index_entries.mult + excluded.mult,
           val_json = CASE WHEN excluded.mult > 0 THEN excluded.val_json ELSE ivm_index_entries.val_json END
-        RETURNING mult
       `),
       deleteIndexEntry: this.db.prepare(`
         DELETE FROM ivm_index_entries
@@ -1053,7 +1069,6 @@ export class SqliteIvmStateStore {
         VALUES (?, ?, ?, ?)
         ON CONFLICT (handle, index_id, idx_key) DO UPDATE SET
           total_mult = ivm_index_presence.total_mult + excluded.total_mult
-        RETURNING total_mult
       `),
       deleteIndexPresence: this.db.prepare(`
         DELETE FROM ivm_index_presence
@@ -1097,13 +1112,16 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_distinct_entries WHERE handle = ?
       `),
 
+      getTopKEntryMult: this.db.prepare(`
+        SELECT mult FROM ivm_topk_entries
+        WHERE handle = ? AND op_id = ? AND corr_key = ? AND sort_key = ? AND val_hash = ?
+      `),
       addTopKEntryDelta: this.db.prepare(`
         INSERT INTO ivm_topk_entries (handle, op_id, corr_key, sort_key, val_hash, val_json, mult)
         VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (handle, op_id, corr_key, sort_key, val_hash) DO UPDATE SET
           mult = ivm_topk_entries.mult + excluded.mult,
           val_json = CASE WHEN excluded.mult > 0 THEN excluded.val_json ELSE ivm_topk_entries.val_json END
-        RETURNING mult
       `),
       deleteTopKEntry: this.db.prepare(`
         DELETE FROM ivm_topk_entries
@@ -1130,13 +1148,16 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_topk_entries WHERE handle = ?
       `),
 
+      getOutputEntryMult: this.db.prepare(`
+        SELECT mult FROM ivm_output_entries
+        WHERE handle = ? AND tuple_key = ?
+      `),
       addOutputEntryDelta: this.db.prepare(`
         INSERT INTO ivm_output_entries (handle, tuple_key, tuple_json, mult)
         VALUES (?, ?, ?, ?)
         ON CONFLICT (handle, tuple_key) DO UPDATE SET
           mult = ivm_output_entries.mult + excluded.mult,
           tuple_json = CASE WHEN excluded.mult > 0 THEN excluded.tuple_json ELSE ivm_output_entries.tuple_json END
-        RETURNING mult
       `),
       deleteOutputEntry: this.db.prepare(`
         DELETE FROM ivm_output_entries
@@ -1612,15 +1633,13 @@ export class SqliteIvmStateStore {
     delta: number
   ): void {
     if (delta === 0) return;
-    const row = this.stmts.addBagBaseRowDelta.get(
-      handle,
-      tableKey,
-      rowId,
-      encodeIvmValue(coercedRow, false),
-      delta
-    ) as { mult: number } | undefined;
-    if (row && row.mult <= 0) {
+    const prev = readMult(this.stmts.getBaseRowMult.get(handle, tableKey, rowId));
+    if (prev + delta <= 0) {
       this.stmts.deleteBaseRow.run(handle, tableKey, rowId);
+    } else {
+      this.stmts.addBagBaseRowDelta.run(
+        handle, tableKey, rowId, encodeIvmValue(coercedRow, false), delta
+      );
     }
   }
 
@@ -1702,16 +1721,11 @@ export class SqliteIvmStateStore {
   ): void {
     if (delta === 0) return;
     chargeEvalSteps(16);
-    const row = this.stmts.addIndexEntryDelta.get(
-      handle,
-      indexId,
-      idxKey,
-      valHash,
-      valJson,
-      delta
-    ) as { mult: number } | undefined;
-    if (row && row.mult === 0) {
+    const prev = readMult(this.stmts.getIndexEntryMult.get(handle, indexId, idxKey, valHash));
+    if (prev + delta === 0) {
       this.stmts.deleteIndexEntry.run(handle, indexId, idxKey, valHash);
+    } else {
+      this.stmts.addIndexEntryDelta.run(handle, indexId, idxKey, valHash, valJson, delta);
     }
     if (trackPresence) {
       this.addIndexPresenceDelta(handle, indexId, idxKey, delta);
@@ -1724,21 +1738,15 @@ export class SqliteIvmStateStore {
     idxKey: string,
     delta: number
   ): { prevTotal: number; nextTotal: number } {
-    if (delta === 0) {
-      const cur = this.getIndexConsolidatedMultiplicity(handle, indexId, idxKey);
-      return { prevTotal: cur, nextTotal: cur };
-    }
-    const row = this.stmts.addIndexPresenceDeltaStmt.get(
-      handle,
-      indexId,
-      idxKey,
-      delta
-    ) as { total_mult: number } | undefined;
-    const nextTotal = row?.total_mult ?? delta;
+    const prevTotal = this.getIndexConsolidatedMultiplicity(handle, indexId, idxKey);
+    const nextTotal = prevTotal + delta;
+    if (delta === 0) return { prevTotal, nextTotal };
     if (nextTotal === 0) {
       this.stmts.deleteIndexPresence.run(handle, indexId, idxKey);
+    } else {
+      this.stmts.addIndexPresenceDeltaStmt.run(handle, indexId, idxKey, delta);
     }
-    return { prevTotal: nextTotal - delta, nextTotal };
+    return { prevTotal, nextTotal };
   }
 
   public getIndexConsolidatedMultiplicity(
@@ -1880,26 +1888,16 @@ export class SqliteIvmStateStore {
     if (delta === 0) {
       return { prevMult: 0, nextMult: 0 };
     }
-    const row = this.stmts.addTopKEntryDelta.get(
-      handle,
-      opId,
-      corrKey,
-      sortKey,
-      valHash,
-      valJson,
-      delta
-    ) as { mult: number } | undefined;
-    const nextMult = row?.mult ?? delta;
+    const prevMult = readMult(
+      this.stmts.getTopKEntryMult.get(handle, opId, corrKey, sortKey, valHash)
+    );
+    const nextMult = prevMult + delta;
     if (nextMult === 0) {
-      this.stmts.deleteTopKEntry.run(
-        handle,
-        opId,
-        corrKey,
-        sortKey,
-        valHash
-      );
+      this.stmts.deleteTopKEntry.run(handle, opId, corrKey, sortKey, valHash);
+    } else {
+      this.stmts.addTopKEntryDelta.run(handle, opId, corrKey, sortKey, valHash, valJson, delta);
     }
-    return { prevMult: nextMult - delta, nextMult };
+    return { prevMult, nextMult };
   }
 
   public getFirstTopKSampleTuple(
@@ -1995,17 +1993,14 @@ export class SqliteIvmStateStore {
     if (delta === 0) {
       return { prevMult: 0, nextMult: 0 };
     }
-    const row = this.stmts.addOutputEntryDelta.get(
-      handle,
-      tupleKey,
-      encodeIvmValue(tuple),
-      delta
-    ) as { mult: number } | undefined;
-    const nextMult = row?.mult ?? delta;
+    const prevMult = readMult(this.stmts.getOutputEntryMult.get(handle, tupleKey));
+    const nextMult = prevMult + delta;
     if (nextMult === 0) {
       this.stmts.deleteOutputEntry.run(handle, tupleKey);
+    } else {
+      this.stmts.addOutputEntryDelta.run(handle, tupleKey, encodeIvmValue(tuple), delta);
     }
-    return { prevMult: nextMult - delta, nextMult };
+    return { prevMult, nextMult };
   }
 
   public getPositiveOutputs(
