@@ -169,6 +169,7 @@ describe("live SQL: ARRAY(SELECT ... ORDER BY ...) keeps its order", { skip: !pg
     "SELECT ARRAY(SELECT i FROM {s} UNION SELECT id FROM {p} ORDER BY 1 DESC) AS v",
     "SELECT ARRAY(SELECT i AS k FROM {s} UNION ALL SELECT id FROM {p} ORDER BY k DESC LIMIT 4) AS v",
     "SELECT p.id, ARRAY(SELECT s.i FROM {s} s WHERE s.pid = p.id UNION ALL SELECT p.id ORDER BY 1 DESC) AS v FROM {p} p",
+    "SELECT p.id, ARRAY(VALUES (2), (p.id) UNION ALL SELECT s.i FROM {s} s ORDER BY 1 DESC) AS v FROM {p} p",
     "SELECT p.id, ARRAY(VALUES (2), (p.id * 2), (1) ORDER BY 1 DESC) AS v FROM {p} p",
     // WITH, and an ordered array inside another
     "WITH t AS (SELECT * FROM {s} WHERE i IS NOT NULL) SELECT ARRAY(SELECT t.i FROM t ORDER BY t.id DESC) AS v",
@@ -207,6 +208,8 @@ describe("live SQL: ARRAY(SELECT ... ORDER BY ...) keeps its order", { skip: !pg
     for (const sql of [
       "SELECT i AS k FROM {s} UNION SELECT id FROM {p} ORDER BY k DESC NULLS LAST",
       "SELECT i AS k FROM {s} UNION ALL SELECT id FROM {p} ORDER BY 1 LIMIT 4",
+      "VALUES (2), (1) UNION ALL VALUES (3) ORDER BY 1 LIMIT 2",
+      "VALUES (2), (1) UNION SELECT i FROM {s} ORDER BY column1 DESC NULLS LAST",
     ]) {
       const [want] = await admin.query(sqlFor(sql));
       const url = new URL(`${server.url}/v1/query`);
@@ -216,10 +219,11 @@ describe("live SQL: ARRAY(SELECT ... ORDER BY ...) keeps its order", { skip: !pg
       const res = await fetch(url);
       const body = await res.text();
       assert.equal(res.status, 200, `${sql}: ${body}`);
-      const got = JSON.parse(body) as { rows: Array<{ k: number | null }> };
+      const got = JSON.parse(body) as { rows: Array<Record<string, number | null>> };
+      const column = sql.startsWith("VALUES") ? "column1" : "k";
       assert.deepEqual(
-        got.rows.map((r) => r.k),
-        want!.rows.map((r) => (r.k === null ? null : Number(r.k))),
+        got.rows.map((r) => r[column]),
+        want!.rows.map((r) => (r[column] === null ? null : Number(r[column]))),
         sql
       );
     }

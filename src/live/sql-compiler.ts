@@ -5608,6 +5608,15 @@ function buildProjectionAwareLayout(
 
   projectedAliases.forEach((p, ordinal0) => {
     const lower = p.name.toLowerCase();
+    // A `VALUES` list already names its columns `__select_<n>__`: a second slot would be ambiguous.
+    if (
+      preLayout.slots.some(
+        (s) =>
+          s.tableAlias === `__select_${ordinal0}__` && s.name === p.name && s.index === p.index
+      )
+    ) {
+      return;
+    }
     if (!existingUnqualified.has(lower) && aliasCounts.get(lower) === 1) {
       slots.push({
         tableAlias: `__select_${ordinal0}__`,
