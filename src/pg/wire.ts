@@ -30,6 +30,7 @@ import type {
 import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
 import { normalizeWireValue, resolvePgTypeOid } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
+import { qualifySubqueryTables } from "../where/parser.ts";
 import { getOwn, setOwn } from "../own-keys.ts";
 
 const textEncoder = new TextEncoder();
@@ -60,11 +61,13 @@ export const PG_DISPLAY_SETTINGS = [
  * Lifts the role's or database's own timeouts for the rest of the transaction. A table's
  * first read takes as long as the table is big: cancelled once, it is cancelled on every
  * retry and the table never syncs (#132). Subset pages run a client's filter and keep the
- * limit. Read from pg_settings because transaction_timeout only exists since Postgres 17.
+ * limit. Run it after the table is locked, because it takes the snapshot (see
+ * `beginTableSnapshot`). Read from pg_settings because transaction_timeout only exists since
+ * Postgres 17. The idle timeout does not run while a cursor is open.
  */
 const LIFT_READ_TIMEOUTS =
-  "SELECT set_config(name, '0', true) FROM pg_catalog.pg_settings WHERE name IN " +
-  "('statement_timeout', 'idle_in_transaction_session_timeout', 'transaction_timeout')";
+  "SELECT set_config(name, '0', true) FROM pg_catalog.pg_settings " +
+  "WHERE name IN ('statement_timeout', 'transaction_timeout')";
 
 /**
  * Identity text type parser so `pg` returns raw PostgreSQL wire text strings
@@ -1793,13 +1796,6 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
 
       const { lsn, pgSnapshot } = await this.beginTableSnapshot(client, def.schema, def.table);
-      if (def.where) {
-        // A subquery's table without a schema is followed in the shape's schema, so Postgres
-        // has to look there first too, before the role's search_path (#133).
-        await client.query(
-          `SELECT set_config('search_path', concat_ws(', ', ${quoteLiteral(quoteIdent(def.schema))}, NULLIF(current_setting('search_path'), '')), true)`
-        );
-      }
 
       const baseParams = def.where
         ? buildOrderedParamList(def.params, def.where)
@@ -1810,7 +1806,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
       const whereParts: string[] = [];
       if (def.where) {
-        whereParts.push(`(${def.where}\n)`);
+        // The server follows a subquery's table without a schema in the shape's schema, not on
+        // the role's search_path (#133). Subset filters cannot contain subqueries.
+        whereParts.push(`(${qualifySubqueryTables(def.where, quoteIdent(def.schema))}\n)`);
       }
       if (subset.where) {
         const shifted = shiftSqlPlaceholders(subset.where, baseParams.length);

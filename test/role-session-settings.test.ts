@@ -4,7 +4,9 @@
  */
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { PostgresSnapshotProvider, PostgresWireClient } from "../src/pg/wire.ts";
+import { isTransientDatabaseError } from "../src/http/sync-protocol.ts";
+import { PostgresQueryError, PostgresSnapshotProvider, PostgresWireClient } from "../src/pg/wire.ts";
+import { qualifySubqueryTables } from "../src/where/parser.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -31,6 +33,10 @@ describe("reads under the role's own settings", { skip: !pgAvailable }, () => {
       INSERT INTO "${app}".${tag}_allowed VALUES (1), (2);
       CREATE TABLE public.${tag}_allowed (id int PRIMARY KEY);
       INSERT INTO public.${tag}_allowed VALUES (4), (5), (6);
+      CREATE TYPE public.${tag}_mood AS ENUM ('sad', 'happy');
+      CREATE TYPE "${app}".${tag}_mood AS ENUM ('happy', 'sad');
+      CREATE TABLE "${app}".moods (id int PRIMARY KEY, pm public.${tag}_mood);
+      INSERT INTO "${app}".moods VALUES (1, 'sad'), (2, 'happy');
       CREATE ROLE ${role} LOGIN SUPERUSER PASSWORD '${tag}';
       ALTER ROLE ${role} SET statement_timeout = '150ms';
       ALTER ROLE ${role} SET idle_in_transaction_session_timeout = '150ms'`);
@@ -45,6 +51,7 @@ describe("reads under the role's own settings", { skip: !pgAvailable }, () => {
     await provider?.close();
     await admin?.query(`DROP SCHEMA IF EXISTS "${app}" CASCADE`).catch(() => {});
     await admin?.query(`DROP TABLE IF EXISTS public.${tag}_allowed`).catch(() => {});
+    await admin?.query(`DROP TYPE IF EXISTS public.${tag}_mood`).catch(() => {});
     await admin?.query(`DROP ROLE IF EXISTS ${role}`).catch(() => {});
     await admin?.close();
   });
@@ -54,6 +61,19 @@ describe("reads under the role's own settings", { skip: !pgAvailable }, () => {
   it("finishes a first read that takes longer than the role's timeouts", async () => {
     const { rows } = await provider.queryTableSnapshot({ schema: app, table: "items", where: slow, replica: "default" });
     assert.equal(rows.length, 6);
+  });
+
+  it("survives a pause between two batches that is longer than the role's idle timeout", async () => {
+    let rows = 0;
+    await provider.queryTableSnapshotStream(
+      { schema: app, table: "items", replica: "default" },
+      async (batch) => {
+        rows += batch.length;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      },
+      3
+    );
+    assert.equal(rows, 6);
   });
 
   it("keeps the role's timeouts for subset pages, on the same pooled connection too", async () => {
@@ -78,5 +98,32 @@ describe("reads under the role's own settings", { skip: !pgAvailable }, () => {
         await fresh.close();
       }
     }
+  });
+
+  it("still resolves types in the filter on the role's search_path", async () => {
+    const where = `pm > 'sad'::${tag}_mood`;
+    const { rows } = await provider.querySubsetSnapshot(
+      { schema: app, table: "moods", where, replica: "default" },
+      { orderBy: "id" }
+    );
+    assert.deepEqual(rows.map((r) => Number(r.id)), [2]);
+  });
+
+  it("answers a role timeout as retryable, not as a bad request", () => {
+    for (const code of ["57014", "25P03", "25P04"]) {
+      assert.equal(isTransientDatabaseError(new PostgresQueryError({ C: code, M: "timeout" })), true, code);
+    }
+  });
+
+  it("qualifies every subquery table without a schema and nothing else", () => {
+    const q = (sql: string) => qualifySubqueryTables(sql, '"s""x"');
+    assert.equal(
+      q("a IN (SELECT id FROM t x WHERE b IN (SELECT id FROM \"T u\")) AND c = 'IN (SELECT id FROM t)'"),
+      "a IN (SELECT id FROM \"s\"\"x\".t x WHERE b IN (SELECT id FROM \"s\"\"x\".\"T u\")) AND c = 'IN (SELECT id FROM t)'"
+    );
+    for (const same of ["a IN (SELECT id FROM o.t)", "a NOT IN (1, 2) AND b IS DISTINCT FROM c", "t = '🎉'::mood"]) {
+      assert.equal(q(same), same);
+    }
+    assert.equal(q("t = '🎉' OR a IN (SELECT id FROM t)"), "t = '🎉' OR a IN (SELECT id FROM \"s\"\"x\".t)");
   });
 });
