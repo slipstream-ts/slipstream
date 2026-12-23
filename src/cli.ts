@@ -37,6 +37,39 @@ function resolveSqlitePath(): string {
   return path.join(storageDir, "shapes.sqlite");
 }
 
+function dropLogWriteError(): void {
+  // Nothing to do: see `ignoreLogWriteErrors`.
+}
+
+/**
+ * Keeps the server running when a log line cannot be written.
+ *
+ * When whatever reads the log goes away (a log shipper behind a pipe restarts, a process
+ * manager is replaced, a terminal is closed), the next write to stdout or stderr fails with
+ * `EPIPE`. `console.log` and `console.error` only cover that for their own write. Once a
+ * worker thread runs (the snapshot worker, from the first shape on), its output is piped
+ * into the same streams, and that pipe passes the error on to a stream nobody listens to:
+ * an uncaught exception on Node, exit code 1. The server writes almost nothing once it
+ * runs, and nearly every line is a warning about trouble, so it would exit at the moment
+ * it should be reconnecting (#323).
+ *
+ * A log line that cannot be written is dropped instead, whatever the reason (`EPIPE`,
+ * `EIO` from a closed terminal, a destroyed stream, a full disk behind a redirected log):
+ * there is nowhere left to report it, and syncing does not depend on the log. Bun behaves
+ * this way without help.
+ */
+export function ignoreLogWriteErrors(
+  streams: ReadonlyArray<Pick<NodeJS.WriteStream, "on" | "listeners">> = [
+    process.stdout,
+    process.stderr,
+  ]
+): void {
+  for (const stream of streams) {
+    if (stream.listeners("error").includes(dropLogWriteError)) continue;
+    stream.on("error", dropLogWriteError);
+  }
+}
+
 function readCliFlagValue(argv: readonly string[], flag: string): string | undefined {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -113,6 +146,7 @@ export function resolveTlsConfig(options: {
 }
 
 async function main(): Promise<void> {
+  ignoreLogWriteErrors();
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
       `Usage: slipstream-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --auth <file>            Path to auth/scoping module (auto-discovers electric.auth.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_AUTH            Optional path to auth module (or auto-discovers electric.auth.ts)\n  ELECTRIC_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_AUTH or ELECTRIC_INSECURE=true)\n  ELECTRIC_DASHBOARD       Enable/disable built-in /dashboard status UI (default: on when ELECTRIC_SECRET is set)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  ELECTRIC_TLS_CERT        Path to TLS certificate PEM file\n  ELECTRIC_TLS_KEY         Path to TLS private key PEM file\n  ELECTRIC_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
