@@ -258,6 +258,33 @@ describe("Postgres TLS verification modes", () => {
     }
   });
 
+  it("accepts an encrypted sslkey with its passphrase", async () => {
+    const client = issue("enc", "DNS:client");
+    const encKey = path.join(dir, "enc-encrypted.key");
+    openssl(["pkey", "-in", path.join(dir, "enc.key"), "-out", encKey, "-aes256", "-passout", "pass:hunter2"]);
+    fs.writeFileSync(path.join(dir, "enc.pem"), client.cert);
+    const pg = await mockTlsPostgres(ipCert, { requestCert: true });
+    try {
+      const url =
+        `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-full` +
+        `&sslrootcert=${encodeURIComponent(caPath)}` +
+        `&sslcert=${encodeURIComponent(path.join(dir, "enc.pem"))}` +
+        `&sslkey=${encodeURIComponent(encKey)}`;
+      await assert.rejects(connect(url), /Invalid Postgres TLS credentials/);
+      // libpq's sslpassword...
+      await connect(`${url}&sslpassword=hunter2`);
+      // ...or a passphrase in tlsOptions.
+      const cfg = parsePostgresUrl(url);
+      cfg.tlsOptions = { passphrase: "hunter2" };
+      const viaOptions = new PostgresWireClient(cfg);
+      await viaOptions.connect();
+      await viaOptions.close();
+      assert.deepEqual(pg.clientCertSubjects, ["pg", "pg"]);
+    } finally {
+      await pg.close();
+    }
+  });
+
   it("reports an unreadable sslrootcert clearly", async () => {
     const pg = await mockTlsPostgres(ipCert);
     try {

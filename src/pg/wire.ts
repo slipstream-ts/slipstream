@@ -92,6 +92,8 @@ export interface PgConnectionConfig {
   /** libpq `sslcert` / `sslkey`: client certificate and key files. */
   sslCert?: string;
   sslKey?: string;
+  /** libpq `sslpassword`: passphrase for an encrypted `sslkey`. */
+  sslPassword?: string;
   /** libpq `ssl_min_protocol_version` / `ssl_max_protocol_version` (TLSv1 ... TLSv1.3). */
   sslMinProtocolVersion?: tls.SecureVersion;
   sslMaxProtocolVersion?: tls.SecureVersion;
@@ -213,6 +215,7 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
     sslRootCert,
     sslCert,
     sslKey,
+    sslPassword: url.searchParams.get("sslpassword") ?? undefined,
     sslMinProtocolVersion,
     sslMaxProtocolVersion,
     requireAuth: requireAuthParam(param("require_auth", "PGREQUIREAUTH")),
@@ -539,14 +542,23 @@ export function buildPgSslOption(config: PgConnectionConfig): boolean | tls.Conn
     }
     if (config.sslCert) options.cert = readFileSync(config.sslCert);
     if (config.sslKey) options.key = readFileSync(config.sslKey);
+    if (config.sslPassword !== undefined) options.passphrase = config.sslPassword;
   } catch (err) {
     throw new Error(`Cannot read Postgres TLS file: ${(err as Error).message}`);
   }
   if ((config.sslRootCert && config.sslRootCert !== "system") || options.cert || options.key) {
     // Fail before any socket opens on a malformed PEM: otherwise the error surfaces
     // inside the TLS upgrade, after the TCP connection to Postgres exists.
+    // Check the options the connection will really use: explicit tlsOptions win, and
+    // an encrypted key needs its passphrase.
+    const effective = { ...options, ...config.tlsOptions };
     try {
-      tls.createSecureContext({ ca: options.ca, cert: options.cert, key: options.key });
+      tls.createSecureContext({
+        ca: effective.ca,
+        cert: effective.cert,
+        key: effective.key,
+        passphrase: effective.passphrase,
+      });
     } catch (err) {
       throw new Error(`Invalid Postgres TLS credentials: ${(err as Error).message}`);
     }

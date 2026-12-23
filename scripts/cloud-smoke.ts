@@ -122,9 +122,14 @@ function startService(
 ): NonNullable<typeof service> {
   const logs: string[] = [];
   const nodeFlags = (process.env.SMOKE_NODE_FLAGS ?? "").split(/\s+/).filter(Boolean);
+  // The smoke requests use plain http://, so never inherit the deployment's HTTPS setup.
+  const inherited = { ...process.env };
+  delete inherited.SLIPSTREAM_TLS_CERT;
+  delete inherited.SLIPSTREAM_TLS_KEY;
   const proc = spawn(process.execPath, [...nodeFlags, CLI], {
     env: {
-      ...process.env,
+      ...inherited,
+      SLIPSTREAM_HTTPS: "false",
       DATABASE_URL: url,
       SLIPSTREAM_INSECURE: "true",
       HOST: "127.0.0.1",
