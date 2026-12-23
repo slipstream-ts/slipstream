@@ -1178,6 +1178,17 @@ const ANSWERED: string[] = [
   "SELECT id, (ARRAY(SELECT u FROM k k2 WHERE k2.id = k.id) = '{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}') AS v, array_position(ARRAY(SELECT tm FROM k k2 WHERE k2.id = 1), '16:05') AS w, (ARRAY(SELECT ia FROM k k2 WHERE k2.id = 1))::text AS x FROM k",
   `SELECT id, array_position(ARRAY(SELECT jb -> 'small' FROM k k2 WHERE k2.id = 1), '1') AS v, '1' = ANY (ARRAY(SELECT jb -> 'small' FROM k k2 WHERE k2.id = 1)) AS w, (ARRAY(SELECT by FROM k k2 WHERE k2.id = k.id) || '{A}')::text AS x FROM k`,
   "SELECT id, array_length(ARRAY[jb] || jb, 1) AS v, array_length(jb || ARRAY[jb, jb], 1) AS w, (ta || ta)::text AS x FROM k",
+  // A computed json column stays json, not jsonb, where a derived table, a CTE, a grouped
+  // query or an array hands it on: `||` joins its text, where it merges jsonb documents.
+  "SELECT q.id, (q.x || '[]') AS v, (q.x || q.c) AS w FROM (SELECT id, c, coalesce(to_json(i), '{}'::json) AS x FROM t) q",
+  "WITH q AS (SELECT id, CASE WHEN flag THEN to_json(c) ELSE '[]'::json END AS x FROM t) SELECT id, (x || '[1]') AS v FROM q",
+  "SELECT q.j, (q.x || '[]') AS v, (q.x -> 0 || '!') AS w FROM (SELECT j, json_agg(i ORDER BY id) AS x FROM t GROUP BY j) q",
+  "SELECT j, (json_agg(i ORDER BY id) || '[]') AS v, (to_json(count(*)) || 'x') AS w FROM t GROUP BY j",
+  "SELECT q.id, (q.a[1] || '[]') AS v, (q.a[2] || '!') AS w FROM (SELECT id, ARRAY[to_json(i), to_json(c)] AS a FROM t) q",
+  "SELECT j, ((array_agg(to_json(i) ORDER BY id))[1] || '[]') AS v, ((array_agg(to_jsonb(i) ORDER BY id))[1] || '[7]')::text AS w FROM t GROUP BY j",
+  "SELECT q.id, (q.x || '[]') AS v, (q.y || '[9]')::text AS w FROM (SELECT id, coalesce(js -> 'small', '0'::json) AS x, coalesce(jb -> 'small', '0') AS y FROM k) q",
+  "SELECT q.id, (q.x || '[]') AS v FROM (SELECT id, first_value(to_json(i)) OVER (PARTITION BY j ORDER BY id) AS x FROM t) q",
+  "SELECT q.id, (q.x || '!') AS v FROM (SELECT id, to_json(c) AS x FROM t UNION ALL SELECT id + 100, to_json(i) FROM t) q",
   // jsonb - text, text[] and integer: the member of that name, the strings of an array that
   // equal it, the array element at that place (from the end when negative).
   ...[

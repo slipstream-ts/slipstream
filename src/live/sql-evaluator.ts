@@ -2321,7 +2321,8 @@ const PLAIN_JSON_RESULT_FUNCTIONS = new Set([
  * one. Postgres has no `||` for json: beside text, or a quoted literal, its text is joined.
  */
 function isPlainJsonExpr(node: Node, layout: RowLayout): boolean {
-  const isPlain = (name: string | undefined) => name?.toLowerCase() === "json";
+  // An array of json values counts too: its elements, read with a subscript, are json.
+  const isPlain = (name: string | undefined) => name?.toLowerCase().replace(/\[\]$/, "") === "json";
   const declared = declaredStaticTypeNames.get(node);
   if (declared !== undefined) return isPlain(declared);
   if ("TypeCast" in node && node.TypeCast?.typeName) {
@@ -2335,7 +2336,7 @@ function isPlainJsonExpr(node: Node, layout: RowLayout): boolean {
       fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
     if (colName === null) return false;
     const res = layout.resolve(qualifier, colName);
-    return (res.kind === "local" || res.kind === "outer") && isPlain(res.typeName?.replace(/\[\]$/, ""));
+    return (res.kind === "local" || res.kind === "outer") && isPlain(res.typeName);
   }
   if ("A_Expr" in node && node.A_Expr) {
     // `->` and `#>` give what they read from; NULLIF gives its first argument's type, or
@@ -2425,12 +2426,16 @@ function isJsonArrayTypedExpr(node: Node, layout: RowLayout): boolean {
 }
 
 /**
- * "jsonb" for an expression that is a JSON document and "jsonb[]" for an array of them, so
- * that a derived table, a CTE or a grouped query can say so about its computed columns.
+ * The JSON type of an expression that is a JSON document ("json" or "jsonb") or an array of
+ * them ("json[]", "jsonb[]"), so that a derived table, a CTE or a grouped query can say so
+ * about its computed columns. Which of the two it is matters to the query around it: `||`
+ * merges jsonb documents and joins the text of a json one.
  */
 export function staticJsonTypeName(node: Node, layout: RowLayout): string | undefined {
-  if (isJsonTypedExpr(node, layout)) return "jsonb";
-  return isJsonArrayTypedExpr(node, layout) ? "jsonb[]" : undefined;
+  const isArray = !isJsonTypedExpr(node, layout);
+  if (isArray && !isJsonArrayTypedExpr(node, layout)) return undefined;
+  const base = isPlainJsonExpr(node, layout) ? "json" : "jsonb";
+  return isArray ? `${base}[]` : base;
 }
 
 const jsonTypedCache = new WeakMap<Node, { layout: RowLayout; result: boolean }>();
