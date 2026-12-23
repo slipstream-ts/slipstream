@@ -799,6 +799,23 @@ interface IvmPreparedStmts {
   deleteInflightWalByBuf: StatementSync;
 }
 
+/** Each table that holds rows of a query or shared join, and an indexed column with its handle. */
+export const HANDLE_COLUMNS: ReadonlyArray<readonly [table: string, column: string]> = [
+  ["ivm_query_state", "handle"],
+  ["ivm_base_rows", "handle"],
+  ["ivm_index_entries", "handle"],
+  ["ivm_index_presence", "handle"],
+  ["ivm_group_acc", "handle"],
+  ["ivm_distinct_entries", "handle"],
+  ["ivm_topk_entries", "handle"],
+  ["ivm_output_entries", "handle"],
+  ["ivm_shared_key_subs", "query_handle"],
+];
+
+export function nextHandleSql(table: string, column: string): string {
+  return `SELECT ${column} AS handle FROM ${table} WHERE ${column} > ? ORDER BY ${column} LIMIT 1`;
+}
+
 export interface SqliteIvmStoreOptions {
   /** SQLite page cache in MB for standalone IVM databases (default 16). */
   cacheSizeMb?: number;
@@ -1522,6 +1539,24 @@ export class SqliteIvmStateStore {
       this.clearQueryOperatorScratch(handle);
       this.stmts.deleteQueryState.run(handle);
     });
+  }
+
+  /**
+   * Every handle that owns rows here: queries, and shared joins (which have no stored
+   * shape). Seeks from one handle to the next in each table's key, so the cost follows
+   * the number of handles, not of rows.
+   */
+  public listStoredHandles(): Set<string> {
+    const handles = new Set<string>();
+    for (const [table, column] of HANDLE_COLUMNS) {
+      const next = this.db.prepare(nextHandleSql(table, column));
+      let row = next.get("") as { handle: string } | undefined;
+      while (row) {
+        handles.add(row.handle);
+        row = next.get(row.handle) as { handle: string } | undefined;
+      }
+    }
+    return handles;
   }
 
   public clearAll(): void {
