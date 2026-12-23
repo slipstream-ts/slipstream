@@ -464,13 +464,36 @@ export class LiveQueryStream<T extends RowData = RowData> {
       }
     }
 
+    // The rows are applied and the offset has moved on: every observer gets the batch before the
+    // first failure goes to the error handler.
+    let failure: { error: unknown } | undefined;
     if (messages.length > 0 && this.subscribers.size > 0) {
       const snap = this.rows;
-      for (const sub of this.subscribers) {
-        void sub(snap, messages);
+      for (const sub of Array.from(this.subscribers)) {
+        try {
+          // Not awaited: a slow subscriber does not hold the stream back.
+          const result: unknown = sub(snap, messages);
+          if (result instanceof Promise) {
+            result.catch((error) => this.reportSubscriberRejection(error));
+          }
+        } catch (error) {
+          failure ??= { error };
+        }
       }
     }
     this.notifyStateListeners();
+    if (failure) throw failure.error;
+  }
+
+  private reportSubscriberRejection(error: unknown): void {
+    const err = error instanceof Error ? error : new Error(String(error));
+    const { onError } = this.options;
+    if (!onError) {
+      console.error("LiveQuery subscriber failed", err);
+      return;
+    }
+    // The stream itself is fine, so a retry directive has nothing to act on.
+    void (async () => onError(err))().catch(() => {});
   }
 }
 
