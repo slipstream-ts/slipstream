@@ -8,6 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { LiveQueryManager } from "../src/index.ts";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
@@ -209,4 +210,67 @@ describe("overlapping primary key changes in one transaction", () => {
       await check(start, transactions);
     }
   });
+});
+
+describe("overlapping primary key changes in queries that keep state", () => {
+  const other: RelationInfo = { ...rel, oid: 9702, table: "other" };
+  const queries: Record<string, string> = {
+    join: "SELECT items.id AS id, items.v AS v, other.v AS ov FROM items JOIN other ON items.id = other.id",
+    aggregate: "SELECT g, COUNT(*) AS c, SUM(v) AS s, MAX(id) AS m FROM items GROUP BY g",
+    "order by limit": "SELECT id, v FROM items ORDER BY id LIMIT 3",
+    distinct: "SELECT DISTINCT g FROM items",
+  };
+  // Wide values are the ones Postgres leaves out of an update, so such rows are stored.
+  for (const [size, pad] of [["narrow", ""], ["wide", "x".repeat(3000)]] as const) {
+    for (const [name, sql] of Object.entries(queries)) {
+      it(`${name}, ${size} rows`, async () => {
+        const open = async (rows: Row[]) => {
+          const store = new SqliteShapeLogStore(":memory:");
+          const manager = new LiveQueryManager({
+            store,
+            snapshotProvider: {
+              async getRelationInfo(_schema, table) {
+                return table === "items" ? rel : other;
+              },
+              async queryTableSnapshot(def) {
+                const relation = def.table === "items" ? rel : other;
+                const from = def.table === "items" ? rows : [1, 2, 3, 4, 5, 6].map((n) => row(n));
+                return { relation, lsn: 10n, rows: from.map((r) => ({ ...r })) };
+              },
+            },
+          });
+          const { instance } = await manager.getOrCreateQuery({ sql });
+          return {
+            manager,
+            result: () => instance.getCurrentOrderedRows().map((r) => JSON.stringify(r)).sort(),
+            close: () => { manager.close(); store.close(); },
+          };
+        };
+        const start = [1, 2, 3, 4].map((n) => row(n, `${n % 2}${pad}`, n * 10));
+        for (const move of [swap, plus(1)]) {
+          const table = new Table(start);
+          const live = await open(start);
+          const steps: Array<() => void> = [
+            () => table.update((r) => move !== swap || Number(r.id) < 3, move),
+            () => table.update(id(2), () => ({ v: "999" })),
+            () => table.delete(id(2)),
+          ];
+          for (const [i, step] of steps.entries()) {
+            table.changes = [];
+            step();
+            for (const change of table.changes) {
+              if (change.kind === "update" && pad) change.unchangedToastColumns = new Set(["g"]);
+            }
+            live.manager.applyTransaction({
+              xid: 100 + i, lsn: 100n + BigInt(i), commitTimestampUs: 1n, changes: table.changes,
+            });
+            const fresh = await open(table.rows);
+            assert.deepEqual(live.result(), fresh.result(), `after step ${i + 1}`);
+            fresh.close();
+          }
+          live.close();
+        }
+      });
+    }
+  }
 });

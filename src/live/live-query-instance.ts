@@ -2252,8 +2252,10 @@ export class LiveQueryInstance {
           }
           // The ingestor copies unchanged values from FULL tuples. Prefer
           // complete WAL images over a potentially pre-partition SQLite row.
+          // The stored row can also be another one: see the note on deferrable keys in
+          // `applyStatelessLinearTransaction`.
           let needsToast = change.unchangedToastColumns.size > 0;
-          if (needsToast && fence.rowGate && change.oldRow) {
+          if (needsToast && change.oldRow) {
             needsToast = false;
             for (const col of change.unchangedToastColumns) {
               if (getOwn(change.oldRow, col) === undefined || getOwn(change.newRow, col) === undefined) {
