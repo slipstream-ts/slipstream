@@ -3,6 +3,12 @@ import { it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { LiveQueryStream, type LiveQueryStreamOptions } from "../src/client/index.ts";
 
+/** Polls, so that a busy machine only makes the test slower. */
+async function until(done: () => boolean) {
+  const deadline = performance.now() + 4_000;
+  while (!done() && performance.now() < deadline) await sleep(2);
+}
+
 const upToDate = { headers: { control: "up-to-date" } };
 
 /** Answers with one new row per request, `batches` in all, then waits. */
@@ -43,7 +49,7 @@ it("a subscriber that throws does not cost the others a batch", async () => {
     }
   });
   stream.subscribe((rows) => { seen.push(rows.length); });
-  await sleep(400);
+  await until(() => seen.length >= 4);
   stream.close();
   assert.deepEqual(seen, [1, 2, 200, 3]);
   assert.deepEqual(errors, [failure]);
@@ -64,7 +70,8 @@ it("a rejected async subscriber goes to onError, not to unhandledRejection", asy
     const seen: number[] = [];
     stream.subscribe(async (rows) => { throw new Error(`failed at ${rows.length}`); });
     stream.subscribe((rows) => { seen.push(rows.length); });
-    await sleep(100);
+    await until(() => seen.length >= 2 && errors.length >= 2);
+    await sleep(5);
     assert.equal(stream.error, null);
     stream.close();
     assert.deepEqual(errors, ["failed at 1", "failed at 2"]);
@@ -79,7 +86,7 @@ it("a rejected async subscriber is logged when there is no onError", async (t) =
   const log = t.mock.method(console, "error", () => {});
   const stream = startStream(1);
   stream.subscribe(async () => { throw new Error("lost"); });
-  await sleep(50);
+  await until(() => log.mock.callCount() > 0);
   stream.close();
   assert.equal(log.mock.callCount(), 1);
   assert.match(String(log.mock.calls[0]!.arguments[1]), /lost/);

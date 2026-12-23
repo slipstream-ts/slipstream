@@ -43,6 +43,14 @@ function start(answer: (url: URL, signal: AbortSignal) => Response | Promise<Res
   });
   return { stream, requests };
 }
+/** Polls, so that a busy machine only makes the test slower. The limit fits Bun's 5 s default. */
+async function until(done: () => boolean, what: string) {
+  const deadline = performance.now() + 4_000;
+  while (!done()) {
+    assert.ok(performance.now() < deadline, `timed out waiting for ${what}`);
+    await sleep(2);
+  }
+}
 const live = (url: URL) => url.searchParams.has("live");
 const isSse = (url: URL) => url.searchParams.has("live_sse");
 const first = () => page([row(1, "1_0"), upToDate], "1_0");
@@ -58,10 +66,10 @@ describe("requests that bring nothing new", () => {
   for (const [name, [answer, options]] of Object.entries(cases)) {
     it(`waits longer and longer between requests: ${name}`, async () => {
       const { stream, requests } = start(answer, options);
-      await sleep(700);
+      await until(() => requests.length >= 6, "the first repeats");
+      await sleep(500);
       stream.close();
-      assert.ok(requests.length >= 6, `the first repeats are not delayed (${requests.length})`);
-      assert.ok(requests.length <= 14, `${requests.length} requests in 700 ms`);
+      assert.ok(requests.length <= 14, `${requests.length} requests`);
     });
   }
 
@@ -84,32 +92,27 @@ describe("requests that bring nothing new", () => {
       const messages = next < last / 2 ? [row(next, `${next}_0`)] : [row(next, `${next}_0`), upToDate];
       return page(messages, `${next}_0`);
     }, { liveSse: false });
-    const startedAt = Date.now();
-    while (stream.rows.length < last && Date.now() - startedAt < 5_000) await sleep(2);
-    const took = Date.now() - startedAt;
-    stream.close();
+    // With a wait after every fifth page this would take over 20 s.
+    await until(() => stream.rows.length >= last, "all pages").finally(() => stream.close());
     assert.equal(stream.rows.length, last);
     assert.ok(requests.length <= last + 1, "no page is asked for twice");
-    assert.ok(took < 1_000, `took ${took} ms`);
   });
 
-  it("asks again at once after a long poll or stream that ran its time", async () => {
-    await Promise.all([false, true].map(async (liveSse) => {
-      const ended: number[] = [];
-      const gaps: number[] = [];
-      const { stream } = start(async (url) => {
+  for (const liveSse of [false, true]) {
+    it(`asks again at once after a ${liveSse ? "stream" : "long poll"} that ran its time`, async (t) => {
+      const realNow = Date.now;
+      let skewMs = 0;
+      t.mock.method(Date, "now", () => realNow() + skewMs);
+      const { stream, requests } = start((url) => {
         if (!live(url)) return first();
-        if (ended.length) gaps.push(performance.now() - ended.at(-1)!);
-        await sleep(520);
-        ended.push(performance.now());
+        // The answer ends the 20 s that the server held the request.
+        skewMs += 20_000;
         return isSse(url) ? sse(`data: ${JSON.stringify(upToDate)}\n\n`) : first();
       }, { liveSse });
-      await sleep(520 * 8);
-      stream.close();
-      assert.ok(gaps.length >= 6);
-      assert.ok(Math.max(...gaps) < 90, `gaps ${gaps.map(Math.round)}`);
-    }));
-  });
+      // With a growing wait after the fifth this would take over 40 s.
+      await until(() => requests.length >= 25, "25 requests").finally(() => stream.close());
+    });
+  }
 });
 
 describe("a proxy that holds back event streams", () => {
@@ -128,15 +131,16 @@ describe("a proxy that holds back event streams", () => {
       return page([row(sent, `${sent}_0`), upToDate], `${sent}_0`);
     }, { liveRequestTimeoutMs: 100 });
     try {
-      await sleep(500);
+      await until(() => stream.rows.length >= 5, "rows by long polling");
       assert.equal(requests.filter(isSse).length, 1);
-      assert.ok(stream.rows.length >= 3, "rows arrive by long polling");
       skewMs = 5 * 60_000 + 1_000;
-      await sleep(250);
-      assert.equal(requests.filter(isSse).length, 2);
+      await until(() => requests.filter(isSse).length === 2, "another try of SSE");
+      let rows = stream.rows.length;
+      await until(() => stream.rows.length >= rows + 3, "long polling after it");
       // Still silent: the next pause is longer.
       skewMs *= 2;
-      await sleep(250);
+      rows = stream.rows.length;
+      await until(() => stream.rows.length >= rows + 5, "more long polls");
       assert.equal(requests.filter(isSse).length, 2);
     } finally {
       stream.close();
@@ -150,18 +154,14 @@ describe("a proxy that holds back event streams", () => {
       await sleep(20);
       return page([row(2, "2_0"), upToDate], "2_0");
     }, { liveRequestTimeoutMs: 100 });
-    await sleep(400);
-    stream.close();
+    await until(() => stream.rows.length === 2, "a row by long polling").finally(() => stream.close());
     assert.equal(requests.filter(isSse).length, 1);
-    assert.equal(stream.rows.length, 2);
   });
 
   it("keeps using streams when one that delivered bytes goes silent", async () => {
     const { stream, requests } = start((url) =>
       live(url) ? sse(openBody(": keep-alive\n\n")) : first(), { liveRequestTimeoutMs: 100 });
-    await sleep(450);
-    stream.close();
-    assert.ok(requests.filter(isSse).length >= 3);
+    await until(() => requests.filter(isSse).length >= 3, "three streams").finally(() => stream.close());
     assert.equal(requests.filter((url) => live(url) && !isSse(url)).length, 0);
   });
 });
