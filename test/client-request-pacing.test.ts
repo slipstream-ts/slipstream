@@ -94,7 +94,7 @@ describe("requests that bring nothing new", () => {
   });
 
   it("asks again at once after a long poll or stream that ran its time", async () => {
-    for (const liveSse of [false, true]) {
+    await Promise.all([false, true].map(async (liveSse) => {
       const ended: number[] = [];
       const gaps: number[] = [];
       const { stream } = start(async (url) => {
@@ -108,7 +108,7 @@ describe("requests that bring nothing new", () => {
       stream.close();
       assert.ok(gaps.length >= 6);
       assert.ok(Math.max(...gaps) < 90, `gaps ${gaps.map(Math.round)}`);
-    }
+    }));
   });
 });
 
