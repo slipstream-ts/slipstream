@@ -307,7 +307,8 @@ describe("confirming commits", () => {
       burst(h, 31, 60);
       await waitFor(() => h.maxFlushAcked() === lsnOf(60), 5000, "last commit");
       const acked = h.pg.statusAcks.map((a) => a.flushLsn);
-      assert.ok(acked.some((lsn) => lsn > 0x1000n && lsn < lsnOf(30)), "nothing before the end");
+      // The first commit is always confirmed at once, so it does not count.
+      assert.ok(acked.some((lsn) => lsn > lsnOf(1) && lsn < lsnOf(30)), "nothing before the end");
       assert.ok(acked.includes(lsnOf(30)), "the keepalive was not answered in turn");
       await sleep(10);
       assertNeverAhead(h);

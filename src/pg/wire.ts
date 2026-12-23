@@ -1192,6 +1192,7 @@ export class PostgresWireClient {
           if (copyDoneSent) {
             await sendStandbyStatusUpdate(false).catch(() => {});
           } else {
+            if (commitToConfirm) await sendStandbyStatusUpdate(false);
             await writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
           }
           break;
