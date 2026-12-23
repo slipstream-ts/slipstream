@@ -38,6 +38,7 @@ import type {
   StoredLogEntry,
   StoredShapeMeta,
 } from "../storage/interface.ts";
+import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import {
   isChangeMessage,
   type ChangeMessage,
@@ -451,6 +452,8 @@ export class LiveQueryInstance {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
   private readonly ownsDefaultIvmStore: boolean;
+  /** `ivmStore` writes in the shape log's transactions, so the store's own position covers it. */
+  private readonly lsnStoredWithLog: boolean;
   private readonly enableSharedRightJoin: boolean;
   private readonly pushdownByTable: ReadonlyMap<string, TablePushdownPredicate>;
   private parsedSelect: ParsedLiveSelect | null = null;
@@ -516,6 +519,11 @@ export class LiveQueryInstance {
       this.ivmStore = new SqliteIvmStateStore(":memory:");
       this.ownsDefaultIvmStore = true;
     }
+    this.lsnStoredWithLog = this.ivmStore.sharesTransactionsWith(
+      (
+        options.store as { getSharedSqliteHandle?: () => SharedSqliteDatabase }
+      ).getSharedSqliteHandle?.()
+    );
     this.enableSharedRightJoin = Boolean(options.enableSharedRightJoin);
     this.parsedSelect = options.parsedSelect ?? null;
     this.pushdownByTable = options.pushdownByTable ?? new Map();
@@ -1737,6 +1745,16 @@ export class LiveQueryInstance {
   }
 
   /**
+   * Records how far this query is, for a restart. In the shape log's own database the
+   * position saved for the whole store, in the same transaction, already says it
+   * (`rehydrateFromPersistedIvmState` takes the higher one), so nothing is written per query.
+   */
+  private persistLastAppliedLsn(): void {
+    if (this.lsnStoredWithLog) return;
+    this.ivmStore.updateQueryLastAppliedLsn(this.handle, this.globalLastSeenLsn);
+  }
+
+  /**
    * **Zero-Resnapshot Instant Restart**:
    * Reattaches directly to persisted SQLite operator B-trees (`SqliteIvmStateStore`)
    * and `SqliteShapeLogStore` without querying PostgreSQL snapshots at all!
@@ -2378,10 +2396,7 @@ export class LiveQueryInstance {
         activeCircuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
       }
       if (tx.lsn > 0n) {
-        this.ivmStore.updateQueryLastAppliedLsn(
-          this.handle,
-          this.globalLastSeenLsn
-        );
+        this.persistLastAppliedLsn();
       }
 
       const txOffset = this.nextMonotonicTxOffset(tx.lsn);
@@ -2669,10 +2684,7 @@ export class LiveQueryInstance {
       return;
     }
     if (tx.lsn > 0n) {
-      this.ivmStore.updateQueryLastAppliedLsn(
-        this.handle,
-        this.globalLastSeenLsn
-      );
+      this.persistLastAppliedLsn();
     }
     const txOffset = this.nextMonotonicTxOffset(tx.lsn);
     this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn, silentFullRowMutations);
