@@ -978,6 +978,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT id, (chs IN ('{"a  ",zz}'::char(3)[], '{q}'))::text AS v FROM {t}`),
     valueQuery(`SELECT id, (ARRAY[ch, 'zz'] IN ('{"a  ","zz "}', '{q}'))::text AS v FROM {t}`),
     valueQuery(`SELECT id, (vcs IN (ARRAY['a ', 'zz']::varchar[], '{q}'::varchar[]))::text AS v FROM {t}`),
+    // Cast to name[], the char(n) elements lose their padding and the name[] items keep theirs.
+    // (A bare char(n)[] has no = with name[] in Postgres.)
+    valueQuery(`SELECT id, (chs::name[] IN ('{a,zz}'::name[], '{q}'::name[]))::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (chs::name[] IN ('{"a ",zz}'::name[], '{q}'::name[]))::text AS v FROM {t}`),
     shape(`chs IN ('{"a  ",zz}', '{q}')`),
     shape(`chs NOT IN ('{"a ","zz"}', '{q}')`),
     // A recursive CTE's row column keeps the anchor's row padding: compared without it, sent with it.
