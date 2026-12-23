@@ -1953,8 +1953,14 @@ function evalScalarFuncCall(
     }
     case "substr":
     case "substring": {
-      const chars = [...String(args[0])];
       const start1 = Number(args[1]);
+      if (Number.isNaN(start1) || Number.isNaN(Number(args[2] ?? 0))) {
+        // `substring(s from 'regex')`, `substring(s similar p escape e)`
+        throw new LiveSqlValidationError(
+          `${fnName}() with a pattern is not supported in live queries; give a start position`
+        );
+      }
+      const chars = [...String(args[0])];
       const startIdx = Math.max(0, start1 - 1);
       if (args.length >= 3) {
         const len = Math.max(0, Number(args[2]) + Math.min(0, start1 - 1));
@@ -1988,11 +1994,13 @@ function evalScalarFuncCall(
       return parts.join(replacement);
     }
     case "split_part": {
-      const parts = String(args[0]).split(String(args[1]));
+      const delimiter = String(args[1]);
       const idx = Number(args[2]);
       if (idx === 0) {
         throw new LiveSqlValidationError("field position must not be zero");
       }
+      // An empty delimiter does not split: the whole string is the only field.
+      const parts = delimiter === "" ? [String(args[0])] : String(args[0]).split(delimiter);
       const resolved = idx > 0 ? idx - 1 : parts.length + idx;
       return parts[resolved] ?? "";
     }
