@@ -1,6 +1,6 @@
 /**
  * Where the upstream `@electric-sql/client` test suite lives, and which release
- * `electric-ts` is verified against. Shared by `setup-test-env.ts` and
+ * `slipstream-ts` is verified against. Shared by `setup-test-env.ts` and
  * `run-upstream-vitest.ts`.
  */
 

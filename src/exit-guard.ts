@@ -18,7 +18,7 @@ export function failOnEmptyEventLoop(
     log(
       JSON.stringify({
         level: "error",
-        msg: "electric-ts is exiting because it had nothing left to wait for, without being asked to stop. This is a bug in electric-ts, please report it. Exiting with status 1 so that a supervisor restarts it.",
+        msg: "Slipstream is exiting because it had nothing left to wait for, without being asked to stop. This is a bug in Slipstream, please report it. Exiting with status 1 so that a supervisor restarts it.",
       })
     );
     proc.exitCode = 1;

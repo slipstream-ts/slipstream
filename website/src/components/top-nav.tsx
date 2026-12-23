@@ -18,7 +18,7 @@ export function TopNav() {
 
   const copyInstall = () => {
     navigator.clipboard?.writeText(
-      'DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" HOST=127.0.0.1 ELECTRIC_INSECURE=true npx slipstream-ts@alpha'
+      'DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" HOST=127.0.0.1 SLIPSTREAM_INSECURE=true npx slipstream-ts'
     );
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
@@ -99,7 +99,7 @@ export function TopNav() {
           </button>
 
           <a
-            href="https://electric-ts-demo.vercel.app"
+            href="https://slipstream-ts-demo.vercel.app"
             target="_blank"
             rel="noreferrer"
             className="flex items-center gap-1 border-l border-white/15 px-2.5 font-mono text-[10px] whitespace-nowrap tracking-[0.08em] text-[#c4f86b] transition-colors hover:bg-white/[0.08] sm:gap-1.5 sm:px-4 sm:text-[11px] sm:tracking-[0.1em]"

@@ -7,7 +7,7 @@
  * must see every row.
  *
  * The invalidated-slot test changes `max_slot_wal_keep_size` with ALTER SYSTEM, so it
- * only runs with ELECTRIC_TEST_ALTER_SYSTEM=1 (it restores the setting afterwards).
+ * only runs with SLIPSTREAM_TEST_ALTER_SYSTEM=1 (it restores the setting afterwards).
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,8 +16,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 
@@ -55,7 +55,7 @@ describe("replication slot that can't resume stored shapes", { skip: !pgAvailabl
     );
     const where = `label = '${name}'`;
     const start = () =>
-      startElectricServer({
+      startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: PG_URL,
@@ -65,7 +65,7 @@ describe("replication slot that can't resume stored shapes", { skip: !pgAvailabl
         livePollTimeoutMs: 500,
       });
 
-    let server: RunningElectricServer | null = await start();
+    let server: RunningSlipstreamServer | null = await start();
     try {
       const base = () => server!.url.replace(/\/$/, "");
       const shapeUrl = (params: string) =>
@@ -209,7 +209,7 @@ describe("replication slot that can't resume stored shapes", { skip: !pgAvailabl
 
   it(
     "drops shapes when max_slot_wal_keep_size invalidated the slot",
-    { skip: process.env.ELECTRIC_TEST_ALTER_SYSTEM !== "1" },
+    { skip: process.env.SLIPSTREAM_TEST_ALTER_SYSTEM !== "1" },
     async () => {
       const prev = (await admin.query(`SHOW max_slot_wal_keep_size`))[0]!.rows[0]!
         .max_slot_wal_keep_size!;

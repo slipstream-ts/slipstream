@@ -13,8 +13,8 @@ import net from "node:net";
 import { after, before, describe, it } from "node:test";
 import { isTransientDatabaseError } from "../src/http/handler.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import {
   PgTimeoutError,
@@ -299,7 +299,7 @@ describe("liveness helpers", () => {
   });
 
   it("reads timeouts from the environment, falling back on nonsense", () => {
-    const name = "ELECTRIC_TEST_LIVENESS_TIMEOUT";
+    const name = "SLIPSTREAM_TEST_LIVENESS_TIMEOUT";
     try {
       delete process.env[name];
       assert.equal(pgTimeoutFromEnv(name, 7), 7);
@@ -456,18 +456,18 @@ describe("connect deadline", () => {
     }
   });
 
-  it("reads the default from ELECTRIC_PG_CONNECT_TIMEOUT_MS", async () => {
+  it("reads the default from SLIPSTREAM_PG_CONNECT_TIMEOUT_MS", async () => {
     const srv = await silentServer();
-    const prev = process.env.ELECTRIC_PG_CONNECT_TIMEOUT_MS;
-    process.env.ELECTRIC_PG_CONNECT_TIMEOUT_MS = "150";
+    const prev = process.env.SLIPSTREAM_PG_CONNECT_TIMEOUT_MS;
+    process.env.SLIPSTREAM_PG_CONNECT_TIMEOUT_MS = "150";
     try {
       const client = PostgresWireClient.fromUrl(
         `postgresql://postgres@127.0.0.1:${srv.port}/postgres`
       );
       await assert.rejects(client.connect(), /did not answer within 0\.15 s/);
     } finally {
-      if (prev === undefined) delete process.env.ELECTRIC_PG_CONNECT_TIMEOUT_MS;
-      else process.env.ELECTRIC_PG_CONNECT_TIMEOUT_MS = prev;
+      if (prev === undefined) delete process.env.SLIPSTREAM_PG_CONNECT_TIMEOUT_MS;
+      else process.env.SLIPSTREAM_PG_CONNECT_TIMEOUT_MS = prev;
       await srv.close();
     }
   });
@@ -635,9 +635,9 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
   let proxiedUrl: string;
 
   const TIMEOUT_ENV = {
-    ELECTRIC_PG_CONNECT_TIMEOUT_MS: "700",
-    ELECTRIC_PG_RESPONSE_TIMEOUT_MS: "500",
-    ELECTRIC_REPLICATION_IDLE_TIMEOUT_MS: "1500",
+    SLIPSTREAM_PG_CONNECT_TIMEOUT_MS: "700",
+    SLIPSTREAM_PG_RESPONSE_TIMEOUT_MS: "500",
+    SLIPSTREAM_REPLICATION_IDLE_TIMEOUT_MS: "1500",
   };
   const savedEnv: Record<string, string | undefined> = {};
 
@@ -1067,13 +1067,13 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
         logged.push(args.map(String).join(" "));
       };
 
-      let server: RunningElectricServer | null = null;
+      let server: RunningSlipstreamServer | null = null;
       let writing = true;
       let following = true;
       let writer: Promise<void> | null = null;
       let follower: Promise<void> | null = null;
       try {
-        server = await startElectricServer({
+        server = await startServer({
           port: 0,
           hostname: "127.0.0.1",
           databaseUrl: proxiedUrl,
@@ -1268,9 +1268,9 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
           // not a JSON log line
         }
       };
-      let server: RunningElectricServer | null = null;
+      let server: RunningSlipstreamServer | null = null;
       try {
-        server = await startElectricServer({
+        server = await startServer({
           port: 0,
           hostname: "127.0.0.1",
           databaseUrl: proxiedUrl,
@@ -1353,7 +1353,7 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
       try {
         const startedAt = Date.now();
         await assert.rejects(
-          startElectricServer({
+          startServer({
             port: 0,
             hostname: "127.0.0.1",
             databaseUrl: proxiedUrl,

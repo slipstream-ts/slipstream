@@ -20,7 +20,7 @@ export const metadata: Metadata = {
 
 const THEME_INIT_SCRIPT = `
 try {
-  var saved = localStorage.getItem('electric-todos-theme');
+  var saved = localStorage.getItem('slipstream-todos-theme');
   var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
   if (saved === 'dark' || (!saved && prefersDark)) {
     document.documentElement.classList.add('dark');

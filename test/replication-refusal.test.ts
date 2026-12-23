@@ -251,7 +251,7 @@ describe("Postgres refuses the replication connection at startup", { skip: !live
     url.hostname = "127.0.0.1";
     url.port = String(gatePort);
     url.searchParams.set("sslmode", "disable");
-    const dir = mkdtempSync(path.join(tmpdir(), "electric-ts-refusal-"));
+    const dir = mkdtempSync(path.join(tmpdir(), "slipstream-refusal-"));
     const port = await freePort();
     const base = `http://127.0.0.1:${port}`;
 
@@ -281,12 +281,12 @@ describe("Postgres refuses the replication connection at startup", { skip: !live
         env: {
           ...process.env,
           DATABASE_URL: url.toString(),
-          ELECTRIC_INSECURE: "true",
+          SLIPSTREAM_INSECURE: "true",
           HOST: "127.0.0.1",
           PORT: String(port),
           SQLITE_PATH: path.join(dir, "shapes.sqlite"),
-          ELECTRIC_REPLICATION_SLOT: slot,
-          ELECTRIC_PUBLICATION_NAME: publication,
+          SLIPSTREAM_REPLICATION_SLOT: slot,
+          SLIPSTREAM_PUBLICATION_NAME: publication,
         },
         stdio: ["ignore", "pipe", "pipe"],
       });

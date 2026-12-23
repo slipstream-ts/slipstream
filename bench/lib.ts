@@ -125,7 +125,7 @@ export function envFingerprint(srcDir: string, postgres: string | null): EnvFing
   };
 }
 
-/** Loads electric-ts from a checkout's src/ directory (default: this repo). */
+/** Loads slipstream-ts from a checkout's src/ directory (default: this repo). */
 export async function loadElectric(srcDir: string): Promise<typeof import("../src/index.ts")> {
   return import(pathToFileURL(path.join(srcDir, "index.ts")).href);
 }

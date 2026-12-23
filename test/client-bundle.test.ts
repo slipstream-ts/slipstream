@@ -22,7 +22,7 @@ import {
   advanceOffsetMonotonic,
   clearShapeCaches,
   computeRetryDelayMs,
-  createElectricReactHooks,
+  createSlipstreamReactHooks,
   createLiveQuery,
   preloadLiveQuery,
   preloadShape,
@@ -32,7 +32,7 @@ import {
 } from "../src/client/index.ts";
 import {
   SqliteShapeLogStore,
-  startElectricServer,
+  startServer,
   type CommittedTransaction,
   type RelationInfo,
   type RowData,
@@ -352,7 +352,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
 
     const store = new SqliteShapeLogStore(":memory:");
     let tokenCalls = 0;
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       snapshotProvider,
@@ -480,7 +480,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
     };
 
     const store = new SqliteShapeLogStore(":memory:");
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       snapshotProvider,
@@ -493,7 +493,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
 
     try {
       // Bind `useLiveQuery` to our deterministic React 18/19 hook test host
-      let boundHooks!: ReturnType<typeof createElectricReactHooks>;
+      let boundHooks!: ReturnType<typeof createSlipstreamReactHooks>;
       const runLiveHook = (props: { orgId: number; enabled: boolean }) =>
         boundHooks.useLiveQuery<{ id: number; label: string }>({
           url: `${server.url}/v1/query`,
@@ -507,7 +507,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
           __bindRuntime: (rt: MinimalReactRuntime) => void;
         }
       ).__bindRuntime = (rt) => {
-        boundHooks = createElectricReactHooks(rt);
+        boundHooks = createSlipstreamReactHooks(rt);
       };
 
       const liveRenderer = createTestHookRenderer(runLiveHook);
@@ -560,7 +560,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
       liveRenderer.unmount();
 
       // 6. Verify `useShape` hook against `/v1/shape` as well
-      let shapeHooks!: ReturnType<typeof createElectricReactHooks>;
+      let shapeHooks!: ReturnType<typeof createSlipstreamReactHooks>;
       const runShapeHook = (props: { enabled: boolean }) =>
         shapeHooks.useShape<{ id: number; label: string }>({
           url: `${server.url}/v1/shape`,
@@ -572,7 +572,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
           __bindRuntime: (rt: MinimalReactRuntime) => void;
         }
       ).__bindRuntime = (rt) => {
-        shapeHooks = createElectricReactHooks(rt);
+        shapeHooks = createSlipstreamReactHooks(rt);
       };
 
       const shapeRenderer = createTestHookRenderer(runShapeHook);
@@ -1340,7 +1340,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
     ];
     let snapshotCalls = 0;
     const store = new SqliteShapeLogStore(":memory:");
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       sseTimeoutMs: 1_500,
@@ -1369,7 +1369,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
       assert.equal(snapshotCalls, 1);
 
       // 2. Mount Component A (full rows) and Component B (`selector: s => s.rows.length`)
-      let hooksA!: ReturnType<typeof createElectricReactHooks>;
+      let hooksA!: ReturnType<typeof createSlipstreamReactHooks>;
       let rendersA = 0;
       const compA = () => {
         rendersA++;
@@ -1383,10 +1383,10 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
       (
         compA as unknown as { __bindRuntime: (rt: MinimalReactRuntime) => void }
       ).__bindRuntime = (rt) => {
-        hooksA = createElectricReactHooks(rt);
+        hooksA = createSlipstreamReactHooks(rt);
       };
 
-      let hooksB!: ReturnType<typeof createElectricReactHooks>;
+      let hooksB!: ReturnType<typeof createSlipstreamReactHooks>;
       let rendersB = 0;
       const compB = () => {
         rendersB++;
@@ -1401,7 +1401,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
       (
         compB as unknown as { __bindRuntime: (rt: MinimalReactRuntime) => void }
       ).__bindRuntime = (rt) => {
-        hooksB = createElectricReactHooks(rt);
+        hooksB = createSlipstreamReactHooks(rt);
       };
 
       const rendererA = createTestHookRenderer(compA);
@@ -1478,7 +1478,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
     ];
     let queryRequests = 0;
     const store = new SqliteShapeLogStore(":memory:");
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       store,
       sseTimeoutMs: 1_500,
@@ -1551,7 +1551,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
       );
       const requestsBeforeScopedMount = queryRequests;
 
-      let scopedHooks!: ReturnType<typeof createElectricReactHooks>;
+      let scopedHooks!: ReturnType<typeof createSlipstreamReactHooks>;
       const runScopedComp = (props: { user: "alice" | "bob" }) =>
         scopedHooks.useLiveQuery<{ id: number; label: string }>({
           url: queryUrl,
@@ -1564,7 +1564,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
           __bindRuntime: (rt: MinimalReactRuntime) => void;
         }
       ).__bindRuntime = (rt) => {
-        scopedHooks = createElectricReactHooks(rt);
+        scopedHooks = createSlipstreamReactHooks(rt);
       };
       const scopedRenderer = createTestHookRenderer(runScopedComp);
       const syncFirstAlice = scopedRenderer.render({ user: "alice" });
@@ -1587,7 +1587,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
 
       // 3. Un-memoized inline `headers` & `parser` closures in a mounted hook must NOT cause
       // infinite re-render / re-fetch loops when `onStoreChange` triggers re-render!
-      let inlineHooks!: ReturnType<typeof createElectricReactHooks>;
+      let inlineHooks!: ReturnType<typeof createSlipstreamReactHooks>;
       let inlineRenders = 0;
       const runInlineComp = () => {
         inlineRenders++;
@@ -1604,7 +1604,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
           __bindRuntime: (rt: MinimalReactRuntime) => void;
         }
       ).__bindRuntime = (rt) => {
-        inlineHooks = createElectricReactHooks(rt);
+        inlineHooks = createSlipstreamReactHooks(rt);
       };
       const inlineRenderer = createTestHookRenderer(runInlineComp);
       inlineRenderer.render(undefined);
@@ -2084,7 +2084,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
       );
 
       // Inspect persisted `localStorage` payload: ZERO secrets, tokens, or table names in plaintext!
-      const persistedRaw = backing.get("electric_expired_handles_v1") ?? "";
+      const persistedRaw = backing.get("slipstream_expired_handles_v1") ?? "";
       assert.ok(persistedRaw.length > 0);
       assert.equal(persistedRaw.includes("s3cr3t-electric-key"), false);
       assert.equal(persistedRaw.includes("ephemeral-bearer-123"), false);

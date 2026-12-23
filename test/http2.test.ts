@@ -14,8 +14,8 @@ import {
   SHAPE_HANDLE_HEADER,
 } from "../src/http/headers.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import type { RelationInfo, ShapeLogMessage } from "../src/types.ts";
 
@@ -99,10 +99,10 @@ function h2Request(
 
 describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
   describe("Cleartext dual-protocol listener (h2c + HTTP/1.1 on one port)", () => {
-    let server: RunningElectricServer;
+    let server: RunningSlipstreamServer;
 
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         livePollTimeoutMs: 250,
@@ -225,7 +225,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
     });
 
     it("enforces headersTimeoutMs and requestTimeoutMs (408 + close) on handed-off HTTP/1.1 sockets", async () => {
-      const shortServer = await startElectricServer({
+      const shortServer = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         headersTimeoutMs: 100,
@@ -320,10 +320,10 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
   });
 
   describe("TLS listener (ALPN h2 + HTTPS/1.1 fallback + SSE)", () => {
-    let server: RunningElectricServer;
+    let server: RunningSlipstreamServer;
 
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         tls: {
@@ -477,7 +477,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
             argv: ["--tls-cert", "only-cert.pem"],
             env: {},
           }),
-        /Both ELECTRIC_TLS_CERT/
+        /Both SLIPSTREAM_TLS_CERT/
       );
 
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-tls-"));
@@ -516,8 +516,8 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
         const explicit = resolveTlsConfig({
           argv: [],
           env: {
-            ELECTRIC_TLS_CERT: ".certs/localhost+2.pem",
-            ELECTRIC_TLS_KEY: ".certs/localhost+2-key.pem",
+            SLIPSTREAM_TLS_CERT: ".certs/localhost+2.pem",
+            SLIPSTREAM_TLS_KEY: ".certs/localhost+2-key.pem",
           },
           cwd: tmpDir,
         });
@@ -561,7 +561,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
       for (const mode of ["h2c", "h2"] as const) {
         const authorizeCalls: string[] = [];
         let customSseCancelled = false;
-        const server = await startElectricServer({
+        const server = await startServer({
           port: 0,
           hostname: "127.0.0.1",
           tls:
@@ -671,7 +671,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
             ":authority": "example.com:99999",
           });
           assert.equal(badPortAuth.status, 400);
-          assert.equal(badPortAuth.headers["access-control-allow-origin"], "*");
+          assert.equal(badPortAuth.headers["access-control-allow-origin"], undefined);
           assertNoForbiddenH2Headers(badPortAuth.headers, `${mode} 400 bad port`);
 
           const mismatchedHost = await h2Request(session, {
@@ -683,7 +683,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
           assert.equal(mismatchedHost.status, 400);
           assert.equal(
             mismatchedHost.headers["access-control-allow-origin"],
-            "*"
+            undefined
           );
           assertNoForbiddenH2Headers(
             mismatchedHost.headers,
@@ -712,7 +712,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
             assert.equal(smuggledRes.status, 400);
             assert.equal(
               smuggledRes.headers["access-control-allow-origin"],
-              "*"
+              undefined
             );
             assertNoForbiddenH2Headers(
               smuggledRes.headers,
@@ -1087,7 +1087,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
     });
 
     it("handles 1-byte TCP fragmentation of the full 24-byte h2c preface", async () => {
-      const server = await startElectricServer({
+      const server = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         headersTimeoutMs: 5_000,
@@ -1166,7 +1166,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
     });
 
     it("times out stalled <14-byte, 14..23-byte, 0-byte, and handshake-stalled connections without leaking sockets", async () => {
-      const server = await startElectricServer({
+      const server = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         headersTimeoutMs: 75,
@@ -1242,7 +1242,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
 
     it("gracefully drains active HTTP/2 long-poll & SSE streams with GOAWAY + 503 during server.stop() without forbidden connection headers", async () => {
       for (const mode of ["h2c", "h2"] as const) {
-        const server = await startElectricServer({
+        const server = await startServer({
           port: 0,
           hostname: "127.0.0.1",
           tls:
