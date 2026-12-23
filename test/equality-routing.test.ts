@@ -89,3 +89,32 @@ test("a filter that can match other values has no route", () => {
   assert.deepEqual(routes("tag = 'a' OR tag IN ('b', NULL)"), { tag: ["a", "b"] });
   assert.deepEqual(routes("tag = 't' AND (id = 1 OR id = 2)"), { tag: ["t"], id: ["1", "2"] });
 });
+
+test("a write for another value leaves a sleeping shape ready to wake without Postgres", async () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  let snapshots = 0;
+  const manager = new ShapeManager({
+    store,
+    snapshotProvider: {
+      ...provider,
+      queryTableSnapshot(def) { snapshots++; return provider.queryTableSnapshot(def); },
+    },
+  });
+  const def = (tag: string) => ({
+    schema: "public", table: "items", replica: "default" as const, where: `tag = '${tag}'`,
+  });
+  const a = await manager.getOrCreateShape(def("a"));
+  const b = await manager.getOrCreateShape(def("b"));
+  assert.equal(manager.liveQueryManager.hibernateQuery(a.handle), true);
+  assert.equal(manager.liveQueryManager.hibernateQuery(b.handle), true);
+  snapshots = 0;
+  manager.applyTransaction(commit([{ kind: "insert", relation: items, newRow: row(1, A, "a") }]));
+
+  await manager.getOrCreateShape(def("b"));
+  assert.equal(snapshots, 0);
+  await manager.getOrCreateShape(def("a"));
+  assert.equal(snapshots, 1, "the shape that missed a row reads it again");
+  manager.applyTransaction(commit([{ kind: "insert", relation: items, newRow: row(2, A, "b") }]));
+  assert.equal(store.getAllRowStates(b.handle).size, 1);
+  manager.close();
+});
