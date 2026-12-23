@@ -153,6 +153,9 @@ describe("live SQL gives PostgreSQL's answer", () => {
     assert.deepEqual(await one("array_agg(DISTINCT i ORDER BY i DESC)"), [null, 5, 4, 1]);
     assert.deepEqual(await one("array_agg(DISTINCT i) FILTER (WHERE id < 3)"), [5, null]);
     assert.equal(await one("string_agg(DISTINCT i::text, '-')"), "1-4-5");
+    // jsonb values of several kinds cannot be compared here, but must not fail the query.
+    const mixed = "CASE id WHEN 1 THEN 'true'::jsonb WHEN 2 THEN '{\"toString\": 1}'::jsonb WHEN 3 THEN '1'::jsonb ELSE jb END";
+    assert.equal(((await one(`jsonb_agg(DISTINCT ${mixed})`)) as unknown[]).length, 5);
     assert.equal(await one("count(DISTINCT i)"), 3);
     assert.equal(await one("sum(DISTINCT i)"), 10);
   });

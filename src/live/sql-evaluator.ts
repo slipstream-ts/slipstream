@@ -1558,6 +1558,21 @@ function evalAExpr(
   return evalBinaryOperator(opName, l, r);
 }
 
+/** Whether all non-NULL values are numbers, all are strings, all booleans, or all timestamps. */
+function isOneScalarKind(items: Array<{ val: unknown }>): boolean {
+  let kind: string | undefined;
+  for (const { val } of items) {
+    if (val === null || val === undefined) continue;
+    let own: string = typeof val;
+    if (own === "bigint") own = "number";
+    if (val instanceof SqlTimestamp || val instanceof Date) own = "timestamp";
+    else if (own !== "number" && own !== "string" && own !== "boolean") return false;
+    kind ??= own;
+    if (own !== kind) return false;
+  }
+  return true;
+}
+
 /** Whether an expression is known to be a SQL array (`int[]`), as opposed to a jsonb array. */
 function isSqlArrayNode(node: Node | undefined, ctx: EvalContext): boolean {
   if (!node) return false;
@@ -2336,8 +2351,9 @@ export function evaluateAggregateCall(
       }
     }
     // PostgreSQL finds duplicates by sorting, so without an ORDER BY of its own the result
-    // is in ascending order, NULL last.
-    if (collects && orderNodes.length === 0) {
+    // is in ascending order, NULL last. jsonb values of several kinds have an order of
+    // their own, which the comparison here does not know: they stay as they came.
+    if (collects && orderNodes.length === 0 && isOneScalarKind(deduped)) {
       deduped.sort((x, y) => sqlCompareTotalOrder(x.val, y.val));
     }
     values = deduped;
