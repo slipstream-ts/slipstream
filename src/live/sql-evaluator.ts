@@ -1557,26 +1557,23 @@ function evalAExpr(
     const val = evalSqlExpr(expr.lexpr, tuple, ctx);
     const items =
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
-    let lo = evalSqlExpr(items[0], tuple, ctx);
-    let hi = evalSqlExpr(items[1], tuple, ctx);
+    const lo = evalSqlExpr(items[0], tuple, ctx);
+    const hi = evalSqlExpr(items[1], tuple, ctx);
     const isSym =
       kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
-    if (
-      isSym &&
-      lo !== null &&
-      lo !== undefined &&
-      hi !== null &&
-      hi !== undefined &&
-      sqlCompareNonNull(lo, hi) > 0
-    ) {
-      [lo, hi] = [hi, lo];
+    const within = (low: unknown, high: unknown): boolean | null => {
+      const ge = sqlCompareTriBool(">=", val, low);
+      const le = sqlCompareTriBool("<=", val, high);
+      if (ge === false || le === false) return false;
+      return ge === null || le === null ? null : true;
+    };
+    let between = within(lo, hi);
+    if (isSym && between !== true) {
+      // SYMMETRIC is `within(lo, hi) OR within(hi, lo)`. With a NULL bound the order of
+      // the bounds is unknown, so one false side does not make the whole false.
+      const swapped = within(hi, lo);
+      between = swapped === true ? true : between === null || swapped === null ? null : false;
     }
-    const ge = sqlCompareTriBool(">=", val, lo);
-    const le = sqlCompareTriBool("<=", val, hi);
-    let between: boolean | null;
-    if (ge === false || le === false) between = false;
-    else if (ge === null || le === null) between = null;
-    else between = true;
 
     const negated =
       kind === "AEXPR_NOT_BETWEEN" || kind === "AEXPR_NOT_BETWEEN_SYM";
@@ -1644,7 +1641,51 @@ function evalAExpr(
 
   const l = evalSqlExpr(expr.lexpr, tuple, ctx);
   const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+  if ((opName === "@>" || opName === "<@") && Array.isArray(l) && Array.isArray(r)) {
+    // A NULL array element equals nothing, so an array that has one is contained in no
+    // array. A jsonb array is also held as a JS array, but there null does equal null.
+    const contained = opName === "@>" ? r : l;
+    if (
+      contained.some((item) => item === null || item === undefined) &&
+      (isSqlArrayNode(expr.lexpr, ctx) || isSqlArrayNode(expr.rexpr, ctx))
+    ) {
+      return false;
+    }
+  }
   return evalBinaryOperator(opName, l, r);
+}
+
+/** Whether all non-NULL values are numbers, all are strings, all booleans, or all timestamps. */
+function isOneScalarKind(items: Array<{ val: unknown }>): boolean {
+  let kind: string | undefined;
+  for (const { val } of items) {
+    if (val === null || val === undefined) continue;
+    let own: string = typeof val;
+    if (own === "bigint") own = "number";
+    if (val instanceof SqlTimestamp || val instanceof Date) own = "timestamp";
+    else if (own !== "number" && own !== "string" && own !== "boolean") return false;
+    kind ??= own;
+    if (own !== kind) return false;
+  }
+  return true;
+}
+
+/** Whether an expression is known to be a SQL array (`int[]`), as opposed to a jsonb array. */
+function isSqlArrayNode(node: Node | undefined, ctx: EvalContext): boolean {
+  if (!node) return false;
+  if ("A_ArrayExpr" in node) return true;
+  if ("SubLink" in node) return node.SubLink?.subLinkType === "ARRAY_SUBLINK";
+  if ("TypeCast" in node) return (node.TypeCast?.typeName?.arrayBounds?.length ?? 0) > 0;
+  if ("FuncCall" in node && node.FuncCall) {
+    return extractQualifiedNameLast(node.FuncCall.funcname).toLowerCase() === "array_agg";
+  }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const names = extractStringList(node.ColumnRef.fields);
+    const resolved = ctx.layout.resolve(names[names.length - 2], names[names.length - 1] ?? "");
+    if (resolved.kind !== "local" && resolved.kind !== "outer") return false;
+    return /^_|\[\]$/.test(resolved.typeName ?? "");
+  }
+  return false;
 }
 
 function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
@@ -1810,7 +1851,10 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
     case "&&": {
       if (Array.isArray(l) && Array.isArray(r)) {
         const lSet = new Set(l.map(canonicalValueKey));
-        return r.some((item) => lSet.has(canonicalValueKey(item)));
+        // Arrays only (jsonb has no &&): a NULL element overlaps nothing.
+        return r.some(
+          (item) => item !== null && item !== undefined && lSet.has(canonicalValueKey(item))
+        );
       }
       return false;
     }
@@ -1866,15 +1910,34 @@ function operandNumber(v: unknown): number {
   return Number(v);
 }
 
+/** PostgreSQL's numeric holds at most 131072 digits before the decimal point. */
+const NUMERIC_LIMIT = 10n ** 131072n;
+
 function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
+  // int8 shifts keep 64 bits and use the low 6 bits of the count, as PostgreSQL does. An
+  // unbounded BigInt shift would build a number of `r` bits: gigabytes for one row.
+  if (
+    typeof l === "bigint" &&
+    (op === "<<" || op === ">>") &&
+    (typeof r === "bigint" || Number.isInteger(r))
+  ) {
+    const count = BigInt(r as number | bigint) & 63n;
+    return op === "<<" ? BigInt.asIntN(64, l << count) : BigInt.asIntN(64, l) >> count;
+  }
   if (typeof l === "bigint" && typeof r === "bigint") {
     switch (op) {
       case "+":
         return l + r;
       case "-":
         return l - r;
-      case "*":
-        return l * r;
+      case "*": {
+        // Repeated squaring doubles the digits each time, so it needs a bound too.
+        const product = l * r;
+        if (product >= NUMERIC_LIMIT || product <= -NUMERIC_LIMIT) {
+          throw new LiveSqlValidationError("value overflows numeric format");
+        }
+        return product;
+      }
       case "/":
         if (r === 0n) throw new LiveSqlValidationError("division by zero");
         return l / r;
@@ -1887,10 +1950,6 @@ function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
         return l | r;
       case "#":
         return l ^ r;
-      case "<<":
-        return l << r;
-      case ">>":
-        return l >> r;
     }
   }
 
@@ -2386,13 +2445,21 @@ export function evaluateAggregateCall(
   if (isDistinct) {
     const seen = new Set<string>();
     const deduped: Array<{ val: unknown; tuple: TupleValues }> = [];
+    const collects = /^(array|json|jsonb|string)_agg$/.test(fnName);
     for (const item of values) {
-      if (item.val === null || item.val === undefined) continue;
+      // The collecting aggregates keep one NULL; the others skip NULLs in any case.
+      if (!collects && (item.val === null || item.val === undefined)) continue;
       const k = canonicalValueKey(item.val);
       if (!seen.has(k)) {
         seen.add(k);
         deduped.push(item);
       }
+    }
+    // PostgreSQL finds duplicates by sorting, so without an ORDER BY of its own the result
+    // is in ascending order, NULL last. jsonb values of several kinds have an order of
+    // their own, which the comparison here does not know: they stay as they came.
+    if (collects && orderNodes.length === 0 && isOneScalarKind(deduped)) {
+      deduped.sort((x, y) => sqlCompareTotalOrder(x.val, y.val));
     }
     values = deduped;
   }
@@ -2739,12 +2806,17 @@ export function evaluateWindowCallForPartition(
       return Array.from({ length: n }, (_, i) => (peerEnd[i]! + 1) / n);
     case "ntile": {
       const bucketsRaw = evalSqlExpr(args[0], orderedTuples[0]!, ctx);
-      const buckets = Math.max(1, Number(bucketsRaw ?? 1));
+      if (bucketsRaw === null || bucketsRaw === undefined) return new Array<null>(n).fill(null);
+      const buckets = Number(bucketsRaw);
+      if (!(buckets > 0)) {
+        throw new LiveSqlValidationError("argument of ntile must be greater than zero");
+      }
       const base = Math.floor(n / buckets);
       const rem = n % buckets;
       const out = new Array<number>(n);
       let idx = 0;
-      for (let b = 1; b <= buckets; b++) {
+      // Buckets after the last row are empty: a client may ask for any number of them.
+      for (let b = 1; idx < n; b++) {
         const count = base + (b <= rem ? 1 : 0);
         for (let c = 0; c < count && idx < n; c++) {
           out[idx++] = b;
