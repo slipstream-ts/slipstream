@@ -18,6 +18,7 @@ export class IdleVacuum {
   private readonly db: DatabaseSync;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
+  private shrunk = false;
   private closed = false;
 
   constructor(db: DatabaseSync) {
@@ -45,6 +46,12 @@ export class IdleVacuum {
       if (this.closed || !this.db.isOpen) return;
       try {
         if (this.slice()) this.arm(SLICE_INTERVAL_MS);
+        else if (this.shrunk) {
+          // The file itself gets shorter only at a checkpoint, and an idle server may not
+          // write enough for the next automatic one.
+          this.shrunk = false;
+          this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+        }
       } catch {
         // No room or an I/O error: wait until something is freed again.
         this.running = false;
@@ -66,6 +73,7 @@ export class IdleVacuum {
     if (!this.running) return false;
     this.db.exec(`PRAGMA incremental_vacuum(${SLICE_PAGES});`);
     this.running = this.pragma("freelist_count") < free;
+    this.shrunk ||= this.running;
     return this.running;
   }
 

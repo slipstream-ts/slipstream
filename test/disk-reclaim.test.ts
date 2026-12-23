@@ -72,8 +72,8 @@ describe("disk space of deleted rows", () => {
         assert.ok(before > 60 * MB);
 
         store.deleteShape("gone");
-        await settle(() => pragma(db, "freelist_count") * 4096 <= 8 * MB);
-        const after = fileBytes(db, file);
+        await settle(() => fs.statSync(file).size < 14 * MB);
+        const after = fs.statSync(file).size;
         assert.ok(after < 14 * MB, `${before} -> ${after}`);
         await delay(200);
         const reserve = pragma(db, "freelist_count") * 4096;
