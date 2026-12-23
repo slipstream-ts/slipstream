@@ -2325,13 +2325,20 @@ export function evaluateAggregateCall(
   if (isDistinct) {
     const seen = new Set<string>();
     const deduped: Array<{ val: unknown; tuple: TupleValues }> = [];
+    const collects = /^(array|json|jsonb|string)_agg$/.test(fnName);
     for (const item of values) {
-      if (item.val === null || item.val === undefined) continue;
+      // The collecting aggregates keep one NULL; the others skip NULLs in any case.
+      if (!collects && (item.val === null || item.val === undefined)) continue;
       const k = canonicalValueKey(item.val);
       if (!seen.has(k)) {
         seen.add(k);
         deduped.push(item);
       }
+    }
+    // PostgreSQL finds duplicates by sorting, so without an ORDER BY of its own the result
+    // is in ascending order, NULL last.
+    if (collects && orderNodes.length === 0) {
+      deduped.sort((x, y) => sqlCompareTotalOrder(x.val, y.val));
     }
     values = deduped;
   }
