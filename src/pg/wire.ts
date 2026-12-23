@@ -309,6 +309,13 @@ interface RawBackendFrame {
   payload: Uint8Array;
 }
 
+/**
+ * While received WAL is waiting to be applied, commits are confirmed at most this often:
+ * one status update covers every commit before it. Once nothing is waiting, the last
+ * commit is confirmed at once.
+ */
+const COMMIT_STATUS_INTERVAL_MS = 100;
+
 class CopyBothFrameQueue {
   private pendingChunks: Uint8Array[] = [];
   private pendingBytes = 0;
@@ -472,6 +479,11 @@ class CopyBothFrameQueue {
     }
     this.waiters.length = 0;
     this.waiterHead = 0;
+  }
+
+  /** Whether `nextFrame` has a frame already, so it would not wait for the socket. */
+  hasQueued(): boolean {
+    return this.frameHead < this.frameQueue.length;
   }
 
   nextFrame(): Promise<RawBackendFrame> {
@@ -1003,8 +1015,13 @@ export class PostgresWireClient {
 
     let lastReceivedLsn = options.startLsn ?? 0n;
     let lastAppliedLsn = options.startLsn ?? 0n;
+    let lastStatusAt = Number.NEGATIVE_INFINITY;
+    /** A commit was applied since the last status update. */
+    let commitToConfirm = false;
 
     const sendStandbyStatusUpdate = async (replyRequested = false) => {
+      commitToConfirm = false;
+      lastStatusAt = performance.now();
       if (!this.copyBothSocket || this.copyBothSocket.destroyed) return;
       const statusBuf = new Uint8Array(34);
       const view = new DataView(statusBuf.buffer);
@@ -1108,6 +1125,12 @@ export class PostgresWireClient {
         await beginStop();
       }
       while (true) {
+        if (
+          commitToConfirm &&
+          (!frames.hasQueued() || performance.now() - lastStatusAt >= COMMIT_STATUS_INTERVAL_MS)
+        ) {
+          await sendStandbyStatusUpdate(false);
+        }
         const frame = await frames.nextFrame();
 
         if (frame.type === "d") {
@@ -1143,7 +1166,7 @@ export class PostgresWireClient {
               if (lastAppliedLsn > lastReceivedLsn) {
                 lastReceivedLsn = lastAppliedLsn;
               }
-              await sendStandbyStatusUpdate(false);
+              commitToConfirm = true;
             }
             if (options.signal?.aborted && !copyDoneSent) {
               await beginStop();
