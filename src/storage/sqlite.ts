@@ -1428,8 +1428,19 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   getEntryCount(handle: string): number {
     const cached = this.entryCounts.get(handle);
     if (cached !== undefined) return cached;
+    // Kept with every write, so a restart does not count each shape's whole log. NULL in
+    // a shape stored before the column existed.
+    const stored = (this.stmts.getRowCount.get(handle) as { log_count: number | null } | undefined)
+      ?.log_count;
+    return stored == null ? this.countEntries(handle) : this.cacheEntryCount(handle, Number(stored));
+  }
+
+  private countEntries(handle: string): number {
     const row = this.stmts.countEntries.get(handle) as { cnt: number };
-    const count = Number(row?.cnt ?? 0);
+    return this.cacheEntryCount(handle, Number(row?.cnt ?? 0));
+  }
+
+  private cacheEntryCount(handle: string, count: number): number {
     this.entryCounts.set(handle, count);
     return count;
   }
@@ -1482,7 +1493,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const boundary = this.stmts.selectCompactBoundary.get(
       handle,
       compactCount - 1
-    ) as { seq: number; tx_sort: string; op_offset: number; offset_str: string };
+    ) as { seq: number; tx_sort: string; op_offset: number; offset_str: string } | undefined;
+    if (!boundary) {
+      // The stored count was too high (a version that did not keep it wrote here).
+      this.countEntries(handle);
+      return this.compact(handle, options);
+    }
     const boundTx = boundary.tx_sort;
     const boundOp = Number(boundary.op_offset);
     const boundSeq = Number(boundary.seq);
