@@ -2642,6 +2642,29 @@ export class LiveQueryManager {
   }
 
   /**
+   * `relations` (objects the live queries' fences hold) were changed in place by
+   * `SchemaWatcher`: save them with every query built on them, for the next start to
+   * compare. One that is not saved is only treated as unknown again.
+   */
+  public saveRelations(relations: Iterable<RelationInfo>): void {
+    const changed = new Set(relations);
+    const save = () => {
+      for (const inst of this.byHandle.values()) {
+        if (inst.isInvalidated()) continue;
+        for (const rel of new Set(inst.getTableRelations())) {
+          if (changed.has(rel)) inst.saveRelation(rel);
+        }
+      }
+    };
+    try {
+      if (this.store.transaction) this.store.transaction(save);
+      else save();
+    } catch {
+      // Storage failure: replication reports it, and the next start reads the numbers again.
+    }
+  }
+
+  /**
    * Invalidates the live queries built on one of `relations` (the objects `relationsInUse`
    * gave out, compared by identity) because the table no longer looks like that
    * (`SchemaWatcher`). Queries on the same table built after the change hold another
@@ -2651,6 +2674,12 @@ export class LiveQueryManager {
     const stale = new Set(relations);
     if (stale.size === 0) return;
     this.pendingRelations.clear();
+    // Forget the old form, or replacements would be built on it and dropped again on every
+    // check until the next write to the table describes it anew.
+    for (const { oid, schema, table } of stale) {
+      this.knownRelations.delete(oid);
+      this.knownRelationsByName.delete(`${schema}.${table}`);
+    }
     for (const inst of [...this.byHandle.values()]) {
       if (inst.isInvalidated()) continue;
       const rel = inst.getTableRelations().find((r) => stale.has(r));
