@@ -127,6 +127,9 @@ export interface SlipstreamHttpHandlerOptions {
   /**
    * Responses are `Cache-Control: private` with this set, unless `sendCacheHeaders` is true
    * or `auth` marks the answer public (`cache: "public"`, or a table with `public: true`).
+   *
+   * Decides reads only and is not called for `DELETE /v1/shape`, which then needs `secret`
+   * or an `onDelete` hook in `auth`: permission to read a shape is not permission to drop it.
    */
   authorizeRequest?: (
     req: Request,
@@ -293,9 +296,9 @@ export function createSlipstreamCoreHandler(
     }
 
     if (method === "DELETE") {
-      if (normalizedAuth) {
+      if (normalizedAuth || options.authorizeRequest) {
         if (!hasValidSecret) {
-          if (!normalizedAuth.onDelete) {
+          if (!normalizedAuth?.onDelete) {
             return jsonErrorPlan(
               "Forbidden: shape deletion requires SLIPSTREAM_SECRET or an onDelete auth hook",
               403,
