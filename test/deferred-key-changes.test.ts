@@ -1,0 +1,212 @@
+/**
+ * Primary key changes that overlap inside one transaction.
+ *
+ * A DEFERRABLE primary key is checked after the statement or at commit, so
+ * `UPDATE t SET id = id + 1` moves row 1 onto key 2 before row 2 leaves it. Changes were
+ * folded by key alone, so "row 2 leaves key 2" removed the row that had just arrived there,
+ * and it stayed missing for every client until it was written again.
+ */
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { ShapeManager } from "../src/engine/shape-manager.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+import type {
+  ChangeMessage,
+  CommittedTransaction,
+  RelationInfo,
+  RowData,
+  SnapshotProvider,
+  WalChange,
+} from "../src/types.ts";
+
+const rel: RelationInfo = {
+  oid: 9701,
+  schema: "public",
+  table: "items",
+  replicaIdentity: "f",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "g", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    { name: "v", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+  ],
+};
+
+type Row = { id: string; g: string; v: string };
+const row = (id: number, g = "a", v = id): Row => ({ id: String(id), g, v: String(v) });
+
+/** A table that records the changes Postgres would replicate, in the order rows are visited. */
+class Table {
+  rows: Row[];
+  changes: WalChange[] = [];
+  constructor(rows: Row[]) {
+    this.rows = rows.map((r) => ({ ...r }));
+  }
+  insert(r: Row): void {
+    this.rows.push(r);
+    this.changes.push({ kind: "insert", relation: rel, newRow: { ...r } });
+  }
+  update(match: (r: Row) => boolean, set: (r: Row) => Partial<Row>): void {
+    for (const r of this.rows.filter(match)) {
+      const oldRow = { ...r };
+      Object.assign(r, set(oldRow));
+      this.changes.push({
+        kind: "update", relation: rel, oldRow, keyRow: null, newRow: { ...r },
+        unchangedToastColumns: new Set(),
+      });
+    }
+  }
+  delete(match: (r: Row) => boolean): void {
+    for (const r of this.rows.filter(match)) {
+      this.rows.splice(this.rows.indexOf(r), 1);
+      this.changes.push({ kind: "delete", relation: rel, oldRow: { ...r }, keyRow: null });
+    }
+  }
+  hasUniqueKeys(): boolean {
+    return new Set(this.rows.map((r) => r.id)).size === this.rows.length;
+  }
+}
+
+/** Follows a shape's log as a client does, failing on a message that does not fit its rows. */
+class Client {
+  readonly rows = new Map<string, RowData>();
+  apply(messages: readonly ChangeMessage[]): void {
+    for (const { key, value, headers } of messages) {
+      const held = this.rows.get(key);
+      if (headers.operation === "insert") {
+        assert.equal(held, undefined, `insert of ${key}, which the client already has`);
+        this.rows.set(key, value);
+      } else {
+        assert.ok(held, `${headers.operation} of ${key}, which the client does not have`);
+        if (headers.operation === "delete") this.rows.delete(key);
+        else this.rows.set(key, { ...held, ...value });
+      }
+    }
+  }
+}
+
+const sorted = (rows: Iterable<RowData>) =>
+  [...rows].map((r) => JSON.stringify([r.id, r.g, r.v])).sort();
+
+const FILTERS: Array<{ where?: string; keep: (r: Row) => boolean }> = [
+  { keep: () => true },
+  { where: "g = 'a'", keep: (r) => r.g === "a" },
+  { where: "v > 2", keep: (r) => Number(r.v) > 2 },
+  { where: "id < 3", keep: (r) => Number(r.id) < 3 },
+];
+
+/** Applies the transactions to shapes with every filter and replica mode, checking each. */
+async function check(start: Row[], transactions: Array<(t: Table) => void>): Promise<void> {
+  const table = new Table(start);
+  const provider: SnapshotProvider = {
+    async queryTableSnapshot(def) {
+      const keep = FILTERS.find((f) => f.where === def.where)!.keep;
+      return { relation: rel, lsn: 10n, rows: start.filter(keep).map((r) => ({ ...r })) };
+    },
+  };
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new ShapeManager({ store, snapshotProvider: provider });
+  try {
+    const followed = [];
+    for (const filter of FILTERS) {
+      for (const replica of ["default", "full"] as const) {
+        const shape = await manager.getOrCreateShape({
+          schema: "public", table: "items", replica, ...(filter.where ? { where: filter.where } : {}),
+        });
+        const client = new Client();
+        client.apply(shape.readAfter("-1", 1000)!.entries);
+        followed.push({ filter, shape, client, offset: shape.currentOffset });
+      }
+    }
+    let lsn = 100n;
+    for (const run of transactions) {
+      table.changes = [];
+      run(table);
+      assert.ok(table.hasUniqueKeys(), "the transaction would not commit");
+      const tx: CommittedTransaction = {
+        xid: Number(lsn), lsn: lsn++, commitTimestampUs: lsn, changes: table.changes,
+      };
+      manager.applyTransaction(tx);
+      for (const f of followed) {
+        const what = `${f.filter.where ?? "no filter"}, replica ${f.shape.definition.replica}`;
+        f.client.apply(f.shape.readAfter(f.offset, 1000)!.entries);
+        f.offset = f.shape.currentOffset;
+        const want = sorted(table.rows.filter(f.filter.keep));
+        assert.deepEqual(sorted(f.client.rows.values()), want, what);
+        const stored = [...store.getAllRowStates(f.shape.handle).values()];
+        assert.deepEqual(sorted(stored), want, `stored rows: ${what}`);
+      }
+    }
+  } finally {
+    manager.close();
+    store.close();
+  }
+}
+
+const all = () => true;
+const id = (n: number) => (r: Row) => r.id === String(n);
+const plus = (n: number) => (r: Row) => ({ id: String(Number(r.id) + n) });
+const swap = (r: Row) => ({ id: String(3 - Number(r.id)) });
+
+describe("overlapping primary key changes in one transaction", () => {
+  it("keeps both rows of a swap", () => check([row(1), row(2)], [(t) => t.update(all, swap)]));
+
+  it("keeps every row of a shift", () =>
+    check([row(1), row(2), row(3), row(4)], [(t) => t.update(all, plus(1)), (t) => t.update(all, plus(-1))]));
+
+  it("keeps rows that differ only in their key", () =>
+    check([row(1, "a", 5), row(2, "a", 5), row(3, "a", 5)], [(t) => t.update(all, plus(1))]));
+
+  it("does not let a filtered-out row take a matching one with it", () =>
+    check([row(1, "a"), row(2, "b"), row(3, "a"), row(4, "b")], [
+      (t) => t.update(all, plus(1)),
+      (t) => t.update(all, plus(-1)),
+    ]));
+
+  it("handles a shift with other changes in the same transaction", () =>
+    check([row(1), row(2, "b"), row(3)], [
+      (t) => {
+        t.update(all, plus(1));
+        t.update(id(3), () => ({ g: "a", v: "9" }));
+        t.delete(id(2));
+        t.insert(row(1, "b", 7));
+        t.insert(row(2, "a", 8));
+      },
+      (t) => {
+        t.insert(row(3, "a", 1)); // on a key still held
+        t.update((r) => r.id === "3" && r.v === "1", () => ({ v: "2", g: "b" }));
+        t.delete((r) => r.id === "3" && r.v !== "2");
+        t.update(all, plus(1));
+      },
+    ]));
+
+  it("matches the table after random transactions", async () => {
+    let seed = 20261222;
+    const random = (n: number) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+      return (seed >>> 8) % n;
+    };
+    for (let round = 0; round < 60; round++) {
+      const start = Array.from({ length: 5 }, (_, i) => row(i + 1, "ab"[random(2)], random(5)));
+      const model = new Table(start);
+      const transactions: Array<(t: Table) => void> = [];
+      while (transactions.length < 8) {
+        const steps = Array.from({ length: 1 + random(5) }, () => {
+          const [kind, a, b, v, g] = [random(7), 1 + random(6), 1 + random(6), random(5), "ab"[random(2)]!];
+          return (t: Table) => {
+            if (kind === 0) t.update(all, plus(a > 3 ? 1 : -1));
+            else if (kind === 1) t.update((r) => Number(r.id) <= a, plus(1));
+            else if (kind === 2) t.update((r) => r.id === String(a) || r.id === String(b), (r) => ({ id: r.id === String(a) ? String(b) : String(a) }));
+            else if (kind === 3) t.update(id(a), () => ({ v: String(v), g }));
+            else if (kind === 4) t.delete(id(a));
+            else t.insert(row(a, g, v));
+          };
+        });
+        const before = model.rows.map((r) => ({ ...r }));
+        for (const step of steps) step(model);
+        if (model.hasUniqueKeys()) transactions.push((t) => steps.forEach((step) => step(t)));
+        else model.rows = before;
+      }
+      await check(start, transactions);
+    }
+  });
+});
