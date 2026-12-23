@@ -1,0 +1,158 @@
+/** Space that deleted rows and large transactions took goes back to the filesystem. */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { SqliteIvmStateStore } from "../src/live/sqlite-ivm-store.ts";
+import { IdleVacuum } from "../src/storage/idle-vacuum.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+
+const MB = 1024 * 1024;
+
+async function withFile(fn: (file: string) => Promise<void>): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "disk-reclaim-"));
+  try {
+    await fn(path.join(dir, "db.sqlite"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const pragma = (db: DatabaseSync, name: string): number =>
+  Number((db.prepare(`PRAGMA ${name}`).get() as Record<string, number>)[name]);
+
+function addShape(store: SqliteShapeLogStore, handle: string, megabytes: number): void {
+  store.initShape({
+    handle,
+    shapeKey: handle,
+    definition: { schema: "public", table: "items", replica: "default" },
+    schema: {},
+    snapshotLsn: 1n,
+    snapshotEndOffset: "0_inf",
+    latestOffset: "0_inf",
+    minValidOffset: "-1",
+    createdAtMs: 1,
+  });
+  const text = "x".repeat(1000);
+  store.appendBatch(
+    handle,
+    [],
+    Array.from({ length: megabytes * 1000 }, (_, i) => ({
+      kind: "upsert" as const,
+      key: `k${i}`,
+      row: { id: String(i), text },
+    })),
+    "0_inf"
+  );
+}
+
+/** Pages in use or free, and what the file holds once the WAL is copied into it. */
+function fileBytes(db: DatabaseSync, file: string): number {
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  return fs.statSync(file).size;
+}
+
+async function settle(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 200 && !done(); i++) await delay(50);
+}
+
+describe("disk space of deleted rows", () => {
+  it("goes back to the filesystem in the background, down to a reserve", async () => {
+    await withFile(async (file) => {
+      const store = new SqliteShapeLogStore(file);
+      const { db } = store.getSharedSqliteHandle();
+      try {
+        addShape(store, "gone", 60);
+        addShape(store, "kept", 2);
+        const before = fileBytes(db, file);
+        assert.ok(before > 60 * MB);
+
+        store.deleteShape("gone");
+        await settle(() => pragma(db, "freelist_count") * 4096 <= 8 * MB);
+        const after = fileBytes(db, file);
+        assert.ok(after < 14 * MB, `${before} -> ${after}`);
+        await delay(200);
+        const reserve = pragma(db, "freelist_count") * 4096;
+        assert.ok(reserve > 6 * MB, `keeps some for the next writes: ${reserve}`);
+        assert.equal(store.getAllRowStates("kept").size, 2000);
+        assert.deepEqual({ ...db.prepare("PRAGMA integrity_check").get() }, { integrity_check: "ok" });
+      } finally {
+        store.close();
+      }
+    });
+  });
+
+  it("left from before a restart, or in a separate live query database, goes back too", async () => {
+    await withFile(async (file) => {
+      const first = new SqliteShapeLogStore(file);
+      addShape(first, "gone", 40);
+      first.deleteShape("gone");
+      first.close();
+      assert.ok(fs.statSync(file).size > 40 * MB);
+      const store = new SqliteShapeLogStore(file);
+      const ivmFile = `${file}-ivm`;
+      const ivm = new SqliteIvmStateStore(ivmFile);
+      ivm.runInTransaction(() => {
+        for (let i = 0; i < 40_000; i++) {
+          ivm.putPkBaseRow("q", "public.items", String(i), { id: i, text: "x".repeat(1000) });
+        }
+      });
+      const ivmDb = (ivm as unknown as { db: DatabaseSync }).db;
+      try {
+        const before = fileBytes(ivmDb, ivmFile);
+        assert.ok(before > 40 * MB);
+        ivm.deleteQueryAll("q");
+        const { db } = store.getSharedSqliteHandle();
+        await settle(
+          () => pragma(db, "freelist_count") <= 2048 && pragma(ivmDb, "freelist_count") <= 2048
+        );
+        assert.ok(fileBytes(db, file) < 12 * MB);
+        assert.ok(fileBytes(ivmDb, ivmFile) < 12 * MB);
+      } finally {
+        ivm.close();
+        store.close();
+      }
+    });
+  });
+
+  it("waits while a transaction is open, stops on close, and leaves small amounts alone", async () => {
+    await withFile(async (file) => {
+      const db = new DatabaseSync(file);
+      db.exec("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; CREATE TABLE t (x)");
+      const fill = (n: number) =>
+        db.exec(
+          `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${n * 1024})
+           INSERT INTO t SELECT zeroblob(1000) FROM n; DELETE FROM t`
+        );
+      const free = () => pragma(db, "freelist_count");
+      const timer = (v: IdleVacuum) => (v as unknown as { timer: unknown }).timer;
+
+      fill(10);
+      const small = free();
+      const vacuum = new IdleVacuum(db);
+      await delay(1_200);
+      assert.equal(free(), small, "under the threshold");
+      assert.equal(timer(vacuum), null, "no timer while there is nothing to free");
+
+      fill(40);
+      const large = free();
+      db.exec("BEGIN");
+      vacuum.schedule();
+      await delay(1_200);
+      assert.equal(free(), large, "a transaction is open");
+      db.exec("COMMIT");
+      await settle(() => free() < large);
+      assert.ok(free() < large);
+      vacuum.close();
+      const stopped = free();
+      vacuum.schedule();
+      await delay(1_200);
+      assert.equal(free(), stopped, "closed");
+      db.close();
+    });
+  });
+});

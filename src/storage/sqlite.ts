@@ -11,6 +11,7 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { preparePrivateDatabaseFile } from "./private-file.ts";
 import { SqliteTransactionLostError } from "./errors.ts";
+import { IdleVacuum } from "./idle-vacuum.ts";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
   fitIntoChunk,
@@ -230,6 +231,8 @@ export interface SharedSqliteDatabase {
   runInLazyWriteBatch<T>(fn: () => T): T;
   isInWriteTx(): boolean;
   onClose?(fn: () => void): void;
+  /** Tells the owner that rows were deleted, so their pages may go back to the disk. */
+  scheduleVacuum?(): void;
 }
 
 export class SqliteShapeLogStore implements ShapeLogStore {
@@ -260,6 +263,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private lazyBatchDepth = 0;
   private lazyBatchBegun = false;
   private readonly closeCallbacks: Array<() => void> = [];
+  private readonly vacuum: IdleVacuum | null;
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.filename = filename;
@@ -554,6 +558,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         `DELETE FROM shapes WHERE handle = ?`
       ),
     };
+    this.vacuum = onDisk ? new IdleVacuum(this.db) : null;
   }
 
   private ensureSchemaMigrations(): void {
@@ -1618,7 +1623,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const removedEntries = total - remainingEntries;
     this.entryCounts.set(handle, remainingEntries);
     if (removedEntries > 0) {
-      this.tryIncrementalVacuum();
+      this.vacuum?.schedule();
     }
     return {
       removedEntries,
@@ -1638,16 +1643,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.checkpointsCache.delete(handle);
     this.entryCounts.delete(handle);
     this.currentChunkBytes.delete(handle);
-    this.tryIncrementalVacuum();
-  }
-
-  private tryIncrementalVacuum(pages = 256): void {
-    if (!this.onDisk || this.writeTxDepth > 0 || this.lazyBatchBegun) return;
-    try {
-      this.db.exec(`PRAGMA incremental_vacuum(${pages});`);
-    } catch {
-      // Ignore if DB uses auto_vacuum=NONE or another statement is active.
-    }
+    this.vacuum?.schedule();
   }
 
   /**
@@ -1665,6 +1661,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       onClose: (fn: () => void) => {
         this.closeCallbacks.push(fn);
       },
+      scheduleVacuum: () => this.vacuum?.schedule(),
     };
   }
 
@@ -1673,6 +1670,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
    * process opens a clean file without replaying a large WAL.
    */
   close(): void {
+    this.vacuum?.close();
     if (!this.db.isOpen) return;
     const bunGlobal = (
       globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }
