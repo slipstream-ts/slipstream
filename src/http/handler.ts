@@ -331,6 +331,13 @@ export function createSlipstreamCoreHandler(
               return jsonErrorPlan("Invalid request", 400, sendCacheHeaders);
             }
           }
+          // The handle decides what is deleted, so the hook must judge that shape, not
+          // the one the caller describes next to it.
+          const stored = delHandle && shapeManager.getShapeByHandle(delHandle)?.definition;
+          if (stored) {
+            const { schema, table, where, params, columns, replica } = stored;
+            delShape = { schema, table, where, params, columns, replica };
+          }
           let delDecision: unknown;
           try {
             delDecision = await normalizedAuth.onDelete({
