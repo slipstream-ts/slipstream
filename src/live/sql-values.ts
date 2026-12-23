@@ -769,8 +769,27 @@ function jsonTemporalText(v: SqlTimestamp): string {
   return v.kind === "timestamptz" ? text.replace(/([+-]\d{2})( BC)?$/, "$1:00$2") : text;
 }
 
-/** jsonb text output: `{"a": 1, "b": [1, 2]}`. */
-/** The text Postgres prints for a jsonb value: `[1, {"a": null}]`, with its spaces. */
+/**
+ * The order jsonb keeps the members of an object in: a shorter key first (counted in bytes),
+ * keys of one length by their bytes. `{"bb": 1, "a": 2, "c": 3}` prints as
+ * `{"a": 2, "c": 3, "bb": 1}`.
+ */
+export function compareJsonbKeys(a: string, b: string): number {
+  if (a === b) return 0;
+  const ascii = /^[\0-\x7f]*$/;
+  if (ascii.test(a) && ascii.test(b)) {
+    return a.length !== b.length ? a.length - b.length : a < b ? -1 : 1;
+  }
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ab.length !== bb.length ? ab.length - bb.length : Buffer.compare(ab, bb);
+}
+
+/**
+ * The text Postgres prints for a jsonb value: `[1, {"a": null}]`, with its spaces. The members
+ * of an object are written in jsonb's order whatever order the value holds them in: a document
+ * built by the engine, or one that was stored and read back, holds them in another.
+ */
 export function jsonbText(v: unknown): string {
   if (v === null || v === undefined || v === JSON_NULL) return "null";
   if (Array.isArray(v)) return `[${v.map(jsonbText).join(", ")}]`;
@@ -780,7 +799,9 @@ export function jsonbText(v: unknown): string {
   if (v instanceof SqlRowTuple) return jsonbText(sqlValueToJsonDocument(v));
   if (typeof v === "object") {
     const rec = v as Record<string, unknown>;
-    return `{${Object.keys(rec)
+    const keys = Object.keys(rec);
+    if (keys.length > 1) keys.sort(compareJsonbKeys);
+    return `{${keys
       .map((k) => `${JSON.stringify(k)}: ${jsonbText(rec[k])}`)
       .join(", ")}}`;
   }
@@ -829,7 +850,13 @@ export function deleteFromJsonb(doc: unknown, what: unknown): unknown {
   if (typeof what === "string") names = [what];
   else if (Array.isArray(what) && what.every((n) => n === null || typeof n === "string")) names = what;
   else throw new LiveSqlValidationError(`operator does not exist: jsonb - ${sqlTypeNameOf(what)}`);
-  if (!isObject) return doc.filter((el) => typeof el !== "string" || !names.includes(el));
+  // Nothing to remove: the document itself, not a copy of it.
+  if (!isObject) {
+    return doc.some((el) => typeof el === "string" && names.includes(el))
+      ? doc.filter((el) => typeof el !== "string" || !names.includes(el))
+      : doc;
+  }
+  if (!names.some((n) => typeof n === "string" && hasOwn(doc, n))) return doc;
   const out: Record<string, unknown> = {};
   for (const k of Object.keys(doc)) {
     if (!names.includes(k)) setOwn(out, k, doc[k]);

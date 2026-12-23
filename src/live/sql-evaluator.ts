@@ -3035,6 +3035,72 @@ export function staticPrintedTypeName(node: Node, layout: RowLayout): string | u
   return printedScalarTypeOf(node, layout);
 }
 
+/**
+ * What `unnest(node)` hands out, as far as the expression says: the element type of its
+ * array as a column type name ("float8", "uuid", "jsonb"), and whether the value is an SQL
+ * array, whose dimensions unnest flattens (a jsonb[] element that is a JSON array is one
+ * value). Refuses what Postgres has no unnest for: a quoted literal, a json or jsonb value,
+ * a number or a date.
+ */
+export function staticUnnestColumn(
+  node: Node,
+  layout: RowLayout
+): { typeName: string | undefined; flattenDepth: number; read?: (elements: unknown[]) => unknown[] } {
+  const scalar = staticTypeOf(node, layout);
+  if (scalar === "unknown" && !("ParamRef" in node)) {
+    throw new LiveSqlValidationError("function unnest(unknown) is not unique");
+  }
+  const json = staticJsonTypeName(node, layout);
+  if (json !== undefined) {
+    if (!json.endsWith("[]")) throw new LiveSqlValidationError(`function unnest(${json}) does not exist`);
+    return { typeName: json.slice(0, -2), flattenDepth: 0 };
+  }
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
+    // `ARRAY[jb, '[1]']`: an array of jsonb values, each one value whatever it holds. Only
+    // the dimensions the constructor itself writes are flattened.
+    const leaves = arrayLiteralLeafNodes(node.A_ArrayExpr.elements ?? []);
+    if (leaves.some((leaf) => isJsonTypedExpr(leaf, layout))) {
+      let depth = 0;
+      let first: Node | undefined = node.A_ArrayExpr.elements?.[0];
+      while (first && "A_ArrayExpr" in first && first.A_ArrayExpr) {
+        depth++;
+        first = first.A_ArrayExpr.elements?.[0];
+      }
+      const plain = leaves.every((leaf) => !isJsonTypedExpr(leaf, layout) || isPlainJsonExpr(leaf, layout));
+      // A quoted element beside a JSON one is kept as its text in the array (the jsonb
+      // comparisons read it themselves); as a row of its own it is the document.
+      const readLiterals = (nodes: Node[], values: unknown[]): unknown[] =>
+        values.map((v, i) => {
+          const el = nodes[i];
+          if (el && "A_ArrayExpr" in el && el.A_ArrayExpr && Array.isArray(v)) {
+            return readLiterals(el.A_ArrayExpr.elements ?? [], v);
+          }
+          return typeof v === "string" && el && isUntypedOperand(el, layout) ? castSqlScalar(v, "jsonb") : v;
+        });
+      const elementNodes = node.A_ArrayExpr.elements ?? [];
+      return {
+        typeName: plain ? "json" : "jsonb",
+        flattenDepth: depth,
+        read: (elements) => readLiterals(elementNodes, elements),
+      };
+    }
+  }
+  const scalarName = isNumberStaticType(scalar) || isTemporalStaticType(scalar) ? PG_ELEMENT_TYPE_NAMES[scalar!] : undefined;
+  if (scalarName !== undefined && !isArrayValuedNode(node, layout)) {
+    throw new LiveSqlValidationError(`function unnest(${scalarName}) does not exist`);
+  }
+  const flattenDepth = isArrayValuedNode(node, layout) && !isJsonArrayTypedExpr(node, layout) ? Infinity : 0;
+  const inputForm = inputFormTypeOf(node, layout);
+  if (inputForm !== undefined && inputForm.endsWith("[]")) return { typeName: inputForm.slice(0, -2), flattenDepth };
+  const element = typedStaticName(staticArrayElementType(node, layout));
+  if (element !== undefined) return { typeName: element, flattenDepth };
+  // A column of another array type (`text[]`, `bool[]`, `interval[]`).
+  const declared = declaredTypeNameOf(node, layout);
+  if (declared !== undefined && declared.endsWith("[]")) return { typeName: declared.slice(0, -2), flattenDepth };
+  if (declared !== undefined && declared.startsWith("_")) return { typeName: declared.slice(1), flattenDepth };
+  return { typeName: undefined, flattenDepth };
+}
+
 /** "interval" or "bool" for a computed column the expression says is one (`i > 5`, `iv + iv`). */
 export function staticIntervalOrBoolTypeName(node: Node, layout: RowLayout): string | undefined {
   return intervalOrBoolTypeOf(node, layout);
@@ -3601,7 +3667,10 @@ function evalAExpr(
       throw new LiveSqlValidationError("operator does not exist: jsonb - jsonb");
     }
     if (l === null || l === undefined || r === null || r === undefined) return null;
-    return deleteFromJsonb(l, r);
+    // What is left is a new value, sharing its members with the document it is cut from.
+    const kept = deleteFromJsonb(l, r);
+    if (kept !== l) chargeBuiltValue(approxValueBytes(kept), "the - operator");
+    return kept;
   }
   if (opName === "||" && expr.rexpr) {
     const lJson = isJsonTypedExpr(expr.lexpr, ctx.layout);
@@ -3677,6 +3746,25 @@ function evalAExpr(
     // is a numeric array.
     if (kind === "array") return concatArrayOperands(lNull ? [] : l, rNull ? [] : r, expr.lexpr, expr.rexpr, ctx.layout);
     return concatArrayOperands(lNull ? null : l, rNull ? null : r, expr.lexpr, expr.rexpr, ctx.layout);
+  }
+  if (
+    (opName === "->" || opName === "->>") &&
+    (r === 0 || r === -1) &&
+    l !== null && l !== undefined && !isJsonContainer(l) &&
+    expr.lexpr && isJsonTypedExpr(expr.lexpr, ctx.layout) && !isPlainJsonExpr(expr.lexpr, ctx.layout)
+  ) {
+    // A jsonb scalar is stored as an array of one element: `'"s"'::jsonb -> 0` is `"s"`
+    // (not so for json, nor for `#>`).
+    if (opName === "->") return l;
+    return l === JSON_NULL ? null : jsonElementText(l);
+  }
+  if (
+    (opName === "->" || opName === "->>" || opName === "#>" || opName === "#>>") &&
+    typeof l === "string" &&
+    expr.lexpr && isJsonTypedExpr(expr.lexpr, ctx.layout)
+  ) {
+    // A JSON string has no members, also when its text reads as a document (`"[1,2]"`).
+    return null;
   }
   if ((opName === "@>" || opName === "<@") && Array.isArray(l) && Array.isArray(r)) {
     // A NULL array element equals nothing, so an array that has one is contained in no
@@ -4561,6 +4649,8 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
       const obj = typeof l === "string" ? safeJsonParse(l) : l;
       if (!isJsonContainer(obj)) return null;
       if (Array.isArray(obj)) {
+        // A text key names no element of an array, and an integer no member of an object.
+        if (typeof r === "string") return null;
         const idx = toPlainNumber(r);
         if (!Number.isInteger(idx)) return null;
         const resolved = idx < 0 ? obj.length + idx : idx;
@@ -4568,6 +4658,7 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
         const elem = obj[resolved];
         return elem === null || elem === JSON_NULL ? JSON_NULL : (elem ?? null);
       }
+      if (typeof r === "number" || typeof r === "bigint") return null;
       const key = sqlValueToText(r);
       if (!Object.prototype.hasOwnProperty.call(obj, key)) return null;
       const prop = (obj as Record<string, unknown>)[key];
@@ -4822,6 +4913,7 @@ function evalScalarFuncCall(
     }
     case "json_build_object":
     case "jsonb_build_object": {
+      chargeBuiltValue(approxValueBytes(args), `${fnName}()`);
       const out: Record<string, unknown> = {};
       for (let i = 0; i + 1 < args.length; i += 2) {
         const k = args[i];
@@ -4834,6 +4926,7 @@ function evalScalarFuncCall(
     }
     case "json_build_array":
     case "jsonb_build_array":
+      chargeBuiltValue(approxValueBytes(args), `${fnName}()`);
       return args.map(sqlValueToJsonDocument);
     case "num_nonnulls":
       return args.filter((a) => a !== null && a !== undefined).length;

@@ -79,6 +79,7 @@ import {
   staticNumberTypeName,
   staticAggregateTypeName,
   staticIntervalOrBoolTypeName,
+  staticUnnestColumn,
   staticPrintedTypeName,
   staticJsonTypeName,
   numberOrTimeTypeName,
@@ -1915,6 +1916,7 @@ function inferProjectedColumnType(
   }
   if ("ColumnRef" in expr && expr.ColumnRef) {
     const fields = expr.ColumnRef.fields ?? [];
+    // A column of an enclosing query (`LATERAL (SELECT t.big AS b)`) hands its type on too.
     if (fields.length === 1) {
       const name = extractPgString(fields[0]);
       if (name) {
@@ -1922,6 +1924,7 @@ function inferProjectedColumnType(
         if (res.kind === "local") {
           return layout.slots[res.index]?.typeName;
         }
+        if (res.kind === "outer") return res.typeName;
       }
     } else if (fields.length >= 2) {
       const qualifier = extractPgString(fields[fields.length - 2]) ?? undefined;
@@ -1931,6 +1934,7 @@ function inferProjectedColumnType(
         if (res.kind === "local") {
           return layout.slots[res.index]?.typeName;
         }
+        if (res.kind === "outer") return res.typeName;
       }
     }
     return undefined;
@@ -2998,15 +3002,22 @@ function compileRangeFunction(
     outerSlotMap: domainSlotMap,
   };
 
+  // The unnest column has the element type of its array, like a column of a table: without
+  // it `coalesce(0.1, x)` over a float8[] would stay an exact numeric.
+  const unnestColumn =
+    fnName === "unnest" && fc.args?.[0] ? staticUnnestColumn(fc.args[0], domainEvalLayout) : undefined;
+
   const stream: ScopedStream = env.domain.stream.pipe(
     flatMapLinearStream(([corrKey, corrTuple]) => {
       const args = (fc.args ?? []).map((a) =>
         evalSqlExpr(a, corrTuple, domainCtx)
       );
+      if (unnestColumn?.read && Array.isArray(args[0])) args[0] = unnestColumn.read(args[0]);
       const generatedValues = evaluateSetReturningFunction(
         fnName,
         args,
-        env.chargeWork
+        env.chargeWork,
+        unnestColumn?.flattenDepth
       );
       const rows = new Array<KeyValue<string, TupleValues>>(
         generatedValues.length
@@ -3034,12 +3045,13 @@ function compileRangeFunction(
           ? common
           : undefined;
   }
+  const columnTypeName = seriesTypeName ?? unnestColumn?.typeName;
   const slots: ColumnSlot[] = [
     {
       tableAlias: aliasName || fnName,
       name: outColName,
       index: 0,
-      ...(seriesTypeName !== undefined ? { typeName: seriesTypeName } : {}),
+      ...(columnTypeName !== undefined ? { typeName: columnTypeName } : {}),
     },
   ];
   const outerSlotMap = new Map<string, number>();
@@ -3065,7 +3077,8 @@ function compileRangeFunction(
 function evaluateSetReturningFunction(
   fnName: string,
   args: readonly unknown[],
-  chargeWork?: (units: number) => void
+  chargeWork?: (units: number) => void,
+  flattenDepth = 0
 ): unknown[] {
   if (fnName === "generate_series") {
     if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
@@ -3137,7 +3150,8 @@ function evaluateSetReturningFunction(
   if (fnName === "unnest") {
     const arr = args[0];
     if (arr === null || arr === undefined) return [];
-    const list = Array.isArray(arr) ? arr : [arr];
+    // unnest hands out the elements of every dimension of an SQL array.
+    const list = Array.isArray(arr) ? (flattenDepth > 0 ? (arr.flat(flattenDepth) as unknown[]) : arr) : [arr];
     chargeWork?.(list.length);
     return list;
   }
@@ -3265,10 +3279,13 @@ function compileLateralJoin(
   const mergedSlots: ColumnSlot[] = left.layout.slots.map((s) => ({ ...s }));
   for (let i = 0; i < rightVisibleCount; i++) {
     const rs = rightRel.layout.slots[i]!;
+    // The lateral side's columns keep their type and collation, like those of a plain join.
     mergedSlots.push({
       tableAlias: rs.tableAlias,
       name: rs.name,
       index: leftWidth + i,
+      ...(rs.typeName !== undefined ? { typeName: rs.typeName } : {}),
+      ...(rs.collation !== undefined ? { collation: rs.collation } : {}),
     });
   }
   const mergedLayout = new RowLayout(mergedSlots, {

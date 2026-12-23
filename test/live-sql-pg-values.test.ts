@@ -349,9 +349,10 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     const inDocument = V.sqlValueToJsonDocument(Object.values(doc)) as unknown[];
     assert.equal(
       V.jsonElementText(Object.fromEntries(Object.keys(doc).map((k, i) => [k, inDocument[i]]))),
-      '{"n": 1.50, "big": 4611686018427387904, "f": 1000000000000000000000, "nan": "NaN", ' +
-        '"ts": "2024-03-10T14:30:00.5", "tz": "2024-03-10T06:30:00+00:00", "d": "2024-01-31", "iv": "P1DT2H", ' +
-        '"list": [0.10, null, true, "x"]}'
+      // Members in jsonb's order (a shorter name first), whatever order the value holds them in.
+      '{"d": "2024-01-31", "f": 1000000000000000000000, "n": 1.50, "iv": "P1DT2H", ' +
+        '"ts": "2024-03-10T14:30:00.5", "tz": "2024-03-10T06:30:00+00:00", "big": 4611686018427387904, ' +
+        '"nan": "NaN", "list": [0.10, null, true, "x"]}'
     );
     // What ->> gives for one element: the digits, not a quoted or internal form.
     assert.deepEqual(
@@ -360,8 +361,21 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     );
   });
 
+  it("a jsonb object prints its members in jsonb's order, stored and read back or not", () => {
+    // Postgres: SELECT '{"bb":1,"a":2,"c":3,"é":4,"zz":5,"":6,"Z":7}'::jsonb::text
+    const expected = '{"": 6, "Z": 7, "a": 2, "c": 3, "bb": 1, "zz": 5, "é": 4}';
+    const doc = V.parseJsonDocument('{"bb":1,"a":2,"c":3,"é":4,"zz":5,"":6,"Z":7}', true);
+    assert.equal(V.jsonbText(doc), expected);
+    const stored = decodeIvmValue<unknown[]>(encodeIvmValue([new V.SqlFloat(1.5), doc]));
+    assert.equal(V.jsonbText(stored[1]), expected);
+    assert.equal(V.jsonbText([{ bb: { y: 1, x: 2, ww: 3 }, a: 1 }]), '[{"a": 1, "bb": {"x": 2, "y": 1, "ww": 3}}]');
+    // A name of more bytes sorts after a shorter one, and names of one length by their bytes.
+    assert.ok(V.compareJsonbKeys("é", "zz") > 0);
+    assert.ok(V.compareJsonbKeys("😀", "\uffff") > 0);
+  });
+
   it("a JSON member named __proto__ stays in a stored row and in the output", () => {
-    const text = '{"$ivm": "n", "__proto__": {"x": 1.50}, "b": [{"__proto__": 2}]}';
+    const text = '{"b": [{"__proto__": 2}], "$ivm": "n", "__proto__": {"x": 1.50}}';
     const doc = V.parseJsonDocument(text, true);
     // Beside a float the row is stored in the tagged form, which rebuilds every object.
     const stored = decodeIvmValue<unknown[]>(encodeIvmValue([1, new V.SqlFloat(1.5), doc]));
@@ -1578,6 +1592,51 @@ const ANSWERED: string[] = [
     "(i % 100)::smallint << 14", "(i % 100)::smallint >> 1", "((i % 100)::smallint << 10) + 1", "(i % 100)::smallint << 20", "big << 70", "big >> 65",
     "1::bigint << 63", "i << 33", "i >> 33", "coalesce((i % 100)::smallint << 9, 0) + 32767",
   ].map(value),
+  // The column of unnest has the element type of its array, like a column of a table; an
+  // array of arrays hands out the elements of every dimension.
+  "SELECT coalesce(0.10000000000000001, x) = 0.1 AS v FROM unnest(ARRAY[0.5::float8]) AS u(x)",
+  "SELECT x, coalesce(2147483647, x) + 1 AS b FROM unnest(ARRAY[9007199254740993, 5]) AS u(x)",
+  "SELECT x, coalesce(2147483647, x) + 1 AS b, x / 2 AS h FROM unnest(ARRAY[7, 5]::bigint[]) AS u(x)",
+  "SELECT x, x / 2 AS h, coalesce(x, 0.5) / 2 AS w FROM unnest(ARRAY[[1, 2], [3, 4]]) AS u(x)",
+  "SELECT x, x / 2 AS h FROM unnest(ARRAY[1, 2] || 0.5) AS u(x)",
+  "SELECT k.id, x, x / 2 AS h, coalesce(x, 0.5) / 2 AS w FROM k, LATERAL unnest(k.ia) AS u(x)",
+  `SELECT k.id, x, x = '${UPPER_UUID}' AS b FROM k, LATERAL unnest(k.ua) AS u(x)`,
+  "SELECT k.id, x, x / 2 AS h, coalesce(0.10000000000000001, x::float8) = 0.1 AS v FROM k, LATERAL unnest(k.na) AS u(x)",
+  "SELECT k.id, x, x || '!' AS b FROM k, LATERAL unnest(k.ta) AS u(x)",
+  "SELECT k.id, x::text AS x, (x -> 0)::text AS a, (x || '[2]')::text AS c FROM k, LATERAL unnest(ARRAY[k.jb, '[true]']) AS u(x) WHERE k.jb IS NOT NULL",
+  // jsonb prints an object's members with a shorter name first, whatever order they were written
+  // or built in, and the same after the row was stored and read back for a later change.
+  "SELECT k.id, l.x::text AS v FROM k, LATERAL (SELECT k.jb AS x) l",
+  "SELECT k.id, l.x::text AS v, (l.x -> 'u')::text AS u FROM k, LATERAL (SELECT k.jb || '{\"zz\": 1, \"e\": 2}' AS x) l",
+  kValue("jsonb_build_object('bb', 1, 'a', 2, 'c', id)::text"),
+  kValue("jsonb_build_object('é', 1, 'zz', 2, 'z', id, '', 4, 'Z', 5)::text"),
+  kValue("('{\"bb\":1,\"a\":2,\"c\":{\"yy\":1,\"x\":[{\"qq\":1,\"p\":2}]}}'::jsonb)::text"),
+  kValue("(jb || '{\"zz\":1,\"e\":1}')::text"),
+  kValue("('{\"bb\":1,\"a\":2}'::jsonb -> 'missing' IS NULL)::text || (jsonb_build_object('bb', 1, 'a', id) ->> 'a')"),
+  kValue("jsonb_build_object('bb', jb, 'a', 2) #>> '{bb}'"),
+  kValue("to_jsonb(jb)::text"),
+  kValue("jsonb_build_array(jsonb_build_object('bb', 1, 'a', id), jb)::text"),
+  "SELECT id, jsonb_agg(jsonb_build_object('bb', id, 'a', 2))::text AS v, jsonb_agg(jb)::text AS w FROM k GROUP BY id",
+  "SELECT (id > 2) AS g, jsonb_agg(jsonb_build_object('bb', id, 'a', 2) ORDER BY id)::text AS v FROM k GROUP BY (id > 2)",
+  "SELECT k.id, (SELECT coalesce(max(x), 0.5) / 2 FROM unnest(k.ia) AS u(x)) AS s FROM k",
+  "SELECT t.id, x, coalesce(0.10000000000000001, x) = 0.1 AS v FROM t, LATERAL unnest(ARRAY[t.f, t.f + 1]) AS u(x) WHERE t.f < 1e100",
+  "SELECT t.id, x, coalesce(2147483647, x) + 1 AS b FROM t, LATERAL unnest(ARRAY[t.big, 1]) AS u(x) WHERE t.big > 1",
+  "SELECT t.id, x, x / 2 AS h FROM t, LATERAL unnest(ARRAY[[t.i, t.j + 1000000], [t.i + 2000000, t.j + 3000000]]) AS u(x) WHERE t.i <> t.j",
+  // The columns of a LATERAL subquery keep their types.
+  "SELECT t.id, coalesce(0.10000000000000001, l.x) = 0.1 AS v, coalesce(2147483647, l.b) + 1 AS w FROM t, LATERAL (SELECT t.f + 0 AS x, t.big AS b) l",
+  // A jsonb scalar is stored as an array of one element, so element 0 or -1 of it is the
+  // scalar (not so for json, nor for #>). A JSON string has no members, whatever its text reads as;
+  // a text key names no array element and an integer no member.
+  ...[
+    "(to_jsonb(c) -> 0)::text", "(to_jsonb(c) -> -1)::text", "(to_jsonb(c) -> 1)::text", "to_jsonb(c) ->> 0", "(to_jsonb(i) -> 0)::text",
+    "to_jsonb(flag) ->> -1", "(to_json(c) -> 0)::text", "to_json(i) ->> 0", "(to_jsonb(c) #> '{0}')::text", "to_jsonb(c) #>> '{0}'",
+    "(to_jsonb('[1,2]'::text) -> 0)::text", "(to_jsonb('[1,2]'::text) -> 1)::text", `(to_jsonb('{"a":1}'::text) -> 'a')::text`,
+    "to_jsonb('[1,2]'::text) #>> '{1}'", "(jsonb_build_array(i, j) -> '0')::text", "(jsonb_build_object('0', i) -> 0)::text",
+    "(jsonb_build_object('0', i) -> '0')::text", "((to_jsonb(i) -> 0) -> 0)::text", "(jsonb_build_array(i) -> 0 -> 0)::text",
+    "('null'::jsonb -> 0)::text", "'null'::jsonb ->> 0", "(to_json('[1,2]'::text) -> 0)::text", "(jsonb_build_array(i, j) -> j)::text",
+    "(jsonb_build_object('a', i) - 'b')::text", "(jsonb_build_array(c, 'x') - 'x')::text", "(jsonb_build_array(c, i) - 'zzz')::text",
+    "(jsonb_build_array(c, i) - 5)::text", "(jsonb_build_object('a', i, 'b', c) - ARRAY['a', 'z'])::text",
+  ].map(value),
   // Window aggregates over a frame that starts at the first row are computed in one pass,
   // with the types and the exact sums of the aggregates themselves.
   ...[
@@ -1791,6 +1850,13 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("greatest(i::smallint, 5::smallint) + 32767::smallint"), /smallint out of range/],
   // The rows of an array of arrays have the same dimensions, and six dimensions are the most.
   [value("ARRAY[[[[[[[i]]]]]]]::text"), /number of array dimensions \(7\) exceeds the maximum allowed \(6\)/],
+  // unnest takes an array: Postgres has none for a quoted literal, a jsonb value or a number.
+  ["SELECT x FROM unnest('{1,2,3}') AS u(x)", /function unnest\(unknown\) is not unique/],
+  ["SELECT x FROM unnest(NULL) AS u(x)", /function unnest\(unknown\) is not unique/],
+  ["SELECT k.id, x FROM k, LATERAL unnest(k.jb) AS u(x)", /function unnest\(jsonb\) does not exist/],
+  ["SELECT x FROM unnest(5) AS u(x)", /function unnest\(integer\) does not exist/],
+  ["SELECT t.id, x FROM t, LATERAL unnest(t.a) AS u(x)", /function unnest\(numeric\) does not exist/],
+  ["SELECT t.id, x FROM t, LATERAL unnest(t.d) AS u(x)", /function unnest\(date\) does not exist/],
   // ntile has no bigint, numeric or float8 form.
   [value("ntile(0) OVER (ORDER BY id)"), /argument of ntile must be greater than zero/],
   [value("ntile(coalesce(big, 2)) OVER (ORDER BY id)"), /function ntile\(bigint\) does not exist/],

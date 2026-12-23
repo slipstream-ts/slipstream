@@ -409,9 +409,20 @@ function inMemoryUsers(): SnapshotProvider {
       { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
       { name: "parts", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
       { name: "body", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      { name: "doc", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+      { name: "list", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
     ],
   };
-  const docRows: RowData[] = [{ id: 1, parts: ["x".repeat(600_000), "y".repeat(600_000)], body: "z".repeat(1_100_000) }];
+  const docRows: RowData[] = [
+    {
+      id: 1,
+      parts: ["x".repeat(600_000), "y".repeat(600_000)],
+      body: "z".repeat(1_100_000),
+      // jsonb documents of 1.2 MB: an object with one large member, and an array of two.
+      doc: JSON.stringify({ drop: 1, keep: "k".repeat(1_200_000) }),
+      list: JSON.stringify(["x".repeat(600_000), "y".repeat(600_000), "small"]),
+    },
+  ];
   return {
     getRelationInfo: async (_schema, table) => (table === "users" ? users : table === "docs" ? docs : null),
     queryTableSnapshot: async (def) => {
@@ -547,6 +558,15 @@ describe("one /v1/query request cannot take the server down", () => {
     assert.ok(res.body.includes('"a":1') && res.body.includes('"b":1') && res.body.includes('"c":1') && res.body.includes('"d":2'), res.body);
   });
 
+  it("answers jsonb - a name or an index when what is left is under the limit", async () => {
+    const res = await query(
+      "select (doc - 'keep')::text as a, length((list - 0)::text) as b, length((list - 9)::text) as c, " +
+        "length((doc - 'absent')::text) > 1200000 as d from docs"
+    );
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"a":"{\\"drop\\": 1}"') && res.body.includes('"b":600013') && res.body.includes('"c":1200017') && res.body.includes('"d":true'), res.body);
+  });
+
   it("returns the string unchanged from replace() with an empty search string, like PostgreSQL", async () => {
     const res = await query("select replace('abc', '', 'x') as a, replace('', '', 'y') as b");
     assert.equal(res.status, 200, res.body);
@@ -596,6 +616,13 @@ describe("one /v1/query request cannot take the server down", () => {
     ["a NULL array || a stored 1.2 MB array", "select array_length(NULL::text[] || parts, 1) as n from docs", /the \|\| operator would build/],
     ["a NULL array || a stored 1.1 MB element", "select array_length(NULL::text[] || body, 1) as n from docs", /the \|\| operator would build/],
     ["a stored 1.1 MB element || a NULL array", "select array_length(body || NULL::text[], 1) as n from docs", /the \|\| operator would build/],
+    // What jsonb - text, text[] or integer leaves is a new value too.
+    ["a stored 1.2 MB jsonb object - a small member", "select length((doc - 'drop')::text) as n from docs", /the - operator would build/],
+    ["a stored 1.2 MB jsonb object - an array of names", "select length((doc - ARRAY['drop', 'other'])::text) as n from docs", /the - operator would build/],
+    ["a stored 1.2 MB jsonb array - a small string", "select length((list - 'small')::text) as n from docs", /the - operator would build/],
+    ["a stored 1.2 MB jsonb array - its last element", "select length((list - 2)::text) as n from docs", /the - operator would build/],
+    ["jsonb_build_array of a stored 1.1 MB text", "select length(jsonb_build_array(body)::text) as n from docs", /would build/],
+    ["jsonb_build_object of a stored 1.1 MB text", "select length(jsonb_build_object('k', body)::text) as n from docs", /would build/],
     ["ARRAY[] of two 600 kB strings", "select array_length(ARRAY[repeat('x', 600000), repeat('y', 600000)], 1) as n", /ARRAY\[\] would build/],
     ["recursive CTE nesting an array in itself", "with recursive t(n, a) as (select 1, ARRAY['a'] union all select n + 1, ARRAY[a, a] from t where n < 40) select max(n) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget|array dimensions/],
     ["LIKE with many wildcards over 100,000 rows", `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, /SLIPSTREAM_LIVE_MAX_/],
