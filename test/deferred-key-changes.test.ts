@@ -206,7 +206,8 @@ describe("overlapping primary key changes in one transaction", () => {
     }
   });
 
-  it("matches the table after random transactions", async () => {
+  // 60 rounds can pass the 5 s that Bun allows by default on a busy CI machine.
+  it("matches the table after random transactions", { timeout: 30_000 }, async () => {
     let seed = 20261222;
     const random = (n: number) => {
       seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;

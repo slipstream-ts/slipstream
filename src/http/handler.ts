@@ -20,6 +20,7 @@ import {
   PayloadTooLargeError,
   rawJsonArrayExceedsChars,
   retryableUnavailablePlan,
+  logAuthHookError,
   runOnRequestHook,
   serveSyncStreamPlan,
   STREAMING_JSON_SLICE_TARGET_CHARS,
@@ -363,13 +364,7 @@ export function createSlipstreamCoreHandler(
               hasValidSecret,
             });
           } catch (err) {
-            console.error(
-              JSON.stringify({
-                level: "error",
-                msg: "auth onDelete hook threw an exception",
-                error: err instanceof Error ? err.message : String(err),
-              })
-            );
+            logAuthHookError("onDelete", err);
             return jsonErrorPlan(
               "Internal authentication error",
               500,
@@ -466,13 +461,7 @@ export function createSlipstreamCoreHandler(
         if (err instanceof SqlSyntaxError) {
           return validationErrorPlan("where", [err.message], sendCacheHeaders);
         }
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth shape hook threw an exception",
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+        logAuthHookError("shape", err);
         return jsonErrorPlan(
           "Internal authentication error",
           500,
