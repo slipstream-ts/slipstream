@@ -6,6 +6,7 @@
 import { JSON_NULL, coerceTypedValue, parsePgArrayLiteral } from "../pg/oids.ts";
 import type { RelationColumn, RelationInfo, RowData } from "../types.ts";
 import { SqlSyntaxError } from "./lexer.ts";
+import { getOwn, hasOwn } from "../own-keys.ts";
 import { pgJsonbContains } from "./jsonb.ts";
 import { PgNumeric, asciiLower, compareCodePoints, compareFloat } from "./numeric.ts";
 import {
@@ -69,6 +70,11 @@ export interface CompiledWhereFilter {
    * canonical form (numeric, timestamps, ...) are left out.
    */
   extractStaticEqualities(relation?: RelationInfo): ReadonlyMap<string, string>;
+  /**
+   * Columns that can hold only a few known values in a matching row (`c = 'a'`, `c IN (...)`,
+   * `c = ANY(...)`, or an OR of those on one column), with each value as Postgres prints it.
+   */
+  extractStaticRoutes(relation: RelationInfo): ReadonlyMap<string, readonly string[]>;
   /** Reasons this clause can't be evaluated faithfully for `relation` (collation); empty if fine. */
   collationProblems(relation: RelationInfo): string[];
   /**
@@ -491,6 +497,9 @@ function buildWhereFilter(
       }
       return cachedEqualities;
     },
+    extractStaticRoutes(relation: RelationInfo): ReadonlyMap<string, readonly string[]> {
+      return collectStaticRoutes(ast, params, buildColumnMap(relation));
+    },
     collationProblems(relation: RelationInfo): string[] {
       return findCollationProblems(ast, relation, (index) => resolveParam(params, index));
     },
@@ -637,6 +646,89 @@ function matchTypedColAndConst(
   if (typeof value === "object" && !(value instanceof PgNumeric)) return null;
   const key = canonicalRoutingKey(value, meta);
   return key === null ? null : { col: colSide.name, val: key };
+}
+
+/** A longer list costs more index memory than the row checks it saves. */
+const MAX_ROUTE_VALUES = 64;
+
+/** A matching row holds one of the returned values in every returned column. */
+function collectStaticRoutes(
+  ast: WhereAst,
+  params: Record<string, unknown> | undefined,
+  colMap: Map<string, RelationColumn>
+): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  if (ast.kind === "binary" && (ast.op === "AND" || ast.op === "OR")) {
+    const left = collectStaticRoutes(ast.left, params, colMap);
+    const right = collectStaticRoutes(ast.right, params, colMap);
+    if (ast.op === "AND") {
+      for (const [col, vals] of right) {
+        const other = left.get(col);
+        if (!other || vals.length < other.length) left.set(col, vals);
+      }
+      return left;
+    }
+    for (const [col, vals] of left) {
+      const other = right.get(col);
+      if (!other) continue;
+      const all = [...new Set([...vals, ...other])];
+      if (all.length <= MAX_ROUTE_VALUES) out.set(col, all);
+    }
+    return out;
+  }
+
+  let colSide: WhereAst;
+  /** Each value the column is compared with, and the type the comparison is made in. */
+  const items: Array<{ value: unknown; domain: SqlType | undefined }> = [];
+  try {
+    const evaluate = (node: WhereAst) => evalExpr(node, EMPTY_STATIC_ROW, params, colMap);
+    if (ast.kind === "binary" && ast.op === "=") {
+      const swap = ast.left.kind !== "column";
+      colSide = swap ? ast.right : ast.left;
+      const valSide = swap ? ast.left : ast.right;
+      if (referencesColumn(valSide)) return out;
+      items.push({ value: evaluate(valSide), domain: nodeInfo(ast, colMap).domain });
+    } else if (ast.kind === "in" && !ast.not) {
+      if (ast.list.length > MAX_ROUTE_VALUES || ast.list.some(referencesColumn)) return out;
+      colSide = ast.expr;
+      const info = nodeInfo(ast, colMap);
+      ast.list.forEach((item, i) =>
+        items.push({ value: evaluate(item), domain: info.itemDomains?.[i] ?? info.domain })
+      );
+    } else if (ast.kind === "quantified" && ast.op === "=" && ast.quantifier === "ANY") {
+      if (referencesColumn(ast.right)) return out;
+      colSide = ast.left;
+      const raw = evaluate(ast.right);
+      const list = typeof raw === "string" ? parsePgArrayLiteral(raw) : raw;
+      if (!Array.isArray(list)) return out;
+      const domain = nodeInfo(ast, colMap).domain;
+      const flat: unknown[] = list.flat(Infinity);
+      if (flat.length > MAX_ROUTE_VALUES) return out;
+      for (const value of flat) items.push({ value, domain });
+    } else {
+      return out;
+    }
+  } catch {
+    return out;
+  }
+
+  const meta = colSide.kind === "column" ? colMap.get(colSide.name) : undefined;
+  if (!meta) return out;
+  const colType = nodeInfo(colSide, colMap).type;
+  const isText = meta.typeName === "text" || meta.typeName === "varchar" || meta.typeName === "name";
+  const vals = new Set<string>();
+  for (const { value, domain } of items) {
+    // The same rule as `matchTypedColAndConst`.
+    if (domain !== colType && !(colType === "int" && domain === "numeric")) return out;
+    if (value === null || value === undefined) continue; // Equal to no row.
+    if (typeof value === "object" && !(value instanceof PgNumeric)) return out;
+    const key = canonicalRoutingKey(value, meta);
+    if (key === null) return out;
+    // `canonicalRoutingKey` folds the texts "t" and "true" together.
+    vals.add(isText ? String(value) : key);
+  }
+  if (vals.size > 0) out.set(meta.name, [...vals]);
+  return out;
 }
 
 function matchColAndConst(
@@ -959,8 +1051,7 @@ function evalExpr(
       return ast.value;
 
     case "column": {
-      if (!(ast.name in row)) return null;
-      const raw = row[ast.name];
+      const raw = getOwn(row, ast.name);
       if (raw === null || raw === undefined) return null;
       const meta = colMap?.get(ast.name);
       if (meta) {
@@ -2601,7 +2692,7 @@ function evalContains(container: unknown, subset: unknown, sqlArrays = false): b
     const containerObj = container as Record<string, unknown>;
     const subsetObj = subset as Record<string, unknown>;
     for (const [k, v] of Object.entries(subsetObj)) {
-      if (!(k in containerObj)) return false;
+      if (!hasOwn(containerObj, k)) return false;
       const cv = containerObj[k];
       if (
         typeof cv === "object" &&

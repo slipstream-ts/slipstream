@@ -139,6 +139,18 @@ export interface ShapeLogStore {
   getPendingDependencyFlush?(): string[];
   setPendingDependencyFlush?(handles: string[]): void;
 
+  /**
+   * Marks a shape or live query whose stored state cannot be trusted by a restart yet:
+   * it is being loaded from a snapshot, and the commits that arrived meanwhile are held
+   * in memory. Those commits are behind the saved replication position, so Postgres will
+   * not send them again. The mark is set before the snapshot starts and removed in the
+   * store transaction that applies the held commits; a restart that finds it rebuilds the
+   * state from a new snapshot instead of reusing it (issue 297). `deleteShape` removes it.
+   * A store without these methods does not survive a restart.
+   */
+  setShapeRebuilding?(handle: string, rebuilding: boolean): void;
+  isShapeRebuilding?(handle: string): boolean;
+
   appendBatch(
     handle: string,
     entries: StoredLogEntry[],

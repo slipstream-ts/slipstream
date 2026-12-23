@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import { startElectricServer, type RelationInfo } from "../src/index.ts";
+import { startServer, type RelationInfo } from "../src/index.ts";
 
 const relation: RelationInfo = {
   schema: "public", table: "items", oid: 101, replicaIdentity: "f",
@@ -13,7 +13,7 @@ const shape = (id: string) => ({
 
 it("shares cold catalog reads without sharing distinct filters or retaining results", async () => {
   let reads = 0;
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false,
     snapshotProvider: {
       async getRelationInfo() { reads++; await turn(); return relation; },
@@ -46,7 +46,7 @@ it("forgets failed reads and separates work across schema changes", async () => 
   const first = new Promise<RelationInfo>((_, reject) => { fail = reject; });
   const second = new Promise<RelationInfo>((resolve) => { finish = resolve; });
   const providerStarted = new Promise<void>((resolve) => { started = resolve; });
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false,
     snapshotProvider: {
       async getRelationInfo() {
@@ -78,7 +78,7 @@ it("forgets failed reads and separates work across schema changes", async () => 
 
 it("rechecks publication metadata after a queued shape gets its slot", async () => {
   let reads = 0;
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false, maxConcurrentSnapshots: 1, maxQueuedSnapshots: 2,
     snapshotProvider: {
       async getRelationInfo() { reads++; await turn(); return relation; },

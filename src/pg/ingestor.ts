@@ -20,6 +20,7 @@ import {
   resolvePgTypeOid,
 } from "./oids.ts";
 import { BacklogPacer, TurnBudget } from "../event-loop.ts";
+import { hasOwn, setOwn } from "../own-keys.ts";
 import {
   decodePgOutputMessage,
   type PgOutputMessage,
@@ -234,8 +235,8 @@ export class PgOutputTransactionAssembler {
 
         if (oldRow && unchangedColumns.size > 0) {
           for (const colName of unchangedColumns) {
-            if (colName in oldRow) {
-              newRow[colName] = oldRow[colName];
+            if (hasOwn(oldRow, colName)) {
+              setOwn(newRow, colName, oldRow[colName]);
             }
           }
         }
@@ -327,9 +328,10 @@ export class PgOutputTransactionAssembler {
           // Under REPLICA IDENTITY FULL ('f'), pgoutput sets flags=1 on ALL columns.
           // Preserve catalog-inspected PK metadata if we already know the true PKs,
           // and default newly added columns to isKey=false.
+          // A known table without any key column has no primary key: taking the flags would
+          // make its whole row a unique key and merge its duplicate rows.
           const hasTruePrevPk =
             prevRel !== undefined &&
-            prevRel.columns.some((pc) => pc.isKey) &&
             (prevRel.columns.length === 1 ||
               !prevRel.columns.every((pc) => pc.isKey));
 
@@ -441,20 +443,20 @@ function decodeTupleRowOnly(
     switch (cell.kind) {
       case "null":
         if (!onlyDefinedCols || colMeta.isKey) {
-          row[colMeta.name] = null;
+          setOwn(row, colMeta.name, null);
         }
         break;
       case "unchanged":
         break;
       case "text":
-        row[colMeta.name] = normalizeWireValue(
-          cell.value,
-          colMeta.typeName,
-          colMeta.dimensions ?? 0
+        setOwn(
+          row,
+          colMeta.name,
+          normalizeWireValue(cell.value, colMeta.typeName, colMeta.dimensions ?? 0)
         );
         break;
       case "binary":
-        row[colMeta.name] = bytesToPgHexBytea(cell.bytes);
+        setOwn(row, colMeta.name, bytesToPgHexBytea(cell.bytes));
         break;
     }
   }
@@ -477,7 +479,7 @@ function decodeTupleToRow(
     switch (cell.kind) {
       case "null": {
         if (!onlyDefinedCols || colMeta.isKey) {
-          row[colMeta.name] = null;
+          setOwn(row, colMeta.name, null);
         }
         break;
       }
@@ -487,15 +489,15 @@ function decodeTupleToRow(
         break;
       }
       case "text": {
-        row[colMeta.name] = normalizeWireValue(
-          cell.value,
-          colMeta.typeName,
-          colMeta.dimensions ?? 0
+        setOwn(
+          row,
+          colMeta.name,
+          normalizeWireValue(cell.value, colMeta.typeName, colMeta.dimensions ?? 0)
         );
         break;
       }
       case "binary": {
-        row[colMeta.name] = bytesToPgHexBytea(cell.bytes);
+        setOwn(row, colMeta.name, bytesToPgHexBytea(cell.bytes));
         break;
       }
     }

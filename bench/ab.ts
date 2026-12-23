@@ -61,7 +61,7 @@ try {
   const needPg = wanted.filter((s) => s.needsPg);
   if (!pg && needPg.length > 0) {
     const msg = `Postgres is not reachable; skipping ${needPg.map((s) => s.name).join(", ")} (set DATABASE_URL / run \`npm run test:setup\`).`;
-    if (process.env.ELECTRIC_TEST_REQUIRE_PG === "1" || process.env.ELECTRIC_TEST_REQUIRE_PG === "true") throw new Error(msg);
+    if (process.env.SLIPSTREAM_TEST_REQUIRE_PG === "1" || process.env.SLIPSTREAM_TEST_REQUIRE_PG === "true") throw new Error(msg);
     console.warn(`⚠️  ${msg}`);
   }
   const selected = wanted.filter((s) => pg || !s.needsPg);

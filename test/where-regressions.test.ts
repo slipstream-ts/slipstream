@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
 import { compileWhereClause, matchSqlLike } from "../src/where/evaluator.ts";
 import { SqlSyntaxError } from "../src/where/lexer.ts";
@@ -29,7 +29,7 @@ describe("WHERE regressions found by fuzzing", () => {
   });
 
   it("a shape request with an unsupported function is a 400, not a server crash", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot() {

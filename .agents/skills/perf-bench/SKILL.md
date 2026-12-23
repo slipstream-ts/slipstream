@@ -1,9 +1,9 @@
 ---
 name: perf-bench
-description: Run, interpret, and hill-climb electric-ts performance, 512MB Elixir Electric parity shootouts, capacity cliff tests, edge-case evals, and multi-day soak/CDN tests across Jog, Railway/Fly, and Hetzner. Use when benchmarking PRs, investigating throughput/latency/memory bottlenecks, comparing against upstream Elixir Electric, or verifying CDN request collapsing.
+description: Run, interpret, and hill-climb slipstream-ts performance, 512MB Elixir Electric parity shootouts, capacity cliff tests, edge-case evals, and multi-day soak/CDN tests across Jog, Railway/Fly, and Hetzner. Use when benchmarking PRs, investigating throughput/latency/memory bottlenecks, comparing against upstream Elixir Electric, or verifying CDN request collapsing.
 ---
 
-# `electric-ts` Performance Benchmarking & Hill-Climbing
+# `slipstream-ts` Performance Benchmarking & Hill-Climbing
 
 ## Where to Run What
 
@@ -22,7 +22,7 @@ Do **not** run compute benchmarks on Cloudflare Workers/Containers/Durable Objec
 
 ### 1. Trigger 512 MB Elixir Parity or Cliff on Jog (No Local Docker/PG Needed)
 ```bash
-# Head-to-head load shootout (electric-ts :3001 vs electricsql/electric:latest :3002, both capped 512m / 1 vCPU)
+# Head-to-head load shootout (slipstream-ts :3001 vs electricsql/electric:latest :3002, both capped 512m / 1 vCPU)
 gh workflow run perf-parity.yml --ref main -f mode=load -f runner=jog-max -f shapes=200 -f clients=400 -f rate=100 -f duration=45
 
 # Automated "Find-the-Cliff" ceiling (ramps until SLO breaks: write, shapes, or clients)
@@ -36,7 +36,7 @@ gh workflow run perf-parity.yml --ref main -f mode=edge -f runner=jog-max
 All suites accept `--target-url <url>`, `--slot <name>`, `--transport h1|h2|sse`, and repeatable `--header "Key: Val"`:
 ```bash
 # Open-loop load / soak test (eliminates Coordinated Omission + polls PG WAL lag)
-npm run load -- --target-url https://your-host.example --slot electric_ts_slot_default --transport h2 --duration 300 --check
+npm run load -- --target-url https://your-host.example --slot slipstream_slot_default --transport h2 --duration 300 --check
 
 # Step-ramp capacity cliff finder (emits single scalar ceiling for hill-climbing)
 npm run bench:cliff -- --axis write --max-p99-ms 500 --max-rss-mb 420

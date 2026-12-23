@@ -42,6 +42,8 @@ export interface PgSnapshot {
   xmin: bigint;
   xmax: bigint;
   xipList: bigint[];
+  /** Upper bound for the end LSN of every commit visible in this snapshot. */
+  walInsertLsn?: bigint;
 }
 
 export interface SnapshotMetadata extends PostgresSnapshotWire {
@@ -137,6 +139,12 @@ export interface RelationColumn {
   enumLabels?: string[];
   /** Effective collation of a collatable (text-like) column, from the catalog. */
   collation?: PgCollationInfo;
+  /**
+   * The column's number in the table (`pg_attribute.attnum`), never reused: a column dropped
+   * and added back gets a new one. Absent when unknown: metadata stored before the field
+   * existed, or read from a replication `Relation` message, which does not carry it.
+   */
+  attnum?: number;
 }
 
 /**
@@ -172,6 +180,11 @@ export interface RelationInfo {
   /** The database's default collation (used for text literals compared to each other). */
   defaultCollation?: PgCollationInfo;
   /**
+   * Set when Postgres cannot publish this table (`is_publishable_class`), so its changes
+   * never reach logical replication: a system catalog, an unlogged or a temporary table.
+   */
+  notSyncable?: "system" | "unlogged" | "temporary";
+  /**
    * Version of the catalog introspection that produced this metadata. Shapes persist their
    * relation, so this tells a restored shape whether fields added later (2: `enumLabels`)
    * would be present if they applied.
@@ -194,6 +207,13 @@ export interface ChangeMessage {
     relation?: [string, string];
     txids?: number[];
     lsn?: string;
+    /**
+     * Live queries (`/v1/query`) with `ORDER BY`: orders the row within the result. Order
+     * rows by comparing these strings (code units, `a < b`), then by `key`. On every
+     * insert and update of such a query.
+     */
+    sort_key?: string;
+    /** Absolute position for clients or queries using positional ordering. */
     op_position?: number;
     last?: boolean;
     key_change_to?: string;
@@ -271,6 +291,8 @@ export interface ShapeDefinition {
    */
   whereConstants?: Record<string, string | null>;
   columns?: string[];
+  /** Internal live SQL snapshot hint, including columns used by predicates. */
+  snapshotColumns?: { targets: string[]; filters: string[] };
   replica: ReplicaMode;
   logMode?: LogMode;
 }
@@ -359,6 +381,8 @@ export type PgCanonicalizeResult =
   | { ok: false; error: string };
 
 export interface SnapshotProvider {
+  /** One upgrade probe for persisted snapshots that predate WAL insert bounds. */
+  getRestoreHorizon?(): Promise<{ lsn: bigint; xid: bigint }>;
   queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot>;
   queryTableSnapshotStream?(
     def: ShapeDefinition,

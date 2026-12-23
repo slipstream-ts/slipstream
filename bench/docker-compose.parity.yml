@@ -1,6 +1,6 @@
 # Head-to-head 512 MB / 1 vCPU parity stack:
 #   - postgres:17 (wal_level=logical)
-#   - electric-ts (Node 24, capped at 512m RAM / 1 vCPU, swap disabled) on :3001
+#   - slipstream-ts (Node 24, capped at 512m RAM / 1 vCPU, swap disabled) on :3001
 #   - electricsql/electric:latest (Elixir, identical 512m RAM / 1 vCPU cap) on :3002
 #
 # Run:
@@ -35,7 +35,7 @@ services:
       timeout: 3s
       retries: 20
 
-  electric-ts:
+  slipstream-ts:
     build:
       context: ..
       dockerfile: deploy/fly.Dockerfile
@@ -44,16 +44,16 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql://postgres:password@postgres:5432/electric
-      ELECTRIC_INSECURE: "true"
-      ELECTRIC_STORAGE_DIR: /data
-      ELECTRIC_REPLICATION_SLOT: electric_ts_slot_parity
-      ELECTRIC_PUBLICATION_NAME: electric_ts_pub_parity
+      SLIPSTREAM_INSECURE: "true"
+      SLIPSTREAM_STORAGE_DIR: /data
+      SLIPSTREAM_REPLICATION_SLOT: slipstream_slot_parity
+      SLIPSTREAM_PUBLICATION_NAME: slipstream_pub_parity
       HOST: 0.0.0.0
       PORT: "3000"
     ports:
       - "127.0.0.1:3001:3000"
     volumes:
-      - electric_ts_data:/data
+      - slipstream_data:/data
     mem_limit: 512m
     memswap_limit: 512m
     cpus: 1.0
@@ -78,5 +78,5 @@ services:
     cpus: 1.0
 
 volumes:
-  electric_ts_data:
+  slipstream_data:
   electric_elixir_data:

@@ -21,7 +21,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import {
   checkDatabaseHistory,
   identifySystem,
@@ -176,8 +176,9 @@ describe("the database's history changes under the server", { skip: BIN ? false 
       CREATE TABLE ${other} (id serial PRIMARY KEY, pad text);
       INSERT INTO ${table} SELECT g, g FROM generate_series(1, 20) g`);
     const sqlitePath = path.join(ROOT, `${name}.sqlite`);
-    const start = () =>
-      startElectricServer({
+    const start = (schemaCheckIntervalMs?: number) =>
+      startServer({
+        schemaCheckIntervalMs,
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: primary.url,
@@ -189,7 +190,7 @@ describe("the database's history changes under the server", { skip: BIN ? false 
     return { table, other, sqlitePath, start };
   }
 
-  async function waitHealthy(server: RunningElectricServer): Promise<void> {
+  async function waitHealthy(server: RunningSlipstreamServer): Promise<void> {
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
       const res = await fetch(`${server.url.replace(/\/$/, "")}/v1/health`).catch(() => null);
@@ -201,7 +202,7 @@ describe("the database's history changes under the server", { skip: BIN ? false 
   }
 
   /** Reads a shape from the start; returns its handle, offset and id -> n. */
-  async function readAll(server: RunningElectricServer, table: string, where?: string) {
+  async function readAll(server: RunningSlipstreamServer, table: string, where?: string) {
     const base = server.url.replace(/\/$/, "");
     const filter = where ? `&where=${encodeURIComponent(where)}` : "";
     let offset = "-1";
@@ -222,7 +223,7 @@ describe("the database's history changes under the server", { skip: BIN ? false 
 
   /** Follows a shape from (handle, offset) until `until` holds; returns the final status. */
   async function follow(
-    server: RunningElectricServer,
+    server: RunningSlipstreamServer,
     table: string,
     start: { handle: string; offset: string; got: Map<string, string> },
     until: (got: Map<string, string>) => boolean,
@@ -410,6 +411,56 @@ describe("the database's history changes under the server", { skip: BIN ? false 
       const resumed = await follow(server, s.table, later, (g) => g.has("22"), 15_000, where);
       assert.equal(resumed.status, 200, "the shape made on the new form keeps its handle");
       assert.deepEqual(resumed.got, await truth(s.table));
+    } finally {
+      await server.stop().catch(() => {});
+    }
+  });
+
+  it("tells a column dropped and added back from its old self when a crash replays an older commit", { timeout: 30_000 }, async () => {
+    const s = await setup("crash_readd");
+    // No periodic check before the crash: it would drop the first shape early.
+    let server = await s.start(600_000);
+    try {
+      await waitHealthy(server);
+      const first = await readAll(server, s.table);
+      await admin.query("CHECKPOINT");
+      for (let i = 0; i < 30; i++) {
+        await admin.query(`UPDATE ${s.table} SET n = ${i} WHERE id = 1`);
+      }
+      const seen = await follow(server, s.table, first, (g) => g.get("1") === "29");
+      assert.equal(seen.status, 200);
+      // Same names and types before and after: only the column's number differs.
+      await admin.query(`ALTER TABLE ${s.table} DROP COLUMN n; ALTER TABLE ${s.table} ADD COLUMN n int NOT NULL DEFAULT 7`);
+      const where = "id > 0";
+      const later = await readAll(server, s.table, where);
+      assert.equal(later.got.get("1"), "7");
+      await sleep(300);
+      primary.stop("immediate");
+      await server.stop();
+      const stored = new SqliteShapeLogStore(s.sqlitePath);
+      const lastCommit = stored.getLastAppliedCommit();
+      const numbers = stored.listHandles().map(
+        (h) => stored.getShapeMeta(h)!.relation?.columns.find((c) => c.name === "n")?.attnum
+      );
+      stored.close();
+      assert.deepEqual(numbers.sort(), [2, 3], "each shape is stored with the number of the column it read");
+      assert.ok(lastCommit, "the last applied commit is saved");
+
+      primary.start();
+      await reconnectAdmin();
+      const slot = await rows(admin, `SELECT confirmed_flush_lsn::text AS c FROM pg_replication_slots WHERE slot_name = 'slot_crash_readd'`);
+      assert.ok(parseLsn(slot[0]!.c!) < lastCommit.lsn, "the crash must leave the slot behind the last commit, so it replays");
+
+      server = await s.start();
+      await waitHealthy(server);
+      await admin.query(`INSERT INTO ${s.table} VALUES (22, 22)`);
+      assert.equal((await follow(server, s.table, first, () => false, 1)).status, 409, "the shape with the old values is dropped");
+      const resumed = await follow(server, s.table, later, (g) => g.has("22"), 15_000, where);
+      assert.equal(resumed.status, 200, "the shape made on the new column keeps its handle");
+      assert.deepEqual(resumed.got, await truth(s.table));
+      // Outlast a periodic check: the replayed relation messages carry no numbers.
+      await sleep(6_000);
+      assert.equal((await follow(server, s.table, later, (g) => g.has("22"), 15_000, where)).status, 200);
     } finally {
       await server.stop().catch(() => {});
     }
