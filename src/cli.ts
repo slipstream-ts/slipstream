@@ -65,6 +65,14 @@ export function resolveTlsConfig(options: {
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
 
+  // `--tls-cert="$CERT"` with the variable unset must not start the server without TLS.
+  for (const flag of ["--tls-cert", "--tls-key"]) {
+    const given = argv.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
+    if (given && !readCliFlagValue(argv, flag)?.trim()) {
+      throw new Error(`${flag} needs the path of a PEM file, but its value is empty.`);
+    }
+  }
+
   const certPathArg =
     readCliFlagValue(argv, "--tls-cert") ?? env.SLIPSTREAM_TLS_CERT?.trim();
   const keyPathArg =
