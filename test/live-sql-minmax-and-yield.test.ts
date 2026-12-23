@@ -834,6 +834,75 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
     }
   });
 
+  it("rebuilds saved GROUP BY state from before char(n) keys lost their padding (#309)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-bpchar-upgrade-"));
+    const dbPath = path.join(tmpDir, "shapes.db");
+    const itemsRel: RelationInfo = {
+      oid: 9611,
+      schema: "public",
+      table: "items",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "ch", typeOid: 1042, typeName: "bpchar", typeMod: 7, isKey: false },
+      ],
+    };
+    const rows: RowData[] = [
+      { id: 1, ch: "a  " },
+      { id: 2, ch: "a  " },
+    ];
+    let snaps = 0;
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "items" ? itemsRel : null;
+      },
+      async queryTableSnapshot() {
+        snaps++;
+        return { relation: itemsRel, lsn: 20n, rows };
+      },
+    };
+    const sql = "SELECT ch, count(*) AS n FROM items GROUP BY ch";
+
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+    let handle = "";
+    try {
+      const { instance } = await manager1.getOrCreateQuery({ sql });
+      handle = instance.handle;
+      // Mark the saved state as written by the previous plan version, whose group keys kept
+      // the padding.
+      const ivm = manager1.getIvmStore();
+      const persisted = ivm.getQueryState(handle)!;
+      assert.match(persisted.planSignature ?? "", /^v6:/);
+      ivm.saveQueryState({ ...persisted, planSignature: persisted.planSignature!.replace(/^v6:/, "v5:") });
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    const snapsBefore = snaps;
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
+    try {
+      await manager2.ensureRehydrated();
+      // The old state is not reused: the query is rebuilt from a snapshot.
+      assert.equal(snaps > snapsBefore, true);
+      const upgraded = manager2.getByHandle(handle)!;
+      assert.match(manager2.getIvmStore().getQueryState(handle)?.planSignature ?? "", /^v6:/);
+      await manager2.applyTransaction({
+        xid: 25,
+        lsn: 25n,
+        commitTimestampUs: 1000n,
+        changes: [{ kind: "delete", relation: itemsRel, oldRow: { id: 1, ch: "a  " }, keyRow: null }],
+      });
+      assert.deepEqual(upgraded.getCurrentOrderedRows(), [{ ch: "a  ", n: 1 }]);
+    } finally {
+      manager2.close();
+      store2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("isolates a failing shared-join Phase-2 private snapshot from waiting WAL transactions", async () => {
     const usersRel: RelationInfo = {
       oid: 9603,

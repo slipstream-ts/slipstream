@@ -50,6 +50,7 @@ import {
 import type { CompiledColumnMeta, TableSchemaCatalog } from "./sql-compiler.ts";
 import {
   canonicalValueKey,
+  evalOutputExpr,
   evalSqlExpr,
   evalSqlPredicate,
   findColumnIndex,
@@ -446,7 +447,7 @@ export function tryCompileStatelessLinearQuery(options: {
         const rawVal =
           item.directSlotIndex !== undefined
             ? tuple[item.directSlotIndex]
-            : evalSqlExpr(item.expr, tuple, evalCtx);
+            : evalOutputExpr(item.expr, tuple, evalCtx);
         const isScalarJson =
           item.typeName === "json" || item.typeName === "jsonb";
         outTuple[i] = normalizeOutputValue(rawVal, false, false);
@@ -899,7 +900,7 @@ export function compileTableRowGate(
     tableAlias: relation.table,
     name: c.name,
     index: idx,
-    typeName: c.typeName,
+    typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
   }));
   const layout = new RowLayout(slots);
   const evalCtx: EvalContext = { layout, params };
@@ -1654,7 +1655,18 @@ function deparsePushableSqlExpr(
     if (!tName || !SAFE_PUSHABLE_CAST_TYPES.has(tName)) return null;
     const inner = deparsePushableSqlExpr(tc.arg, queryParams, outParams);
     if (inner === null) return null;
-    const pgType = tName === "int4" ? "integer" : tName === "int8" ? "bigint" : tName === "int2" ? "smallint" : tName === "bpchar" ? "char" : tName;
+    const pgType = tName === "int4" ? "integer" : tName === "int8" ? "bigint" : tName === "int2" ? "smallint" : tName;
+    if (tName === "bpchar") {
+      // `::char(3)` and `::char` (char(1)) carry their length as a type modifier; `::bpchar`
+      // has none. Writing `::char` for all three would cut every value to one character.
+      const mod = tc.typeName?.typmods?.[0];
+      const len = mod && "A_Const" in mod && mod.A_Const ? decodeAConst(mod.A_Const) : undefined;
+      if (tc.typeName?.typmods && tc.typeName.typmods.length > 0) {
+        if (typeof len !== "number" || !Number.isInteger(len) || len <= 0) return null;
+        return `(${inner})::character(${len})`;
+      }
+      return `(${inner})::bpchar`;
+    }
     return `(${inner})::${pgType}`;
   }
 

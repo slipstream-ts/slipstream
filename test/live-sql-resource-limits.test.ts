@@ -510,6 +510,7 @@ describe("one /v1/query request cannot take the server down", () => {
     ["repeat() to 100 MB", "select length(repeat(repeat('a', 10000), 10000)) as n", /repeat\(\) would build/],
     ["lpad() to 200 million characters", "select length(lpad('', 200000000, 'a')) as n", /lpad\(\) would build/],
     ["string_agg over 100,000 rows", "select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
+    ["casts to char(10485760) over 1,000 rows", "select g::char(10485760) as s from generate_series(1, 1000) g", /cast to char\(n\)|SLIPSTREAM_LIVE_MAX_/],
     ["array_agg over 100,000 rows", "select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
     ["recursive CTE doubling a string", "with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget/],
     ["LIKE with many wildcards over 100,000 rows", `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, /SLIPSTREAM_LIVE_MAX_/],

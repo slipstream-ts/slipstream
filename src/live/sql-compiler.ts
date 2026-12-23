@@ -67,12 +67,28 @@ import {
   buildTupleSortComparator,
   canonicalValueKey,
   shallowEqualRows,
-  containsAnyNull,
   EMPTY_ARRAY_SUBLINK,
   EMPTY_EXISTS_SUBLINK,
   EMPTY_SCALAR_SUBLINK,
   EMPTY_SET_SUBLINK,
+  evalOutputExpr,
+  arrayStringKind,
+  commonStringType,
+  promotesToName,
+  resolvedArrayStringKind,
+  stringKindOf,
+  type StringKind,
   evalSqlExpr,
+  isBpcharTypeName,
+  applyPadShape,
+  padShapeOf,
+  recordBranch,
+  type PadShape,
+  recordSubLinkCorrelation,
+  recordSubLinkOutputKinds,
+  recordSubLinkOutputShape,
+  resultRowShape,
+  aggregateResultStringType,
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
@@ -87,6 +103,7 @@ import {
   type TupleValues,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
+import { trimBpcharText, trimBpcharValue } from "../where/typing.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
 import {
   createBoundedInMemoryJoinOperator,
@@ -283,6 +300,18 @@ interface CompiledRelation {
   /** Maps `"${depthFromThisLayout}:${slotIdx}"` -> local slot index inside `tuple`. */
   readonly outerSlotMap: ReadonlyMap<string, number>;
   readonly outputColumns: readonly CompiledColumnMeta[];
+  /**
+   * For output columns that are rows with char(n) fields: how a set-operation key reads the
+   * value (those fields without their padding, see bpcharKeyNormalizer).
+   */
+  readonly rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined>;
+  /** The pad shapes behind rowKeyNormalizers (rows with char(n) fields), per output column. */
+  readonly rowPadShapes?: ReadonlyArray<PadShape | undefined>;
+  /**
+   * Output columns that are an untyped literal or NULL (typed "text" in outputColumns): in a set
+   * operation they take the other branch's type, as in Postgres ('x' UNION 'a'::char(3) is char).
+   */
+  readonly untypedOutputs?: readonly boolean[];
   /** Optional indices inside `tuple` that uniquely identify a semantic group/PK row (when multiplicity is 1). */
   readonly semanticKeyIndices?: readonly number[];
   /**
@@ -322,8 +351,13 @@ interface OperatorBackend {
   opReduce<K, V1, V2>(
     fn: (values: Array<[V1, number]>) => Array<[V2, number]>
   ): PipedOperator<KeyValue<K, V1>, KeyValue<K, V2>>;
+  /**
+   * `rep`, when given, names each payload's printed form: equal keys whose payloads print
+   * differently (char(n) values differing only in padding) keep a surviving form on deletes.
+   */
   opDistinct<K, V>(
-    by: (item: KeyValue<K, V>) => unknown
+    by: (item: KeyValue<K, V>) => unknown,
+    rep?: (payload: V) => string
   ): PipedOperator<KeyValue<K, V>, KeyValue<number, V>>;
   opTopK(
     sortNodes: readonly Node[],
@@ -361,6 +395,38 @@ interface OperatorBackend {
       | [null, [string, TupleValues]]
     >
   >;
+}
+
+/**
+ * In-memory DISTINCT whose equal keys can print differently (char(n) values differing only in
+ * padding): shows the payload with the lowest printed form among the key's rows, so the output
+ * follows a surviving form when the shown one's rows are deleted (#309).
+ */
+function createInMemoryRepDistinctOperator<K, V>(
+  by: (item: KeyValue<K, V>) => unknown,
+  rep: (payload: V) => string
+): PipedOperator<KeyValue<K, V>, KeyValue<number, V>> {
+  return (stream) =>
+    stream.pipe(
+      map((item: KeyValue<K, V>) => {
+        const id = by(item);
+        return [typeof id === "string" ? id : JSON.stringify(id), item[1]] as KeyValue<string, V>;
+      }),
+      reduce((values: Array<[V, number]>) => {
+        let best: V | undefined;
+        let bestRep: string | undefined;
+        for (const [v, n] of values) {
+          if (n <= 0) continue;
+          const r = rep(v);
+          if (bestRep === undefined || r < bestRep) {
+            best = v;
+            bestRep = r;
+          }
+        }
+        return bestRep === undefined ? [] : [[best as V, 1]];
+      }),
+      map(([, v]: KeyValue<string, V>) => [0, v] as KeyValue<number, V>)
+    );
 }
 
 function createInMemoryTopKOperator(
@@ -456,8 +522,9 @@ function createInMemoryOperatorBackend(
     opReduce(fn) {
       return reduce(fn);
     },
-    opDistinct(by) {
-      return distinct(by);
+    opDistinct(by, rep) {
+      if (!rep) return distinct(by);
+      return createInMemoryRepDistinctOperator(by, rep);
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
       return createInMemoryTopKOperator(
@@ -506,15 +573,18 @@ function createSqliteOperatorBackend(
         chargeWork
       );
     },
-    opDistinct(by) {
+    opDistinct(by, rep) {
       const id = ++opCounter;
-      planRecorder.tokens.push(`D${id}`);
+      // A distinct op tracking printed forms stores its entries differently (#309).
+      planRecorder.tokens.push(rep ? `D${id}r` : `D${id}`);
       return createSqliteDistinctOperator(
         binding.store,
         binding.handle,
         id,
         by,
-        chargeWork
+        chargeWork,
+        rep,
+        chargeMaterializedState
       );
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
@@ -967,7 +1037,7 @@ export function compileLiveSqlCircuit(options: {
     // The suffix marks stored logs whose ordered rows carry `sort_key` and not the
     // `op_position` of before #304: state saved without it is rebuilt at restart, and
     // that sends every kept row its sort key.
-    planSignature: `v5:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}`,
+    planSignature: `v6:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
@@ -1388,9 +1458,16 @@ function compileSelectFrom(
   // temporarily when `DISTINCT ON` or `ORDER BY` references unprojected `FROM` columns!
   const preWidth = current.layout.width;
   const projCount = expandedTargets.length;
+  // A char(n) output keeps its padding, so its slot is typed bpchar (bpchar[] for char(n)[]):
+  // ORDER BY c and DISTINCT ON read it without the padding, as Postgres compares it.
   const combinedLayout = buildProjectionAwareLayout(
     current.layout,
-    expandedTargets.map((t, i) => ({ name: t.name, index: preWidth + i }))
+    expandedTargets.map((t, i) => ({
+      name: t.name,
+      index: preWidth + i,
+      typeName: projectedPaddedTypeName(t, current.layout, combinedPrecomputedSlots, evalCtxForProjection),
+      padShape: projectedRowPadShape(t, current.layout, evalCtxForProjection),
+    }))
   );
 
   // Track whether group keys map 1:1 to projected output column indices
@@ -1438,7 +1515,7 @@ function compileSelectFrom(
         if (target.fromStarSlotIndex !== undefined) {
           next[preWidth + i] = tuple[target.fromStarSlotIndex] ?? null;
         } else {
-          next[preWidth + i] = evalSqlExpr(
+          next[preWidth + i] = evalOutputExpr(
             target.expr,
             tuple,
             evalCtxForProjection
@@ -1531,11 +1608,33 @@ function compileSelectFrom(
 
   // If plain `SELECT DISTINCT`, deduplicate projected output values BEFORE `LIMIT`/`OFFSET`!
   if (isPlainDistinct) {
+    // char(n) outputs are distinct without their padding: 'a'::char(2) and 'a'::char(3) are one.
+    // char(n)[] outputs alike, element by element.
+    // So are the char(n) fields of a row.
+    const bpcharProjCols = expandedTargets.map((t) => {
+      if (t.fromStarSlotIndex !== undefined) {
+        const st = current.layout.slots[t.fromStarSlotIndex]?.typeName;
+        if (isBpcharTypeName(st) || isBpcharArrayTypeName(st)) return trimBpcharValue;
+        const shape = current.layout.slots[t.fromStarSlotIndex]?.padShape;
+        return shape ? (v: unknown) => applyPadShape(shape, v) : undefined;
+      }
+      return bpcharKeyNormalizer(t.expr, evalCtxForProjection);
+    });
+    const anyBpcharProj = bpcharProjCols.some(Boolean);
     extendedStream = extendedStream.pipe(
-      env.opDistinct(([corrKey, tuple]) => {
-        const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
-        return `${corrKey}|${canonicalTupleKey(projectedSlice)}`;
-      }),
+      env.opDistinct(
+        ([corrKey, tuple]) => {
+          const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
+          const keySlice = anyBpcharProj
+            ? projectedSlice.map((v, i) => bpcharProjCols[i]?.(v) ?? v)
+            : projectedSlice;
+          return `${corrKey}|${canonicalTupleKey(keySlice)}`;
+        },
+        // Rows of one key can print differently ('a ' and 'a  ' as bpchar): track each form.
+        anyBpcharProj
+          ? (tuple: TupleValues) => canonicalTupleKey(tuple.slice(preWidth, preWidth + projCount))
+          : undefined
+      ),
       map(([_hash, tuple]) => {
         // Recover corrKey from outerSlotMap if correlated, else "0"
         const corrKey = extractCorrKeyFromTuple(
@@ -1650,7 +1749,7 @@ function compileSelectFrom(
       tableAlias: "",
       name: t.name,
       index: idx,
-      typeName: inferProjectedColumnType(t, current.layout),
+      typeName: inferProjectedColumnType(t, current.layout, combinedPrecomputedSlots),
     }));
     for (let s = 0; s < extraHiddenSortCount; s++) {
       outSlots.push({
@@ -1671,6 +1770,8 @@ function compileSelectFrom(
         typeName: outSlots[idx]!.typeName ?? "text",
       })),
       semanticKeyIndices: projectedSemanticIndices,
+      ...rowKeyNormalizersOf(expandedTargets, evalCtxForProjection),
+      ...untypedOutputsOf(expandedTargets, evalCtxForProjection),
       outputComparator: rootProjectedComparator,
       outputSortKey: rootProjectedSortKey,
     };
@@ -1706,7 +1807,7 @@ function compileSelectFrom(
     tableAlias: "",
     name: t.name,
     index: idx,
-    ...(correlatedJoin ? {} : { typeName: inferProjectedColumnType(t, current.layout) }),
+    ...projectedSlotType(correlatedJoin, t, current.layout, combinedPrecomputedSlots),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1729,12 +1830,36 @@ function compileSelectFrom(
       typeName: outSlots[idx]!.typeName ?? "text",
     })),
     ...(correlatedJoin ? {} : { semanticKeyIndices: projectedSemanticIndices }),
+    ...rowKeyNormalizersOf(expandedTargets, evalCtxForProjection),
+    ...untypedOutputsOf(expandedTargets, evalCtxForProjection),
   };
+}
+
+/** String types needed to compare character values after a join or projection. */
+const STRING_SLOT_TYPES = new Set(["bpchar", "varchar", "name", "bpchar[]", "varchar[]", "name[]", "_bpchar", "_varchar", "_name"]);
+
+function projectedSlotType(
+  correlatedJoin: boolean,
+  target: { name: string; expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout,
+  sublinkSlotMap?: EvalContext["sublinkSlotMap"]
+): { typeName?: string; padShape?: PadShape } {
+  // A row (or array of rows) with char(n) fields is held padded and compared without (#309).
+  const shape =
+    target.fromStarSlotIndex !== undefined
+      ? layout.slots[target.fromStarSlotIndex]?.padShape
+      : padShapeOf(target.expr, { layout, params: [], sublinkSlotMap });
+  const padShape = shape === "record" ? { padShape: shape } : {};
+  const typeName = inferProjectedColumnType(target, layout, sublinkSlotMap);
+  if (typeName === undefined) return padShape;
+  if (correlatedJoin && !STRING_SLOT_TYPES.has(typeName.toLowerCase())) return padShape;
+  return { typeName, ...padShape };
 }
 
 function inferProjectedColumnType(
   target: { name: string; expr: Node; fromStarSlotIndex?: number },
-  layout: RowLayout
+  layout: RowLayout,
+  sublinkSlotMap?: EvalContext["sublinkSlotMap"]
 ): string | undefined {
   if (target.fromStarSlotIndex !== undefined) {
     return layout.slots[target.fromStarSlotIndex]?.typeName;
@@ -1772,7 +1897,13 @@ function inferProjectedColumnType(
       }
     }
   }
-  return undefined;
+  // A computed char(n) value (coalesce(ch, ch), CASE ... THEN ch) is a bpchar column, sent
+  // padded and read without its padding.
+  // min(ch), lag(ch) and scalar subqueries resolve through the projection's slot map.
+  // A computed varchar keeps its type too: next to char(n) it compares as char(n), so
+  // `ch = v` over `coalesce(vc, vc) AS v` ignores v's trailing spaces. Arrays alike.
+  const kindCtx = { layout, params: [], sublinkSlotMap };
+  return commonStringType([expr], kindCtx);
 }
 
 // ============================================================================
@@ -1843,6 +1974,18 @@ function compileRecursiveCte(
   const outColNames = anchorRel.outputColumns.map(
     (c, idx) => colAliases?.[idx] ?? c.name
   );
+  // The anchor's char(n) / varchar (and array) column types: a char(n) value is held padded
+  // and read without its padding (#309). Other columns stay untyped as before.
+  const outColTypes = anchorRel.outputColumns.map((c) =>
+    STRING_SLOT_TYPES.has(c.typeName.toLowerCase()) ? c.typeName : undefined
+  );
+  // Row columns of the anchor (ROW(ch)) are held with their char(n) fields padded: their slots
+  // carry the shape so comparison reads trim the fields and outputs keep them.
+  const outPadShapes = anchorRel.rowPadShapes;
+  const unionKeyNormList = outColTypes.map((t, i): ((v: unknown) => unknown) | undefined =>
+    isBpcharTypeName(t) || isBpcharArrayTypeName(t) ? trimBpcharValue : anchorRel.rowKeyNormalizers?.[i]
+  );
+  const unionKeyNorms = unionKeyNormList.some(Boolean) ? unionKeyNormList : undefined;
 
   // Collect all physical base tables referenced in `recursiveStmt` (excluding `cteName`)
   const recTables = new Set<string>();
@@ -1909,12 +2052,15 @@ function compileRecursiveCte(
       const mark = interner.beginPass();
 
       for (const [corrKey, seedTuples] of anchorByCorr) {
+        // UNION drops repeats as Postgres compares them: char(n) values without their padding.
+        const unionKey = (t: TupleValues): string =>
+          unionKeyNorms ? canonicalTupleKey(t.map((v, i) => unionKeyNorms[i]?.(v) ?? v)) : canonicalTupleKey(t);
         const seenUnionKeys = new Set<string>();
         const accumulated: TupleValues[] = [];
         let workingTable: TupleValues[] = [];
 
         for (const st of seedTuples) {
-          const tk = canonicalTupleKey(st);
+          const tk = unionKey(st);
           if (!isUnionAll) {
             if (seenUnionKeys.has(tk)) continue;
             seenUnionKeys.add(tk);
@@ -1929,6 +2075,8 @@ function compileRecursiveCte(
           const stepOut = evaluateOneRecursiveStep(
             cteName,
             outColNames,
+            outColTypes,
+            outPadShapes,
             workingTable,
             recursiveStmt,
             baseSnapshot,
@@ -1937,7 +2085,7 @@ function compileRecursiveCte(
           env.chargeWork(stepOut.length);
           const nextWorking: TupleValues[] = [];
           for (const row of stepOut) {
-            const tk = canonicalTupleKey(row);
+            const tk = unionKey(row);
             if (!isUnionAll) {
               if (seenUnionKeys.has(tk)) continue;
               seenUnionKeys.add(tk);
@@ -1975,19 +2123,25 @@ function compileRecursiveCte(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(outColTypes[idx] ? { typeName: outColTypes[idx] } : {}),
+    ...(outPadShapes?.[idx] ? { padShape: outPadShapes[idx] } : {}),
   }));
 
   return {
     stream: fixedPointStream,
     layout: new RowLayout(slots, { parent: env.domain.outerLayout }),
     outerSlotMap: new Map(),
-    outputColumns: outColNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: outColNames.map((name, idx) => ({ name, typeName: outColTypes[idx] ?? "text" })),
+    ...(anchorRel.rowKeyNormalizers ? { rowKeyNormalizers: anchorRel.rowKeyNormalizers } : {}),
+    ...(outPadShapes ? { rowPadShapes: outPadShapes } : {}),
   };
 }
 
 function evaluateOneRecursiveStep(
   cteName: string,
   cteColNames: readonly string[],
+  cteColTypes: ReadonlyArray<string | undefined>,
+  ctePadShapes: ReadonlyArray<PadShape | undefined> | undefined,
   workingTuples: readonly TupleValues[],
   recursiveStmt: SelectStmt,
   baseSnapshot: ReadonlyMap<string, TupleValues[]>,
@@ -2013,12 +2167,14 @@ function evaluateOneRecursiveStep(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(cteColTypes[idx] ? { typeName: cteColTypes[idx] } : {}),
+    ...(ctePadShapes?.[idx] ? { padShape: ctePadShapes[idx] } : {}),
   }));
   const workingRel: CompiledRelation = {
     stream: workingInput,
     layout: new RowLayout(cteSlots),
     outerSlotMap: new Map(),
-    outputColumns: cteColNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: cteColNames.map((name, idx) => ({ name, typeName: cteColTypes[idx] ?? "text" })),
   };
 
   const miniCtes = new Map<string, CompiledCteEntry>(parentEnv.ctes);
@@ -2143,27 +2299,80 @@ function compileSetOperation(
 
   const op = stmt.op;
   const isAll = Boolean(stmt.all);
+  // The output column takes the first typed branch's string type. Under text or varchar a
+  // char(n) value of the right branch is converted and loses its padding ('a'::text UNION
+  // 'a'::char(3) is one row, 'a'); under char(n) the values are equal without their padding
+  // ('a'::char(2) UNION 'a'::char(3) is one row).
+  // Arrays alike: text[] UNION char(n)[] is text[], char(n)[] UNION char(m)[] compares the
+  // elements without their padding.
+  const TEXTLIKE = new Set(["text", "varchar", "character varying", "name"]);
+  const TEXTLIKE_ARRAYS = new Set(["text[]", "varchar[]", "_text", "_varchar", "name[]", "_name"]);
+  const isBpcharOrArray = (t: string | undefined) => isBpcharTypeName(t) || isBpcharArrayTypeName(t);
+  // An untyped literal (or NULL) on the left takes the right branch's type, unless the right
+  // one is untyped too (then both are text).
+  const leftUntyped = left.outputColumns.map(
+    (_c, i) => Boolean(left.untypedOutputs?.[i]) && !right.untypedOutputs?.[i]
+  );
+  const leftToName = left.outputColumns.map(
+    (c, i) => promotesToName(c.typeName, right.outputColumns[i]?.typeName)
+  );
+  const useRightType = leftUntyped.map((untyped, i) => untyped || leftToName[i]);
+  const trimLeft = leftToName.map((promoted, i) => promoted && isBpcharOrArray(left.outputColumns[i]?.typeName));
+  const rightToText = left.outputColumns.map((c, i) => {
+    if (leftUntyped[i]) return false;
+    const lt = c.typeName?.toLowerCase() ?? "";
+    const rt = right.outputColumns[i]?.typeName;
+    return (TEXTLIKE.has(lt) && isBpcharTypeName(rt)) || (TEXTLIKE_ARRAYS.has(lt) && isBpcharArrayTypeName(rt));
+  });
+  const bpcharSetCols = left.outputColumns.map(
+    (c, i) =>
+      (!leftToName[i] && isBpcharOrArray(c.typeName)) ||
+      ((c.typeName === undefined || leftUntyped[i]) && isBpcharOrArray(right.outputColumns[i]?.typeName))
+  );
+  const setOutputColumns = left.outputColumns.map((c, i) => {
+    const rt = right.outputColumns[i]?.typeName;
+    return useRightType[i] && rt !== undefined ? { ...c, typeName: rt } : c;
+  });
+  // Record fields retain their own types. Only scalar and array coercions change the payload.
+  const convertBranch = (stream: ScopedStream, toText: readonly boolean[]): ScopedStream =>
+    !toText.some(Boolean) ? stream : stream.pipe(
+      map(([corrKey, tuple]) => {
+        const next = [...tuple];
+        for (let i = 0; i < colCount; i++) if (toText[i]) next[i] = trimBpcharValue(next[i]);
+        return [corrKey, next] as KeyValue<string, TupleValues>;
+      })
+    );
+  const leftStream = convertBranch(left.stream, trimLeft);
+  const rightStream = convertBranch(right.stream, rightToText);
+  // A row's char(n) fields compare without their padding too, read by each branch's own field
+  // types (record equality needs the same field types on both sides).
+  const setRowKey = (proj: TupleValues, rowNorm?: CompiledRelation["rowKeyNormalizers"]): string =>
+    canonicalTupleKey(
+      bpcharSetCols.some(Boolean) || rowNorm
+        ? proj.map((v, i) => (bpcharSetCols[i] ? trimBpcharValue(v) : rowNorm?.[i] ? rowNorm[i]!(v) : v))
+        : proj
+    );
 
   // Fast path for `UNION ALL`: direct Z-set sum (`concat`)!
   let combinedStream: ScopedStream;
   if (op === "SETOP_UNION" && isAll) {
-    combinedStream = left.stream.pipe(concat(right.stream));
+    combinedStream = leftStream.pipe(concat(rightStream));
   } else {
     const interner = new TupleInterner<KeyValue<string, TupleValues>>();
-    const leftTagged = left.stream.pipe(
+    const leftTagged = leftStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
-        const rowKey = canonicalTupleKey(proj);
+        const rowKey = setRowKey(proj, left.rowKeyNormalizers);
         return [
           `${corrKey}|${rowKey}`,
           [0, corrKey, tuple] as [number, string, TupleValues],
         ] as KeyValue<string, [number, string, TupleValues]>;
       })
     );
-    const rightTagged = right.stream.pipe(
+    const rightTagged = rightStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
-        const rowKey = canonicalTupleKey(proj);
+        const rowKey = setRowKey(proj, right.rowKeyNormalizers);
         return [
           `${corrKey}|${rowKey}`,
           [1, corrKey, tuple] as [number, string, TupleValues],
@@ -2219,11 +2428,25 @@ function compileSetOperation(
     );
   }
 
+  // The column of an untyped left literal is typed like the right branch's (ORDER BY reads it),
+  // and holds the right branch's rows with their char(n) fields' padding (NULL UNION ROW(ch)).
+  const setPadShapes = left.outputColumns.map((_, i) => left.rowPadShapes?.[i] ?? right.rowPadShapes?.[i]);
+  const setKeyNorms = left.outputColumns.map((_, i) => left.rowKeyNormalizers?.[i] ?? right.rowKeyNormalizers?.[i]);
+  const setLayout = new RowLayout(
+    left.layout.slots.map((slot, i) => ({
+      ...slot,
+      ...withTypeName(setOutputColumns[i]?.typeName),
+      ...withPadShape(setPadShapes[i]),
+    })),
+    { parent: left.layout.parent }
+  );
   let resultRel: CompiledRelation = {
     stream: combinedStream,
-    layout: left.layout,
+    layout: setLayout,
     outerSlotMap: left.outerSlotMap,
-    outputColumns: left.outputColumns,
+    outputColumns: setOutputColumns,
+    ...(setKeyNorms.some(Boolean) ? { rowKeyNormalizers: setKeyNorms } : {}),
+    ...(setPadShapes.some(Boolean) ? { rowPadShapes: setPadShapes } : {}),
   };
 
   // Top-level `ORDER BY` / `LIMIT` / `OFFSET` attached to the set operation (`(SELECT ...) UNION (SELECT ...) ORDER BY 1 LIMIT 5`)
@@ -2271,6 +2494,11 @@ function compileSetOperation(
   }
 
   return resultRel;
+}
+
+function isBpcharArrayTypeName(t: string | undefined): boolean {
+  const n = t?.toLowerCase();
+  return n === "bpchar[]" || n === "_bpchar";
 }
 
 /** The `headers.sort_key` counterpart of `buildTupleSortComparator`: same expressions, same order. */
@@ -2323,22 +2551,6 @@ function compileValuesStmt(
     outerSlotMap.set(corrKeys[c]!, colCount + c);
   }
 
-  const slots: ColumnSlot[] = colNames.map((name, idx) => ({
-    tableAlias: `__select_${idx}__`,
-    name,
-    index: idx,
-  }));
-  for (let c = 0; c < corrKeys.length; c++) {
-    slots.push({
-      tableAlias: "",
-      name: `__corr_${c}`,
-      index: colCount + c,
-      hiddenFromStar: true,
-      internal: true,
-    });
-  }
-  const layout = new RowLayout(slots, { parent: env.domain.outerLayout });
-
   // Evaluate each VALUES row against the domain stream `[corrKey, corrTuple]`
   const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
   const domainSlotMap = new Map<string, number>();
@@ -2351,13 +2563,41 @@ function compileValuesStmt(
     outerSlotMap: domainSlotMap,
   };
 
+  // Resolve each VALUES column across all its cells. A char(n)
+  // column holds its cells padded (read without the padding, sent with it); in a varchar or
+  // text column a char(n) cell is converted and loses its padding.
+  const colTypes = colNames.map((_, i) => commonStringType(rowsNodes.map((row) => row[i]), domainCtx));
+  // Each VALUES cell retains its own record field types.
+  const colShapes = colNames.map((_, i) => recordBranch(rowsNodes.map((row) => row[i]), domainCtx));
+  const paddedCols = colTypes.map((t, i) => t === "bpchar" || t === "bpchar[]" || colShapes[i] !== undefined);
+
+  const slots: ColumnSlot[] = colNames.map((name, idx) => ({
+    tableAlias: `__select_${idx}__`,
+    name,
+    index: idx,
+    ...withTypeName(colTypes[idx]),
+    ...withPadShape(colShapes[idx]),
+  }));
+  for (let c = 0; c < corrKeys.length; c++) {
+    slots.push({
+      tableAlias: "",
+      name: `__corr_${c}`,
+      index: colCount + c,
+      hiddenFromStar: true,
+      internal: true,
+    });
+  }
+  const layout = new RowLayout(slots, { parent: env.domain.outerLayout });
+
   let combined: ScopedStream | null = null;
   for (const rowExprs of rowsNodes) {
     const rowStream: ScopedStream = env.domain.stream.pipe(
       map(([corrKey, corrTuple]) => {
         const out = new Array<unknown>(colCount + corrKeys.length);
         for (let i = 0; i < colCount; i++) {
-          out[i] = evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
+          out[i] = paddedCols[i]
+            ? evalOutputExpr(rowExprs[i], corrTuple, domainCtx)
+            : evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
         }
         for (let c = 0; c < corrKeys.length; c++) {
           out[colCount + c] = corrTuple[c];
@@ -2372,7 +2612,14 @@ function compileValuesStmt(
     stream: combined ?? env.domain.stream,
     layout,
     outerSlotMap,
-    outputColumns: colNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: colNames.map((name, i) => ({ name, typeName: colTypes[i] ?? "text" })),
+    // Scalar and IN/ANY subqueries over VALUES compare its ROW(ch) cells without the padding.
+    ...(colShapes.some(Boolean)
+      ? {
+          rowPadShapes: colShapes,
+          rowKeyNormalizers: colShapes.map((shape) => (shape ? (v: unknown) => applyPadShape(shape, v) : undefined)),
+        }
+      : {}),
   };
 
   if (
@@ -2720,10 +2967,15 @@ function compileRangeFunction(
     outerSlotMap: domainSlotMap,
   };
 
+  // unnest(char(n)[]) gives char(n) values: read with their padding into a bpchar slot (#309).
+  // unnest(varchar[]) gives varchar values, which compare with char(n) as char(n).
+  const unnestElementKind =
+    fnName === "unnest" && fc.args?.length === 1 ? resolvedArrayStringKind(fc.args[0], domainCtx) : "other";
+  const bpcharElements = unnestElementKind === "bpchar";
   const stream: ScopedStream = env.domain.stream.pipe(
     flatMapLinearStream(([corrKey, corrTuple]) => {
       const args = (fc.args ?? []).map((a) =>
-        evalSqlExpr(a, corrTuple, domainCtx)
+        bpcharElements ? evalOutputExpr(a, corrTuple, domainCtx) : evalSqlExpr(a, corrTuple, domainCtx)
       );
       const generatedValues = evaluateSetReturningFunction(
         fnName,
@@ -2746,7 +2998,12 @@ function compileRangeFunction(
   );
 
   const slots: ColumnSlot[] = [
-    { tableAlias: aliasName || fnName, name: outColName, index: 0 },
+    {
+      tableAlias: aliasName || fnName,
+      name: outColName,
+      index: 0,
+      ...(unnestElementKind !== "other" && unnestElementKind !== "unknown" ? { typeName: unnestElementKind } : {}),
+    },
   ];
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2949,6 +3206,9 @@ function compileLateralJoin(
       tableAlias: rs.tableAlias,
       name: rs.name,
       index: leftWidth + i,
+      // The type, so a char(n) value from the lateral side is read without its padding (#309).
+      ...(rs.typeName !== undefined ? { typeName: rs.typeName } : {}),
+      ...(rs.padShape !== undefined ? { padShape: rs.padShape } : {}),
     });
   }
   const mergedLayout = new RowLayout(mergedSlots, {
@@ -3112,6 +3372,12 @@ function combineStreamsWithJoin(
     name: string;
     leftIdx: number;
     rightIdx: number;
+    typeName?: string;
+    /** The merged column holds rows with padded char(n) fields, as its inputs do. */
+    padShape?: PadShape;
+    /** Only a conversion to a different string type strips scalar padding. */
+    leftShape?: PadShape;
+    rightShape?: PadShape;
   }> = [];
 
   if (usingCols && usingCols.length > 0) {
@@ -3128,10 +3394,21 @@ function combineStreamsWithJoin(
           `column "${colName}" specified in USING clause does not exist in right table`
         );
       }
+      const lt = lRes.typeName?.toLowerCase();
+      const rt = rRes.typeName?.toLowerCase();
+      const mergedType = promotesToName(lt, rt) ? rt : lt;
+      const typeName = mergedType && STRING_SLOT_TYPES.has(mergedType) ? mergedType : undefined;
+      // A converted char(n) loses its spaces. A name keeps its significant spaces.
+      const convert = (type: string | undefined) =>
+        (isBpcharTypeName(type) || isBpcharArrayTypeName(type)) && typeName !== type;
       usingResolved.push({
         name: colName,
         leftIdx: lRes.index,
         rightIdx: rRes.index,
+        ...withTypeName(typeName),
+        ...withPadShape(lRes.padShape ?? rRes.padShape),
+        ...(convert(lt) ? { leftShape: "bpchar" as const } : {}),
+        ...(convert(rt) ? { rightShape: "bpchar" as const } : {}),
       });
     }
   }
@@ -3149,6 +3426,8 @@ function combineStreamsWithJoin(
       tableAlias: "",
       name: usingResolved[u]!.name,
       index: u,
+      ...withTypeName(usingResolved[u]!.typeName),
+      ...withPadShape(usingResolved[u]!.padShape),
     });
     mergedUsingMap.set(usingResolved[u]!.name, u);
   }
@@ -3162,6 +3441,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + i,
       typeName: s.typeName,
+      ...(s.padShape !== undefined ? { padShape: s.padShape } : {}),
       hiddenFromStar: s.hiddenFromStar || usingHiddenLeft.has(s.index),
       usingMerged: s.usingMerged || usingHiddenLeft.has(s.index),
     });
@@ -3174,6 +3454,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + leftVisibleCount + i,
       typeName: s.typeName,
+      ...(s.padShape !== undefined ? { padShape: s.padShape } : {}),
       hiddenFromStar: s.hiddenFromStar || usingHiddenRight.has(s.index),
       usingMerged: s.usingMerged || usingHiddenRight.has(s.index),
     });
@@ -3208,9 +3489,9 @@ function combineStreamsWithJoin(
     const out = new Array<unknown>(totalMergedWidth);
     for (let u = 0; u < usingCount; u++) {
       const spec = usingResolved[u]!;
-      const lv = lTup ? lTup[spec.leftIdx] : null;
+      const lv = joinType === "JOIN_RIGHT" ? null : lTup?.[spec.leftIdx];
       const rv = rTup ? rTup[spec.rightIdx] : null;
-      out[u] = lv !== null && lv !== undefined ? lv : (rv ?? null);
+      out[u] = lv != null ? applyPadShape(spec.leftShape, lv) : applyPadShape(spec.rightShape, rv ?? null);
     }
     for (let i = 0; i < leftNonInternalSlots.length; i++) {
       const origIdx = leftNonInternalSlots[i]!.index;
@@ -3330,6 +3611,24 @@ function combineStreamsWithJoin(
           ? "full"
           : "inner";
 
+  // char(n) against varchar compares as char(n): the varchar key loses its trailing spaces
+  // too (#309). The char(n) key is read without them already.
+  const keyTrims = new Map<EquiJoinPair, { left: boolean; right: boolean }>();
+  const keyTrim = (pair: EquiJoinPair, side: "left" | "right"): boolean => {
+    let t = keyTrims.get(pair);
+    if (!t) {
+      const lk = joinKeyStringKind(pair.leftExpr, leftCtx);
+      const rk = joinKeyStringKind(pair.rightExpr, rightCtx);
+      // char(n)[] keys (a column, a cast to char(n)[]) compare their elements without padding.
+      t = {
+        left: (lk === "varchar" && rk === "bpchar") || joinKeyArrayKind(pair.leftExpr, leftCtx) === "bpchar",
+        right: (rk === "varchar" && lk === "bpchar") || joinKeyArrayKind(pair.rightExpr, rightCtx) === "bpchar",
+      };
+      keyTrims.set(pair, t);
+    }
+    return t[side];
+  };
+
   function evalSideJoinKey(
     corrKey: string,
     tup: TupleValues,
@@ -3339,15 +3638,20 @@ function combineStreamsWithJoin(
     let key = corrKey;
     for (const pair of equiPairs) {
       const expr = side === "left" ? pair.leftExpr : pair.rightExpr;
-      const val = isDirectSlotAst(expr)
-        ? tup[expr.__directSlotIdx]
+      const raw = isDirectSlotAst(expr)
+        ? readDirectSlot(
+            tup,
+            expr.__directSlotIdx,
+            (side === "left" ? leftCtx : rightCtx).layout
+          )
         : evalSqlExpr(
             expr,
             tup,
             side === "left" ? leftCtx : rightCtx
           );
-      if (!pair.nullMatchesNull && containsAnyNull(val)) {
-        // SQL `NULL = NULL` is UNKNOWN (never matches!) — give left and right disjoint null namespaces!
+      const val = keyTrim(pair, side) ? trimBpcharValue(raw) : raw;
+      if (!pair.nullMatchesNull && (val === null || val === undefined)) {
+        // Row constructors were split into fields. A remaining record key can contain null fields.
         return `${corrKey}|__NULL_${side}__`;
       }
       key += `|${canonicalValueKey(val)}`;
@@ -3417,6 +3721,8 @@ function combineStreamsWithJoin(
           eq: equiPairs.map((p) =>
             normalizeLocalAstForSharedSig(p.rightExpr, right.layout)
           ),
+          // A varchar key joined to char(n) is indexed without its trailing spaces (#309).
+          trim: equiPairs.map((p) => keyTrim(p, "right")),
         });
         const sigHash = createHash("sha256")
           .update(sigPayload)
@@ -3447,10 +3753,11 @@ function combineStreamsWithJoin(
             }
             let joinKey = "0";
             for (const pair of equiPairs) {
-              const val = isDirectSlotAst(pair.rightExpr)
-                ? tuple[pair.rightExpr.__directSlotIdx]
+              const raw = isDirectSlotAst(pair.rightExpr)
+                ? readDirectSlot(tuple, pair.rightExpr.__directSlotIdx, paramFreeRightCtx.layout)
                 : evalSqlExpr(pair.rightExpr, tuple, paramFreeRightCtx);
-              if (containsAnyNull(val)) {
+              const val = keyTrim(pair, "right") ? trimBpcharValue(raw) : raw;
+              if (val === null || val === undefined) {
                 // In `inner` / `left` joins, a `NULL` equijoin key on the right side never matches any left row!
                 return null;
               }
@@ -3637,6 +3944,34 @@ interface DirectSlotNode {
   readonly __directSlotIdx: number;
 }
 
+/** The string type of a join key, read from its slot for USING keys. */
+function joinKeyStringKind(expr: Node, ctx: EvalContext): StringKind {
+  if (isDirectSlotAst(expr)) {
+    const t = ctx.layout.slots[expr.__directSlotIdx]?.typeName?.toLowerCase();
+    return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
+  }
+  return stringKindOf(expr, ctx);
+}
+
+function joinKeyArrayKind(expr: Node, ctx: EvalContext): StringKind {
+  if (isDirectSlotAst(expr)) {
+    return isBpcharArrayTypeName(ctx.layout.slots[expr.__directSlotIdx]?.typeName) ? "bpchar" : "other";
+  }
+  return arrayStringKind(expr, ctx);
+}
+
+/** A join key read straight from a slot: a bpchar value (or row field) is compared without its padding. */
+function readDirectSlot(tuple: TupleValues, idx: number, layout: RowLayout): unknown {
+  const v = tuple[idx];
+  // A row column held with its char(n) fields padded (derived table's ROW(ch)) is compared
+  // without that padding, like any other read of it (#309).
+  const shape = layout.slots[idx]?.padShape;
+  if (shape === "record") return applyPadShape(shape, v);
+  return typeof v === "string" && isBpcharTypeName(layout.slots[idx]?.typeName)
+    ? trimBpcharText(v)
+    : v;
+}
+
 function makeSlotDirectAst(slotIdx: number): Node & DirectSlotNode {
   return { __directSlotIdx: slotIdx } as unknown as Node & DirectSlotNode;
 }
@@ -3650,7 +3985,10 @@ function extractEquiJoinPairs(
   leftLayout: RowLayout,
   rightLayout: RowLayout
 ): { equiPairs: EquiJoinPair[]; residual: Node | null } {
-  const conjuncts = flattenAndConjuncts(qual);
+  // `ROW(a, b) = ROW(c, d)` holds exactly when `a = c AND b = d` does (and likewise for IS NOT
+  // DISTINCT FROM), and Postgres resolves each field pair's comparison on its own: char(n)
+  // against varchar compares as char(n) (#309). So row keys are split into their fields.
+  const conjuncts = flattenAndConjuncts(qual).flatMap(splitRowComparison);
   const equiPairs: EquiJoinPair[] = [];
   const leftovers: Node[] = [];
 
@@ -3693,6 +4031,34 @@ function extractEquiJoinPairs(
     equiPairs,
     residual: buildAndNode(leftovers),
   };
+}
+
+function withTypeName(typeName: string | undefined): { typeName?: string } {
+  return typeName === undefined ? {} : { typeName };
+}
+
+function withPadShape(padShape: PadShape | undefined): { padShape?: PadShape } {
+  return padShape === undefined ? {} : { padShape };
+}
+
+/** `ROW(a, b) = ROW(c, d)` as `a = c`, `b = d`. Nested rows are records, so matching null fields compare equal. */
+function splitRowComparison(node: Node): Node[] {
+  const e = "A_Expr" in node ? node.A_Expr : undefined;
+  if (
+    !e ||
+    !(
+      (e.kind === "AEXPR_OP" && extractQualifiedNameLast(e.name) === "=") ||
+      e.kind === "AEXPR_NOT_DISTINCT"
+    )
+  ) {
+    return [node];
+  }
+  const l = e.lexpr && "RowExpr" in e.lexpr ? e.lexpr.RowExpr?.args : undefined;
+  const r = e.rexpr && "RowExpr" in e.rexpr ? e.rexpr.RowExpr?.args : undefined;
+  if (!l || !r || l.length === 0 || l.length !== r.length) return [node];
+  return l.map((lf, i) => ({
+    A_Expr: { kind: e.kind, name: e.name, lexpr: lf, rexpr: r[i]! },
+  } as Node));
 }
 
 function flattenAndConjuncts(node: Node): Node[] {
@@ -3921,7 +4287,7 @@ function tryIndexedMembership(
   // Older handles keep using their persisted set summary until the next
   // natural rebuild. Do not force a fresh Postgres snapshot during rollout.
   if (env.ivmBinding.rehydrateExistingState &&
-      !env.ivmBinding.persistedPlanSignature?.startsWith("v5:D1;")) return null;
+      !env.ivmBinding.persistedPlanSignature?.startsWith("v6:D1;")) return null;
 
   const sl = where.SubLink;
   if (sl.subLinkType !== "ANY_SUBLINK" || sl.operName?.length || !sl.testexpr) return null;
@@ -4000,6 +4366,7 @@ function attachExpressionSublinks(
 
     // Discover outer correlation references inside `subStmt` relative to `curRel.layout`!
     const corrRefs = findOuterCorrelationRefs(subStmt, curRel.layout, env.ctes);
+    recordSubLinkCorrelation(sl, corrRefs.some((k) => k.startsWith("1:")));
     const curWidth = curRel.layout.width;
     const newSlotIdx = curWidth;
 
@@ -4015,6 +4382,8 @@ function attachExpressionSublinks(
         },
       };
       const subCompiled = compileSelectStmt(subStmt, uncorrEnv, false);
+      recordSubLinkOutputKinds(sl, subCompiled.outputColumns.map((c) => c.typeName));
+      recordSubLinkOutputShape(sl, subCompiled.rowPadShapes?.[0]);
       const summaryStream = summarizeSubqueryStream(
         subCompiled,
         sl.subLinkType ?? "EXPR_SUBLINK",
@@ -4103,6 +4472,8 @@ function attachExpressionSublinks(
     };
 
     const subCompiled = compileCorrelatedSelectOptimized(subStmt, subEnv);
+    recordSubLinkOutputKinds(sl, subCompiled.outputColumns.map((c) => c.typeName));
+    recordSubLinkOutputShape(sl, subCompiled.rowPadShapes?.[0]);
     const summaryByDomainKey = summarizeSubqueryStream(
       subCompiled,
       sl.subLinkType ?? "EXPR_SUBLINK",
@@ -4194,6 +4565,9 @@ function compileCorrelatedSelectOptimized(
           tableAlias: aliasName,
           name: colAliases?.[idx] ?? col.name,
           index: idx,
+          // Typed as in the plain correlated layout: a char(n) column is read without its
+          // padding, and a varchar one keeps char(n) comparisons with it as char(n) (#309).
+          typeName: (col.dimensions ?? 0) > 0 ? `${col.typeName}[]` : col.typeName,
         }));
         const outerSlotMap = new Map<string, number>();
         for (let c = 0; c < corrKeys.length; c++) {
@@ -4229,12 +4603,34 @@ function compileCorrelatedSelectOptimized(
         }
 
         if (eqPairs.length > 0) {
+          // char(n) values on either side are matched without their padding (#309).
+          // char(n) against varchar compares as char(n), so the varchar side loses
+          // its trailing spaces too; against text only the char(n) side does.
+          const outerType = eqPairs.map((p) => {
+            const [d, i] = corrKeys[p.corrPos]!.split(":").map(Number) as [number, number];
+            let layout: RowLayout | undefined = env.domain.outerLayout;
+            for (let k = 1; k < d && layout; k++) layout = layout.parent;
+            return layout?.slots[i]?.typeName?.toLowerCase();
+          });
+          const innerType = eqPairs.map((p) => {
+            const col = cols[p.innerIdx];
+            return col !== undefined && (col.dimensions ?? 0) === 0
+              ? col.typeName.toLowerCase()
+              : undefined;
+          });
+          const trimsAgainst = (own: string | undefined, other: string | undefined) =>
+            isBpcharTypeName(own) ||
+            (own === "varchar" && isBpcharTypeName(other));
+          const outerBpchar = eqPairs.map((_, pi) => trimsAgainst(outerType[pi], innerType[pi]));
+          const innerBpchar = eqPairs.map((_, pi) => trimsAgainst(innerType[pi], outerType[pi]));
+          const keyPart = (v: unknown, bpchar: boolean): unknown =>
+            bpchar && typeof v === "string" ? trimBpcharText(v) : v;
           // O(1) Hash-Equijoin between `domain.stream` and `baseEntry.input`!
           const domainKeyed = env.domain.stream.pipe(
             map(([corrKey, corrTuple]) => {
               let jk = "";
-              for (const p of eqPairs) {
-                const v = corrTuple[p.corrPos];
+              for (const [pi, p] of eqPairs.entries()) {
+                const v = keyPart(corrTuple[p.corrPos], outerBpchar[pi]!);
                 if (v === null || v === undefined) {
                   return [
                     "__NULL_DOM__",
@@ -4253,8 +4649,8 @@ function compileCorrelatedSelectOptimized(
           const tableKeyed = baseEntry.input.pipe(
             map((t) => {
               let jk = "";
-              for (const p of eqPairs) {
-                const v = t[p.innerIdx];
+              for (const [pi, p] of eqPairs.entries()) {
+                const v = keyPart(t[p.innerIdx], innerBpchar[pi]!);
                 if (v === null || v === undefined) {
                   return ["__NULL_TBL__", t] as KeyValue<string, TupleValues>;
                 }
@@ -4403,6 +4799,33 @@ function summarizeSubqueryStream(
 
   const colCount = subRel.outputColumns.length;
   const interner = new TupleInterner<SublinkRuntimeValue>();
+  // A bpchar column of the subquery's output holds its padding (as Postgres prints it); its
+  // values are compared without (#309). Scalar subqueries keep both, ARRAY(...) keeps the
+  // padding (its elements are trimmed where compared), IN / ANY / ALL sets drop it.
+  // char(n)[] columns likewise: their elements are compared without the padding.
+  const bpcharCols = subRel.outputColumns.flatMap((c, i) =>
+    isBpcharTypeName(c.typeName) || ["bpchar[]", "_bpchar"].includes(c.typeName?.toLowerCase() ?? "")
+      ? [i]
+      : []
+  );
+  // ROW(...) outputs with char(n) fields: their fields are compared without the padding too.
+  const rowNorms = (subRel.rowKeyNormalizers ?? []).flatMap((norm, i) =>
+    norm && i < colCount ? [[i, norm] as const] : []
+  );
+  const hasPaddedCols = bpcharCols.length > 0 || rowNorms.length > 0;
+  const trimmed = (tup: TupleValues): TupleValues => {
+    if (!hasPaddedCols) return tup;
+    const out = tup.slice();
+    for (const i of bpcharCols) {
+      const v = out[i];
+      if (typeof v === "string" || Array.isArray(v)) out[i] = trimBpcharValue(v);
+    }
+    for (const [i, norm] of rowNorms) {
+      const v = out[i];
+      if (v !== null && v !== undefined) out[i] = norm(v) as TupleValues[number];
+    }
+    return out;
+  };
 
   return subRel.stream.pipe(
     env.opReduce((entries) => {
@@ -4427,20 +4850,26 @@ function summarizeSubqueryStream(
         );
       } else if (subLinkType === "EXPR_SUBLINK") {
         let firstVal: unknown = null;
-        for (const [tup, mult] of entries) {
+        let paddedVal: unknown = null;
+        for (const [rawTup, mult] of entries) {
           if (mult > 0) {
+            const tup = trimmed(rawTup);
             firstVal =
               colCount > 1
                 ? new SqlRowTuple(tup.slice(0, colCount))
                 : (tup[0] ?? null);
+            paddedVal = colCount > 1 ? undefined : (rawTup[0] ?? null);
             break;
           }
         }
         const cappedCount = totalRows > 1 ? 2 : 1;
-        internKey = `SCALAR:${cappedCount}:${canonicalValueKey(firstVal)}`;
+        const hasPadding = hasPaddedCols && paddedVal !== undefined && paddedVal !== firstVal;
+        internKey = `SCALAR:${cappedCount}:${canonicalValueKey(hasPadding ? paddedVal : firstVal)}`;
         summary = interner.intern(
           internKey,
-          { kind: "scalar", count: cappedCount, value: firstVal },
+          hasPadding
+            ? { kind: "scalar", count: cappedCount, value: firstVal, padded: paddedVal }
+            : { kind: "scalar", count: cappedCount, value: firstVal },
           mark
         );
       } else if (subLinkType === "ARRAY_SUBLINK") {
@@ -4465,8 +4894,9 @@ function summarizeSubqueryStream(
         const distinctValues: unknown[] = [];
         let hasNullScalar = false;
 
-        for (const [tup, mult] of entries) {
+        for (const [rawTup, mult] of entries) {
           if (mult <= 0) continue;
+          const tup = trimmed(rawTup);
           const v =
             colCount > 1
               ? new SqlRowTuple(tup.slice(0, colCount))
@@ -4954,6 +5384,18 @@ function compileGroupByAndAggregates(
 
   // Build post-group `RowLayout` & AST key map
   const postSlots: ColumnSlot[] = [];
+  // A group key keeps its string type: char(n) keys are held padded and read without the
+  // padding, and varchar ones keep `ch = vc` in HAVING comparing as char(n) (#309).
+  const groupStringTypes = groupExprs.map((ge) => commonStringType([ge], preGroupCtx));
+  // char(n) and char(n)[] keys are sent as Postgres prints them, with their padding.
+  // ROW(ch) keys keep their char(n) fields' padding too, and are read without it.
+  const groupPadShapes = groupExprs.map((ge) => {
+    const shape = padShapeOf(ge, preGroupCtx);
+    return shape === "record" ? shape : undefined;
+  });
+  const bpcharGroups = groupStringTypes.map(
+    (t, g) => t === "bpchar" || t === "bpchar[]" || groupPadShapes[g] !== undefined
+  );
   const aggKeyToSlot = new Map<string, number>();
 
   for (let g = 0; g < groupCount; g++) {
@@ -4965,6 +5407,8 @@ function compileGroupByAndAggregates(
       tableAlias: colInfo.tableAlias,
       name: colInfo.name ?? `__group_${g}`,
       index: g,
+      ...(groupStringTypes[g] !== undefined ? { typeName: groupStringTypes[g] } : {}),
+      ...withPadShape(groupPadShapes[g]),
     });
   }
 
@@ -4977,6 +5421,11 @@ function compileGroupByAndAggregates(
       index: slotIdx,
       hiddenFromStar: true,
       internal: true,
+      // min/max keep their argument's string type: a char(n) value (or array) is held
+      // padded and compared without its padding, a varchar one compares with char(n) as
+      // char(n) (#309). array_agg is an array of its argument's type.
+      ...withTypeName(aggregateResultStringType(aggCalls[a]!, preGroupCtx)),
+      ...withPadShape(resultRowShape(aggCalls[a]!, preGroupCtx)),
     });
   }
 
@@ -5043,7 +5492,9 @@ function compileGroupByAndAggregates(
         if (weighted.length === 0 || !sampleGVals || !sampleTup) return [];
 
         const out = new Array<unknown>(postWidth);
-        for (let g = 0; g < groupCount; g++) out[g] = sampleGVals[g];
+        for (let g = 0; g < groupCount; g++) {
+          out[g] = bpcharGroups[g] ? evalOutputExpr(groupExprs[g], sampleTup, preGroupCtx) : sampleGVals[g];
+        }
         for (let a = 0; a < aggCount; a++) {
           out[groupCount + a] = evaluateAggregateCall(
             aggCalls[a]!,
@@ -5321,6 +5772,8 @@ function compileWindowFunctions(
         index: newSlotIdx,
         hiddenFromStar: true,
         internal: true,
+        ...withTypeName(aggregateResultStringType(fc, winCtx)),
+        ...withPadShape(resultRowShape(fc, winCtx)),
       },
     ];
     curRel = {
@@ -5504,9 +5957,76 @@ function extractPositiveIntOrdinal(node: Node): number | null {
  * Builds a `RowLayout` for `ORDER BY` / `DISTINCT ON` where unqualified names match
  * `FROM` columns when unambiguous, or `SELECT` output aliases (`SELECT x + 1 AS alias ORDER BY alias`)!
  */
+/**
+ * The slot type of a projected column whose value keeps its char(n) padding: "bpchar" for
+ * char(n), "bpchar[]" for char(n)[]. The slot is read without the padding.
+ */
+function projectedPaddedTypeName(
+  t: Parameters<typeof inferProjectedColumnType>[0],
+  layout: RowLayout,
+  slots: Parameters<typeof inferProjectedColumnType>[2],
+  ctx: EvalContext
+): string | undefined {
+  const inferred = inferProjectedColumnType(t, layout, slots);
+  if (isBpcharTypeName(inferred)) return "bpchar";
+  if (isBpcharArrayTypeName(inferred)) return "bpchar[]";
+  if (t.fromStarSlotIndex === undefined && arrayStringKind(t.expr, ctx) === "bpchar") return "bpchar[]";
+  return undefined;
+}
+
+/**
+ * How a DISTINCT key reads an output value that keeps its char(n) padding: char(n) and the
+ * elements of char(n)[] without it, rows field by field. Undefined when nothing is padded.
+ */
+function bpcharKeyNormalizer(expr: Node, ctx: EvalContext): ((v: unknown) => unknown) | undefined {
+  const shape = padShapeOf(expr, ctx);
+  if (shape === "bpchar") return trimBpcharValue;
+  if (shape) return (v) => applyPadShape(shape, v);
+  return undefined;
+}
+
+/** rowKeyNormalizers of a projection: one for each ROW(...) output with char(n) fields. */
+function rowKeyNormalizersOf(
+  targets: ReadonlyArray<{ expr: Node; fromStarSlotIndex?: number }>,
+  ctx: EvalContext
+): {
+  rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined>;
+  rowPadShapes?: ReadonlyArray<PadShape | undefined>;
+} {
+  const shapes = targets.map((t) => {
+    const shape =
+      t.fromStarSlotIndex !== undefined ? ctx.layout.slots[t.fromStarSlotIndex]?.padShape : padShapeOf(t.expr, ctx);
+    return shape === "record" ? shape : undefined;
+  });
+  const norms = shapes.map((shape) => (shape ? (v: unknown) => applyPadShape(shape, v) : undefined));
+  return norms.some(Boolean) ? { rowKeyNormalizers: norms, rowPadShapes: shapes } : {};
+}
+
+/** untypedOutputs of a projection: the targets that are an untyped literal, NULL or parameter. */
+function untypedOutputsOf(
+  targets: ReadonlyArray<{ expr: Node; fromStarSlotIndex?: number }>,
+  ctx: EvalContext
+): { untypedOutputs?: readonly boolean[] } {
+  const flags = targets.map((t) => t.fromStarSlotIndex === undefined && stringKindOf(t.expr, ctx) === "unknown");
+  return flags.some(Boolean) ? { untypedOutputs: flags } : {};
+}
+
+/**
+ * The pad shape of a projected ROW(...) output (or array of rows) whose char(n) fields keep their
+ * padding: ORDER BY alias and DISTINCT ON read it field by field without the padding.
+ */
+function projectedRowPadShape(
+  t: { expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout,
+  ctx: EvalContext
+): PadShape | undefined {
+  const shape = t.fromStarSlotIndex !== undefined ? layout.slots[t.fromStarSlotIndex]?.padShape : padShapeOf(t.expr, ctx);
+  return shape === "record" ? shape : undefined;
+}
+
 function buildProjectionAwareLayout(
   preLayout: RowLayout,
-  projectedAliases: ReadonlyArray<{ name: string; index: number }>
+  projectedAliases: ReadonlyArray<{ name: string; index: number; typeName?: string; padShape?: PadShape }>
 ): RowLayout {
   const slots: ColumnSlot[] = preLayout.slots.map((s) => ({ ...s }));
   const existingUnqualified = new Set(
@@ -5526,6 +6046,8 @@ function buildProjectionAwareLayout(
         name: p.name,
         index: p.index,
         hiddenFromStar: true,
+        ...(p.typeName ? { typeName: p.typeName } : {}),
+        ...(p.padShape ? { padShape: p.padShape } : {}),
       });
     } else {
       slots.push({
@@ -5534,6 +6056,8 @@ function buildProjectionAwareLayout(
         index: p.index,
         hiddenFromStar: true,
         qualifiedOnly: true,
+        ...(p.typeName ? { typeName: p.typeName } : {}),
+        ...(p.padShape ? { padShape: p.padShape } : {}),
       });
     }
   });
