@@ -268,6 +268,19 @@ export const MAX_RESETS_WITHOUT_PROGRESS = 8;
 const RESET_BACKOFF_BASE_MS = 100;
 const RESET_BACKOFF_MAX_MS = 5_000;
 
+/** An answer that arrives sooner than this without moving the stream forward is suspicious. */
+const FAST_ANSWER_MS = 500;
+/** Fast answers in a row that brought nothing new before the client starts to wait between requests. */
+const MAX_FAST_ANSWERS_WITHOUT_PROGRESS = 5;
+const STUCK_BACKOFF_BASE_MS = 100;
+const STUCK_BACKOFF_MAX_MS = 5_000;
+
+/** A live stream that closes or fails sooner than this without a batch counts as failed. */
+const SHORT_SSE_MS = 1_000;
+/** How long to use long polling after an SSE request stayed silent; doubles while SSE stays silent. */
+const SILENT_SSE_PAUSE_MS = 5 * 60_000;
+const SILENT_SSE_PAUSE_MAX_MS = 60 * 60_000;
+
 export class LiveRequestWatchdogTimeoutError extends Error {
   constructor(timeoutMs: number) {
     super(`Slipstream live request timed out after ${timeoutMs}ms of silence`);
@@ -883,6 +896,8 @@ export interface ConsumeSseOptions {
   watchdog: LiveRequestWatchdog;
   initialOffset: string;
   responseHeaderOffset: string | null;
+  /** Called for every read that brought bytes, comments included. */
+  onBytes?: () => void;
   onMustRefetch: () => void | Promise<void>;
   onUpToDateBatch: (
     messages: ShapeLogMessage[],
@@ -936,6 +951,7 @@ export async function consumeSseStreamAtomic(
 
       // Rearm silence watchdog on EVERY byte chunk — including `: keep-alive` comments (#4840)!
       options.watchdog.rearm();
+      options.onBytes?.();
       appendDecodedChunk(decoder.decode(readRes.value, { stream: true }));
 
       let boundary = buffer.indexOf("\n\n");
@@ -1227,6 +1243,9 @@ export class SlipstreamSyncEngine {
   private resumeGateResolve: (() => void) | null = null;
   private loopRunning = false;
   private resetsWithoutProgress = 0;
+  private fastAnswersWithoutProgress = 0;
+  private sseBlockedUntilMs = 0;
+  private silentSsePauseMs = SILENT_SSE_PAUSE_MS;
   private readonly disposeVisibility: () => void;
   private readonly onExternalAbort = () => this.close();
 
@@ -1414,6 +1433,36 @@ export class SlipstreamSyncEngine {
     );
   }
 
+  /**
+   * Counts successful answers that came at once and brought nothing new: a cached live answer, a proxy
+   * that closes each stream, a first page that never moves on. After a few in a row the client waits
+   * with a growing delay instead of asking again at network speed. A long poll that ran its time, a
+   * stream that stayed open, and every page that moves the offset start the count over.
+   */
+  private async paceFastAnswers(startedAt: number, progressed: boolean): Promise<void> {
+    if (progressed || Date.now() - startedAt >= FAST_ANSWER_MS) {
+      this.fastAnswersWithoutProgress = 0;
+      return;
+    }
+    this.fastAnswersWithoutProgress++;
+    const waits = this.fastAnswersWithoutProgress - MAX_FAST_ANSWERS_WITHOUT_PROGRESS;
+    if (waits <= 0) return;
+    const attemptBackoffMs = Math.min(
+      STUCK_BACKOFF_BASE_MS * 2 ** Math.min(waits - 1, 10),
+      STUCK_BACKOFF_MAX_MS
+    );
+    await abortableSleep(
+      computeRetryDelayMs({ attemptBackoffMs }),
+      this.lifecycleAbort.signal
+    );
+  }
+
+  /** A proxy that holds SSE back until it ends delivers nothing, while long polls get through. */
+  private noteSilentSse(): void {
+    this.sseBlockedUntilMs = Date.now() + this.silentSsePauseMs;
+    this.silentSsePauseMs = Math.min(this.silentSsePauseMs * 2, SILENT_SSE_PAUSE_MAX_MS);
+  }
+
   private async waitWhileHeldOrPaused(): Promise<void> {
     while (this.isHeldOrPaused() && !this.closed) {
       await new Promise<void>((resolve) => {
@@ -1441,7 +1490,12 @@ export class SlipstreamSyncEngine {
       if (isLive && !shouldSubscribe) return;
 
       const useSse =
-        isLive && (this.cfg.liveSse ?? true) && !forceLongPollUntilUpToDate;
+        isLive &&
+        (this.cfg.liveSse ?? true) &&
+        !forceLongPollUntilUpToDate &&
+        Date.now() >= this.sseBlockedUntilMs;
+      let sseDelivered = false;
+      let startedAt = Date.now();
       const cacheKey = this.cfg.computeCacheKey();
 
       const watchdog = createLiveRequestWatchdog(
@@ -1481,7 +1535,9 @@ export class SlipstreamSyncEngine {
         });
         if (watchdog.isAborted()) continue;
 
-        const startedAt = useSse ? Date.now() : 0;
+        const offsetBefore = this.currentOffset;
+        const wasUpToDate = this.upToDate;
+        startedAt = Date.now();
         const res = await raceWithWatchdog(fetchFn(reqUrl, init), watchdog);
         if (watchdog.isAborted()) {
           void res.body?.cancel().catch(() => {});
@@ -1511,6 +1567,8 @@ export class SlipstreamSyncEngine {
           if (useSse) forceLongPollUntilUpToDate = true;
           this.setError(null);
           backoffMs = 100;
+          watchdog.stop();
+          await this.paceFastAnswers(startedAt, false);
           continue;
         }
 
@@ -1546,18 +1604,22 @@ export class SlipstreamSyncEngine {
           (!contentType || /^text\/event-stream\b/i.test(contentType))
         ) {
           this.setError(null);
-          backoffMs = 100;
           if (respHandle) this.currentHandle = respHandle;
           if (respCursor) this.currentCursor = respCursor;
           if (proposedSchema) this.currentSchema = proposedSchema;
 
           let receivedBatch = false;
+          let receivedChanges = false;
           let sawMustRefetchInStream = false;
           const sseRes = await consumeSseStreamAtomic({
             body: res.body,
             watchdog,
             initialOffset: this.currentOffset,
             responseHeaderOffset: respNextOffset,
+            onBytes: () => {
+              sseDelivered = true;
+              this.silentSsePauseMs = SILENT_SSE_PAUSE_MS;
+            },
             onMustRefetch: async () => {
               await this.triggerReset(
                 cacheKey,
@@ -1570,6 +1632,8 @@ export class SlipstreamSyncEngine {
             },
             onUpToDateBatch: async (rawBatch, committedOffset) => {
               receivedBatch = true;
+              receivedChanges ||= rawBatch.some((msg) => !isControlMessage(msg));
+              backoffMs = 100;
               this.resetsWithoutProgress = 0;
               const deserialized = this.deserializeMessages(
                 rawBatch,
@@ -1594,12 +1658,15 @@ export class SlipstreamSyncEngine {
           const closedEarly =
             sseRes.outcome === "closed" &&
             !receivedBatch &&
-            Date.now() - startedAt < 1_000;
+            Date.now() - startedAt < SHORT_SSE_MS;
           if (sseRes.hadUnflushedMessages || closedEarly) {
             forceLongPollUntilUpToDate = true;
           }
           if (sawMustRefetchInStream) {
             await this.noteResetWithoutProgress(reqUrl);
+          } else if (sseRes.outcome === "closed" && !watchdog.isAborted()) {
+            watchdog.stop();
+            await this.paceFastAnswers(startedAt, receivedChanges);
           }
           continue;
         }
@@ -1686,6 +1753,15 @@ export class SlipstreamSyncEngine {
         if (this.upToDate && !shouldSubscribe) {
           return;
         }
+        if (!watchdog.isAborted()) {
+          // On a live request only rows count: the offset also follows the database's position.
+          const progressed =
+            (!wasUpToDate && this.upToDate) ||
+            (this.currentOffset !== offsetBefore &&
+              (!isLive || messages.some((msg) => !isControlMessage(msg))));
+          watchdog.stop();
+          await this.paceFastAnswers(startedAt, progressed);
+        }
       } catch (err) {
         if (
           err &&
@@ -1740,6 +1816,8 @@ export class SlipstreamSyncEngine {
           return;
         }
 
+        // A stream that worked for a while and then broke is not a repeated failure.
+        if (sseDelivered && Date.now() - startedAt >= SHORT_SSE_MS) backoffMs = 100;
         const retryAfterMs =
           err instanceof FetchBackoffError ? err.retryAfterMs : 0;
         const waitMs = computeRetryDelayMs({
@@ -1749,6 +1827,7 @@ export class SlipstreamSyncEngine {
         await abortableSleep(waitMs, this.lifecycleAbort.signal);
         backoffMs = Math.min(backoffMs * 2, 15_000);
       } finally {
+        if (useSse && !sseDelivered && watchdog.didTimeout()) this.noteSilentSse();
         watchdog.stop();
         if (this.activeWatchdog === watchdog) {
           this.activeWatchdog = null;
