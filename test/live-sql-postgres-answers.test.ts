@@ -124,4 +124,13 @@ describe("live SQL gives PostgreSQL's answer", () => {
     for (let k = 0; k < 24; k++) squares = `SELECT id, v * v AS v FROM (${squares}) q${k}`;
     await refused(squares, /overflow/);
   });
+
+  it("BETWEEN SYMMETRIC with a NULL bound is unknown, never false", async () => {
+    assert.deepEqual(await ids("i NOT BETWEEN SYMMETRIC NULL AND 3"), []);
+    assert.deepEqual(await ids("i NOT BETWEEN SYMMETRIC 3 AND NULL"), []);
+    assert.deepEqual(await ids("(i BETWEEN SYMMETRIC NULL AND 3) IS NULL"), [1, 2, 3, 4, 5]);
+    assert.deepEqual(await ids("i BETWEEN SYMMETRIC 4 AND 1"), [3, 4, 5]);
+    assert.deepEqual(await ids("i NOT BETWEEN SYMMETRIC 4 AND 1"), [1]);
+    assert.deepEqual(await ids("i NOT BETWEEN NULL AND 3"), [1, 4]);
+  });
 });
