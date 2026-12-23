@@ -132,15 +132,18 @@ describe("table snapshots and concurrent TRUNCATE", { skip: !pgAvailable }, () =
     }
   }
 
-  it("gives up on a locked table with a retryable error and a clean connection", { timeout: 30_000 }, async () => {
+  it("gives up on a locked table with a retryable error and a clean connection", async () => {
     await fill(plain);
-    await other.query(`BEGIN; LOCK TABLE ${q(tag)}.${q(plain)} IN ACCESS EXCLUSIVE MODE`);
+    // Held only briefly: it has a transaction id, and creating a replication slot (which other
+    // test files do) waits for every such transaction in the cluster.
     const p = provider(null);
+    (p as unknown as { snapshotLockTimeoutMs: number }).snapshotLockTimeoutMs = 200;
+    await other.query(`BEGIN; LOCK TABLE ${q(tag)}.${q(plain)} IN ACCESS EXCLUSIVE MODE`);
     const outcome = p.queryTableSnapshot({ schema: tag, table: plain, replica: "default" }).then(
       () => "read the table",
       (err) => (err instanceof PostgresQueryError ? err.code : String(err))
     );
-    const first = await Promise.race([outcome, sleep(20_000).then(() => "still waiting")]);
+    const first = await Promise.race([outcome, sleep(2_000).then(() => "still waiting")]);
     await other.query("ROLLBACK");
     await outcome;
     assert.equal(first, "55P03");
