@@ -164,7 +164,7 @@ the numbers.
 | Variable | Default | Small-machine value | Effect |
 | :--- | :--- | :--- | :--- |
 | `SLIPSTREAM_SNAPSHOT_BATCH_SIZE` | `2000` | Try `250` for wide rows | Rows per fetch for streaming table snapshots, with or without workers. Smaller batches reduce peak memory at the cost of more database round trips. Benchmark with your row widths and network latency. This controls row count, not bytes or concurrent snapshots. |
-| `SLIPSTREAM_SNAPSHOT_WORKERS` | one per CPU, max 4 | `1` | Each snapshot worker is a separate V8 isolate (tens of MB). Idle workers stop after 30 s either way. `0` runs snapshot queries on the main thread and saves the most memory, but a large initial snapshot then stalls WAL apply and live requests while it streams, so keep it for the tightest boxes. |
+| `SLIPSTREAM_SNAPSHOT_WORKERS` | one per CPU, max 4 | `1` | Each snapshot worker is a separate V8 isolate (tens of MB). Idle workers stop after 30 s either way. With 1 worker it still runs up to 4 snapshot queries at once, each on its own Postgres connection, so a large first sync does not hold up new shapes on small tables. `0` runs snapshot queries on the main thread and saves the most memory, but a large initial snapshot then stalls WAL apply and live requests while it streams, so keep it for the tightest boxes. |
 | `SLIPSTREAM_SQLITE_CACHE_MB` | `64` | `8`–`16` | SQLite page cache. Shape reads are mostly sequential, so a small cache costs little. |
 | `SLIPSTREAM_SQLITE_MMAP_MB` | `256` | leave, or `0` | Mapped file pages show up in RSS but the kernel can drop them. Set `0` if your platform counts page cache against the memory limit and kills the process. |
 | `SLIPSTREAM_LIVE_MAX_QUERIES` | automatic | leave unset | Optionally bounds how many shapes and live queries are kept and loaded at startup; see [Live query limits](#live-query-limits). |
@@ -186,6 +186,13 @@ adds the flag itself: when Node was started without it, the CLI re-executes itse
 to skip that step. The flag is not accepted in `NODE_OPTIONS`. Set `SLIPSTREAM_LIFTOFF_ONLY=false`
 to keep V8's default tiering on machines with memory to spare. If you embed `startServer`
 in your own process, start Node with `--liftoff-only` yourself. Bun does not have the spike.
+
+The same re-execution turns on Node's compile cache in `compile-cache` inside the storage directory
+(3.3 MB per Node version). A start from source otherwise loads Node's TypeScript compiler: with a warm
+cache idle RSS was 100 MB instead of 120 MB. The first start on an empty directory saves nothing.
+Node runs what it reads there, so the cache is used only when no other account can write to that
+directory or replace it. Otherwise the server starts without one. Set `NODE_COMPILE_CACHE` to use
+another directory, or `NODE_DISABLE_COMPILE_CACHE=1` to turn it off.
 
 To profile your own workload:
 

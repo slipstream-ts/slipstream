@@ -11,6 +11,7 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { preparePrivateDatabaseFile } from "./private-file.ts";
 import { SqliteTransactionLostError } from "./errors.ts";
+import { IdleVacuum } from "./idle-vacuum.ts";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
   fitIntoChunk,
@@ -223,6 +224,13 @@ export interface SqliteStoreOptions {
   lockTimeoutMs?: number;
 }
 
+/**
+ * What the WAL file is cut back to once a checkpoint has emptied it: what 4000 pages
+ * (`wal_autocheckpoint`) take. Without it the file keeps the size of the largest
+ * transaction, such as a compaction, until the process stops.
+ */
+export const WAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024;
+
 export interface SharedSqliteDatabase {
   readonly db: DatabaseSync;
   readonly filename: string;
@@ -230,7 +238,12 @@ export interface SharedSqliteDatabase {
   runInLazyWriteBatch<T>(fn: () => T): T;
   isInWriteTx(): boolean;
   onClose?(fn: () => void): void;
+  /** Tells the owner that rows were deleted, so their pages may go back to the disk. */
+  scheduleVacuum?(): void;
 }
+
+/** Distinct JSON texts kept parsed for sharing before starting over. */
+const MAX_SHARED_JSON = 1024;
 
 export class SqliteShapeLogStore implements ShapeLogStore {
   public readonly filename: string;
@@ -240,6 +253,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly metaCache = new Map<string, StoredShapeMeta>();
   private readonly checkpointsCache = new Map<string, ShapeLogOffset[]>();
   private readonly entryCounts = new Map<string, number>();
+  private readonly sharedJson = new Map<string, unknown>();
   private readonly currentChunkBytes = new Map<string, number>();
   // One small incremental page per store, shared by followers of the same change.
   private lastRead?: {
@@ -260,6 +274,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private lazyBatchDepth = 0;
   private lazyBatchBegun = false;
   private readonly closeCallbacks: Array<() => void> = [];
+  private readonly vacuum: IdleVacuum | null;
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.filename = filename;
@@ -306,6 +321,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       PRAGMA cache_size = -${cacheKib};
       PRAGMA mmap_size = ${mmapBytes};
       PRAGMA wal_autocheckpoint = 4000;
+      PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};
 
       CREATE TABLE IF NOT EXISTS replication_meta (
         key TEXT PRIMARY KEY,
@@ -554,6 +570,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         `DELETE FROM shapes WHERE handle = ?`
       ),
     };
+    this.vacuum = onDisk ? new IdleVacuum(this.db) : null;
   }
 
   private ensureSchemaMigrations(): void {
@@ -907,6 +924,21 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return list;
   }
 
+  /**
+   * Parses JSON that many shapes store alike (every shape of a table has the same columns)
+   * into one value they share, which must not be changed.
+   */
+  private parseShared<T>(json: string): T {
+    let value = this.sharedJson.get(json);
+    if (value === undefined) {
+      value = JSON.parse(json) as unknown;
+      // Old versions of altered tables: start over rather than keep them all.
+      if (this.sharedJson.size >= MAX_SHARED_JSON) this.sharedJson.clear();
+      this.sharedJson.set(json, value);
+    }
+    return value as T;
+  }
+
   getShapeMeta(handle: string): StoredShapeMeta | null {
     const cached = this.metaCache.get(handle);
     if (cached) return cached;
@@ -919,10 +951,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       handle: String(row.handle),
       shapeKey: String(row.shape_key),
       definition: JSON.parse(String(row.definition_json)),
+      // The outer object is this shape's own: adopted partitions are set on it.
       relation: row.relation_json
-        ? (JSON.parse(String(row.relation_json)) as RelationInfo)
+        ? { ...this.parseShared<RelationInfo>(String(row.relation_json)) }
         : undefined,
-      schema: JSON.parse(String(row.schema_json)),
+      schema: this.parseShared<StoredShapeMeta["schema"]>(String(row.schema_json)),
       snapshotLsn: BigInt(String(row.snapshot_lsn)),
       pgSnapshot: deserializePgSnapshotJson(row.pg_snapshot_json),
       snapshotEndOffset: row.snapshot_end_offset
@@ -1415,8 +1448,19 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   getEntryCount(handle: string): number {
     const cached = this.entryCounts.get(handle);
     if (cached !== undefined) return cached;
+    // Kept with every write, so a restart does not count each shape's whole log. NULL in
+    // a shape stored before the column existed.
+    const stored = (this.stmts.getRowCount.get(handle) as { log_count: number | null } | undefined)
+      ?.log_count;
+    return stored == null ? this.countEntries(handle) : this.cacheEntryCount(handle, Number(stored));
+  }
+
+  private countEntries(handle: string): number {
     const row = this.stmts.countEntries.get(handle) as { cnt: number };
-    const count = Number(row?.cnt ?? 0);
+    return this.cacheEntryCount(handle, Number(row?.cnt ?? 0));
+  }
+
+  private cacheEntryCount(handle: string, count: number): number {
     this.entryCounts.set(handle, count);
     return count;
   }
@@ -1458,7 +1502,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const threshold =
       meta?.chunkBytesThreshold ?? DEFAULT_CHUNK_BYTES_THRESHOLD;
 
-    const total = this.getEntryCount(handle);
+    // Counted, not taken from `log_count`: a version from before that column may have written
+    // here, and a wrong count would fold entries that `keepTailCount` keeps.
+    const total = this.countEntries(handle);
     const compactCount = total - keepTail;
     if (compactCount <= 1) {
       return { removedEntries: 0, remainingEntries: total };
@@ -1618,7 +1664,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const removedEntries = total - remainingEntries;
     this.entryCounts.set(handle, remainingEntries);
     if (removedEntries > 0) {
-      this.tryIncrementalVacuum();
+      this.vacuum?.schedule();
     }
     return {
       removedEntries,
@@ -1638,16 +1684,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.checkpointsCache.delete(handle);
     this.entryCounts.delete(handle);
     this.currentChunkBytes.delete(handle);
-    this.tryIncrementalVacuum();
-  }
-
-  private tryIncrementalVacuum(pages = 256): void {
-    if (!this.onDisk || this.writeTxDepth > 0 || this.lazyBatchBegun) return;
-    try {
-      this.db.exec(`PRAGMA incremental_vacuum(${pages});`);
-    } catch {
-      // Ignore if DB uses auto_vacuum=NONE or another statement is active.
-    }
+    this.vacuum?.schedule();
   }
 
   /**
@@ -1665,6 +1702,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       onClose: (fn: () => void) => {
         this.closeCallbacks.push(fn);
       },
+      scheduleVacuum: () => this.vacuum?.schedule(),
     };
   }
 
@@ -1673,6 +1711,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
    * process opens a clean file without replaying a large WAL.
    */
   close(): void {
+    this.vacuum?.close();
     if (!this.db.isOpen) return;
     const bunGlobal = (
       globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }

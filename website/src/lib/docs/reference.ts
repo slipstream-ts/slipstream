@@ -31,7 +31,7 @@ export const REFERENCE_GROUP: DocGroup = {
           rows: [
             [
               "`--config <file>`",
-              "Path to in-process server configuration file (auto-discovers `slipstream.config.ts` if omitted).",
+              "Path to the [server configuration file](/docs/configuration) (auto-discovers `slipstream.config.ts` if omitted).",
             ],
             [
               "`--https`",
@@ -81,21 +81,6 @@ export const REFERENCE_GROUP: DocGroup = {
               "`SLIPSTREAM_INSECURE`",
               "`false`",
               "Set `true` or `1` to disable authentication for local development.",
-            ],
-            [
-              "`SLIPSTREAM_DASHBOARD`",
-              "on when a secret is set",
-              "Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`). Any other value stops the server at startup.",
-            ],
-            [
-              "`SLIPSTREAM_DASHBOARD_SECRET`",
-              "`dashboardPassword`, then `SLIPSTREAM_SECRET`",
-              "Overrides the dashboard password. Without a password the API answers `401` unless explicitly opened for local development.",
-            ],
-            [
-              "`SLIPSTREAM_CORS_ORIGIN`",
-              "`*`",
-              "Allowed browser origin(s), comma-separated. Explicit origins enable `Access-Control-Allow-Credentials: true`.",
             ],
             [
               "`PORT` / `SLIPSTREAM_PORT`",
@@ -405,7 +390,7 @@ const server = await startServer({
   http2: true,
   databaseUrl: process.env.DATABASE_URL!,
   sqlitePath: "./data/shapes.sqlite",
-  corsOrigin: ["https://app.example.com", "http://localhost:3000"],
+  cors: { origins: ["https://app.example.com", "http://localhost:3000"] },
   auth,
   createSlotIfMissing: true,
   onShapeError(handle, error) {
@@ -438,7 +423,9 @@ process.on("SIGTERM", async () => {
             ["`sqlitePath`", "In-memory if omitted", "Path to persistent `shapes.sqlite` file."],
             ["`auth` / `configFile`", "`undefined`", "Inline `defineConfig(...)` object or path to server configuration file."],
             ["`secret`", "`undefined`", "Shared secret for `?secret=` / `Bearer` and `DELETE`."],
-            ["`corsOrigin`", "`*`", "Allowed origin string or `string[]`."],
+            ["`cors`", "Same origin", "List exact origins in `origins`. Set `credentials: true` for cookies."],
+            ["`dashboard`", "Off", "Set `enabled: true` and supply a dedicated `password`. Optional `path` defaults to `/dashboard`."],
+            ["`limits`", "Live query defaults", "Configure query counts, lifetime and evaluation budgets in [server settings](/docs/configuration#limits)."],
             ["`useSnapshotWorkerPool`", "`true`", "Run initial Postgres snapshots on worker threads."],
             ["`snapshotBatchSize`", "`2000`", "Rows per snapshot batch."],
             ["`livePollTimeoutMs`", "`20000`", "Long-poll timeout before returning `204`."],

@@ -33,7 +33,8 @@ import {
   parseOrderBySql,
   validateSequentialParams,
 } from "../where/subset.ts";
-import { baseCorsHeaders } from "./headers.ts";
+import { normalizeCors, type CorsConfig } from "./headers.ts";
+import { checkNumber } from "../settings.ts";
 import {
   invalidLiveQueryAuthTransformReason,
   normalizeLiveAuthParams,
@@ -74,6 +75,11 @@ export interface SlipstreamDeleteAuthContext {
   readonly request: Request;
   readonly url: URL;
   readonly handle?: string;
+  /**
+   * The shape that would be deleted. With a known `handle` this is the definition stored
+   * for it, including any `where` the `shape` hook added, whatever else the request says.
+   * Otherwise it is the definition in the request.
+   */
   readonly shape?: Readonly<ShapeDefinition>;
   readonly hasValidSecret: boolean;
 }
@@ -132,9 +138,24 @@ export type SlipstreamAuthFn = (
 
 export type { SlipstreamEvent } from "../server-events.ts";
 
-interface ServerHooks {
-  /** Optional dashboard-only password. Defaults to the server secret. */
-  dashboardPassword?: string;
+export interface ServerSettings {
+  cors?: CorsConfig;
+  /** Off unless enabled explicitly. Requires a dashboard-only password when enabled. */
+  dashboard?: { enabled?: boolean; password?: string; path?: string };
+  limits?: {
+    maxQueries?: number;
+    /** Applies to identities supplied by an auth hook. Shared secrets use only maxQueries. */
+    queriesPerIdentity?: number;
+    queryGraceMs?: number;
+    idleMs?: number;
+    expireMs?: number;
+    maxEvaluationMs?: number;
+    maxValueBytes?: number;
+    maxBuiltBytes?: number;
+  };
+}
+
+interface ServerHooks extends ServerSettings {
   /** Best-effort server notifications, independent of request authorization. */
   onEvent?: import("../server-events.ts").EventHook;
 }
@@ -293,7 +314,7 @@ export interface SlipstreamPolicyAuthConfigWithAuth<TAuthReturn> extends ServerH
   /**
    * Verify the incoming request once and return a user/session context.
    * Returning `null`, `undefined`, or `false` rejects non-public tables with `401 Unauthorized`.
-   * Returning a `Response` sends that response directly (with CORS headers preserved).
+   * Returning a `Response` applies the configured CORS policy to that response.
    */
   authenticate: (request: Request, ctx: SlipstreamAuthContext) => TAuthReturn;
   /**
@@ -389,7 +410,9 @@ const ALLOWED_POLICY_TOP_KEYS: ReadonlySet<string> = new Set([
   "onDelete",
   "query",
   "onDeleteQuery",
-  "dashboardPassword",
+  "dashboard",
+  "cors",
+  "limits",
   "onEvent",
 ]);
 
@@ -399,7 +422,9 @@ const ALLOWED_HOOK_TOP_KEYS: ReadonlySet<string> = new Set([
   "onDelete",
   "query",
   "onDeleteQuery",
-  "dashboardPassword",
+  "dashboard",
+  "cors",
+  "limits",
   "onEvent",
 ]);
 
@@ -2203,6 +2228,36 @@ function compileTablePoliciesAuth(
   };
 }
 
+const LIMIT_KEYS = new Set([
+  "maxQueries", "queriesPerIdentity", "queryGraceMs", "idleMs", "expireMs",
+  "maxEvaluationMs", "maxValueBytes", "maxBuiltBytes",
+]);
+
+export function normalizeServerSettings({ dashboard, cors, limits }: ServerSettings): ServerSettings {
+  if (dashboard !== undefined) {
+    if (!isPlainObject(dashboard) || Object.keys(dashboard).some(k => !["enabled", "password", "path"].includes(k))) {
+      throw new Error("Expected dashboard: { enabled, password, path }");
+    }
+    const { enabled = false, password, path } = dashboard;
+    if (typeof enabled !== "boolean") throw new Error("dashboard.enabled must be a boolean");
+    if ((enabled || password !== undefined) &&
+        (typeof password !== "string" || !password || password.trim() !== password || /[^ -~]/.test(password))) {
+      throw new Error("dashboard.password must be a non-empty printable ASCII string without surrounding spaces");
+    }
+    if (path !== undefined && (typeof path !== "string" || !/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(path))) {
+      throw new Error("dashboard.path must be an absolute path such as /dashboard");
+    }
+  }
+  if (limits !== undefined) {
+    if (!isPlainObject(limits)) throw new Error("limits must be an object");
+    for (const [key, value] of Object.entries(limits)) {
+      if (!LIMIT_KEYS.has(key)) throw new Error(`Unknown limits option: ${key}`);
+      if (value !== undefined) checkNumber(`limits.${key}`, value, { integer: true, max: Number.MAX_SAFE_INTEGER });
+    }
+  }
+  return { dashboard, cors: normalizeCors(cors), limits };
+}
+
 export function normalizeSlipstreamAuth(
   config: SlipstreamAuthConfig
 ): NormalizedSlipstreamAuth {
@@ -2210,17 +2265,11 @@ export function normalizeSlipstreamAuth(
     return { shape: config };
   }
   if (isPlainObject(config)) {
-    const { dashboardPassword, onEvent } = config as ServerHooks;
-    if (dashboardPassword !== undefined &&
-        (typeof dashboardPassword !== "string" || !dashboardPassword ||
-         dashboardPassword.trim() !== dashboardPassword || /[^ -~]/.test(dashboardPassword))) {
-      throw new Error("dashboardPassword must be a non-empty printable ASCII string without surrounding spaces");
-    }
+    const { onEvent } = config as ServerHooks;
+    const hooks: ServerHooks = normalizeServerSettings(config as ServerHooks);
     if (onEvent !== undefined && typeof onEvent !== "function") {
       throw new Error("onEvent must be a function");
     }
-    const hooks: ServerHooks = {};
-    if (dashboardPassword !== undefined) hooks.dashboardPassword = dashboardPassword;
     if (onEvent) hooks.onEvent = onEvent;
     if ("tables" in config && "shape" in config) {
       throw new Error(
@@ -2251,7 +2300,7 @@ export function normalizeSlipstreamAuth(
     }
     const hookConfig = config as SlipstreamAuthConfigObject;
     if (
-      dashboardPassword !== undefined || onEvent !== undefined ||
+      hooks.dashboard !== undefined || hooks.cors !== undefined || hooks.limits !== undefined || onEvent !== undefined ||
       typeof hookConfig.shape === "function" ||
       typeof hookConfig.onRequest === "function" ||
       typeof hookConfig.onDelete === "function" ||
@@ -2454,30 +2503,6 @@ export function applyAuthTransformToDefinition(
   return next;
 }
 
-/**
- * Ensures custom auth `Response`s (such as `401`/`403` JSON errors) carry CORS headers
- * by default so browser `@electric-sql/client` instances can read the HTTP status code
- * and trigger token refresh hooks instead of failing with an opaque CORS error.
- */
-export function ensureAuthResponseCors(response: Response): Response {
-  if (response.headers.has("access-control-allow-origin")) {
-    return response;
-  }
-  const headers = new Headers(baseCorsHeaders());
-  response.headers.forEach((value, key) => {
-    if (key.toLowerCase() === "set-cookie") return;
-    headers.set(key, value);
-  });
-  for (const cookie of response.headers.getSetCookie()) {
-    headers.append("set-cookie", cookie);
-  }
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
-}
-
 export function discoverConfigFilePath(
   explicitPath?: string,
   cwd = process.cwd()
@@ -2523,35 +2548,28 @@ export async function loadSlipstreamConfigFile(
     return normalizeSlipstreamAuth(candidate as SlipstreamAuthConfig);
   }
 
+  const settings = {
+    dashboard: mod.dashboard as ServerSettings["dashboard"],
+    cors: mod.cors as CorsConfig | undefined,
+    limits: mod.limits as ServerSettings["limits"],
+    onEvent: mod.onEvent as ServerHooks["onEvent"],
+    onRequest: mod.onRequest as SlipstreamAuthConfigObject["onRequest"],
+    onDelete: mod.onDelete as SlipstreamAuthConfigObject["onDelete"],
+    query: mod.query as SlipstreamAuthConfigObject["query"],
+    onDeleteQuery: mod.onDeleteQuery as SlipstreamAuthConfigObject["onDeleteQuery"],
+  };
   if (isPlainObject(mod.tables)) {
     return normalizeSlipstreamAuth({
       authenticate: mod.authenticate as SlipstreamPolicyAuthConfig["authenticate"],
       tables: mod.tables as SlipstreamPolicyAuthConfig["tables"],
-      dashboardPassword: mod.dashboardPassword as string | undefined,
-      onEvent: mod.onEvent as ServerHooks["onEvent"],
-      onRequest: mod.onRequest as SlipstreamAuthConfigObject["onRequest"],
-      onDelete: mod.onDelete as SlipstreamAuthConfigObject["onDelete"],
-      query: mod.query as SlipstreamAuthConfigObject["query"],
-      onDeleteQuery: mod.onDeleteQuery as SlipstreamAuthConfigObject["onDeleteQuery"],
+      ...settings,
     });
   }
 
-  if (
-    typeof mod.shape === "function" ||
-    mod.dashboardPassword !== undefined || mod.onEvent !== undefined ||
-    typeof mod.onRequest === "function" ||
-    typeof mod.onDelete === "function" ||
-    typeof mod.query === "function" ||
-    typeof mod.onDeleteQuery === "function"
-  ) {
+  if (typeof mod.shape === "function" || Object.values(settings).some(value => value !== undefined)) {
     return normalizeSlipstreamAuth({
       shape: mod.shape as SlipstreamAuthFn | undefined,
-      dashboardPassword: mod.dashboardPassword as string | undefined,
-      onEvent: mod.onEvent as ServerHooks["onEvent"],
-      onRequest: mod.onRequest as SlipstreamAuthConfigObject["onRequest"],
-      onDelete: mod.onDelete as SlipstreamAuthConfigObject["onDelete"],
-      query: mod.query as SlipstreamAuthConfigObject["query"],
-      onDeleteQuery: mod.onDeleteQuery as SlipstreamAuthConfigObject["onDeleteQuery"],
+      ...settings,
     });
   }
 

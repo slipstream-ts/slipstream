@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { compileCacheEnv, saveCompileCache } from "./compile-cache.ts";
 import { ensureLiftoffOnly } from "./liftoff.ts";
 import type { SlipstreamTlsConfig } from "./http/server.ts";
 import {
@@ -31,14 +32,26 @@ function isWritableDir(dir: string): boolean {
   }
 }
 
+function resolveStorageDir(): string {
+  return (
+    process.env.SLIPSTREAM_STORAGE_DIR ??
+    process.env.RAILWAY_VOLUME_MOUNT_PATH ??
+    (isWritableDir("/data") ? "/data" : "./data")
+  );
+}
+
+/** The directory that already holds synced rows, if they are kept on disk. */
+function compileCacheParent(): string | undefined {
+  const file = process.env.SQLITE_PATH;
+  if (!file) return path.dirname(resolveSqlitePath());
+  return file === ":memory:" || file.startsWith("file:") ? undefined : path.dirname(path.resolve(file));
+}
+
 function resolveSqlitePath(): string {
   if (process.env.SQLITE_PATH) {
     return process.env.SQLITE_PATH;
   }
-  const storageDir =
-    process.env.SLIPSTREAM_STORAGE_DIR ??
-    process.env.RAILWAY_VOLUME_MOUNT_PATH ??
-    (isWritableDir("/data") ? "/data" : "./data");
+  const storageDir = resolveStorageDir();
   mkdirSync(storageDir, { recursive: true, mode: 0o700 });
   return path.join(storageDir, "shapes.sqlite");
 }
@@ -76,6 +89,14 @@ export function resolveTlsConfig(options: {
   const argv = options.argv ?? process.argv.slice(2);
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
+
+  // `--tls-cert="$CERT"` with the variable unset must not start the server without TLS.
+  for (const flag of ["--tls-cert", "--tls-key"]) {
+    const given = argv.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
+    if (given && !readCliFlagValue(argv, flag)?.trim()) {
+      throw new Error(`${flag} needs the path of a PEM file, but its value is empty.`);
+    }
+  }
 
   const certPathArg =
     readCliFlagValue(argv, "--tls-cert") ?? env.SLIPSTREAM_TLS_CERT?.trim();
@@ -128,24 +149,10 @@ export function resolveTlsConfig(options: {
   );
 }
 
-/**
- * Reads `SLIPSTREAM_DASHBOARD`. Unset or blank means "use the default"; any value that is not a
- * recognised on or off word is refused, so a typo can never leave the dashboard silently on.
- */
-export function parseDashboardSwitch(raw: string | undefined): boolean | undefined {
-  const value = raw?.trim().toLowerCase();
-  if (!value) return undefined;
-  if (["true", "1", "yes", "on"].includes(value)) return true;
-  if (["false", "0", "no", "off"].includes(value)) return false;
-  throw new Error(
-    `Invalid SLIPSTREAM_DASHBOARD value ${JSON.stringify(raw)} (expected on/off, true/false, yes/no or 1/0).`
-  );
-}
-
 async function main(): Promise<void> {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
-      `Usage: slipstream-ts [--config <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --config <file>          Path to server configuration file (auto-discovers slipstream.config.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  SLIPSTREAM_CONFIG          Optional path to server configuration file (or auto-discovers slipstream.config.ts)\n  SLIPSTREAM_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  SLIPSTREAM_SECRET          Bearer/query secret (required unless a sync policy is configured or SLIPSTREAM_INSECURE=true)\n  SLIPSTREAM_DASHBOARD       on/off (also true/false, yes/no, 1/0): built-in /dashboard status UI (default: on when a secret is set)\n  SLIPSTREAM_DASHBOARD_SECRET  Secret for the dashboard API (default: dashboardPassword or SLIPSTREAM_SECRET; without either the API answers 401)\n  SLIPSTREAM_INSECURE=true   Disable secret check for local dev\n  SLIPSTREAM_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  SLIPSTREAM_TLS_CERT        Path to TLS certificate PEM file\n  SLIPSTREAM_TLS_KEY         Path to TLS private key PEM file\n  SLIPSTREAM_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  SLIPSTREAM_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
+      `Usage: slipstream-ts [--config <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --config <file>          Path to server configuration file (auto-discovers slipstream.config.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  SLIPSTREAM_CONFIG          Path to dashboard, CORS, limits and sync policies (or auto-discovers slipstream.config.ts)\n  SLIPSTREAM_SECRET          Bearer/query secret (required unless a sync policy is configured or SLIPSTREAM_INSECURE=true)\n  SLIPSTREAM_INSECURE=true   Disable secret check for local dev\n  SLIPSTREAM_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  SLIPSTREAM_TLS_CERT        Path to TLS certificate PEM file\n  SLIPSTREAM_TLS_KEY         Path to TLS private key PEM file\n  SLIPSTREAM_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  SLIPSTREAM_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
     );
     process.exit(0);
   }
@@ -164,7 +171,9 @@ async function main(): Promise<void> {
   }
 
   // Re-executes this process with `--liftoff-only` unless it already has it (issue #71).
-  ensureLiftoffOnly();
+  ensureLiftoffOnly(undefined, () =>
+    process.env.DATABASE_URL ? compileCacheEnv(compileCacheParent()) : {}
+  );
 
   // Loaded only after the re-exec above, so that the server's module graph loads once.
   const { discoverConfigFilePath, loadSlipstreamConfigFile } = await import("./http/auth.ts");
@@ -242,33 +251,6 @@ async function main(): Promise<void> {
     Math.max(500, shutdownTimeoutMs - 3_000)
   );
 
-  let dashboardSwitch: boolean | undefined;
-  try {
-    dashboardSwitch = parseDashboardSwitch(process.env.SLIPSTREAM_DASHBOARD);
-  } catch (err) {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
-  }
-  const dashboardSecret = process.env.SLIPSTREAM_DASHBOARD_SECRET?.trim() || loadedAuth?.dashboardPassword;
-  // On by default when there is a secret to guard its API with.
-  const dashboardEnabled =
-    dashboardSwitch !== undefined ? dashboardSwitch : Boolean(secret || dashboardSecret);
-  const dashboard = dashboardEnabled
-    ? {
-        ...(dashboardSecret ? { secret: dashboardSecret } : {}),
-        // SLIPSTREAM_INSECURE already opens every endpoint; the dashboard follows it.
-        ...(insecure ? { allowUnauthenticated: true } : {}),
-      }
-    : false;
-  if (dashboardEnabled && !insecure && !secret && !dashboardSecret) {
-    console.warn(
-      JSON.stringify({
-        level: "warn",
-        msg: "SLIPSTREAM_DASHBOARD is on but no secret is set, so the dashboard API answers 401 to every request. Set SLIPSTREAM_DASHBOARD_SECRET to use it with a policy file.",
-      })
-    );
-  }
-
   const server = await startServer({
     port,
     hostname,
@@ -281,10 +263,8 @@ async function main(): Promise<void> {
     drainTimeoutMs,
     preDrainDelayMs,
     secret,
-    dashboard,
     auth: loadedAuth,
     allowUnauthenticatedSync: insecure,
-    corsOrigin: process.env.SLIPSTREAM_CORS_ORIGIN,
     slotName,
     publicationName,
     createSlotIfMissing: true,
@@ -295,7 +275,7 @@ async function main(): Promise<void> {
       level: "info",
       msg: "Slipstream sync service listening",
       url: server.url,
-      ...(dashboardEnabled ? { dashboard: `${server.url}/dashboard` } : {}),
+      ...(loadedAuth?.dashboard?.enabled ? { dashboard: server.url + (loadedAuth.dashboard.path ?? "/dashboard") } : {}),
       protocols: http2Enabled
         ? tls
           ? ["h2", "http/1.1"]
@@ -359,6 +339,8 @@ async function main(): Promise<void> {
 
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
+  saveCompileCache();
 }
 
 const runMain = () => {

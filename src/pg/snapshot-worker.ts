@@ -8,7 +8,7 @@
  */
 
 import os from "node:os";
-import { isMainThread, parentPort, Worker } from "node:worker_threads";
+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import type {
   PgCanonicalizeRequest,
   PgCanonicalizeResult,
@@ -74,6 +74,14 @@ type WorkerControlMessage =
   | { id: number; action: "streamAck" }
   | { id: number; action: "streamAbort" };
 
+/** Worker thread settings, passed as `workerData`. */
+interface SnapshotWorkerData {
+  /** Tells this pool's threads from an application's own worker that imports this module. */
+  slipstreamSnapshotWorker: true;
+  /** Most Postgres connections (and so requests at once) for this worker. */
+  connections: number;
+}
+
 type WorkerInboundMessage = WorkerRpcRequest | WorkerControlMessage;
 
 const MAX_INFLIGHT_STREAM_BATCHES = 2;
@@ -119,9 +127,11 @@ type WorkerRpcResponse =
 // ============================================================================
 // Worker Thread Entrypoint
 // ============================================================================
-if (!isMainThread && parentPort) {
+const threadSettings = workerData as SnapshotWorkerData | null | undefined;
+if (!isMainThread && parentPort && threadSettings?.slipstreamSnapshotWorker) {
   const providersByUrl = new Map<string, PostgresSnapshotProvider>();
   const port = parentPort;
+  const { connections } = threadSettings;
 
   interface StreamCreditState {
     credits: number;
@@ -133,8 +143,9 @@ if (!isMainThread && parentPort) {
   const getProvider = (url: string): PostgresSnapshotProvider => {
     let p = providersByUrl.get(url);
     if (!p) {
-      // 1 pooled connection per worker thread bounds total PG connections strictly to `poolSize`
-      p = new PostgresSnapshotProvider(url, undefined, 1);
+      // The coordinator never sends more requests at once than this, so none of them waits
+      // for a connection here, behind one it did not choose.
+      p = new PostgresSnapshotProvider(url, undefined, connections);
       providersByUrl.set(url, p);
     }
     return p;
@@ -287,6 +298,7 @@ if (!isMainThread && parentPort) {
 // ============================================================================
 
 interface PendingCall {
+  isStream: boolean;
   meta?: SnapshotMetaPayload;
   onBatch?: (rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>;
   batchChain: Promise<void>;
@@ -294,6 +306,30 @@ interface PendingCall {
   batchError?: Error;
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
+}
+
+interface QueuedCall {
+  req: WorkerRpcRequest;
+  call: PendingCall;
+}
+
+/**
+ * Least number of requests (each on its own Postgres connection) the pool can run at once,
+ * however few workers it has. A pool of one worker, the default on one CPU, would otherwise
+ * run one at a time, and a new shape on a tiny table would wait for the whole first sync of
+ * a large one.
+ */
+const MIN_CONCURRENT_REQUESTS = 4;
+
+/** How much a table stream counts against a worker's load, next to 1 for a short request. */
+const STREAM_LOAD = 4;
+
+/**
+ * Requests, and Postgres connections, each worker may have at once. In total the pool uses
+ * at most `max(MIN_CONCURRENT_REQUESTS, workers)` connections.
+ */
+export function snapshotConnectionsPerWorker(workers: number): number {
+  return Math.max(1, Math.floor(MIN_CONCURRENT_REQUESTS / workers));
 }
 
 interface PoolSlot {
@@ -322,7 +358,13 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
   private readonly databaseUrl: string;
   private readonly maxWorkers: number;
   private readonly idleTimeoutMs: number;
+  private readonly connectionsPerWorker: number;
   private readonly slots: PoolSlot[] = [];
+  /**
+   * Requests waiting for a free connection, oldest first. They are not tied to a worker
+   * until one can start them, so a long first sync delays only what really has to wait.
+   */
+  private readonly queue: QueuedCall[] = [];
   private readonly fallback: PostgresSnapshotProvider;
   private nextReqId = 1;
   private workerUnsupported = false;
@@ -336,7 +378,8 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
 
   constructor(options: WorkerSnapshotProviderOptions) {
     this.databaseUrl = options.databaseUrl;
-    this.maxWorkers = options.poolSize ?? defaultSnapshotWorkerCount();
+    this.maxWorkers = Math.max(1, options.poolSize ?? defaultSnapshotWorkerCount());
+    this.connectionsPerWorker = snapshotConnectionsPerWorker(this.maxWorkers);
     this.idleTimeoutMs = options.idleTimeoutMs ?? 30_000;
     this.fallback = new PostgresSnapshotProvider(options.databaseUrl);
   }
@@ -469,6 +512,9 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     for (const s of this.slots) {
       if (s.idleTimer) clearTimeout(s.idleTimer);
     }
+    for (const { call } of this.queue.splice(0)) {
+      call.reject(new Error("Snapshot worker pool closed"));
+    }
     const terminations = this.slots.map((s) => s.worker.terminate());
     this.slots.length = 0;
     await Promise.allSettled([
@@ -490,7 +536,12 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     slot.idleTimer.unref();
   }
 
-  private acquireSlot(): PoolSlot | null {
+  /**
+   * A worker that can start a request now: an idle one, a new one, or the least loaded one
+   * with a free connection. `null` when all are full, `undefined` without worker support.
+   */
+  private acquireSlot(): PoolSlot | null | undefined {
+    if (this.workerUnsupported) return undefined;
     // Reuse an idle worker first
     for (const s of this.slots) {
       if (s.inflight.size === 0) {
@@ -500,7 +551,12 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     // Spawn a new worker up to `maxWorkers`
     if (this.slots.length < this.maxWorkers) {
       try {
-        const worker = new Worker(new URL(import.meta.url));
+        const worker = new Worker(new URL(import.meta.url), {
+          workerData: {
+            slipstreamSnapshotWorker: true,
+            connections: this.connectionsPerWorker,
+          } satisfies SnapshotWorkerData,
+        });
         worker.unref();
         const slot: PoolSlot = {
           worker,
@@ -578,6 +634,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
             worker.unref();
             this.scheduleIdleStop(slot);
           }
+          this.startQueued();
 
           if (msg.type === "error") {
             const err = new Error(msg.message);
@@ -615,6 +672,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
             p.reject(err instanceof Error ? err : new Error(String(err)));
           }
           slot.inflight.clear();
+          this.startQueued();
         });
 
         worker.on("exit", (code) => {
@@ -627,21 +685,26 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
             }
             slot.inflight.clear();
           }
+          this.startQueued();
         });
 
         this.slots.push(slot);
         return slot;
       } catch {
         this.workerUnsupported = true;
-        return null;
+        return undefined;
       }
     }
 
-    // Pick least-busy worker
-    let best = this.slots[0]!;
+    let best: PoolSlot | null = null;
+    let bestLoad = Infinity;
     for (const s of this.slots) {
-      if (s.inflight.size < best.inflight.size) {
+      if (s.inflight.size >= this.connectionsPerWorker) continue;
+      let load = 0;
+      for (const call of s.inflight.values()) load += call.isStream ? STREAM_LOAD : 1;
+      if (load < bestLoad) {
         best = s;
+        bestLoad = load;
       }
     }
     return best;
@@ -651,55 +714,74 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     req: WorkerRpcRequest,
     onBatch?: (rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>
   ): Promise<T> {
-    const slot = this.acquireSlot();
-    if (!slot) {
-      // Fallback to in-thread provider if worker creation wasn't supported
-      switch (req.action) {
-        case "queryTableSnapshot":
-          return this.fallback.queryTableSnapshot(req.def) as Promise<T>;
-        case "queryTableSnapshotStream":
-          return this.fallback.queryTableSnapshotStream(
-            req.def,
-            onBatch!,
-            req.batchSize,
-            req.knownRelation
-          ) as Promise<T>;
-        case "querySubsetSnapshot":
-          return this.fallback.querySubsetSnapshot(
-            req.def,
-            req.subset,
-            req.knownRelation
-          ) as Promise<T>;
-        case "queryRows":
-          return this.fallback.queryRows(
-            req.schema,
-            req.table,
-            req.where,
-            req.params
-          ) as Promise<T>;
-        case "getRelationInfo":
-          return this.fallback.getRelationInfo(
-            req.schema,
-            req.table
-          ) as Promise<T>;
-        case "getRelationInfoByOid":
-          return this.fallback.getRelationInfoByOid(req.oid) as Promise<T>;
-      }
-    }
-
     return new Promise<T>((resolve, reject) => {
+      this.queue.push({
+        req,
+        call: {
+          isStream: req.action === "queryTableSnapshotStream",
+          onBatch,
+          batchChain: Promise.resolve(),
+          resolve: resolve as (v: unknown) => void,
+          reject,
+        },
+      });
+      this.startQueued();
+    });
+  }
+
+  /** Hands queued requests to workers, oldest first, while one can start them. */
+  private startQueued(): void {
+    while (this.queue.length > 0 && !this.closed) {
+      const slot = this.acquireSlot();
+      if (slot === null) return;
+      const { req, call } = this.queue.shift()!;
+      if (slot === undefined) {
+        this.runWithoutWorker(req, call.onBatch).then(call.resolve, call.reject);
+        continue;
+      }
       if (slot.idleTimer) {
         clearTimeout(slot.idleTimer);
         slot.idleTimer = undefined;
       }
       slot.worker.ref();
-      slot.inflight.set(req.id, {
-        onBatch,
-        batchChain: Promise.resolve(),
-        resolve: resolve as (v: unknown) => void,
-        reject,
-      });
-      slot.worker.postMessage(req);
-    });
+      slot.inflight.set(req.id, call);
+      try {
+        slot.worker.postMessage(req);
+      } catch (err) {
+        // A parameter that cannot be sent to a worker fails its own request only.
+        slot.inflight.delete(req.id);
+        if (slot.inflight.size === 0) {
+          slot.worker.unref();
+          this.scheduleIdleStop(slot);
+        }
+        call.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  }
+
+  /** Runs a request on the main thread, for a runtime that cannot start workers. */
+  private runWithoutWorker(
+    req: WorkerRpcRequest,
+    onBatch: PendingCall["onBatch"]
+  ): Promise<unknown> {
+    switch (req.action) {
+      case "queryTableSnapshot":
+        return this.fallback.queryTableSnapshot(req.def);
+      case "queryTableSnapshotStream":
+        return this.fallback.queryTableSnapshotStream(
+          req.def,
+          onBatch!,
+          req.batchSize,
+          req.knownRelation
+        );
+      case "querySubsetSnapshot":
+        return this.fallback.querySubsetSnapshot(req.def, req.subset, req.knownRelation);
+      case "queryRows":
+        return this.fallback.queryRows(req.schema, req.table, req.where, req.params);
+      case "getRelationInfo":
+        return this.fallback.getRelationInfo(req.schema, req.table);
+      case "getRelationInfoByOid":
+        return this.fallback.getRelationInfoByOid(req.oid);
+    }
   }
 }

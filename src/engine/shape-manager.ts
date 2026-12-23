@@ -107,6 +107,10 @@ export class ShapeManager implements LiveQueryShapeFacade {
     return this.facade.getGlobalLastSeenLsnString(minLsn);
   }
 
+  public getAppliedLsnString(): string {
+    return this.facade.getAppliedLsnString();
+  }
+
   public applyTransaction(tx: CommittedTransaction): void {
     return this.facade.applyTransaction(tx);
   }

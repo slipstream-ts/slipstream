@@ -5,14 +5,13 @@ export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
   const initialTodos = await listInitialTodos();
-  const directSlipstreamShapeUrl = process.env.NEXT_PUBLIC_SLIPSTREAM_URL
-    ? `${process.env.NEXT_PUBLIC_SLIPSTREAM_URL.replace(/\/$/, "")}/v1/shape`
-    : undefined;
+  const slipstreamUrl = process.env.SLIPSTREAM_URL;
+  if (!slipstreamUrl) throw new Error("Set SLIPSTREAM_URL to the public sync server URL");
 
   return (
     <TodosApp
       initialTodos={initialTodos}
-      slipstreamUrl={directSlipstreamShapeUrl}
+      slipstreamUrl={new URL(slipstreamUrl).origin}
     />
   );
 }

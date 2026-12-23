@@ -31,7 +31,7 @@ import {
 } from "../http/sync-protocol.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { SlipstreamAuthConfigObject } from "../http/auth.ts";
-import { baseCorsHeaders, parseCorsOrigins } from "../http/headers.ts";
+import { baseCorsHeaders, normalizeCors, type CorsConfig } from "../http/headers.ts";
 import { webHandlerFromCore, type SlipstreamRequestView } from "../http/handler.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
 import { isValidShapeOffset } from "../offset.ts";
@@ -161,7 +161,7 @@ export interface LiveQueryHttpHandlerOptions {
   secret?: string;
   /** False before the initial replication slot handshake completes on boot, answering `/v1/query` with 503 Retry-After: 1. */
   isReady?: () => boolean;
-  corsOrigin?: string | readonly string[];
+  cors?: CorsConfig;
   onRequest?: SlipstreamAuthConfigObject["onRequest"];
   /**
    * Built-in `slipstream.config.ts` / `defineConfig` hook for authorizing, resolving,
@@ -880,7 +880,7 @@ export function createLiveQueryCoreHandler(
   const cacheStaleAge = options.cacheStaleAge ?? 300;
   const allowQueryDeletion = options.allowQueryDeletion ?? true;
   const sendCacheHeaders = options.sendCacheHeaders ?? true;
-  const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
+  const cors = normalizeCors(options.cors);
   const { liveQueryManager } = options;
 
   return async function handleLiveQueryRequest(
@@ -888,7 +888,7 @@ export function createLiveQueryCoreHandler(
   ): Promise<SyncResponsePlan> {
     const requestOrigin = request.getHeader("origin");
     const response = await handleLiveQueryRequestInner(request, requestOrigin);
-    return applyCorsToPlan(response, requestOrigin, allowedCorsOrigins);
+    return applyCorsToPlan(response, requestOrigin, cors);
   };
 
   async function handleLiveQueryRequestInner(
@@ -901,7 +901,7 @@ export function createLiveQueryCoreHandler(
       return {
         status: 204,
         body: { kind: "empty" },
-        headers: baseCorsHeaders(requestOrigin, allowedCorsOrigins),
+        headers: baseCorsHeaders(requestOrigin, cors),
       };
     }
 
@@ -1322,6 +1322,7 @@ export function createLiveQueryCoreHandler(
           liveQueryManager.getGlobalLastSeenLsn() ||
             instance.getGlobalLastSeenLsn()
         ),
+      getAppliedLsnString: () => String(liveQueryManager.getAppliedLsn()),
       readChunkRaw: (afterOffset, limit) => instance.readChunkRaw(afterOffset, limit),
       waitForChanges: (afterOffset, timeoutMs, signal) =>
         instance.waitForChanges(afterOffset, timeoutMs, signal),

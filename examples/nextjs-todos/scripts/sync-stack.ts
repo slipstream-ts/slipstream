@@ -12,7 +12,8 @@ import { mkdirSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { startServer } from "slipstream-ts/server";
+import { startServer, type RunningSlipstreamServer } from "slipstream-ts/server";
+import config from "../slipstream.config.ts";
 import { closePrisma } from "../src/lib/prisma.ts";
 import { ensureAndSeedTodos } from "../src/lib/seed.ts";
 import { EmbeddedTodosPgServer } from "./embedded-pg.ts";
@@ -37,12 +38,11 @@ async function canReachTcp(host: string, port: number, timeoutMs = 600): Promise
 
 export interface LocalSyncStackOptions {
   slipstreamPort?: number;
+  nextPort?: number;
   inMemory?: boolean;
   forceEmbeddedPg?: boolean;
   dataDir?: string;
 }
-
-type RunningSlipstreamServer = Awaited<ReturnType<typeof startServer>>;
 
 export interface RunningLocalSyncStack {
   databaseUrl: string;
@@ -78,7 +78,9 @@ export async function startLocalSyncStack(
     options.slipstreamPort ??
     (process.env.SLIPSTREAM_PORT
       ? Number(process.env.SLIPSTREAM_PORT)
-      : await findAvailablePort(3001));
+      : await findAvailablePort(3001, options.nextPort));
+  const port = options.nextPort ?? 3000;
+  const cors = { origins: [`http://localhost:${port}`, `http://127.0.0.1:${port}`] };
   const dataDir = options.dataDir ?? path.join(EXAMPLE_ROOT, "data");
   if (!options.inMemory) {
     mkdirSync(dataDir, { recursive: true });
@@ -110,6 +112,8 @@ export async function startLocalSyncStack(
 
     slipstream = await startServer({
       port: slipstreamPort,
+      auth: config,
+      cors,
       hostname: "127.0.0.1",
       databaseUrl,
       sqlitePath: shapesSqlitePath,
@@ -131,6 +135,8 @@ export async function startLocalSyncStack(
 
     slipstream = await startServer({
       port: slipstreamPort,
+      auth: config,
+      cors,
       hostname: "127.0.0.1",
       sqlitePath: shapesSqlitePath,
       snapshotProvider: embeddedPg.snapshotProvider,
