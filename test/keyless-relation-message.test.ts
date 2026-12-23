@@ -1,14 +1,15 @@
 /**
  * Under REPLICA IDENTITY FULL pgoutput flags every column as part of the key. For a table
  * the catalog says has no primary key, taking those flags makes the whole row a unique key:
- * duplicate rows collapse into one, and the changed columns look like a schema change to
- * everything built on the table.
+ * duplicate rows collapse into one, and `SchemaWatcher` takes the changed columns for a
+ * schema change and drops everything built on the table.
  */
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { PgOutputTransactionAssembler } from "../src/pg/ingestor.ts";
 import type { PgOutputMessage } from "../src/pg/pgoutput.ts";
+import { compareWithCatalog } from "../src/pg/schema-watcher.ts";
 import type { RelationInfo } from "../src/types.ts";
 
 /** public.t (a int, b int), replica identity full, every column flagged. */
@@ -48,7 +49,10 @@ async function keysAfterRelationMessage(known: RelationInfo) {
   });
   assembler.seedRelation(known);
   await assembler.pushMessage(relationMessage);
-  const keys = assembler.getRelation(7)!.columns.filter((c) => c.isKey).map((c) => c.name);
+  const now = assembler.getRelation(7)!;
+  const { oid, schema, table, columns } = known;
+  assert.equal(compareWithCatalog(now, { oid, schema, table, columns }), null, "still as in the catalog");
+  const keys = now.columns.filter((c) => c.isKey).map((c) => c.name);
   return { keys, schemaChanges };
 }
 
