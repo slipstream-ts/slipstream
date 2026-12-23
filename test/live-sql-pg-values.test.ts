@@ -1452,6 +1452,51 @@ const ANSWERED: string[] = [
   // An IN list of reals beside a numeric: both sides are compared as double precision, so the
   // numeric 0.1 is not the real 0.1.
   ...["0.1 IN (0.1::real, 1::real)", "a IN (0.1::real, 2.5::real)", "a IN (r, 5)", "r IN (0.1, 2.5)"].map(value),
+  // A list of eight or more literals beside an integer or text value is looked up in a set.
+  // Every other list is compared item by item, with the types the items have.
+  ...[
+    "i IN (1, 2, 3, 4, 5, 6, 7, 8)", "i NOT IN (1, 2, 3, 4, 5, 6, 7, 8)", "i IN (1, 2, 3, 4, 5, 6, 7, NULL)",
+    "i NOT IN (1, 2, 3, 4, 5, 6, 7, NULL)", "i IN (-7, 2, 3, 4, 5, 6, 30000, 9, 3000000000)",
+    "big IN (1, 2, 3, 4, 5, 6, 7, 9007199254740993)", "big IN (1, 2, 3, 4, 5, 6, 7, 9007199254740992)",
+    "big NOT IN (1, 2, 3, 4, 5, 6, 7, 8, NULL)", "i::bigint IN (1, 2, 3, 4, 5, 6, 9, 10, 7)",
+    "i IN (1, 2, 3, 4, 5, 6, 8.0, 7.0)", "i IN (1, 2, 3, 4, 5, 6, 8, 7.0000000000000000000001)",
+    "a IN (1, 2, 3, 4, 5, 6, 7, 0.1)", "a IN (1, 2, 3, 4, 5, 6, 7, 0.10)", "f IN (1, 2, 3, 4, 5, 6, 7, 0.5)",
+    "r IN (1, 2, 3, 4, 5, 6, 7, 0.1)", "i IN ('7', '2', '3', '4', '5', '6', '1', '9')",
+    "c IN ('apple', 'b', 'c', 'd', 'e', 'f', 'g', '')", "c NOT IN ('apple ', 'b', 'c', 'd', 'e', 'f', 'g', NULL)",
+    "s IN ('Apple', 'banana', 'c', 'd', 'e', 'f', 'cherry pie', 'Zebra')", "i::text IN ('7', '8', '-7', '4', '5', '6', '07', '9')",
+    "(i::text)::int IN (1, 2, 3, 4, 5, 6, 7, 8)",
+    "d IN ('2024-1-31', '2024-02-29', '2020-01-01', '2020-01-02', '2020-01-03', '2020-01-04', '2020-01-05', '2020-01-06')",
+    "tz IN ('2024-03-10 06:30:00+00', '2020-01-01', '2020-01-02', '2020-01-03', '2020-01-04', '2020-01-05', '2020-01-06', '2020-01-07')",
+  ].map(value),
+  ...[
+    `u IN ('${UPPER_UUID}', 'b0eebc999c0b4ef8bb6d6bb9bd380a11', '${UPPER_UUID}', '${UPPER_UUID}', '${UPPER_UUID}', '${UPPER_UUID}', '${UPPER_UUID}', '${UPPER_UUID}')`,
+    "tm IN ('16:5', '1:00', '2:00', '3:00', '4:00', '5:00', '6:00', '00:30')",
+    "jb IN ('7', '1', '2', '3', '4', '5', '6', '[1e400, 2]')",
+  ].map(kValue),
+  "SELECT id FROM t WHERE i IN (1, 7, 8, 100, 30000, -1, 5, 6, 9) OR c IN ('apple ', 'b', 'c', 'd', 'e', 'f', 'g', 'h')",
+  "SELECT id FROM t WHERE i NOT IN (1, 7, 8, 100, 30000, -1, 5, 6, 9)",
+  // Window aggregates over a frame that starts at the first row are computed in one pass,
+  // with the types and the exact sums of the aggregates themselves.
+  ...[
+    "sum(i) OVER (ORDER BY id)", "avg(i) OVER (ORDER BY id)", "count(i) OVER (ORDER BY id)", "count(*) OVER (ORDER BY id)",
+    "min(i) OVER (ORDER BY id)", "max(i) OVER (ORDER BY id DESC)", "sum(big) OVER (ORDER BY id)", "avg(big) OVER (ORDER BY id)",
+    "max(big) OVER (ORDER BY id)", "sum(a) OVER (ORDER BY id)", "avg(a) OVER (ORDER BY id)", "sum(p) OVER (ORDER BY id DESC)",
+    "min(p) OVER (ORDER BY id)", "sum(f) OVER (ORDER BY id)", "avg(f) FILTER (WHERE f < 1e100) OVER (ORDER BY id)", "max(f) OVER (ORDER BY id)",
+    "sum(g) OVER (ORDER BY id)", "avg(r) OVER (ORDER BY id)", "sum(i + a) OVER (ORDER BY id)", "sum(i + f) OVER (ORDER BY id)",
+    "(sum(iv) OVER (ORDER BY id))::text", "(max(iv) OVER (ORDER BY id))::text", "min(d) OVER (ORDER BY id)",
+    "max(ts) OVER (ORDER BY id)", "min(tz) OVER (ORDER BY id DESC)", "max(c) OVER (ORDER BY id)", "min(c) OVER (ORDER BY id DESC)",
+    "bool_and(flag) OVER (ORDER BY id)", "bool_or(flag) OVER (ORDER BY id)", "every(flag) OVER (ORDER BY id DESC)",
+    "sum(i) FILTER (WHERE j <> 2) OVER (ORDER BY id)", "count(*) FILTER (WHERE flag) OVER (ORDER BY id)",
+    "avg(a) FILTER (WHERE a < 2) OVER (ORDER BY id)", "sum(i) OVER (ORDER BY j)", "avg(a) OVER (ORDER BY j)",
+    "count(*) OVER (ORDER BY j)", "max(big) OVER (ORDER BY j DESC)", "sum(i) OVER (PARTITION BY j ORDER BY id)",
+    "avg(a) OVER (PARTITION BY j ORDER BY id)", "sum(a) OVER ()", "avg(i) OVER (PARTITION BY j)",
+    "sum(i) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING)", "sum(a) OVER (ORDER BY j, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+    "sum(i) OVER (ORDER BY j RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+    "avg(big) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
+    "sum(i) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING)",
+    "sum(i) OVER (ORDER BY id) / 2", "avg(i) OVER (ORDER BY id) * 2", "count(*) OVER (ORDER BY id) / 2",
+    "(sum(a) OVER (ORDER BY id))::text", "sum(i) OVER (ORDER BY id) + 0.5", "coalesce(sum(n) OVER (ORDER BY id), 0.5) / 2",
+  ].map(value),
 ];
 
 const REFUSED: Array<[string, RegExp]> = [

@@ -1185,7 +1185,23 @@ function parseTemporalMicros(
  * `0044-03-15 BC`) or `infinity`. Postgres accepts many more spellings; those are refused
  * instead of guessed at.
  */
+/**
+ * Recently read texts, by the type they were read as. A query compares or casts the same
+ * constant for every row, and reading it took ten times as long as the comparison. The value
+ * depends on the text and the type alone, and is immutable. The map is emptied when full: it
+ * is for a few constants, not for the values of a column. Texts that cannot be read are not
+ * kept.
+ */
+const parsedTemporalInputs = new Map<string, SqlTimestamp>();
+const MAX_PARSED_TEMPORAL_INPUTS = 256;
+
 export function parseTemporalInput(text: string, kind: SqlTemporalKind): SqlTimestamp {
+  const cacheable = text.length <= 64;
+  const key = cacheable ? `${kind}:${text}` : "";
+  if (cacheable) {
+    const cached = parsedTemporalInputs.get(key);
+    if (cached !== undefined) return cached;
+  }
   const micros = parseTemporalMicros(text, kind);
   if (micros === null) {
     const name = kind === "date" ? "date" : kind === "timestamp" ? "timestamp" : "timestamp with time zone";
@@ -1193,7 +1209,12 @@ export function parseTemporalInput(text: string, kind: SqlTemporalKind): SqlTime
       `invalid input syntax for type ${name}: "${clip(text)}" (live queries read ISO dates such as 2024-03-10 14:30:00+00)`
     );
   }
-  return makeTemporal(micros, kind);
+  const value = makeTemporal(micros, kind);
+  if (cacheable) {
+    if (parsedTemporalInputs.size >= MAX_PARSED_TEMPORAL_INPUTS) parsedTemporalInputs.clear();
+    parsedTemporalInputs.set(key, value);
+  }
+  return value;
 }
 
 /**

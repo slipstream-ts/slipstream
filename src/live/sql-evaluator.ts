@@ -3,6 +3,7 @@
  * and Window Function Evaluator over `libpg-query` AST nodes.
  */
 
+import { createHash } from "node:crypto";
 import type {
   A_Expr,
   FuncCall,
@@ -157,18 +158,65 @@ export function findColumnIndex(
   return found;
 }
 
-export class RowLayout {
-  public readonly slots: readonly ColumnSlot[];
-  public readonly parent?: RowLayout;
-  private readonly byQualified = new Map<string, number[]>();
-  private readonly byUnqualified = new Map<string, number[]>();
+/** Column positions by name. `RowLayout`s with the same columns share one. */
+interface LayoutNames {
+  readonly byQualified: ReadonlyMap<string, number[]>;
+  readonly byUnqualified: ReadonlyMap<string, number[]>;
   /**
    * The same, keyed by the exact column name. Postgres has already folded unquoted names
    * to lower case, so `"Id"` and `id` are different columns: an exact match wins over one
    * that only differs by case (#118).
    */
-  private readonly byQualifiedExact = new Map<string, number[]>();
-  private readonly byUnqualifiedExact = new Map<string, number[]>();
+  readonly byQualifiedExact: ReadonlyMap<string, number[]>;
+  readonly byUnqualifiedExact: ReadonlyMap<string, number[]>;
+}
+
+/**
+ * Every live query keeps several layouts over the same few tables, and these maps were
+ * almost half of its heap. Held weakly: they go away with the last layout that uses them.
+ */
+const sharedLayoutNames = new Map<string, WeakRef<LayoutNames>>();
+const droppedLayoutNames = new FinalizationRegistry<string>((key) => {
+  if (!sharedLayoutNames.get(key)?.deref()) sharedLayoutNames.delete(key);
+});
+
+function layoutNames(slots: readonly ColumnSlot[]): LayoutNames {
+  const parts: unknown[] = [];
+  for (const slot of slots) {
+    if (slot.internal) continue;
+    parts.push(slot.index, slot.tableAlias, slot.name, !slot.qualifiedOnly && !slot.usingMerged);
+  }
+  const key = createHash("sha256").update(JSON.stringify(parts)).digest("base64");
+  const shared = sharedLayoutNames.get(key)?.deref();
+  if (shared) return shared;
+
+  const byQualified = new Map<string, number[]>();
+  const byUnqualified = new Map<string, number[]>();
+  const byQualifiedExact = new Map<string, number[]>();
+  const byUnqualifiedExact = new Map<string, number[]>();
+  for (const slot of slots) {
+    if (slot.internal) continue;
+    const colLower = slot.name.toLowerCase();
+    if (slot.tableAlias) {
+      const alias = slot.tableAlias.toLowerCase();
+      pushIndex(byQualified, `${alias}.${colLower}`, slot.index);
+      pushIndex(byQualifiedExact, `${alias}.${slot.name}`, slot.index);
+    }
+    if (!slot.qualifiedOnly && !slot.usingMerged) {
+      pushIndex(byUnqualified, colLower, slot.index);
+      pushIndex(byUnqualifiedExact, slot.name, slot.index);
+    }
+  }
+  const names = { byQualified, byUnqualified, byQualifiedExact, byUnqualifiedExact };
+  sharedLayoutNames.set(key, new WeakRef(names));
+  droppedLayoutNames.register(names, key);
+  return names;
+}
+
+export class RowLayout {
+  public readonly slots: readonly ColumnSlot[];
+  public readonly parent?: RowLayout;
+  private readonly names: LayoutNames;
   /** USING columns by exact name, and by lower-cased name as a fallback. */
   private readonly mergedUsingByCol = new Map<string, number>();
   private readonly mergedUsingByColLower = new Map<string, number>();
@@ -189,33 +237,7 @@ export class RowLayout {
       }
     }
 
-    for (const slot of slots) {
-      if (slot.internal) continue;
-      const colLower = slot.name.toLowerCase();
-      if (slot.tableAlias) {
-        const qKey = `${slot.tableAlias.toLowerCase()}.${colLower}`;
-        let qList = this.byQualified.get(qKey);
-        if (!qList) {
-          qList = [];
-          this.byQualified.set(qKey, qList);
-        }
-        qList.push(slot.index);
-        pushIndex(
-          this.byQualifiedExact,
-          `${slot.tableAlias.toLowerCase()}.${slot.name}`,
-          slot.index
-        );
-      }
-      if (!slot.qualifiedOnly && !slot.usingMerged) {
-        let uList = this.byUnqualified.get(colLower);
-        if (!uList) {
-          uList = [];
-          this.byUnqualified.set(colLower, uList);
-        }
-        uList.push(slot.index);
-        pushIndex(this.byUnqualifiedExact, slot.name, slot.index);
-      }
-    }
+    this.names = layoutNames(slots);
   }
 
   public get width(): number {
@@ -238,8 +260,8 @@ export class RowLayout {
     if (qualifier) {
       const qKey = `${qualifier.toLowerCase()}.${colLower}`;
       const hits =
-        this.byQualifiedExact.get(`${qualifier.toLowerCase()}.${colName}`) ??
-        this.byQualified.get(qKey);
+        this.names.byQualifiedExact.get(`${qualifier.toLowerCase()}.${colName}`) ??
+        this.names.byQualified.get(qKey);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
@@ -260,7 +282,7 @@ export class RowLayout {
         };
       }
     } else {
-      const exactHits = this.byUnqualifiedExact.get(colName);
+      const exactHits = this.names.byUnqualifiedExact.get(colName);
       const mergedIdx =
         this.mergedUsingByCol.get(colName) ??
         (exactHits ? undefined : this.mergedUsingByColLower.get(colLower));
@@ -276,7 +298,7 @@ export class RowLayout {
               typeName,
             };
       }
-      const hits = exactHits ?? this.byUnqualified.get(colLower);
+      const hits = exactHits ?? this.names.byUnqualified.get(colLower);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
@@ -3158,6 +3180,77 @@ function inListConstantType(
   return result;
 }
 
+const IN_SET_MIN_ITEMS = 8;
+
+interface ConstantInList {
+  readonly type: "integer" | "text";
+  readonly values: ReadonlySet<unknown>;
+  readonly hasNull: boolean;
+}
+
+/** Keyed by the parsed expression, so an entry lives as long as the compiled query. */
+const constantInLists = new WeakMap<object, { layout: RowLayout; result: ConstantInList | null }>();
+
+const INTEGER_TYPE_NAMES = new Set(["int2", "int4", "int8"]);
+const PLAIN_TEXT_TYPE_NAMES = new Set(["text", "varchar"]);
+
+/**
+ * The items of a long `x IN (...)` list as a set, where membership in the set is the same as
+ * `=` on every item: `x` is an integer column or cast and every item is an integer literal
+ * below 2^53, or `x` is a text or varchar column or cast and every item is a quoted literal.
+ * NULL items are noted apart. Null for any other list (a numeric, float, char(n), uuid, time,
+ * JSON or date/time left side, a literal with a fraction, an expression): those are compared
+ * item by item, with the type rules of the item-by-item path.
+ */
+function constantInList(expr: A_Expr, items: readonly Node[], layout: RowLayout): ConstantInList | null {
+  const cached = constantInLists.get(expr);
+  if (cached && cached.layout === layout) return cached.result;
+  let result: ConstantInList | null = null;
+  const leftType = expr.lexpr ? declaredTypeNameOf(expr.lexpr, layout) : undefined;
+  const type =
+    leftType === undefined
+      ? undefined
+      : INTEGER_TYPE_NAMES.has(leftType)
+        ? "integer"
+        : PLAIN_TEXT_TYPE_NAMES.has(leftType)
+          ? "text"
+          : undefined;
+  if (type !== undefined) {
+    const values = new Set<unknown>();
+    let hasNull = false;
+    let usable = true;
+    for (const item of items) {
+      const aConst = "A_Const" in item ? item.A_Const : undefined;
+      if (!aConst) {
+        usable = false;
+        break;
+      }
+      if (aConst.isnull) {
+        hasNull = true;
+        continue;
+      }
+      let value: unknown;
+      if (type === "text") {
+        value = "sval" in aConst && aConst.sval !== undefined ? (aConst.sval.sval ?? "") : undefined;
+      } else if ("ival" in aConst && aConst.ival !== undefined) {
+        value = aConst.ival.ival ?? 0;
+      } else if ("fval" in aConst && aConst.fval !== undefined && /^-?\d+$/.test(aConst.fval.fval ?? "")) {
+        // A whole number past the int4 range. One past 2^53 is left to the item-by-item path.
+        const n = Number(aConst.fval.fval);
+        value = Number.isSafeInteger(n) ? n : undefined;
+      }
+      if (value === undefined) {
+        usable = false;
+        break;
+      }
+      values.add(value);
+    }
+    if (usable) result = { type, values, hasNull };
+  }
+  constantInLists.set(expr, { layout, result });
+  return result;
+}
+
 function evalAExpr(
   expr: A_Expr,
   tuple: TupleValues,
@@ -3203,6 +3296,27 @@ function evalAExpr(
     const items =
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
     if (items.length === 0) return isNotIn;
+
+    const constants = items.length >= IN_SET_MIN_ITEMS ? constantInList(expr, items, ctx.layout) : null;
+    if (constants) {
+      if (rawLhs === null || rawLhs === undefined) return null;
+      // No item is beyond 2^53, so a bigint that is equal to one converts exactly, and one
+      // that rounds to 2^53 or more is equal to none.
+      const key =
+        constants.type === "text"
+          ? typeof rawLhs === "string"
+            ? rawLhs
+            : undefined
+          : typeof rawLhs === "bigint"
+            ? Number(rawLhs)
+            : typeof rawLhs === "number"
+              ? rawLhs
+              : undefined;
+      if (key !== undefined) {
+        if (constants.values.has(key)) return !isNotIn;
+        return constants.hasNull ? null : isNotIn;
+      }
+    }
 
     const constantType = inListConstantType(expr, items, ctx.layout);
     let sawNull = false;
@@ -5089,6 +5203,79 @@ const FRAMEOPTION_EXCLUDE_CURRENT_ROW = 0x08000;
 const FRAMEOPTION_EXCLUDE_GROUP = 0x10000;
 const FRAMEOPTION_EXCLUDE_TIES = 0x20000;
 
+interface RunningAggregate {
+  add(val: unknown): void;
+  result(): unknown;
+}
+
+/**
+ * An aggregate that takes one value at a time, for window frames that only grow. After each
+ * `add`, `result` is what {@link evaluateAggregateCall} returns for the values so far: both
+ * keep the same state ({@link newSumState} for sums and averages) and compare with the same
+ * function, so the answers and the refusals are the same. Null for an aggregate that has no
+ * such form here.
+ */
+function createRunningAggregate(fnName: string, firstArg: Node | undefined, ctx: EvalContext): RunningAggregate | null {
+  let count = 0;
+  switch (fnName) {
+    case "count":
+      return {
+        add: (val) => {
+          if (val !== null && val !== undefined) count++;
+        },
+        result: () => BigInt(count),
+      };
+    case "sum":
+    case "avg": {
+      const state = newSumState();
+      return {
+        add: (val) => {
+          if (val !== null && val !== undefined) sumStateAdd(state, fnName, val, 1);
+        },
+        result: () => (fnName === "sum" ? sumStateSum(state) : sumStateAvg(state)),
+      };
+    }
+    case "min":
+    case "max": {
+      const sign = fnName === "min" ? -1 : 1;
+      let best: unknown = null;
+      let checked = false;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          if (best === null) {
+            best = val;
+            return;
+          }
+          if (!checked && typeof val === "string" && typeof best === "string") {
+            checkTextOrderForNodes(ctx, [firstArg], `${fnName}()`);
+            checked = true;
+          }
+          if (sqlCompareNonNull(val, best) * sign > 0) best = val;
+        },
+        result: () => best,
+      };
+    }
+    case "bool_and":
+    case "every":
+    case "bool_or": {
+      const decisive = fnName === "bool_or";
+      let decided = false;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          count++;
+          // As the aggregate, which reads no value after the one that decides it.
+          if (!decided && coerceToBool(val) === decisive) decided = true;
+        },
+        result: () => (count === 0 ? null : decided ? decisive : !decisive),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
 /**
  * Evaluates a PostgreSQL window function (`fc` with `WindowDef`) across an ordered
  * partition of tuples `orderedTuples`, returning one computed value per row index `0..N-1`.
@@ -5253,6 +5440,41 @@ export function evaluateWindowCallForPartition(
   const hasOrder = orderNodes.length > 0;
 
   const out = new Array<unknown>(n);
+
+  // A frame that starts at the first row only ever grows, so one pass over the partition
+  // gives every row its value. Taking each row's frame by itself is quadratic.
+  const excludes =
+    FRAMEOPTION_EXCLUDE_CURRENT_ROW | FRAMEOPTION_EXCLUDE_GROUP | FRAMEOPTION_EXCLUDE_TIES;
+  const endsAtCurrentRow = isNonDefault
+    ? !(frameOpts & FRAMEOPTION_BETWEEN) || (frameOpts & FRAMEOPTION_END_CURRENT_ROW) !== 0
+    : hasOrder;
+  const running =
+    (!isNonDefault || (frameOpts & FRAMEOPTION_START_UNBOUNDED_PRECEDING) !== 0) &&
+    (frameOpts & excludes) === 0 &&
+    (endsAtCurrentRow || !isNonDefault || (frameOpts & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) !== 0) &&
+    !fc.agg_distinct &&
+    !fc.agg_order?.length
+      ? createRunningAggregate(fnName, args[0], ctx)
+      : null;
+  if (running) {
+    let next = 0;
+    for (let i = 0; i < n; i++) {
+      const end = !endsAtCurrentRow ? n - 1 : isRowsMode ? i : peerEnd[i]!;
+      if (next > end) {
+        // A peer of the previous row has the same frame.
+        out[i] = out[i - 1];
+        continue;
+      }
+      for (; next <= end; next++) {
+        const tuple = orderedTuples[next]!;
+        if (fc.agg_filter && !evalSqlPredicate(fc.agg_filter, tuple, ctx)) continue;
+        running.add(fc.agg_star ? true : args[0] ? evalSqlExpr(args[0], tuple, ctx) : null);
+      }
+      out[i] = running.result();
+    }
+    return out;
+  }
+
   for (let i = 0; i < n; i++) {
     let fStart = 0;
     let fEnd = n - 1;
