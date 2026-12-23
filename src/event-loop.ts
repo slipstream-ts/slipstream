@@ -27,6 +27,18 @@ export function nextEventLoopTurn(): Promise<void> {
   });
 }
 
+/**
+ * Resolves only after the event loop has polled for I/O, so pending connections have been
+ * accepted and pending socket data read. One `setImmediate` is not enough: from a timer or
+ * socket callback it runs before the next poll. Bun can run chained immediates without
+ * polling under load, so cross a timer tick there.
+ */
+export async function afterPendingIo(): Promise<void> {
+  await nextEventLoopTurn();
+  if ("Bun" in globalThis) await new Promise<void>((resolve) => setTimeout(resolve, 1));
+  else await nextEventLoopTurn();
+}
+
 /** What a `TurnBudget` tells its owner about the runs it times. */
 export interface TurnBudgetHooks {
   /** The run used its budget and is about to give the event loop a turn with work left. */
@@ -98,6 +110,90 @@ export class TurnBudget {
   /** Yields if the run has used its budget. */
   async yieldIfDue(): Promise<void> {
     if (this.due()) await this.yield();
+  }
+}
+
+/**
+ * How long everything else gets the event loop after a run of `SharedTurns` work, as a share
+ * of how long the run took. The two turns it always gets are not enough when many clients
+ * connect at once: Node accepts one new connection per turn, so a request behind a hundred
+ * others would still wait for dozens of runs.
+ */
+const REST_SHARE = 0.1;
+
+/**
+ * Hands out turns of the event loop to tasks that run side by side and each have a piece
+ * of synchronous work to do, such as evaluating the first answer of a live query.
+ *
+ * A `TurnBudget` paces one loop. It is not enough for many tasks at once: if each waits for
+ * `setImmediate` on its own, all of them resume in the same phase of the event loop, one
+ * after another, and everyone else waits for their combined time (#368). Here they share
+ * one line. Pieces of work run back to back until together they have used `budgetMs`; then
+ * the event loop gets time for everything else before the next run. Other requests wait for
+ * about one piece of work, however many tasks are in line.
+ *
+ * First come, first served: a newcomer never goes ahead of a task that is waiting.
+ */
+export class SharedTurns {
+  private readonly budgetMs: number;
+  /** While anyone waits, a run is going on (its end lets them go on) or grants are scheduled. */
+  private readonly waiting: Array<() => void> = [];
+  /** When the current run of work began, or -1 between runs. */
+  private busySince = -1;
+  /** True from the moment a caller is let go until its work, done in promise callbacks, is over. */
+  private starting = false;
+
+  /** `budgetMs <= 0` turns waiting off. */
+  constructor(budgetMs: number = DEFAULT_TURN_BUDGET_MS) {
+    this.budgetMs = budgetMs;
+  }
+
+  /**
+   * Resolves when the caller may do its next piece of synchronous work, which it must start
+   * right away: it may await promises that are already settled, but no I/O, before that.
+   * Resolves at once when nothing else in this line has kept the event loop busy.
+   */
+  next(): Promise<void> {
+    if (this.budgetMs <= 0 || (this.waiting.length === 0 && this.mayRun())) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.waiting.push(resolve);
+    });
+  }
+
+  /** Whether one more caller may go now. Starts a run when there is none. */
+  private mayRun(): boolean {
+    // Many callers can get here in one go (they all waited for the same promise) before the
+    // first of them has done any work, so the time used says nothing yet.
+    if (this.starting) return false;
+    const now = performance.now();
+    if (this.busySince < 0) {
+      this.busySince = now;
+      void this.endRun(now);
+    } else if (now - this.busySince >= this.budgetMs) {
+      return false;
+    }
+    this.starting = true;
+    // Runs once no promise callback is left to run.
+    process.nextTick(() => (this.starting = false));
+    return true;
+  }
+
+  private async endRun(began: number): Promise<void> {
+    await nextEventLoopTurn();
+    const ended = performance.now();
+    await afterPendingIo();
+    const rest = (ended - began) * REST_SHARE - (performance.now() - ended);
+    if (rest >= 1) await new Promise<void>((resolve) => setTimeout(resolve, rest));
+    this.busySince = -1;
+    // One callback for each waiting task: the promise callbacks of a task that is let go,
+    // and so its work, run before the next callback looks at the time.
+    for (let i = 0; i < this.waiting.length; i++) {
+      void nextEventLoopTurn().then(() => {
+        if (this.waiting.length > 0 && this.mayRun()) this.waiting.shift()!();
+      });
+    }
   }
 }
 

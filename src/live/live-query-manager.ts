@@ -19,6 +19,7 @@ import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
+import { SharedTurns } from "../event-loop.ts";
 import { computeShapeKey } from "../engine/key.ts";
 import { PartitionRegistry } from "../engine/partitions.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
@@ -369,16 +370,6 @@ interface SharedRightJoinEntry {
   readonly rowGate: CompiledRowGate | null;
   readonly descriptor: SharedRightTableDescriptor;
   readonly refHandles: Set<string>;
-}
-
-function yieldToEventLoop(): Promise<void> {
-  return new Promise((resolve) => {
-    if (typeof setImmediate === "function") {
-      setImmediate(resolve);
-    } else {
-      setTimeout(resolve, 0);
-    }
-  });
 }
 
 function estimateValueBytes(val: unknown, depth = 0): number {
@@ -1080,6 +1071,11 @@ export class LiveQueryManager {
   private readonly snapshotSlotWaiters: SnapshotSlotWaiter[] = [];
   /** Slots handed to a waiter that has not resumed yet; they count as taken. */
   private snapshotSlotsHanded = 0;
+  /**
+   * Shared by every query taking its snapshot, so that a burst of new queries is evaluated
+   * piece by piece with other requests served in between (#368).
+   */
+  private readonly evalTurns = new SharedTurns();
   /** Creations and wakes waiting in line, shared by every request for the same query. */
   private readonly queuedCreates = new Map<string, Promise<LiveQueryInstance>>();
   private readonly queuedWakes = new Map<string, Promise<void>>();
@@ -1780,6 +1776,14 @@ export class LiveQueryManager {
     this.bindPrincipalToHandle(created.handle, req.principalId);
     this.enforceMaxActiveQueries(created.handle);
     return { instance: created, handleStale: false };
+  }
+
+  /**
+   * Resolves when the caller may start a piece of synchronous live SQL work, so that many
+   * requests at once do not keep the event loop from everyone else (see `SharedTurns`).
+   */
+  public nextEvaluationTurn(): Promise<void> {
+    return this.evalTurns.next();
   }
 
   /**
@@ -3474,6 +3478,10 @@ export class LiveQueryManager {
     defaultSchema?: string
   ): Promise<LiveQueryInstance> {
     const effectiveSchema = defaultSchema ?? this.defaultSchema;
+    // Also covers the evaluation of a query that reads no table: the rows it generates live in
+    // memory until it is complete, so many of them must not be halfway at the same time.
+    // Not for shapes: the relation a shape was validated with must not get old in this line.
+    if (!shapeConfig) await this.evalTurns.next();
     const parsed = await this.parseSubscription(sql, effectiveSchema, shapeConfig);
     const handle = `${LIVE_HANDLE_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`;
 
@@ -3621,6 +3629,8 @@ export class LiveQueryManager {
     this.store.setShapeRebuilding?.(inst.handle, true);
 
     if (parsed.baseTables.length === 0) {
+      // A new query was given its turn in `createInstanceInternal`, a woken one gets it here.
+      if (isRehydrate) await this.evalTurns.next();
       inst.beginStreamingInit(metas, { isRehydrate });
       await beforeComplete?.(metas);
       preSnapshotWalBuf?.throwIfOverflowed();
@@ -3695,13 +3705,10 @@ export class LiveQueryManager {
       const def = snapshotDefForTable(qt);
 
       let began = false;
-      let batchCount = 0;
       const finalMeta = await this.snapshotProvider.queryTableSnapshotStream(
         def,
         async (batchRows, batchMeta) => {
-          if (batchCount++ > 0) {
-            await yieldToEventLoop();
-          }
+          await this.evalTurns.next();
           preSnapshotWalBuf?.throwIfOverflowed();
           this.recordKnownRelation(batchMeta.relation);
           if (batchMeta.lsn > this.globalLastSeenLsn) {
@@ -3734,6 +3741,7 @@ export class LiveQueryManager {
       }
 
       await beforeComplete?.(metas);
+      await this.evalTurns.next();
       preSnapshotWalBuf?.throwIfOverflowed();
       if (isRehydrate) {
         inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
@@ -3746,6 +3754,7 @@ export class LiveQueryManager {
     // Multi-table query when `knownRelationsByName` already has all `RelationInfo`s:
     // Compile the circuit up front so any parameter-free `SharedRightJoin` table reuses the
     // existing cross-query shared SQLite B-tree with ZERO Postgres snapshot queries!
+    await this.evalTurns.next();
     if (
       parsed.baseTables.every((qt) =>
         this.knownRelationsByName.has(`${qt.schema}.${qt.table}`)
@@ -3795,13 +3804,10 @@ export class LiveQueryManager {
           const def = snapshotDefForTable(qt);
 
           if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
-            let batchCount = 0;
             const tableMeta = await this.snapshotProvider.queryTableSnapshotStream(
               def,
               async (batchRows, batchMeta) => {
-                if (batchCount++ > 0) {
-                  await yieldToEventLoop();
-                }
+                await this.evalTurns.next();
                 if (phase2State?.error) throw phase2State.error;
                 preSnapshotWalBuf?.throwIfOverflowed();
                 metas.set(tKey, batchMeta);
@@ -3836,9 +3842,7 @@ export class LiveQueryManager {
               pgSnapshot: snap.pgSnapshot,
             });
             for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-              if (i > 0) {
-                await yieldToEventLoop();
-              }
+              await this.evalTurns.next();
               if (phase2State?.error) throw phase2State.error;
               preSnapshotWalBuf?.throwIfOverflowed();
               const ops = inst.ingestSnapshotRowsBatch(
@@ -3860,6 +3864,7 @@ export class LiveQueryManager {
           if (phase2State.error) throw phase2State.error;
           preSnapshotWalBuf?.throwIfOverflowed();
           await beforeComplete?.(metas);
+          await this.evalTurns.next();
           if (phase2State.error) throw phase2State.error;
           preSnapshotWalBuf?.throwIfOverflowed();
           phase2Completed = true;
@@ -3893,6 +3898,7 @@ export class LiveQueryManager {
         await runPhase2();
         preSnapshotWalBuf?.throwIfOverflowed();
         await beforeComplete?.(metas);
+        await this.evalTurns.next();
         preSnapshotWalBuf?.throwIfOverflowed();
       }
 
@@ -3926,6 +3932,7 @@ export class LiveQueryManager {
       })
     );
 
+    await this.evalTurns.next();
     preSnapshotWalBuf?.throwIfOverflowed();
     inst.beginStreamingInit(metas, { isRehydrate });
     const sharedDescs = inst.getSharedRightTables();
@@ -3966,9 +3973,7 @@ export class LiveQueryManager {
         if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
         if (sharedDescs.has(tKey)) continue;
         for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-          if (i > 0) {
-            await yieldToEventLoop();
-          }
+          await this.evalTurns.next();
           if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
           preSnapshotWalBuf?.throwIfOverflowed();
           const ops = inst.ingestSnapshotRowsBatch(
@@ -3989,6 +3994,7 @@ export class LiveQueryManager {
         if (fallbackPhase2State.error) throw fallbackPhase2State.error;
         preSnapshotWalBuf?.throwIfOverflowed();
         await beforeComplete?.(metas);
+        await this.evalTurns.next();
         if (fallbackPhase2State.error) throw fallbackPhase2State.error;
         preSnapshotWalBuf?.throwIfOverflowed();
         phase2Completed = true;
@@ -4022,6 +4028,7 @@ export class LiveQueryManager {
       await runFallbackPhase2();
       preSnapshotWalBuf?.throwIfOverflowed();
       await beforeComplete?.(metas);
+      await this.evalTurns.next();
       preSnapshotWalBuf?.throwIfOverflowed();
     }
 
@@ -4207,13 +4214,10 @@ export class LiveQueryManager {
       try {
         try {
           if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
-            let batchCount = 0;
             const finalMeta = await this.snapshotProvider.queryTableSnapshotStream(
               def,
               async (batchRows, batchMeta) => {
-                if (batchCount++ > 0) {
-                  await yieldToEventLoop();
-                }
+                await this.evalTurns.next();
                 walBuf.throwIfOverflowed();
                 this.throwIfSupersededSince(epoch);
                 entry.relation = batchMeta.relation;
@@ -4237,9 +4241,7 @@ export class LiveQueryManager {
             entry.snapshotLsn = snap.lsn;
             entry.pgSnapshot = snap.pgSnapshot;
             for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-              if (i > 0) {
-                await yieldToEventLoop();
-              }
+              await this.evalTurns.next();
               walBuf.throwIfOverflowed();
               this.throwIfSupersededSince(epoch);
               this.ingestSharedJoinSnapshotBatch(
@@ -4336,9 +4338,7 @@ export class LiveQueryManager {
 
         try {
           for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-            if (i > 0) {
-              await yieldToEventLoop();
-            }
+            await this.evalTurns.next();
             walBuf.throwIfOverflowed();
             this.throwIfSupersededSince(epoch);
             this.ingestSharedJoinSnapshotBatch(
