@@ -17,8 +17,8 @@
  * the cost of a request.
  *
  * Since the per-request limits (#70) every single bomb is answered or refused in time.
- * What is left is tracked as `knownGap`s (#368: queries that arrive together; #372: the
- * memory of one refused cross join) and listed in the scorecard the last test prints.
+ * What is left is tracked as `knownGap`s (#368: queries that arrive together; #372: what a
+ * query costs before a limit refuses it) and listed in the scorecard the last test prints.
  */
 
 import assert from "node:assert/strict";
@@ -155,6 +155,12 @@ interface QueryBomb {
 const a40 = "a".repeat(40);
 /** Left open when the per-request limits landed (PR #80 names it); tracked with the burst below. */
 const TUPLE_BUDGET_GAP = "a cross join is refused only after 500,000 tuples, by when the process has grown by 160 to 270 MB (#372)";
+/**
+ * Measured on two machines: 116 to 130 MB on one (inside the budget), 186 to 281 MB on the
+ * CI runner, there with up to 91 MB on disk and other requests waiting 0.9 s.
+ */
+const LATE_REFUSAL_GAP =
+  "a query over 100,000 generated rows is refused by the time limit only after the process has grown by 120 to 280 MB, on some machines with 90 MB on disk and others waiting 0.9 s (#372)";
 const BURST_GAP = "queries that arrive together are evaluated one after another with no other request served in between, so everyone waits for their combined time (#368)";
 
 const QUERY_BOMBS: QueryBomb[] = [
@@ -169,10 +175,10 @@ const QUERY_BOMBS: QueryBomb[] = [
   { name: "lpad() to 200 million characters", sql: () => `select length(lpad('', 200000000, 'a')) as n` },
   { name: "rpad() to 200 million characters", sql: () => `select length(rpad('', 200000000, 'a')) as n` },
   { name: "string concatenation doubling 28 times", sql: () => `select length(${"(".repeat(28)}'ab'${" || repeat('a', 2))".repeat(28)}) as n` },
-  { name: "string_agg over 100,000 generated rows", sql: () => `select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g` },
-  { name: "array_agg over 100,000 generated rows", sql: () => `select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g` },
+  { name: "string_agg over 100,000 generated rows", sql: () => `select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g`, gap: LATE_REFUSAL_GAP },
+  { name: "array_agg over 100,000 generated rows", sql: () => `select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g`, gap: LATE_REFUSAL_GAP },
   // Large results: each row is cheap, the total is not.
-  { name: "100,000 generated rows", sql: () => `select g, g + 1 as h from generate_series(1, 100000) g` },
+  { name: "100,000 generated rows", sql: () => `select g, g + 1 as h from generate_series(1, 100000) g`, gap: LATE_REFUSAL_GAP },
   { name: "100,000 generated rows of 1 kB", sql: () => `select g, repeat('x', 1000) as pad from generate_series(1, 100000) g` },
   { name: "a generated series beyond the cap", sql: () => `select g from generate_series(1, 2000000000) g` },
   { name: "a generated series with a tiny step", sql: () => `select g from generate_series(0, 1, 0.0000001) g` },
@@ -182,8 +188,8 @@ const QUERY_BOMBS: QueryBomb[] = [
   { name: "recursive CTE with no end", sql: () => `with recursive t(n) as (select 1 union all select n + 1 from t) select n from t` },
   { name: "recursive CTE that doubles a string", sql: () => `with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t` },
   { name: "LIKE with many wildcards against 100,000 long rows", sql: () => `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'` },
-  { name: "sorting 100,000 rows by a computed key", sql: () => `select g from generate_series(1, 100000) g order by (g * 7919) % 100003` },
-  { name: "window function over 100,000 rows", sql: () => `select g, sum(g) over (order by g) as s from generate_series(1, 100000) g` },
+  { name: "sorting 100,000 rows by a computed key", sql: () => `select g from generate_series(1, 100000) g order by (g * 7919) % 100003`, gap: LATE_REFUSAL_GAP },
+  { name: "window function over 100,000 rows", sql: () => `select g, sum(g) over (order by g) as s from generate_series(1, 100000) g`, gap: LATE_REFUSAL_GAP },
   // Parser and planner: statements that are expensive before they run.
   { name: "50,000 nested parentheses", post: true, sql: () => `select ${"(".repeat(50000)}1${")".repeat(50000)} as x` },
   { name: "5,000 nested subqueries", post: true, sql: () => `select * from ${"(select * from ".repeat(5000)}(select 1 as x) s${Array.from({ length: 5000 }, (_, i) => `) s${i}`).join("")}` },
