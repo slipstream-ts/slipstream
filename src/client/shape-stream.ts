@@ -588,6 +588,9 @@ export class Shape<T extends RowData = RowData> {
 
   constructor(stream: ShapeStream) {
     this.stream = stream;
+    // The log then also has changes to rows this client never loaded. An update holds only the
+    // changed columns, so as in @electric-sql/client it applies to rows held here and to no others.
+    const onlyHeldRows = stream.options.params.log === "changes_only";
     this.unsubscribeClose = this.stream.onClose(() => {
       this.closed = true;
       this.ready?.reject(new Error("Shape stream closed before initial sync completed"));
@@ -646,6 +649,7 @@ export class Shape<T extends RowData = RowData> {
           }
         } else if (op === "update") {
           const prev = this.data.get(msg.key);
+          if (!prev && onlyHeldRows) continue;
           this.data.set(msg.key, {
             ...(prev ?? ({} as T)),
             ...(msg.value as T),
