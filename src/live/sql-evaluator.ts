@@ -2412,9 +2412,16 @@ function isJsonArrayTypedExpr(node: Node, layout: RowLayout): boolean {
   if ("FuncCall" in node && node.FuncCall) {
     const name = extractQualifiedNameLast(node.FuncCall.funcname)?.toLowerCase() ?? "";
     const first = node.FuncCall.args?.[0];
-    return name === "array_agg" && first !== undefined && isJsonTypedExpr(first, layout);
+    if (name === "array_agg") return first !== undefined && isJsonTypedExpr(first, layout);
+    return FIRST_ARGUMENT_TYPE_FUNCTIONS.has(name) && first !== undefined && isJsonArrayTypedExpr(first, layout);
   }
-  return false;
+  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_OP" && node.A_Expr.lexpr && node.A_Expr.rexpr) {
+    // `ja || jb`, `ja || ja`: what an array of JSON values is joined with stays one.
+    if (extractQualifiedNameLast(node.A_Expr.name) !== "||") return false;
+    return isJsonArrayTypedExpr(node.A_Expr.lexpr, layout) || isJsonArrayTypedExpr(node.A_Expr.rexpr, layout);
+  }
+  // `coalesce(ja, ARRAY[jb])`, `CASE WHEN ... THEN ja END`: any branch says it.
+  return conditionalBranchNodes(node)?.some((branch) => branch !== undefined && isJsonArrayTypedExpr(branch, layout)) ?? false;
 }
 
 /**
@@ -2642,6 +2649,16 @@ function mapArrayLiteral(nodes: Node[], values: unknown[], fn: (v: unknown) => u
   });
 }
 
+/** The length of each dimension of an SQL array value: [2] for `{1,2}`, [2, 3] for `{{1,2,3},{4,5,6}}`. */
+function sqlArrayShape(v: unknown): number[] {
+  const shape: number[] = [];
+  while (Array.isArray(v)) {
+    shape.push(v.length);
+    v = v[0];
+  }
+  return shape;
+}
+
 /** Whether a NULL operand of `||` next to an array is an element or an array. */
 function nullConcatOperandKind(node: Node, layout: RowLayout): "element" | "array" | undefined {
   // An untyped NULL beside an array is read as an array.
@@ -2649,6 +2666,15 @@ function nullConcatOperandKind(node: Node, layout: RowLayout): "element" | "arra
   if ("TypeCast" in node && node.TypeCast?.typeName) {
     const bounds = node.TypeCast.typeName.arrayBounds;
     return bounds && bounds.length > 0 ? "array" : "element";
+  }
+  if (isSqlArrayExpr(node, layout)) return "array";
+  if ("ColumnRef" in node && node.ColumnRef) {
+    // A column that is not an array (the check above) and has a type the engine knows.
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier = fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    const res = colName === null ? undefined : layout.resolve(qualifier, colName);
+    if (res && (res.kind === "local" || res.kind === "outer") && res.typeName) return "element";
   }
   const type = staticTypeOf(node, layout);
   return isNumberStaticType(type) || isTemporalStaticType(type) ? "element" : undefined;
@@ -2667,11 +2693,41 @@ function concatArrayOperands(
   rNode: Node | undefined,
   layout: RowLayout
 ): unknown[] {
-  const out = Array.isArray(l)
-    ? Array.isArray(r) ? [...l, ...r] : [...l, r ?? null]
-    : [l ?? null, ...(r as unknown[])];
-  // A jsonb array is a JS array too; its numbers are not SQL numbers of one type.
-  if (isJsonTypedExpr(lNode, layout) || (rNode && isJsonTypedExpr(rNode, layout))) return out;
+  // A jsonb value that is a JSON array is a JS array too: beside an SQL array it is an element.
+  const lJson = isJsonTypedExpr(lNode, layout);
+  const rJson = rNode !== undefined && isJsonTypedExpr(rNode, layout);
+  const lIsArray = Array.isArray(l) && !lJson;
+  const rIsArray = Array.isArray(r) && !rJson;
+  // The elements of a jsonb[] can be JS arrays as well, so its dimensions are not counted.
+  const jsonElements =
+    lJson || rJson || isJsonArrayTypedExpr(lNode, layout) || (rNode !== undefined && isJsonArrayTypedExpr(rNode, layout));
+  let out: unknown[];
+  if (lIsArray && rIsArray) {
+    const la = l as unknown[];
+    const ra = r as unknown[];
+    if (jsonElements || la.length === 0 || ra.length === 0) out = [...la, ...ra];
+    else {
+      // Two arrays of the same dimensions are joined; an array beside one with a dimension
+      // more is one more row of it (`ARRAY[[1,2]] || ARRAY[3,4]` is `{{1,2},{3,4}}`).
+      const ls = sqlArrayShape(la);
+      const rs = sqlArrayShape(ra);
+      const sameLengths = (a: number[], b: number[]) => a.length === b.length && a.every((n, i) => n === b[i]);
+      if (sameLengths(ls.slice(1), rs.slice(1))) out = [...la, ...ra];
+      else if (sameLengths(ls.slice(1), rs)) out = [...la, ra];
+      else if (sameLengths(rs.slice(1), ls)) out = [la, ...ra];
+      else throw new LiveSqlValidationError("cannot concatenate incompatible arrays");
+    }
+  } else if (lIsArray || rIsArray) {
+    const arr = (lIsArray ? l : r) as unknown[];
+    if (!jsonElements && Array.isArray(arr[0])) {
+      throw new LiveSqlValidationError("argument must be empty or one-dimensional array");
+    }
+    out = lIsArray ? [...arr, r ?? null] : [l ?? null, ...arr];
+  } else {
+    out = Array.isArray(l) ? [...l, r ?? null] : [l ?? null, ...(r as unknown[])];
+  }
+  // The numbers of a jsonb value are not SQL numbers of one type.
+  if (lJson || rJson) return out;
   let common: StaticType = "unknown";
   const take = (t: StaticType): boolean => {
     if (!isNumberStaticType(t)) return false;
@@ -2686,14 +2742,16 @@ function concatArrayOperands(
       if (!take(declared)) return out;
       continue;
     }
-    for (const el of Array.isArray(val) ? val : [val]) {
+    for (const el of Array.isArray(val) ? val.flat(Infinity) : [val]) {
       if (el === null || el === undefined) continue;
       // A plain number with a fraction is a number of a JSON document or a parameter.
       if (!isSqlNumber(el) || (typeof el === "number" && !Number.isInteger(el))) return out;
       take(runtimeStaticType(el));
     }
   }
-  return common === "unknown" ? out : out.map((el) => widenToStaticType(el, common));
+  if (common === "unknown") return out;
+  const widen = (el: unknown): unknown => (Array.isArray(el) ? el.map(widen) : widenToStaticType(el, common));
+  return out.map(widen);
 }
 
 /** True for a column of type json, or a cast to json: the type that keeps its text. */
@@ -3229,20 +3287,53 @@ function evalAExpr(
     const sqlArray = (v: unknown, isJson: boolean) => !isJson && Array.isArray(v);
     if ((lJson || rJson) && bothPresent && !sqlArray(l, lJson) && !sqlArray(r, rJson)) {
       const text = (v: unknown, isJson: boolean) => (isJson ? jsonbText(v) : sqlValueToText(v, true));
+      chargeConcatenation(l, r);
       return text(l, lJson) + text(r, rJson);
+    }
+  }
+  if (opName === "||" && expr.rexpr) {
+    // A quoted literal beside an array is an array of the same type.
+    if (typeof r === "string" && isUntypedOperand(expr.rexpr, ctx.layout)) {
+      r = readArrayConcatConstant(r, l, expr.lexpr, ctx.layout);
+    } else if (typeof l === "string" && isUntypedOperand(expr.lexpr, ctx.layout)) {
+      l = readArrayConcatConstant(l, r, expr.rexpr, ctx.layout);
+    }
+  }
+  if (opName === "||" && expr.rexpr) {
+    const lNull = l === null || l === undefined;
+    const rNull = r === null || r === undefined;
+    if (lNull && rNull) {
+      // A NULL array and a NULL element: Postgres appends the element to an empty array.
+      const lArray = isSqlArrayExpr(expr.lexpr, ctx.layout);
+      if (lArray !== isSqlArrayExpr(expr.rexpr, ctx.layout)) {
+        if (nullConcatOperandKind(lArray ? expr.rexpr : expr.lexpr, ctx.layout) === "element") return [null];
+      }
+    } else if (lNull !== rNull && !Array.isArray(lNull ? r : l) && isSqlArrayExpr(lNull ? expr.lexpr : expr.rexpr, ctx.layout)) {
+      // A NULL array and an element: the array of that one element.
+      return concatArrayOperands(lNull ? [] : l, rNull ? [] : r, expr.lexpr, expr.rexpr, ctx.layout);
     }
   }
   if (opName === "||" && (Array.isArray(l) || Array.isArray(r))) {
     const lNull = l === null || l === undefined;
     const rNull = r === null || r === undefined;
-    if (!lNull && !rNull) return concatArrayOperands(l, r, expr.lexpr, expr.rexpr, ctx.layout);
+    if (!lNull && !rNull) {
+      chargeConcatenation(l, r);
+      return concatArrayOperands(l, r, expr.lexpr, expr.rexpr, ctx.layout);
+    }
     // `array || NULL` is not NULL in Postgres: a NULL element is appended, and a NULL array
     // adds nothing. Which of the two it is, the expression says; where it does not, the
     // answer stays NULL as before.
     const nullNode = lNull ? expr.lexpr : expr.rexpr;
+    // A jsonb value that is a JSON array is not an SQL array: beside a NULL array it is that
+    // array's one element, and beside any other NULL the answer is NULL.
+    const valueNode = lNull ? expr.rexpr : expr.lexpr;
+    if (valueNode && isJsonTypedExpr(valueNode, ctx.layout)) {
+      return nullNode && isSqlArrayExpr(nullNode, ctx.layout) ? [lNull ? r : l] : null;
+    }
     const kind = nullNode ? nullConcatOperandKind(nullNode, ctx.layout) : undefined;
     if (kind === "array") return lNull ? r : l;
     if (kind === "element") {
+      chargeConcatenation(l, r);
       return concatArrayOperands(lNull ? null : l, rNull ? null : r, expr.lexpr, expr.rexpr, ctx.layout);
     }
     return null;
@@ -3428,13 +3519,21 @@ function evalPrintedOperator(
       if (other !== "bytea" && !(other === undefined && untyped(otherNode, otherVal))) return undefined;
       if (anyNull) return { value: null };
       const read = (val: unknown, t: string | undefined) => (t === "bytea" ? (val as string) : (readConstantInput(val as string, "bytea") as string));
+      chargeConcatenation(l, r);
       return { value: concatBytea(read(l, lt), read(r, rt)) };
     }
     if (isBitTypeName(lt) || isBitTypeName(rt)) {
       // Two bit strings joined are their digits joined; a constant is read as a bit string first.
       if (anyNull) return undefined;
-      if (lt === undefined && untyped(lNode, l)) return { value: (readConstantInput(l as string, "varbit") as string) + (r as string) };
-      if (rt === undefined && untyped(rNode, r)) return { value: (l as string) + (readConstantInput(r as string, "varbit") as string) };
+      const constantSide = lt === undefined && untyped(lNode, l) ? "left" : rt === undefined && untyped(rNode, r) ? "right" : undefined;
+      if (constantSide === undefined) return undefined;
+      chargeConcatenation(l, r);
+      return {
+        value:
+          constantSide === "left"
+            ? (readConstantInput(l as string, "varbit") as string) + (r as string)
+            : (l as string) + (readConstantInput(r as string, "varbit") as string),
+      };
     }
     return undefined;
   }
@@ -3532,6 +3631,21 @@ function runtimeConstantTypeName(v: unknown): string | undefined {
   return undefined;
 }
 
+/** The type name a column or a cast to a scalar type states, in lower case. */
+function declaredTypeNameOf(node: Node, layout: RowLayout): string | undefined {
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier = fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    const res = colName !== null ? layout.resolve(qualifier, colName) : undefined;
+    return res && (res.kind === "local" || res.kind === "outer") ? res.typeName?.toLowerCase() : undefined;
+  }
+  if ("TypeCast" in node && node.TypeCast?.typeName && !node.TypeCast.typeName.arrayBounds?.length) {
+    return lastTypeName(node.TypeCast.typeName)?.toLowerCase();
+  }
+  return undefined;
+}
+
 /**
  * For `ARRAY[iv, '24 hours']`: "interval" or "bool" when the array has a quoted
  * element and another element of that type, which the quoted one is then read as. The type
@@ -3549,16 +3663,7 @@ function siblingConstantTypeName(nodes: readonly Node[], values: readonly unknow
     if (found !== undefined) continue;
     // Beside a JSON element a quoted one stays text: the jsonb comparisons read it themselves.
     if (isJsonTypedExpr(node, layout)) return undefined;
-    let declared: string | undefined;
-    if ("ColumnRef" in node && node.ColumnRef) {
-      const fields = node.ColumnRef.fields ?? [];
-      const colName = extractPgString(fields[fields.length - 1]);
-      const qualifier = fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
-      const res = colName !== null ? layout.resolve(qualifier, colName) : undefined;
-      if (res && (res.kind === "local" || res.kind === "outer")) declared = res.typeName?.toLowerCase();
-    } else if ("TypeCast" in node && node.TypeCast?.typeName && !node.TypeCast.typeName.arrayBounds?.length) {
-      declared = lastTypeName(node.TypeCast.typeName)?.toLowerCase();
-    }
+    const declared = declaredTypeNameOf(node, layout);
     if (declared === "interval") found = "interval";
     else if (declared === "bool" || declared === "boolean") found = "bool";
     else if (declared === undefined) {
@@ -3575,6 +3680,56 @@ function typedStaticName(type: StaticType | undefined): string | undefined {
 }
 
 /**
+ * The element type of the array `arr` that `arrayNode` gives, where a constant beside it has
+ * to be read as that type: from the expression where it says (a typed column, a cast, an
+ * array of typed expressions) and from the array's values otherwise (dates, timestamps,
+ * intervals, booleans, numbers).
+ */
+function arrayElementTypeNameOf(arr: readonly unknown[], arrayNode: Node, layout: RowLayout): string | undefined {
+  const arrayType = inputFormTypeOf(arrayNode, layout);
+  if (arrayType !== undefined && arrayType.endsWith("[]")) return arrayType.slice(0, -2);
+  const typed = typedStaticName(staticArrayElementType(arrayNode, layout));
+  if (typed !== undefined) return typed;
+  if ("A_ArrayExpr" in arrayNode && arrayNode.A_ArrayExpr) {
+    const jsonb = (arrayNode.A_ArrayExpr.elements ?? []).some(
+      (el) => isJsonTypedExpr(el, layout) && !isPlainJsonExpr(el, layout)
+    );
+    if (jsonb) return "jsonb";
+    // `ARRAY[flag]`, `ARRAY[iv]`: also when every element is NULL on this row.
+    for (const el of arrayLiteralLeafNodes(arrayNode.A_ArrayExpr.elements ?? [])) {
+      const declared = declaredTypeNameOf(el, layout);
+      if (declared === "interval") return "interval";
+      if (declared === "bool" || declared === "boolean") return "bool";
+    }
+  }
+  let first: unknown = arr;
+  while (Array.isArray(first)) first = first.find((el) => el !== null && el !== undefined);
+  return runtimeConstantTypeName(first);
+}
+
+/**
+ * `array || 'literal'`: Postgres takes the quoted side for an array of the other side's type,
+ * so `ia || '{5,6}'` adds two elements and `ia || '5'` is "malformed array literal". Where
+ * neither the expression nor the values say what the elements are, they are text.
+ */
+function readArrayConcatConstant(text: string, arr: unknown, arrayNode: Node, layout: RowLayout): unknown {
+  if (Array.isArray(arr)) {
+    // A jsonb value that is a JSON array is not an SQL array.
+    if (isJsonTypedExpr(arrayNode, layout)) return text;
+  } else if (arr !== null && arr !== undefined) return text;
+  // A NULL beside the literal: an array only where the expression says so.
+  else if (!isSqlArrayExpr(arrayNode, layout)) return text;
+  const elementType = arrayElementTypeNameOf(Array.isArray(arr) ? arr : [], arrayNode, layout) ?? "text";
+  const typeName = constantInputTypeName(`${elementType}[]`);
+  return typeName === undefined ? text : readConstantInput(text, typeName);
+}
+
+/** True when the expression says that it is an SQL array: a column or cast of an array type, `ARRAY[...]`. */
+function isSqlArrayExpr(node: Node, layout: RowLayout): boolean {
+  return inputFormTypeOf(node, layout)?.endsWith("[]") === true || staticArrayElementType(node, layout) !== undefined;
+}
+
+/**
  * `array_position(array, value)`: an untyped literal or parameter on one side is read as the
  * other side's type, as Postgres resolves the pair. The type is taken from the expression
  * where it says (a uuid, time or bytea column, a cast, a typed array) and from the value
@@ -3586,20 +3741,9 @@ function readArrayPositionConstants(args: unknown[], rawArgs: readonly Node[], l
   if (!arrayNode || !valueNode) return;
   if (typeof args[1] === "string" && isUntypedOperand(valueNode, layout) && Array.isArray(args[0])) {
     const arrayType = inputFormTypeOf(arrayNode, layout);
-    let elementType = arrayType !== undefined && arrayType.endsWith("[]") ? arrayType.slice(0, -2) : undefined;
     // `ARRAY[tm, '17:00']`: the quoted elements are of the array's type too.
-    if (arrayType !== undefined && elementType !== undefined) args[0] = readUntypedAs(args[0], arrayNode, arrayType, layout);
-    elementType ??= typedStaticName(staticArrayElementType(arrayNode, layout));
-    if (elementType === undefined && "A_ArrayExpr" in arrayNode && arrayNode.A_ArrayExpr) {
-      const jsonb = (arrayNode.A_ArrayExpr.elements ?? []).some(
-        (el) => isJsonTypedExpr(el, layout) && !isPlainJsonExpr(el, layout)
-      );
-      if (jsonb) elementType = "jsonb";
-    }
-    if (elementType === undefined) {
-      const first = (args[0] as unknown[]).find((el) => el !== null && el !== undefined);
-      elementType = runtimeConstantTypeName(first);
-    }
+    if (arrayType !== undefined && arrayType.endsWith("[]")) args[0] = readUntypedAs(args[0], arrayNode, arrayType, layout);
+    const elementType = arrayElementTypeNameOf(args[0] as unknown[], arrayNode, layout);
     if (elementType !== undefined) args[1] = readConstantInput(args[1], elementType);
   } else if (typeof args[0] === "string" && isUntypedOperand(arrayNode, layout) && !isUntypedOperand(valueNode, layout)) {
     const valueType = inputFormTypeOf(valueNode, layout);
@@ -4038,6 +4182,14 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
  * Charges `jsonb || jsonb` for what it builds: the members kept when both are objects (the
  * right one wins, so a member it replaces is not part of the result), both values otherwise.
  */
+/**
+ * Charges what `l || r` is about to build, on the paths that answer before
+ * `evalBinaryOperator` (which charges its own): arrays, bytea, bit strings, JSON text.
+ */
+function chargeConcatenation(l: unknown, r: unknown): void {
+  chargeBuiltValue(approxValueBytes(l) + approxValueBytes(r), "the || operator");
+}
+
 function chargeJsonbConcat(l: unknown, r: unknown): void {
   let bytes = approxValueBytes(l) + approxValueBytes(r);
   if (isJsonObjectValue(l) && isJsonObjectValue(r)) {

@@ -4774,11 +4774,6 @@ function defaultEmptySublinkValue(subLinkType: string): SublinkRuntimeValue {
   }
 }
 
-/**
- * The type of what a subquery expression gives: of its one column for a scalar subquery
- * (`coalesce((SELECT max(i) FROM t), 0.5)` is then a numeric), a boolean for EXISTS, IN, ANY
- * and ALL. Undefined where the engine has no type for the column.
- */
 /** The type of a subquery's column, when it has one column. */
 function sublinkColumnTypeName(subRel: CompiledRelation): string | undefined {
   if (subRel.outputColumns.length !== 1) return undefined;
@@ -4786,12 +4781,20 @@ function sublinkColumnTypeName(subRel: CompiledRelation): string | undefined {
   return slot?.index === 0 ? slot.typeName : undefined;
 }
 
+/**
+ * The type of what a subquery expression gives: of its one column for a scalar subquery
+ * (`coalesce((SELECT max(i) FROM t), 0.5)` is then a numeric), an array of that type for
+ * `ARRAY(SELECT ...)` (so `(ARRAY(SELECT 0.5))[1]` is a numeric too), a boolean for EXISTS,
+ * IN, ANY and ALL. Undefined where the engine has no type for the column.
+ */
 function sublinkResultTypeName(subLinkType: string | undefined, subRel: CompiledRelation): string | undefined {
   const kind = subLinkType ?? "EXPR_SUBLINK";
   if (kind === "EXISTS_SUBLINK" || kind === "ANY_SUBLINK" || kind === "ALL_SUBLINK") return "bool";
-  if (kind !== "EXPR_SUBLINK" || subRel.outputColumns.length !== 1) return undefined;
-  const slot = subRel.layout.slots[0];
-  return slot?.index === 0 ? slot.typeName : undefined;
+  const column = sublinkColumnTypeName(subRel);
+  if (kind === "EXPR_SUBLINK") return column;
+  if (kind !== "ARRAY_SUBLINK" || column === undefined) return undefined;
+  // A column of arrays gives an array of the same type with one more dimension.
+  return column.endsWith("[]") ? column : `${column}[]`;
 }
 
 function summarizeSubqueryStream(
@@ -4804,6 +4807,9 @@ function summarizeSubqueryStream(
   }
 
   const colCount = subRel.outputColumns.length;
+  if (subLinkType === "ARRAY_SUBLINK" && colCount !== 1) {
+    throw new LiveSqlValidationError("subquery must return only one column");
+  }
   const interner = new TupleInterner<SublinkRuntimeValue>();
 
   return subRel.stream.pipe(

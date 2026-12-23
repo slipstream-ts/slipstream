@@ -1151,6 +1151,33 @@ const ANSWERED: string[] = [
   `SELECT id, array_position(ARRAY[jb -> 'small'], '1') AS v, array_position(ARRAY[tm, '17:00'], '17:00', 2) AS w, array_position(ia, '2') AS x, array_position(na, '1.5') AS y FROM k`,
   "SELECT id, (ARRAY[tm, '17:00'])::text AS v, (ARRAY[tm, '17:00'])[2]::text AS w, (ARRAY['A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', u])[1]::text AS x, (ARRAY[by, 'A'])::text AS y, (ARRAY[tmz, '1:00+01'])::text AS z FROM k",
   "SELECT id, (ARRAY[[tm, '17:00'], ['1:00', tm]])::text AS v, (ARRAY[tm, NULL, '17:00'])[3] + interval '1 hour' AS w, (ARRAY[bt, '0001'])::text AS x FROM k",
+  // ARRAY(SELECT ...) is an array of the subquery column's type, so an element of it has
+  // that type where a COALESCE, a CASE or GREATEST brings it together with another branch.
+  ...[
+    "coalesce(2147483647, (ARRAY(SELECT 0.5))[1]) + 1", "coalesce(i, (ARRAY(SELECT a FROM t t2 WHERE t2.id = t.id))[1]) / 2",
+    "CASE WHEN flag THEN i ELSE (ARRAY(SELECT a FROM t t2 WHERE t2.id = 2))[1] END / 2", "greatest(i, (ARRAY(SELECT p FROM t t2 WHERE t2.id = 3))[1])",
+    "coalesce((ARRAY(SELECT i FROM t t2 WHERE false))[1], 0.5) / 2", "coalesce(j, (ARRAY(SELECT f FROM t t2 WHERE t2.id = t.id))[1]) / 2",
+    "(ARRAY(SELECT i FROM t t2 WHERE t2.id = 1))[1] / 2", "(ARRAY(SELECT r FROM t t2 WHERE t2.id = 1))[1] * 3",
+    "array_position(ARRAY(SELECT d FROM t t2 WHERE t2.id = t.id), '2024-1-31')", "array_position(ARRAY(SELECT iv FROM t t2 WHERE t2.id = 1), '26 hours')",
+    "(ARRAY(SELECT a FROM t t2 WHERE t2.id = t.id) || i)::text", "(ARRAY(SELECT i FROM t t2 WHERE t2.id = t.id) || a)[1] / 2",
+    "(ARRAY(SELECT i FROM t t2 WHERE t2.id = t.id) || '{4}')::text", "(SELECT (ARRAY(SELECT a FROM t t3 WHERE t3.id = t2.id))[1] FROM t t2 WHERE t2.id = t.id) + 2147483647",
+    // array || 'literal': the quoted side is an array of the other side's type.
+    "(ARRAY[i, j] || '{5,6}')::text", "('{5}' || ARRAY[i])::text", "(ARRAY[a] || '{7}')[2] / 2", "(ARRAY[i] || '{9}')[2] / 2",
+    `(ARRAY[c] || '{x,"y z",NULL}')::text`, "(ARRAY[d] || '{2024-3-9}')::text", "(ARRAY[flag] || '{yes,0}')::text", "(ARRAY[f] || '{1e3}')::text",
+    "(ARRAY[iv] || '{24 hours}')::text", "(ARRAY[i] || '{}')::text", "(ARRAY[ts] || '{2024-03-10 14:30}')::text", "(ARRAY['a'] || '{b}')::text",
+    "(array_agg(i) OVER (PARTITION BY id) || '{0}')::text",
+    // Arrays of different dimensions: the one with fewer is one more row of the other.
+    "(ARRAY[[i, j]] || ARRAY[j, i])::text", "(ARRAY[i, j] || ARRAY[[j, i]])::text", "(ARRAY[[i, j]] || '{3,4}')::text", "(ARRAY[i, j] || '{{3,4}}')::text",
+    "(ARRAY[[i]] || ARRAY[a])[1][1] / 2", "(ARRAY[[i, j]] || ARRAY[[a, p]])::text", "(ARRAY[[i, j]] || ARRAY[[[1, 2]]])::text", "(ARRAY[[i, j], [j, i]] || ARRAY[[n, n]])::text",
+    // A NULL array beside an element is the array of that element, and of a NULL one too.
+    "(NULL::int[] || i)::text", "(i || NULL::int[])::text", "(NULL::numeric[] || i)[1] / 2", "(NULL::text[] || s)::text", "(NULL::date[] || d)::text",
+    "(ARRAY[i] || n)::text", "(ARRAY[n] || NULL::int)::text", "(ARRAY[s] || NULL)::text", "(NULL || ARRAY[c])::text",
+  ].map(value),
+  "SELECT id, (ta || '{z,w}')::text AS v, ('{z}' || ta)::text AS w, (ia || '{5,6}')::text AS x, (na || '{7}')::text AS y, (ua || '{B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A22}')::text AS z FROM k",
+  "SELECT id, (ia || '{5}')[1] / 2 AS v, (na || '{7}')[1] / 2 AS w, (ta || tm::text)::text AS x, (ia || id)::text AS y, (id || na)::text AS z FROM k",
+  "SELECT id, (ARRAY(SELECT u FROM k k2 WHERE k2.id = k.id) = '{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}') AS v, array_position(ARRAY(SELECT tm FROM k k2 WHERE k2.id = 1), '16:05') AS w, (ARRAY(SELECT ia FROM k k2 WHERE k2.id = 1))::text AS x FROM k",
+  `SELECT id, array_position(ARRAY(SELECT jb -> 'small' FROM k k2 WHERE k2.id = 1), '1') AS v, '1' = ANY (ARRAY(SELECT jb -> 'small' FROM k k2 WHERE k2.id = 1)) AS w, (ARRAY(SELECT by FROM k k2 WHERE k2.id = k.id) || '{A}')::text AS x FROM k`,
+  "SELECT id, array_length(ARRAY[jb] || jb, 1) AS v, array_length(jb || ARRAY[jb, jb], 1) AS w, (ta || ta)::text AS x FROM k",
   // jsonb - text, text[] and integer: the member of that name, the strings of an array that
   // equal it, the array element at that place (from the end when negative).
   ...[
@@ -1373,6 +1400,19 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("(ARRAY[iv, 'junk'])::text"), /invalid input syntax for type interval/],
   [value("(ARRAY[flag, 'maybe'])::text"), /invalid input syntax for type boolean/],
   ["SELECT id, (ARRAY[tm, 'junk'])::text AS v FROM k", /invalid input syntax for type time/],
+  // array || 'literal': what is not an array of the other side's type is Postgres' own error.
+  [value("(ARRAY[i] || '5')::text"), /malformed array literal: \\"5\\"/],
+  [value("(ARRAY[c] || 'b')::text"), /malformed array literal: \\"b\\"/],
+  [value("(ARRAY[i, j] || '{2.5}')::text"), /invalid input syntax for type integer: \\"2.5\\"/],
+  ["SELECT id, (ta || 'z')::text AS v FROM k", /malformed array literal: \\"z\\"/],
+  ["SELECT id, (ua || '{junk}')::text AS v FROM k", /invalid input syntax for type uuid/],
+  // Arrays whose dimensions do not fit, and an element beside a two-dimensional array.
+  [value("(ARRAY[[i, j]] || ARRAY[1, 2, 3])::text"), /cannot concatenate incompatible arrays/],
+  [value("(ARRAY[[i, j]] || ARRAY[[[1, 2, 3]]])::text"), /cannot concatenate incompatible arrays/],
+  [value("(ARRAY[[i, j]] || 5)::text"), /argument must be empty or one-dimensional array/],
+  [value("(5 || ARRAY[[i, j]])::text"), /argument must be empty or one-dimensional array/],
+  // ARRAY(SELECT ...) takes one column.
+  [value("(ARRAY(SELECT i, a FROM t t2 WHERE t2.id = 1))::text"), /subquery must return only one column/],
   // jsonb -: errors of Postgres' own, and the operand types it has no operator for.
   [value("(to_jsonb(n) - 'a')::text"), /cannot delete from scalar/],
   [value("(jsonb_build_object('a', i) - 1)::text"), /cannot delete from object using integer index/],

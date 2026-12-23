@@ -500,6 +500,16 @@ describe("one /v1/query request cannot take the server down", () => {
     assert.ok(res.body.includes('"n":600000'), res.body);
   });
 
+  it("answers || of arrays, bytea and JSON text under the limit", async () => {
+    const res = await query(
+      "select array_length(ARRAY[repeat('x', 400000)] || ARRAY[repeat('y', 400000)], 1) as a, " +
+        "length(repeat('x', 200000)::bytea || repeat('y', 200000)::bytea) as b, " +
+        "length(to_json(repeat('x', 400000)) || repeat('y', 400000)) as j"
+    );
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"a":2') && res.body.includes('"b":400000') && res.body.includes('"j":800002'), res.body);
+  });
+
   it("returns the string unchanged from replace() with an empty search string, like PostgreSQL", async () => {
     const res = await query("select replace('abc', '', 'x') as a, replace('', '', 'y') as b");
     assert.equal(res.status, 200, res.body);
@@ -534,6 +544,13 @@ describe("one /v1/query request cannot take the server down", () => {
     ["array_agg of computed 60,000-digit decimals", "select array_agg(n + 0) as s from (select repeat('9', 60000)::numeric as n from generate_series(1, 20) g) q", /array_agg\(\) would build/],
     ["jsonb_agg of computed 60,000-digit decimals", "select jsonb_agg(n * 1) as s from (select repeat('9', 60000)::numeric as n from generate_series(1, 20) g) q", /jsonb_agg\(\) would build/],
     ["recursive CTE doubling a string", "with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget/],
+    // Every form of || is charged before it builds: arrays, bytea and the text of a JSON value.
+    ["array || array of two 600 kB strings", "select array_length(ARRAY[repeat('x', 600000)] || ARRAY[repeat('y', 600000)], 1) as n", /the \|\| operator would build/],
+    ["array || a 600 kB element", "select array_length(ARRAY[repeat('x', 600000)] || repeat('y', 600000), 1) as n", /the \|\| operator would build/],
+    ["a 600 kB element || array", "select array_length(repeat('y', 600000) || ARRAY[repeat('x', 600000)], 1) as n", /the \|\| operator would build/],
+    ["bytea || bytea of 300 kB each", "select length(repeat('x', 300000)::bytea || repeat('y', 300000)::bytea) as n", /the \|\| operator would build/],
+    ["the text of a json value || 600 kB of text", "select length(to_json(repeat('x', 600000)) || repeat('y', 600000)) as n", /the \|\| operator would build/],
+    ["recursive CTE doubling an array", "with recursive t(a) as (select ARRAY[repeat('a', 1000)] union all select a || a from t) select array_length(a, 1) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget/],
     ["LIKE with many wildcards over 100,000 rows", `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, /SLIPSTREAM_LIVE_MAX_/],
     ["window over 100,000 rows", "select g, sum(g) over (order by g) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_EVAL_MS/],
     ["a 100,000-item IN list", `select id from users where id in (${Array.from({ length: 100000 }, (_, i) => i).join(",")})`, /SLIPSTREAM_LIVE_MAX_SQL_BYTES/],
