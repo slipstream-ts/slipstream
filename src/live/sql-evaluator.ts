@@ -1824,6 +1824,7 @@ export function evalSubLinkResult(
   }
   const rawOp = extractQualifiedNameLast(subLink.operName) || "=";
   const op = normalizeComparisonOp(rawOp);
+  checkArrayOperandTypes(rawOp, subLink.testexpr, undefined, ctx.layout, sublinkColumnTypeNames.get(subLink));
 
   // Fast O(1) path for non-tuple scalar `IN` / `= ANY`
   if (
@@ -2222,7 +2223,9 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
         result = "other";
       } else if (!expr.lexpr) {
         if ((op === "-" || op === "+") && r !== "unknown") result = r;
-        // `@ x` has the type of `x`, and `@ '1'` is the float8 operator, as `abs('1')` is.
+        // `@ x` and `+ x` have the type of `x`; `@ '1'` and `+ '1'` are the float8 operators,
+        // as `abs('1')` is. (`- '1'` is refused: see the prefix operators in `evalAExpr`.)
+        else if (op === "+") result = "float8";
         else if (op === "@" && (r === "unknown" || isNumberStaticType(r))) result = r === "unknown" ? "float8" : r;
         else if (op === "~" && (r === "int2" || r === "int4" || r === "int8")) result = r;
       } else if (["+", "-", "*", "/", "%", "^"].includes(op)) {
@@ -2602,6 +2605,51 @@ function commonArrayElementType(nodes: Array<Node | undefined>, layout: RowLayou
     } else return undefined;
   }
   return sawArray ? common : undefined;
+}
+
+/** Postgres' names for the element types the engine knows, as its error messages print them. */
+const PG_ELEMENT_TYPE_NAMES: Partial<Record<StaticType, string>> = {
+  int2: "smallint", int4: "integer", int8: "bigint", numeric: "numeric", float4: "real", float8: "double precision",
+  date: "date", timestamp: "timestamp without time zone", timestamptz: "timestamp with time zone",
+};
+
+const arrayPairsChecked = new WeakMap<object, { other: object | string; layout: RowLayout }>();
+
+/**
+ * Refuses `integer[] = numeric[]` as Postgres does: its comparison and containment operators
+ * take two arrays of one type, and it has no cast between arrays for them (unlike COALESCE,
+ * CASE and GREATEST, which convert). Only where both element types are known; `rightType`
+ * is the type name of the right side where it is not an expression (a subquery's column).
+ */
+function checkArrayOperandTypes(
+  op: string,
+  lNode: Node | undefined,
+  rNode: Node | undefined,
+  layout: RowLayout,
+  rightType?: string
+): void {
+  if (!lNode || (!rNode && rightType === undefined)) return;
+  // Keyed by the right side where there is one: an IN list has one left side for many.
+  const key = rNode ?? lNode;
+  const other = rNode ? lNode : rightType!;
+  const checked = arrayPairsChecked.get(key);
+  if (checked && checked.other === other && checked.layout === layout) return;
+  if (rNode && "RowExpr" in lNode && lNode.RowExpr && "RowExpr" in rNode && rNode.RowExpr) {
+    const lFields = lNode.RowExpr.args ?? [];
+    const rFields = rNode.RowExpr.args ?? [];
+    if (lFields.length === rFields.length) lFields.forEach((field, i) => checkArrayOperandTypes(op, field, rFields[i], layout));
+  } else {
+    const l = staticArrayElementType(lNode, layout);
+    const r = rNode
+      ? staticArrayElementType(rNode, layout)
+      : rightType!.endsWith("[]") ? staticTypeOfName(rightType!.slice(0, -2)) : undefined;
+    const lName = l && PG_ELEMENT_TYPE_NAMES[l];
+    const rName = r && PG_ELEMENT_TYPE_NAMES[r];
+    if (lName && rName && l !== r) {
+      throw new LiveSqlValidationError(`operator does not exist: ${lName}[] ${op} ${rName}[]`);
+    }
+  }
+  arrayPairsChecked.set(key, { other, layout });
 }
 
 /**
@@ -3071,6 +3119,7 @@ function evalAExpr(
   const opName = extractQualifiedNameLast(expr.name);
 
   if (kind === "AEXPR_DISTINCT" || kind === "AEXPR_NOT_DISTINCT") {
+    checkArrayOperandTypes("=", expr.lexpr, expr.rexpr, ctx.layout);
     const l = readAsOperandOf(evalSqlExpr(expr.lexpr, tuple, ctx), expr.lexpr, expr.rexpr, ctx.layout);
     const r = readAsOperandOf(evalSqlExpr(expr.rexpr, tuple, ctx), expr.rexpr, expr.lexpr, ctx.layout);
     const eq = expr.lexpr && expr.rexpr ? jsonbComparison("=", l, r, expr.lexpr, expr.rexpr, ctx) : undefined;
@@ -3085,6 +3134,7 @@ function evalAExpr(
   }
 
   if (kind === "AEXPR_NULLIF") {
+    checkArrayOperandTypes("=", expr.lexpr, expr.rexpr, ctx.layout);
     const l = readAsOperandOf(evalSqlExpr(expr.lexpr, tuple, ctx), expr.lexpr, expr.rexpr, ctx.layout);
     const r = readAsOperandOf(evalSqlExpr(expr.rexpr, tuple, ctx), expr.rexpr, expr.lexpr, ctx.layout);
     const eq = expr.lexpr && expr.rexpr ? jsonbComparison("=", l, r, expr.lexpr, expr.rexpr, ctx) : undefined;
@@ -3109,6 +3159,7 @@ function evalAExpr(
     const constantType = inListConstantType(expr, items, ctx.layout);
     let sawNull = false;
     for (let i = 0; i < items.length; i++) {
+      checkArrayOperandTypes(opName, expr.lexpr, items[i], ctx.layout);
       let rhs = readAsOperandOf(evalSqlExpr(items[i]!, tuple, ctx), items[i], expr.lexpr, ctx.layout);
       const lhs = readAsOperandOf(rawLhs, expr.lexpr, items[i], ctx.layout);
       if (constantType !== null && constantType.constant[i]) rhs = widenToStaticType(rhs, constantType.type);
@@ -3230,22 +3281,32 @@ function evalAExpr(
 
   // Unary prefix operator (`expr.lexpr` absent)
   if (!expr.lexpr) {
+    if (opName === "-" && expr.rexpr && staticTypeOf(expr.rexpr, ctx.layout) === "unknown") {
+      // `- '1'`, `- NULL`: Postgres has a prefix minus for numbers and one for intervals, and
+      // does not choose between them. (`+ '1'` is the float8 operator: only numbers have one.)
+      throw new LiveSqlValidationError("operator is not unique: - unknown");
+    }
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
     const printed = printedScalarTypeOf(expr.rexpr, ctx.layout);
     if (printed !== undefined) {
       // `~ B'1010'` turns each bit; `- time` is the interval since midnight, negated.
       const isNull = r === null || r === undefined;
       if (opName === "~" && isBitTypeName(printed)) return isNull ? null : bitStringNot(r as string);
-      if ((opName === "-" || opName === "+") && printed === "time") return isNull ? null : sqlUnary(opName, timeAsInterval(r as string));
+      if (opName === "-" && printed === "time") return isNull ? null : sqlUnary(opName, timeAsInterval(r as string));
       return refusePrintedOperator(opName, printed);
     }
     if (r === null || r === undefined) return null;
+    if (typeof r === "string" && (opName === "+" || opName === "-" || opName === "@") && expr.rexpr && !isUntypedOperand(expr.rexpr, ctx.layout)) {
+      // A text value is not a number to Postgres; only a quoted literal is read as one.
+      throw new LiveSqlValidationError(`operator does not exist: ${opName} text`);
+    }
     return sqlUnary(opName, r);
   }
 
   let l = evalSqlExpr(expr.lexpr, tuple, ctx);
   let r = evalSqlExpr(expr.rexpr, tuple, ctx);
   if (isSameTypeOperator(opName)) {
+    checkArrayOperandTypes(opName, expr.lexpr, expr.rexpr, ctx.layout);
     l = readAsOperandOf(l, expr.lexpr, expr.rexpr, ctx.layout);
     r = readAsOperandOf(r, expr.rexpr, expr.lexpr, ctx.layout);
   }

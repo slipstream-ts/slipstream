@@ -541,8 +541,8 @@ export function sqlArith(op: string, l: unknown, r: unknown, int2 = false): unkn
 /** Unary minus, plus, `@` (absolute value) and `~` (bitwise not). */
 export function sqlUnary(op: string, v: unknown): unknown {
   if (v instanceof SqlInterval) {
+    // Postgres has a prefix minus for intervals and no prefix plus.
     if (op === "-") return new SqlInterval(-v.months, -v.days, -v.micros);
-    if (op === "+") return v;
     return fail(`operator does not exist: ${op} interval`);
   }
   if (typeof v === "string") v = parseFloatText(v, false);

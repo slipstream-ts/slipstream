@@ -1142,6 +1142,13 @@ const ANSWERED: string[] = [
     // The prefix operator @ has its operand's type, and float8 for a quoted one.
     "coalesce(2147483647, @ '1') + 1", "coalesce(i, @ '-1.5') / 2", "CASE WHEN flag THEN i ELSE @ '2' END / 2", "greatest(i, @ '-9.5')",
     "coalesce(n, @ (-3)) / 2", "coalesce(i, @ a) / 2", "coalesce(j, @ f) / 2", "@ big", "(@ r)::text",
+    // Prefix + on a quoted value is the float8 operator too (prefix - on one is refused).
+    "coalesce(2147483647, +'1') + 1", "coalesce(i, +'-1.5') / 2", "CASE WHEN flag THEN i ELSE +'3' END / 2", "greatest(i, +'1.5')",
+    "(+'1') / 3", "+'0.1' + 0.2", "i + +'1.5'", "+ i", "+ a", "(+ f)::text", "- iv", "- (-i)", "+ NULL",
+    // Arrays of one element type are compared; COALESCE and GREATEST convert, comparison does not.
+    "ARRAY[i] = ARRAY[j]", "ARRAY[i]::numeric[] = ARRAY[a]", "ARRAY[i, 2] = ARRAY[j, n]", "ARRAY[a] = ARRAY[p]", "ARRAY[f] = ARRAY[g]",
+    "ARRAY[i] IN (SELECT ARRAY[j] FROM t t2)", "ARRAY[a] IN (ARRAY[p], ARRAY[0.1])", "ARRAY[d] = ARRAY[d]", "ARRAY[i] @> ARRAY[j]",
+    "ARRAY[i] IS DISTINCT FROM ARRAY[n]", "ARRAY[i] = '{7}'", "greatest(ARRAY[i], ARRAY[1.5])::text", "coalesce(ARRAY[n], ARRAY[0.5])::text",
     // A quoted element of an ARRAY beside an interval or a boolean one is of that type.
     "(ARRAY[flag, 'yes'])::text", "(ARRAY[iv, '24 hours'])::text", "(ARRAY['1 day', iv])[1] = interval '24 hours'", "(ARRAY[i > 3, 'f', NULL])::text",
     "(ARRAY[interval '1 hour', '90 minutes'])::text",
@@ -1424,6 +1431,29 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("(5 || ARRAY[[i, j]])::text"), /argument must be empty or one-dimensional array/],
   // ARRAY(SELECT ...) takes one column.
   [value("(ARRAY(SELECT i, a FROM t t2 WHERE t2.id = 1))::text"), /subquery must return only one column/],
+  // Postgres does not choose between the prefix minus of numbers and the one of intervals
+  // for a quoted value, and has no sign for text or prefix plus for an interval.
+  [value("-'1'"), /operator is not unique: - unknown/],
+  [value("i - -'1'"), /operator is not unique: - unknown/],
+  [value("- NULL"), /operator is not unique: - unknown/],
+  [value("+ c"), /operator does not exist: \+ text/],
+  [value("- s"), /operator does not exist: - text/],
+  [value("@ c"), /operator does not exist: @ text/],
+  [value("+ iv"), /operator does not exist: \+ interval/],
+  // Its comparisons take two arrays of one type: there is no integer[] = numeric[].
+  [value("ARRAY[i] = ARRAY[a]"), /operator does not exist: integer\[\] = numeric\[\]/],
+  [value("ARRAY[a] = ARRAY[f]"), /operator does not exist: numeric\[\] = double precision\[\]/],
+  [value("ARRAY[i] < ARRAY[big]"), /operator does not exist: integer\[\] < bigint\[\]/],
+  [value("ARRAY[f] = ARRAY[0.5]"), /operator does not exist: double precision\[\] = numeric\[\]/],
+  [value("ARRAY[a] IN (SELECT ARRAY[f] FROM t t2)"), /operator does not exist: numeric\[\] = double precision\[\]/],
+  [value("ARRAY[i] IN (ARRAY[1], ARRAY[2.0])"), /operator does not exist: integer\[\] = numeric\[\]/],
+  [value("ARRAY[i] NOT IN (ARRAY[1.0])"), /operator does not exist: integer\[\] <> numeric\[\]/],
+  [value("ARRAY[i] IS DISTINCT FROM ARRAY[a]"), /operator does not exist: integer\[\] = numeric\[\]/],
+  [value("nullif(ARRAY[i], ARRAY[1.0])::text"), /operator does not exist: integer\[\] = numeric\[\]/],
+  [value("ARRAY[d] = ARRAY[ts]"), /operator does not exist: date\[\] = timestamp without time zone\[\]/],
+  [value("ARRAY[i] @> ARRAY[a]"), /operator does not exist: integer\[\] @> numeric\[\]/],
+  [value("(ARRAY[i], 2) = (ARRAY[1.0], 2)"), /operator does not exist: integer\[\] = numeric\[\]/],
+  ["SELECT id, ia = na AS v FROM k", /operator does not exist: integer\[\] = numeric\[\]/],
   // jsonb -: errors of Postgres' own, and the operand types it has no operator for.
   [value("(to_jsonb(n) - 'a')::text"), /cannot delete from scalar/],
   [value("(jsonb_build_object('a', i) - 1)::text"), /cannot delete from object using integer index/],
