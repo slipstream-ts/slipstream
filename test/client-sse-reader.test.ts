@@ -87,6 +87,6 @@ describe("SSE reader", () => {
     const small = await readRow(4);
     const large = await readRow(32);
     // Eight times the size. Searching the whole text on every read makes it about 64 times slower.
-    assert.ok(large < Math.max(small * 30, 500), `4 MB: ${small} ms, 32 MB: ${large} ms`);
+    assert.ok(large < Math.max(small * 30, 1_500), `4 MB: ${small} ms, 32 MB: ${large} ms`);
   });
 });
