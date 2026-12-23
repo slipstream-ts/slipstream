@@ -1132,6 +1132,25 @@ const ANSWERED: string[] = [
   `SELECT id FROM t WHERE (jsonb_build_object('a', i) || '{"b": 1}') @> '{"a": 7, "b": 1}'`,
   "SELECT q.id, q.v::text AS v, q.w AS w FROM (SELECT id, jsonb_build_array(i) || to_jsonb(c) AS v, to_jsonb(c) || s AS w FROM t) q",
   `SELECT id, (jb || '{"zz": 1}') ->> 'zz' AS v, (jb || jb) = jb AS e, ((jb || '[1.50]') -> -1)::text AS w, (js -> 'small') || 'x' AS x FROM k`,
+  // array_position: a quoted value is read as the array's element type and a quoted array
+  // as an array of the value's type, as Postgres resolves the pair.
+  ...[
+    "array_position(ARRAY[d], '2024-1-31')", "array_position(ARRAY[ts, NULL], '2024-03-10 14:30')", "array_position(ARRAY[iv], '24 hours')",
+    "array_position(ARRAY[flag], 't')", "array_position(ARRAY[i, j], '2')", "array_position(ARRAY[a], '0.10')", "array_position(ARRAY[f], '0.50')",
+    "array_position(ARRAY[big], '9007199254740993')", "array_position('{7,2}', i)", "array_position('{t,f}', flag)", "array_position('{apple,pear}', s)",
+    "array_position('{1 day 02:00:00}', iv)", "array_position('{2024-1-31}', d)", "array_position(ARRAY[i, 2, j], '2', 3)",
+    // The prefix operator @ has its operand's type, and float8 for a quoted one.
+    "coalesce(2147483647, @ '1') + 1", "coalesce(i, @ '-1.5') / 2", "CASE WHEN flag THEN i ELSE @ '2' END / 2", "greatest(i, @ '-9.5')",
+    "coalesce(n, @ (-3)) / 2", "coalesce(i, @ a) / 2", "coalesce(j, @ f) / 2", "@ big", "(@ r)::text",
+    // A quoted element of an ARRAY beside an interval or a boolean one is of that type.
+    "(ARRAY[flag, 'yes'])::text", "(ARRAY[iv, '24 hours'])::text", "(ARRAY['1 day', iv])[1] = interval '24 hours'", "(ARRAY[i > 3, 'f', NULL])::text",
+    "(ARRAY[interval '1 hour', '90 minutes'])::text",
+  ].map(value),
+  "SELECT id, array_position(ARRAY[tm], '16:05') AS v, array_position(ta, 'b') AS w, array_position(ARRAY[tmz], '16:05+02') AS x, array_position('{16:05,17:00}', tm) AS y FROM k",
+  "SELECT id, array_position(ARRAY[u], 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') AS v, array_position(ua, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') AS w, array_position(ARRAY[by], 'A') AS x FROM k",
+  `SELECT id, array_position(ARRAY[jb -> 'small'], '1') AS v, array_position(ARRAY[tm, '17:00'], '17:00', 2) AS w, array_position(ia, '2') AS x, array_position(na, '1.5') AS y FROM k`,
+  "SELECT id, (ARRAY[tm, '17:00'])::text AS v, (ARRAY[tm, '17:00'])[2]::text AS w, (ARRAY['A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', u])[1]::text AS x, (ARRAY[by, 'A'])::text AS y, (ARRAY[tmz, '1:00+01'])::text AS z FROM k",
+  "SELECT id, (ARRAY[[tm, '17:00'], ['1:00', tm]])::text AS v, (ARRAY[tm, NULL, '17:00'])[3] + interval '1 hour' AS w, (ARRAY[bt, '0001'])::text AS x FROM k",
   // jsonb - text, text[] and integer: the member of that name, the strings of an array that
   // equal it, the array element at that place (from the end when negative).
   ...[
@@ -1349,6 +1368,11 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("jsonb_build_object('k', i)::float8"), /cannot cast jsonb object to type double precision/],
   [value("to_jsonb(i)::date"), /cannot cast type jsonb to date/],
   [value("jsonb_build_array(i)::int[]"), /cannot cast type jsonb to/],
+  [value("array_position(ARRAY[i], '7.5')"), /invalid input syntax for type integer/],
+  [value("array_position(ARRAY[d], 'junk')"), /invalid input syntax for type date/],
+  [value("(ARRAY[iv, 'junk'])::text"), /invalid input syntax for type interval/],
+  [value("(ARRAY[flag, 'maybe'])::text"), /invalid input syntax for type boolean/],
+  ["SELECT id, (ARRAY[tm, 'junk'])::text AS v FROM k", /invalid input syntax for type time/],
   // jsonb -: errors of Postgres' own, and the operand types it has no operator for.
   [value("(to_jsonb(n) - 'a')::text"), /cannot delete from scalar/],
   [value("(jsonb_build_object('a', i) - 1)::text"), /cannot delete from object using integer index/],

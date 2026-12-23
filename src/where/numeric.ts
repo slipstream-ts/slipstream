@@ -146,6 +146,15 @@ function overflowsNumeric(coef: bigint, scale: number): boolean {
   return absBig(coef) >> BigInt(bits) !== 0n;
 }
 
+const INT64_RANGE = 1n << 64n;
+
+/** About how many decimal digits `v` has: exact enough for a size limit, and never quadratic. */
+export function approxBigIntDigits(v: bigint): number {
+  if (v < INT64_RANGE && v > -INT64_RANGE) return 20;
+  // Hex digits are read off the limbs in linear time; a hex digit is 1.2041 decimal digits.
+  return Math.ceil(v.toString(16).length * 1.2042);
+}
+
 export class PgNumeric {
   /** 0 = finite, 1 = NaN, 2 = +Infinity, 3 = -Infinity. */
   readonly special: number;
@@ -168,6 +177,15 @@ export class PgNumeric {
     this.coefValue = coef;
     this.scale = scale;
     this.digits = digits;
+  }
+
+  /**
+   * About how many decimal digits the value holds, for size limits. A parsed value is not
+   * converted for it, and a computed one is measured in time linear in its length.
+   */
+  get approxDigits(): number {
+    if (this.digits !== undefined) return this.digits.length;
+    return approxBigIntDigits(this.coefValue ?? 0n);
   }
 
   get coef(): bigint {

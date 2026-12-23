@@ -19,6 +19,7 @@ import {
   type SnapshotProvider,
 } from "../src/index.ts";
 import { LiveSqlValidationError } from "../src/live/pg-ast.ts";
+import { PgNumeric } from "../src/where/numeric.ts";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import {
@@ -28,6 +29,7 @@ import {
   regexTest,
 } from "../src/live/safe-regex.ts";
 import {
+  approxValueBytes,
   chargeBuiltValue,
   chargeEvalSteps,
   DEFAULT_LIVE_EVAL_LIMITS,
@@ -406,6 +408,24 @@ function inMemoryUsers(): SnapshotProvider {
   };
 }
 
+describe("the size of an exact number is the size of its digits", () => {
+  it("counts a decimal that was computed like one that was read", () => {
+    const read = PgNumeric.parse("9".repeat(60_000))!;
+    const computed = read.add(PgNumeric.parse("0")!);
+    assert.ok(approxValueBytes(read) >= 60_000);
+    // A computed decimal holds its digits in one BigInt, not as text.
+    assert.ok(approxValueBytes(computed) >= 60_000, String(approxValueBytes(computed)));
+    assert.ok(approxValueBytes([computed, { a: computed }]) >= 120_000);
+    assert.ok(approxValueBytes(PgNumeric.parse("1.50")!.add(PgNumeric.parse("1")!)) < 64);
+  });
+
+  it("counts a wide integer inside a document by its digits, and an int8 as before", () => {
+    assert.equal(approxValueBytes(9007199254740993n), 16);
+    assert.ok(approxValueBytes(10n ** 50_000n) >= 50_000);
+    assert.ok(approxValueBytes(-(10n ** 50_000n)) >= 50_000);
+  });
+});
+
 describe("one /v1/query request cannot take the server down", () => {
   let server: RunningSlipstreamServer;
 
@@ -511,6 +531,8 @@ describe("one /v1/query request cannot take the server down", () => {
     ["lpad() to 200 million characters", "select length(lpad('', 200000000, 'a')) as n", /lpad\(\) would build/],
     ["string_agg over 100,000 rows", "select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
     ["array_agg over 100,000 rows", "select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
+    ["array_agg of computed 60,000-digit decimals", "select array_agg(n + 0) as s from (select repeat('9', 60000)::numeric as n from generate_series(1, 20) g) q", /array_agg\(\) would build/],
+    ["jsonb_agg of computed 60,000-digit decimals", "select jsonb_agg(n * 1) as s from (select repeat('9', 60000)::numeric as n from generate_series(1, 20) g) q", /jsonb_agg\(\) would build/],
     ["recursive CTE doubling a string", "with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget/],
     ["LIKE with many wildcards over 100,000 rows", `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, /SLIPSTREAM_LIVE_MAX_/],
     ["window over 100,000 rows", "select g, sum(g) over (order by g) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_EVAL_MS/],

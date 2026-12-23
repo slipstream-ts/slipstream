@@ -1358,7 +1358,23 @@ export function evalSqlExpr(
     const elementNodes = node.A_ArrayExpr.elements ?? [];
     const elements = elementNodes.map((e) => evalSqlExpr(e, tuple, ctx));
     // The elements of an array have one type: `ARRAY[1, 0.5]` is a numeric array, and so is
-    // `ARRAY[[1, 2], [3, 0.5]]`.
+    // `ARRAY[[1, 2], [3, 0.5]]`. A quoted element beside a uuid, time or bytea one is a value
+    // of that type: `ARRAY[tm, '17:00']` holds 17:00:00.
+    const printedType = inputFormTypeOf(node, ctx.layout);
+    if (printedType !== undefined && printedType.endsWith("[]")) {
+      return readUntypedAs(elements, node, printedType, ctx.layout);
+    }
+    // The same beside an interval or a boolean element.
+    const siblingType = siblingConstantTypeName(elementNodes, elements, ctx.layout);
+    if (siblingType !== undefined) {
+      for (let i = 0; i < elements.length; i++) {
+        const el: unknown = elements[i];
+        if (typeof el === "string" && isUntypedOperand(elementNodes[i]!, ctx.layout)) {
+          elements[i] = readConstantInput(el, siblingType);
+        }
+      }
+      return elements;
+    }
     let type = staticArrayElementType(node, ctx.layout);
     if (type === undefined) {
       // Not known before the row is read: the widest number among the values, if all are numbers.
@@ -2206,6 +2222,8 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
         result = "other";
       } else if (!expr.lexpr) {
         if ((op === "-" || op === "+") && r !== "unknown") result = r;
+        // `@ x` has the type of `x`, and `@ '1'` is the float8 operator, as `abs('1')` is.
+        else if (op === "@" && (r === "unknown" || isNumberStaticType(r))) result = r === "unknown" ? "float8" : r;
         else if (op === "~" && (r === "int2" || r === "int4" || r === "int8")) result = r;
       } else if (["+", "-", "*", "/", "%", "^"].includes(op)) {
         const l = staticTypeOf(expr.lexpr, layout);
@@ -3501,6 +3519,99 @@ function readUntypedAs(val: unknown, node: Node, typeName: string, layout: RowLa
   return val;
 }
 
+/** The type name of a run-time value, where a constant beside it has to be read as that type. */
+function runtimeConstantTypeName(v: unknown): string | undefined {
+  if (v instanceof SqlTimestamp) return v.kind;
+  if (v instanceof SqlInterval) return "interval";
+  if (typeof v === "boolean") return "bool";
+  if (v instanceof PgNumeric) return "numeric";
+  if (v instanceof SqlFloat) return v.single ? "float4" : "float8";
+  // An int8 that fits a double is held as one: the widest integer type reads every constant
+  // an integer column's own type would.
+  if (typeof v === "bigint" || (typeof v === "number" && Number.isSafeInteger(v))) return "int8";
+  return undefined;
+}
+
+/**
+ * For `ARRAY[iv, '24 hours']`: "interval" or "bool" when the array has a quoted
+ * element and another element of that type, which the quoted one is then read as. The type
+ * is taken from a column or a cast where there is one, and from the value otherwise.
+ */
+function siblingConstantTypeName(nodes: readonly Node[], values: readonly unknown[], layout: RowLayout): string | undefined {
+  let sawUntyped = false;
+  let found: string | undefined;
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]!;
+    if (isUntypedOperand(node, layout)) {
+      if (typeof values[i] === "string") sawUntyped = true;
+      continue;
+    }
+    if (found !== undefined) continue;
+    // Beside a JSON element a quoted one stays text: the jsonb comparisons read it themselves.
+    if (isJsonTypedExpr(node, layout)) return undefined;
+    let declared: string | undefined;
+    if ("ColumnRef" in node && node.ColumnRef) {
+      const fields = node.ColumnRef.fields ?? [];
+      const colName = extractPgString(fields[fields.length - 1]);
+      const qualifier = fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+      const res = colName !== null ? layout.resolve(qualifier, colName) : undefined;
+      if (res && (res.kind === "local" || res.kind === "outer")) declared = res.typeName?.toLowerCase();
+    } else if ("TypeCast" in node && node.TypeCast?.typeName && !node.TypeCast.typeName.arrayBounds?.length) {
+      declared = lastTypeName(node.TypeCast.typeName)?.toLowerCase();
+    }
+    if (declared === "interval") found = "interval";
+    else if (declared === "bool" || declared === "boolean") found = "bool";
+    else if (declared === undefined) {
+      const runtime = runtimeConstantTypeName(values[i]);
+      if (runtime === "interval" || runtime === "bool") found = runtime;
+    }
+  }
+  return sawUntyped ? found : undefined;
+}
+
+/** The name of a number, date or timestamp type the engine worked out for an expression. */
+function typedStaticName(type: StaticType | undefined): string | undefined {
+  return isNumberStaticType(type) || isTemporalStaticType(type) ? (type as string) : undefined;
+}
+
+/**
+ * `array_position(array, value)`: an untyped literal or parameter on one side is read as the
+ * other side's type, as Postgres resolves the pair. The type is taken from the expression
+ * where it says (a uuid, time or bytea column, a cast, a typed array) and from the value
+ * otherwise (dates, timestamps, intervals, booleans, numbers).
+ */
+function readArrayPositionConstants(args: unknown[], rawArgs: readonly Node[], layout: RowLayout): void {
+  const arrayNode = rawArgs[0];
+  const valueNode = rawArgs[1];
+  if (!arrayNode || !valueNode) return;
+  if (typeof args[1] === "string" && isUntypedOperand(valueNode, layout) && Array.isArray(args[0])) {
+    const arrayType = inputFormTypeOf(arrayNode, layout);
+    let elementType = arrayType !== undefined && arrayType.endsWith("[]") ? arrayType.slice(0, -2) : undefined;
+    // `ARRAY[tm, '17:00']`: the quoted elements are of the array's type too.
+    if (arrayType !== undefined && elementType !== undefined) args[0] = readUntypedAs(args[0], arrayNode, arrayType, layout);
+    elementType ??= typedStaticName(staticArrayElementType(arrayNode, layout));
+    if (elementType === undefined && "A_ArrayExpr" in arrayNode && arrayNode.A_ArrayExpr) {
+      const jsonb = (arrayNode.A_ArrayExpr.elements ?? []).some(
+        (el) => isJsonTypedExpr(el, layout) && !isPlainJsonExpr(el, layout)
+      );
+      if (jsonb) elementType = "jsonb";
+    }
+    if (elementType === undefined) {
+      const first = (args[0] as unknown[]).find((el) => el !== null && el !== undefined);
+      elementType = runtimeConstantTypeName(first);
+    }
+    if (elementType !== undefined) args[1] = readConstantInput(args[1], elementType);
+  } else if (typeof args[0] === "string" && isUntypedOperand(arrayNode, layout) && !isUntypedOperand(valueNode, layout)) {
+    const valueType = inputFormTypeOf(valueNode, layout);
+    let elementType = valueType !== undefined && !valueType.endsWith("[]") ? valueType : undefined;
+    elementType ??= typedStaticName(staticTypeOf(valueNode, layout));
+    elementType ??= runtimeConstantTypeName(args[1]) ?? (typeof args[1] === "string" ? "text" : undefined);
+    if (elementType !== undefined && constantInputTypeName(`${elementType}[]`) !== undefined) {
+      args[0] = readConstantInput(args[0], `${elementType}[]`);
+    }
+  }
+}
+
 /**
  * `val` as it is compared with the expression `other`: an untyped literal or parameter
  * beside a uuid, time, timetz, bytea or array expression is read as a value of that type
@@ -4086,6 +4197,9 @@ function evalScalarFuncCall(
     case "num_nulls":
       return args.filter((a) => a === null || a === undefined).length;
     case "array_position": {
+      // The array and the value searched for have one type: a quoted value beside a typed
+      // one is read as that type (`array_position(ARRAY[tm], '16:05')` finds 16:05:00).
+      readArrayPositionConstants(args, rawArgs, ctx.layout);
       if (!Array.isArray(args[0])) return null;
       const elements = args[0] as unknown[];
       if (elements.some((el) => Array.isArray(el))) {
