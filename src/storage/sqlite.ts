@@ -1489,7 +1489,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const threshold =
       meta?.chunkBytesThreshold ?? DEFAULT_CHUNK_BYTES_THRESHOLD;
 
-    const total = this.getEntryCount(handle);
+    // Counted, not taken from `log_count`: a version from before that column may have written
+    // here, and a wrong count would fold entries that `keepTailCount` keeps.
+    const total = this.countEntries(handle);
     const compactCount = total - keepTail;
     if (compactCount <= 1) {
       return { removedEntries: 0, remainingEntries: total };
@@ -1500,12 +1502,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const boundary = this.stmts.selectCompactBoundary.get(
       handle,
       compactCount - 1
-    ) as { seq: number; tx_sort: string; op_offset: number; offset_str: string } | undefined;
-    if (!boundary) {
-      // The stored count was too high (a version that did not keep it wrote here).
-      this.countEntries(handle);
-      return this.compact(handle, options);
-    }
+    ) as { seq: number; tx_sort: string; op_offset: number; offset_str: string };
     const boundTx = boundary.tx_sort;
     const boundOp = Number(boundary.op_offset);
     const boundSeq = Number(boundary.seq);

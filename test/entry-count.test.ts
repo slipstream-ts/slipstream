@@ -73,8 +73,8 @@ describe("log entry count after a restart", () => {
       assert.equal(store.getEntryCount("h"), 5);
       store.appendBatch("h", [entry(6, "update")], [], "6_0");
       assert.equal(store.getEntryCount("h"), 6);
-      const { remainingEntries } = store.compact("h", { keepTailCount: 2 });
       assert.equal(counted(), 0);
+      const { remainingEntries } = store.compact("h", { keepTailCount: 2 });
 
       store = reopen();
       counted = spyOnCounts(store);
@@ -94,16 +94,21 @@ describe("log entry count after a restart", () => {
     });
   });
 
-  it("that is too high is corrected by compaction", () => {
-    withStore((reopen) => {
-      const first = reopen();
-      fill(first);
-      first.getSharedSqliteHandle().db.exec("UPDATE shapes SET log_count = 50");
-      const store = reopen();
-      const { remainingEntries } = store.compact("h", { keepTailCount: 1 });
-      const { db } = store.getSharedSqliteHandle();
-      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shape_log").get()!.n, remainingEntries);
-      assert.equal(store.getShapeStats("h").logEntries, remainingEntries);
+  // Left by a version from before the count was kept, which wrote here after a downgrade.
+  for (const wrong of [0, 3, 6, 50]) {
+    it(`that is wrong (${wrong} for 5) does not change what compaction folds, and is corrected`, () => {
+      withStore((reopen) => {
+        const first = reopen();
+        fill(first);
+        first.getSharedSqliteHandle().db.exec(`UPDATE shapes SET log_count = ${wrong}`);
+        const store = reopen();
+        const { remainingEntries } = store.compact("h", { keepTailCount: 2 });
+        assert.equal(remainingEntries, 3, "one folded entry and the two newest");
+        const { db } = store.getSharedSqliteHandle();
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shape_log").get()!.n, 3);
+        assert.equal(store.getShapeStats("h").logEntries, 3);
+        assert.equal(reopen().getEntryCount("h"), 3);
+      });
     });
-  });
+  }
 });

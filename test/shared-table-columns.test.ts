@@ -8,7 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import type { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+import { ShapeManager } from "../src/engine/shape-manager.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   answerOf,
   catchUp,
@@ -30,12 +31,18 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-/** Freezes everything the store shares, as soon as it is parsed. */
-function freezeShared(store: SqliteShapeLogStore): void {
-  const internals = store as unknown as { parseShared?: (json: string) => unknown };
-  const parse = internals.parseShared?.bind(store);
-  if (!parse) return;
-  internals.parseShared = (json) => deepFreeze(parse(json));
+/** Makes every store freeze what it shares, as soon as it is parsed. Returns the undo. */
+function freezeShared(): () => void {
+  const proto = SqliteShapeLogStore.prototype as unknown as {
+    parseShared(json: string): unknown;
+  };
+  const parse = proto.parseShared;
+  proto.parseShared = function (json) {
+    return deepFreeze(parse.call(this, json));
+  };
+  return () => {
+    proto.parseShared = parse;
+  };
 }
 
 describe("shapes of one table after a restart", () => {
@@ -44,6 +51,7 @@ describe("shapes of one table after a restart", () => {
     const dbFile = path.join(dir, "db.sqlite");
     const clients = SUBSCRIPTIONS.map((s) => newClient(s.name));
     const where = encodeURIComponent("tenant = 'b'");
+    let unfreeze = () => {};
     try {
       const first = await startServer(dbFile, snapshotProvider(() => 0));
       for (const c of clients) await catchUp(first.server.url, c);
@@ -52,17 +60,11 @@ describe("shapes of one table after a restart", () => {
       const other = res.headers.get("electric-handle")!;
       await first.server.stop();
 
+      // Before the start, so that the restored queries hold the frozen objects too.
+      unfreeze = freezeShared();
       const provider = snapshotProvider(() => 0);
       const { server, store } = await startServer(dbFile, provider);
       try {
-        // Startup has read them already; read them again, frozen.
-        const internals = store as unknown as {
-          metaCache: Map<string, unknown>;
-          sharedJson?: Map<string, unknown>;
-        };
-        internals.metaCache.clear();
-        internals.sharedJson?.clear();
-        freezeShared(store);
         const shape = clients[0]!.handle!;
         const a = store.getShapeMeta(shape)!;
         const b = store.getShapeMeta(other)!;
@@ -89,7 +91,33 @@ describe("shapes of one table after a restart", () => {
       } finally {
         await server.stop();
       }
+
+      // A server's restored queries read their relations from their own state. An embedded
+      // `ShapeManager` restores shapes from the shared objects themselves.
+      const embedded = new SqliteShapeLogStore(dbFile);
+      try {
+        const manager = new ShapeManager({ store: embedded, snapshotProvider: provider });
+        const live = manager.liveQueryManager;
+        const inUse = live.relationsInUse();
+        assert.ok(inUse.length >= 2);
+        assert.ok(inUse.every((r) => Object.isFrozen(r.columns)), "restored from the shared columns");
+        live.applyTransaction({
+          xid: 900,
+          lsn: 9000n,
+          commitTimestampUs: 9n,
+          changes: [{
+            kind: "insert",
+            relation: itemsRel,
+            newRow: { id: "90", tenant: "b", val: "1" },
+          }],
+        });
+        assert.ok([...embedded.getAllRowStates(other).values()].some((r) => String(r.id) === "90"));
+        embedded.compact(other);
+      } finally {
+        embedded.close();
+      }
     } finally {
+      unfreeze();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
