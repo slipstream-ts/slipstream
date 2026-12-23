@@ -241,4 +241,28 @@ describe("live SQL gives PostgreSQL's answer", () => {
     const mixed = await evaluator("x IN (1, '2', 3, 4, 5, 6, 7, 8)");
     assert.equal(mixed(2), true);
   });
+
+  it("parses a timestamp constant once, not once per row", async () => {
+    const evaluate = await evaluator(
+      "x > '2024-01-01' AND x < '2025-01-01 00:00:00+00'::timestamptz",
+      "timestamptz"
+    );
+    let parses = 0;
+    const exec = RegExp.prototype.exec;
+    RegExp.prototype.exec = function (text) {
+      if (text === "2024-01-01" || text === "2025-01-01 00:00:00+00") parses++;
+      return exec.call(this, text);
+    };
+    try {
+      for (let k = 0; k < 100; k++) {
+        assert.equal(evaluate(`2024-05-15 10:20:${10 + (k % 50)}+00`), true);
+      }
+    } finally {
+      RegExp.prototype.exec = exec;
+    }
+    assert.ok(parses <= 2, `parsed ${parses} times`);
+    assert.equal(evaluate("2023-12-31 23:59:59+00"), false);
+    assert.equal(evaluate(null), null);
+    assert.throws(await evaluator("x::timestamptz > '2024-01-01'").then((f) => () => f("no")), /invalid input syntax/);
+  });
 });
