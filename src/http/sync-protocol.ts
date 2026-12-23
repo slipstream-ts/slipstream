@@ -179,6 +179,8 @@ export interface SyncStreamSource {
   getLatestOffset(): ShapeLogOffset;
   getSchemaJson(): string;
   getGlobalLastSeenLsnString(): string;
+  /** Every commit up to this position is in the log. Safe to resume from, unlike the above. */
+  getAppliedLsnString(): string;
   readChunkRaw(afterOffset: string, limit: number): ReadRawChunkResult | null;
   waitForChanges(
     afterOffset: string,
@@ -389,7 +391,7 @@ const CONNECTION_ERROR_MESSAGE = new RegExp(
 
 /** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
 const TRANSIENT_CONNECTION_MESSAGE =
-  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
+  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|Snapshot worker pool closed|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
 
 /** The SQLSTATE of a Postgres error, also after crossing the snapshot worker as a plain `Error`. */
 function sqlStateOf(err: Error): string | undefined {
@@ -860,16 +862,17 @@ export function serveLiveSsePlan(opts: {
   } = opts;
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
-    const rawGlobalStr = source.getGlobalLastSeenLsnString();
     const parsed = parseConcreteOffset(offsetStr);
-    const rawGlobal = BigInt(rawGlobalStr);
-    if (!parsed) return rawGlobal.toString(10);
-    // `@electric-sql/client` derives SSE offset from `${global_last_seen_lsn}_0`.
+    // `@electric-sql/client` derives SSE offset from `${global_last_seen_lsn}_0`, so this
+    // must not pass a commit that has not reached the log yet: the client would resume
+    // after it and never get its rows. Only the applied position guarantees that.
+    const applied = BigInt(source.getAppliedLsnString());
+    if (!parsed) return applied.toString(10);
     // When `opOffset > 0`, bump by 1 byte in LSN space so reconnects at `${lsn}_0`
     // are strictly past all operations of `parsed.txOffset`.
     const minNeeded =
       parsed.opOffset > 0 ? parsed.txOffset + 1n : parsed.txOffset;
-    const effective = rawGlobal > minNeeded ? rawGlobal : minNeeded;
+    const effective = applied > minNeeded ? applied : minNeeded;
     return effective.toString(10);
   };
 

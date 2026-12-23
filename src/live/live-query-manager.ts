@@ -25,6 +25,7 @@ import { isStorageWriteError } from "../storage/errors.ts";
 import {
   registerEqualityRoute,
   unregisterEqualityRoute,
+  type IndexedEqualityEntry,
 } from "../engine/table-router.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
 import { getOwn, setOwn } from "../own-keys.ts";
@@ -36,6 +37,7 @@ import {
 import { ShapeValidationError, notSyncableMessage } from "../engine/key.ts";
 import { findShapeSubqueryProblems } from "./shape-subquery-checks.ts";
 import { restoreWhereConstants } from "../where/constants.ts";
+import { canonicalizeUuid } from "../where/pgtypes.ts";
 import {
   compileWhereClause,
   type CompiledWhereFilter,
@@ -354,7 +356,7 @@ interface LiveTableRouter {
   readonly equalityIndex: Map<string, Map<string, Set<LiveQueryInstance>>>;
   /** Every query referencing this table (for `TRUNCATE` and `ALTER TABLE`). */
   readonly all: Set<LiveQueryInstance>;
-  /** Hibernated queries on this table not yet marked dirty (O(1) check on WAL changes). */
+  /** Hibernated queries with operator state on this table, not yet marked dirty. */
   readonly cleanHibernated: Set<LiveQueryInstance>;
 }
 
@@ -1128,7 +1130,7 @@ export class LiveQueryManager {
   private readonly tableRouters = new Map<string, LiveTableRouter>();
   private readonly instanceTableEqBinding = new Map<
     string,
-    Map<string, { col: string; valKey: string }>
+    Map<string, IndexedEqualityEntry>
   >();
   /** Cross-query shared parameter-free right-hand equijoin B-trees (`sharedHandle -> entry`). */
   private readonly activeSharedJoins = new Map<string, SharedRightJoinEntry>();
@@ -1415,7 +1417,9 @@ export class LiveQueryManager {
    */
   public async ensureRehydrated(): Promise<void> {
     if (!this.rehydratedPromise) {
-      this.rehydratedPromise = this.rehydratePersistedQueries().catch((err) => {
+      this.rehydratedPromise = this.rehydratePersistedQueries().then(
+        () => this.sweepOrphanedIvmState()
+      ).catch((err) => {
         this.rehydratedPromise = null;
         throw err;
       });
@@ -1525,6 +1529,15 @@ export class LiveQueryManager {
   public getGlobalLastSeenLsn(): bigint {
     const storeLsn = this.store.getLastAppliedLsn();
     return storeLsn > this.globalLastSeenLsn ? storeLsn : this.globalLastSeenLsn;
+  }
+
+  /**
+   * The position up to which every commit is in the stored logs. `getGlobalLastSeenLsn`
+   * can be ahead of it: a new shape's snapshot raises that one to the snapshot's LSN
+   * while commits before it are still to be applied to the other shapes.
+   */
+  public getAppliedLsn(): bigint {
+    return this.store.getLastAppliedLsn();
   }
 
   public getByHandle(handle: string): LiveQueryInstance | undefined {
@@ -2204,11 +2217,13 @@ export class LiveQueryManager {
       const route = (inst: LiveQueryInstance, change: WalChange) => {
         affected.add(inst);
         if (!slices || inst.getExecutionMode() !== "stateless" || inst.isHibernated()) return;
+        const changes = slices.get(inst);
+        // An update can move a row between two values of the same query.
+        if (changes?.at(-1) === change) return;
         if (--remaining < 0) {
           slices = undefined;
           return;
         }
-        const changes = slices.get(inst);
         if (changes) changes.push(change);
         else slices.set(inst, [change]);
       };
@@ -2627,6 +2642,40 @@ export class LiveQueryManager {
   }
 
   /**
+   * `relations` (objects the live queries' fences hold) were changed in place by
+   * `SchemaWatcher`: save them with every query built on them, for the next start to
+   * compare. Shared joins too: a later query on one takes its relation from there. Returns
+   * false on a storage failure, for the watcher to try again.
+   */
+  public saveRelations(relations: Iterable<RelationInfo>): boolean {
+    const changed = new Set(relations);
+    const save = () => {
+      for (const inst of this.byHandle.values()) {
+        if (inst.isInvalidated()) continue;
+        for (const rel of new Set(inst.getTableRelations())) {
+          if (changed.has(rel)) inst.saveRelation(rel);
+        }
+      }
+      for (const { relation, sharedHandle } of this.activeSharedJoins.values()) {
+        const saved = changed.has(relation) && this.ivmStore.getQueryState(sharedHandle);
+        if (!saved) continue;
+        this.ivmStore.saveQueryState({
+          ...saved,
+          fences: saved.fences.map((f) => ({ ...f, relation })),
+        });
+      }
+    };
+    try {
+      const saveAll = () => this.ivmStore.runInTransaction(save);
+      if (this.store.transaction) this.store.transaction(saveAll);
+      else saveAll();
+      return true;
+    } catch {
+      return false; // Replication reports storage failures.
+    }
+  }
+
+  /**
    * Invalidates the live queries built on one of `relations` (the objects `relationsInUse`
    * gave out, compared by identity) because the table no longer looks like that
    * (`SchemaWatcher`). Queries on the same table built after the change hold another
@@ -2644,6 +2693,22 @@ export class LiveQueryManager {
         inst,
         new Error(`Schema changed on referenced table "${rel.schema}.${rel.table}"`)
       );
+    }
+    // Forget the old form, or replacements would be built on it and dropped again on every
+    // check until the next write to the table describes it anew. A query that stays holds
+    // the current form: keep that one, which a replay after a crash needs as the table's
+    // form from before it (`ReplayRelationGuard`).
+    const current = new Map(this.relationsInUse().map((r) => [r.oid, r]));
+    for (const { oid, schema, table } of stale) {
+      const name = `${schema}.${table}`;
+      // The name may belong to another table by now.
+      if (this.knownRelationsByName.get(name)?.oid === oid) this.knownRelationsByName.delete(name);
+      this.knownRelations.delete(oid);
+      const keep = current.get(oid);
+      if (keep) {
+        this.knownRelations.set(oid, keep);
+        this.knownRelationsByName.set(`${keep.schema}.${keep.table}`, keep);
+      }
     }
   }
 
@@ -2799,6 +2864,9 @@ export class LiveQueryManager {
   }
 
   private addToCleanHibernated(inst: LiveQueryInstance): void {
+    // A stateless query stays in its router while it sleeps, so only a commit routed to it
+    // marks it dirty. Marking it for any write to the table would cost it a new snapshot.
+    if (inst.getExecutionMode() === "stateless") return;
     if (!inst.isHibernated() || inst.isDirtyWhileHibernated()) return;
     for (const qt of inst.baseTables) {
       const router = this.tableRouters.get(`${qt.schema}.${qt.table}`);
@@ -4541,7 +4609,10 @@ export class LiveQueryManager {
       const entry: SharedRightJoinEntry = {
         sharedHandle: desc.sharedHandle,
         tableKey: tKey,
-        relation: f.relation,
+        // The query's own object, as when both are new: `SchemaWatcher` compares and
+        // numbers the relations queries hold, and must reach this one with them.
+        relation:
+          inst.getTableRelations().find((r) => `${r.schema}.${r.table}` === tKey) ?? f.relation,
         snapshotLsn: f.snapshotLsn,
         pgSnapshot: f.pgSnapshot,
         lastAppliedLsn:
@@ -4560,6 +4631,9 @@ export class LiveQueryManager {
     }
 
     for (const entry of restoredEntries) {
+      // One object for the join and every query on it, as when they are new: the join must
+      // not be left with a copy that no query holds once the first of them is gone.
+      inst.adoptRelation(entry.tableKey, entry.relation);
       this.bindHandleToSharedJoin(inst.handle, entry);
     }
     return true;
@@ -4744,9 +4818,22 @@ export class LiveQueryManager {
         const rawOld = change.oldRow ?? change.keyRow;
         let resolvedOld: RowData | null = null;
         let oldPassedGate = false;
+        // As in `LiveQueryInstance`: a complete old row says which row is meant, where the
+        // stored one can be another that holds the key for the moment.
+        let needsToast = false;
+        for (const col of change.unchangedToastColumns) {
+          if (
+            !change.oldRow ||
+            getOwn(change.oldRow, col) === undefined ||
+            getOwn(change.newRow, col) === undefined
+          ) {
+            needsToast = true;
+            break;
+          }
+        }
 
         if (rawOld) {
-          if (change.oldRow && change.unchangedToastColumns.size === 0) {
+          if (change.oldRow && !needsToast) {
             resolvedOld = getCoercedOldRow(change, entry.relation, cCache)!;
             oldPassedGate = !entry.rowGate || entry.rowGate(resolvedOld);
           } else {
@@ -4758,7 +4845,7 @@ export class LiveQueryManager {
         }
 
         let coercedNew: RowData;
-        if (change.unchangedToastColumns.size > 0 && resolvedOld) {
+        if (needsToast && resolvedOld) {
           const mergedRawNew: RowData = { ...change.newRow };
           for (const toastCol of change.unchangedToastColumns) {
             if (getOwn(mergedRawNew, toastCol) === undefined) {
@@ -4883,10 +4970,7 @@ export class LiveQueryManager {
 
     const sharedTables = inst.getSharedRightTables();
     const pushdowns = this.pushdownsByHandle.get(inst.handle);
-    const eqBindingsForHandle = new Map<
-      string,
-      { col: string; valKey: string }
-    >();
+    const eqBindingsForHandle = new Map<string, IndexedEqualityEntry>();
 
     for (const qt of inst.baseTables) {
       const tKey = `${qt.schema}.${qt.table}`;
@@ -4912,38 +4996,38 @@ export class LiveQueryManager {
 
       const rel = this.knownRelationsByName.get(tKey);
       const push = pushdowns?.get(tKey);
-      const hasCanonicalizedWhereConstants = Boolean(
-        inst.getShapeDefinition()?.whereConstants &&
-          Object.keys(inst.getShapeDefinition()!.whereConstants!).length > 0
-      );
-      const candidates: Array<[string, string]> = [];
+      // A plain shape routes by its own filter, which holds the constants as Postgres prints
+      // them and is there after a restart too. Everything else routes by its pushdowns.
+      const filter = inst.shapeConfig?.whereFilter;
+      const equalities: Iterable<readonly [string, readonly unknown[]]> = !rel
+        ? []
+        : filter
+          ? filter.extractStaticRoutes(rel)
+          : (push?.equalityCandidates ?? []).map(c => [c.column, [c.rawValue]] as const);
+      const candidates: Array<[string, string[]]> = [];
 
-      if (
-        !hasCanonicalizedWhereConstants &&
-        rel &&
-        push &&
-        push.equalityCandidates.length > 0
-      ) {
-        for (const cand of push.equalityCandidates) {
-          const colInfo = rel.columns[findColumnIndex(rel.columns, cand.column)];
-          if (!colInfo || (colInfo.dimensions ?? 0) > 0) continue;
-          const tName = colInfo.typeName.toLowerCase();
-          if (!EXACT_EQUALITY_PARTITION_TYPES.has(tName)) continue;
-
-          const coercedVal = coerceTypedValue(cand.rawValue, colInfo.typeName, 0);
-          if (coercedVal === null || coercedVal === undefined) continue;
-          if (typeof coercedVal === "number" && !Number.isFinite(coercedVal)) {
-            continue;
-          }
+      for (const [column, rawValues] of equalities) {
+        const colInfo = rel!.columns[findColumnIndex(rel!.columns, column)];
+        if (!colInfo || (colInfo.dimensions ?? 0) > 0) continue;
+        const tName = colInfo.typeName.toLowerCase();
+        if (!EXACT_EQUALITY_PARTITION_TYPES.has(tName)) continue;
+        const keys: string[] = [];
+        for (const rawValue of rawValues) {
+          // Rows hold a uuid in one spelling, a query may use another.
+          const value = tName === "uuid" ? canonicalizeUuid(String(rawValue)) : rawValue;
+          const coercedVal = coerceTypedValue(value, colInfo.typeName, 0);
+          if (coercedVal === null || coercedVal === undefined) break;
+          if (typeof coercedVal === "number" && !Number.isFinite(coercedVal)) break;
           if (
             (tName === "int2" || tName === "int4" || tName === "oid") &&
             typeof coercedVal === "number" &&
             !Number.isInteger(coercedVal)
           ) {
-            continue;
+            break;
           }
-          candidates.push([colInfo.name, canonicalValueKey(coercedVal)]);
+          keys.push(canonicalValueKey(coercedVal));
         }
+        if (keys.length === rawValues.length) candidates.push([colInfo.name, keys]);
       }
 
       const indexed = registerEqualityRoute(
@@ -4952,7 +5036,7 @@ export class LiveQueryManager {
         inst
       );
       if (indexed) {
-        eqBindingsForHandle.set(tKey, { col: indexed.col, valKey: indexed.val });
+        eqBindingsForHandle.set(tKey, indexed);
       } else {
         router.unpartitioned.add(inst);
       }
@@ -4985,11 +5069,7 @@ export class LiveQueryManager {
 
       const binding = eqBindings?.get(tKey);
       if (binding) {
-        unregisterEqualityRoute(
-          router.equalityIndex,
-          { col: binding.col, val: binding.valKey },
-          inst
-        );
+        unregisterEqualityRoute(router.equalityIndex, binding, inst);
       }
 
       if (router.all.size === 0) {
@@ -5169,6 +5249,38 @@ export class LiveQueryManager {
     const primary = await lookup(def.schema, def.table);
     if (!primary) return [];
     return findShapeSubqueryProblems(filter.ast, primary, def.schema, lookup);
+  }
+
+  /**
+   * Deletes operator rows that no query owns. A query's rows are committed batch by batch
+   * while its snapshot loads, before its shape is stored, so a crash in between leaves rows
+   * that nothing refers to, and each crash more of them.
+   *
+   * Runs once, at the end of rehydration: the stored queries and their shared joins are
+   * registered by then, and new queries wait for rehydration, so none is loading yet.
+   */
+  private async sweepOrphanedIvmState(): Promise<void> {
+    if (this.closed || this.ivmStore.isClosed() || !this.ivmStore.isPersistentDisk()) return;
+    const stored = new Set(this.store.listHandles());
+    for (const handle of this.ivmStore.listStoredHandles()) {
+      if (
+        stored.has(handle) ||
+        this.byHandle.has(handle) ||
+        this.activeSharedJoins.has(handle) ||
+        this.inflightSharedJoinInits.has(handle)
+      ) {
+        continue;
+      }
+      try {
+        this.ivmStore.deleteQueryAll(handle);
+      } catch (err) {
+        // No room to delete. The rows do no harm but take space: the next start tries again.
+        if (isStorageWriteError(err)) return;
+        throw err;
+      }
+      await yieldToEventLoop();
+      if (this.closed || this.ivmStore.isClosed()) return;
+    }
   }
 
   private async rehydratePersistedQueries(): Promise<void> {

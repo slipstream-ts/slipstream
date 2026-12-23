@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { compileCacheEnv, saveCompileCache } from "./compile-cache.ts";
 import { ensureLiftoffOnly } from "./liftoff.ts";
 import type { SlipstreamTlsConfig } from "./http/server.ts";
 import {
@@ -31,14 +32,26 @@ function isWritableDir(dir: string): boolean {
   }
 }
 
+function resolveStorageDir(): string {
+  return (
+    process.env.SLIPSTREAM_STORAGE_DIR ??
+    process.env.RAILWAY_VOLUME_MOUNT_PATH ??
+    (isWritableDir("/data") ? "/data" : "./data")
+  );
+}
+
+/** The directory that already holds synced rows, if they are kept on disk. */
+function compileCacheParent(): string | undefined {
+  const file = process.env.SQLITE_PATH;
+  if (!file) return path.dirname(resolveSqlitePath());
+  return file === ":memory:" || file.startsWith("file:") ? undefined : path.dirname(path.resolve(file));
+}
+
 function resolveSqlitePath(): string {
   if (process.env.SQLITE_PATH) {
     return process.env.SQLITE_PATH;
   }
-  const storageDir =
-    process.env.SLIPSTREAM_STORAGE_DIR ??
-    process.env.RAILWAY_VOLUME_MOUNT_PATH ??
-    (isWritableDir("/data") ? "/data" : "./data");
+  const storageDir = resolveStorageDir();
   mkdirSync(storageDir, { recursive: true, mode: 0o700 });
   return path.join(storageDir, "shapes.sqlite");
 }
@@ -64,6 +77,14 @@ export function resolveTlsConfig(options: {
   const argv = options.argv ?? process.argv.slice(2);
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
+
+  // `--tls-cert="$CERT"` with the variable unset must not start the server without TLS.
+  for (const flag of ["--tls-cert", "--tls-key"]) {
+    const given = argv.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
+    if (given && !readCliFlagValue(argv, flag)?.trim()) {
+      throw new Error(`${flag} needs the path of a PEM file, but its value is empty.`);
+    }
+  }
 
   const certPathArg =
     readCliFlagValue(argv, "--tls-cert") ?? env.SLIPSTREAM_TLS_CERT?.trim();
@@ -140,7 +161,9 @@ async function main(): Promise<void> {
   }
 
   // Re-executes this process with `--liftoff-only` unless it already has it (issue #71).
-  ensureLiftoffOnly();
+  ensureLiftoffOnly(undefined, () =>
+    process.env.DATABASE_URL ? compileCacheEnv(compileCacheParent()) : {}
+  );
 
   // Loaded only after the re-exec above, so that the server's module graph loads once.
   const { discoverConfigFilePath, loadSlipstreamConfigFile } = await import("./http/auth.ts");
@@ -306,6 +329,8 @@ async function main(): Promise<void> {
 
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
+  saveCompileCache();
 }
 
 const runMain = () => {
