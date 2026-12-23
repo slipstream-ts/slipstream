@@ -4,6 +4,11 @@ import type { DatabaseSync } from "node:sqlite";
 const SLICE_PAGES = 256;
 const START_DELAY_MS = 1_000;
 const SLICE_INTERVAL_MS = 50;
+/**
+ * Slices between checkpoints. A slice only writes to the WAL, and the file gets shorter at a
+ * checkpoint, so waiting for the automatic one would first take 16 MB more of a full disk.
+ */
+const CHECKPOINT_SLICES = 4;
 /** Free space below these is kept: later writes reuse it without growing the file again. */
 const START_ABOVE_BYTES = 16 * 1024 * 1024;
 const STOP_AT_BYTES = 8 * 1024 * 1024;
@@ -18,7 +23,8 @@ export class IdleVacuum {
   private readonly db: DatabaseSync;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
-  private shrunk = false;
+  /** Slices whose pages the file does not reflect yet. */
+  private uncheckpointed = 0;
   private closed = false;
 
   constructor(db: DatabaseSync) {
@@ -45,19 +51,28 @@ export class IdleVacuum {
       this.timer = null;
       if (this.closed || !this.db.isOpen) return;
       try {
-        if (this.slice()) this.arm(SLICE_INTERVAL_MS);
-        else if (this.shrunk) {
-          // The file itself gets shorter only at a checkpoint, and an idle server may not
-          // write enough for the next automatic one.
-          this.shrunk = false;
-          this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
-        }
+        const more = this.slice();
+        if (this.uncheckpointed >= (more ? CHECKPOINT_SLICES : 1)) this.checkpoint();
+        if (more) this.arm(SLICE_INTERVAL_MS);
       } catch {
-        // No room or an I/O error: wait until something is freed again.
+        // No room or an I/O error: wait until something is freed again. What was freed so far
+        // is still in the WAL, and copying it into the file needs no new space.
         this.running = false;
+        try {
+          if (this.uncheckpointed > 0) this.checkpoint();
+        } catch {
+          // The next run or automatic checkpoint does it.
+        }
       }
     }, delayMs);
     this.timer.unref?.();
+  }
+
+  private checkpoint(): void {
+    if (this.db.isTransaction) return;
+    const row = this.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as { busy: number };
+    // Busy: another process reads the file. The next checkpoint covers these pages too.
+    if (Number(row.busy) === 0) this.uncheckpointed = 0;
   }
 
   /** Frees one slice. Returns whether to come back for another. */
@@ -73,7 +88,7 @@ export class IdleVacuum {
     if (!this.running) return false;
     this.db.exec(`PRAGMA incremental_vacuum(${SLICE_PAGES});`);
     this.running = this.pragma("freelist_count") < free;
-    this.shrunk ||= this.running;
+    if (this.running) this.uncheckpointed++;
     return this.running;
   }
 

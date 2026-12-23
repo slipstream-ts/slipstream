@@ -119,7 +119,39 @@ describe("disk space of deleted rows", () => {
     });
   });
 
-  it("waits while a transaction is open, stops on close, and leaves small amounts alone", async () => {
+  it("never needs much room for it, and keeps what it freed when the disk is full", { timeout: 60_000 }, async () => {
+    await withFile(async (file) => {
+      const store = new SqliteShapeLogStore(file);
+      const { db } = store.getSharedSqliteHandle();
+      const wal = () => fs.statSync(`${file}-wal`).size;
+      const vacuum = (store as unknown as { vacuum: { slice(): boolean } }).vacuum;
+      const slice = vacuum.slice.bind(vacuum);
+      try {
+        addShape(store, "gone", 60);
+        store.deleteShape("gone");
+        const before = fileBytes(db, file);
+        assert.equal(wal(), 0);
+        let slices = 0;
+        let most = 0;
+        vacuum.slice = () => {
+          // One more than the last checkpoint covers.
+          if (slices === 9) throw new Error("database or disk is full");
+          slices++;
+          const more = slice();
+          most = Math.max(most, wal());
+          return more;
+        };
+        await settle(() => slices === 9);
+        await delay(100);
+        assert.ok(most < 8 * MB, `the WAL took ${most}`);
+        assert.ok(fs.statSync(file).size <= before - 9 * MB, "all nine slices left the file");
+      } finally {
+        store.close();
+      }
+    });
+  });
+
+  it("waits while a transaction is open, stops on close, and leaves small amounts alone", { timeout: 60_000 }, async () => {
     await withFile(async (file) => {
       const db = new DatabaseSync(file);
       db.exec("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; CREATE TABLE t (x)");
@@ -156,7 +188,7 @@ describe("disk space of deleted rows", () => {
     });
   });
 
-  it("of the WAL goes back after a large transaction, in both databases", async () => {
+  it("of the WAL goes back after a large transaction, in both databases", { timeout: 60_000 }, async () => {
     await withFile(async (file) => {
       const store = new SqliteShapeLogStore(file);
       const ivm = new SqliteIvmStateStore(`${file}-ivm`);

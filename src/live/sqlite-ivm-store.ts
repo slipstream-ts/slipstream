@@ -1618,6 +1618,7 @@ export class SqliteIvmStateStore {
 
   public clearBaseRowsForTable(handle: string, tableKey: string): void {
     this.stmts.clearBaseRowsForTable.run(handle, tableKey);
+    this.scheduleVacuum();
   }
 
   public drainTableBaseRowsForTruncate(
@@ -1629,6 +1630,7 @@ export class SqliteIvmStateStore {
       mult: number;
     }>;
     this.stmts.clearBaseRowsForTable.run(handle, tableKey);
+    this.scheduleVacuum();
     const retractions: Array<[RowData, number]> = [];
     for (const r of rows) {
       if (r.mult > 0) {
