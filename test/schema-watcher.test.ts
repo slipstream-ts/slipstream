@@ -106,6 +106,29 @@ describe("compareWithCatalog", () => {
     assert.equal(compareWithCatalog(rel(3), cat()), null);
   });
 
+  it("numbers columns that relations share for each of them, without changing the shared ones", async () => {
+    const first = rel(base);
+    const second = { ...rel(base), columns: first.columns };
+    const shared = first.columns;
+    const catalog = cat(base);
+    catalog.columns.forEach((c, i) => (c.attnum = i + 1));
+    const saved: RelationInfo[] = [];
+    const watcher = new SchemaWatcher({
+      readCatalog: async () => new Map([[4242, catalog]]),
+      relationsInUse: () => [first, second],
+      onStale: () => assert.fail("nothing is stale"),
+      onColumnsNumbered: (relations) => saved.push(...relations),
+      intervalMs: 0,
+    });
+    await watcher.check();
+    assert.deepEqual(saved, [first, second]);
+    assert.deepEqual(first.columns.map((c) => c.attnum), [1, 2, 3]);
+    assert.equal(second.columns, first.columns, "still shared");
+    assert.ok(shared.every((c) => c.attnum === undefined));
+    await watcher.check();
+    assert.equal(saved.length, 2, "saved once");
+  });
+
   it("parses the catalog query's rows", () => {
     const parsed = parseCatalogRows([
       { oid: "16400", schema_name: "s", rel_name: "t", columns: '[["id", 23, -1], ["v", 1043, 24]]' },
