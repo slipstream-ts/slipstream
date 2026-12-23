@@ -1715,6 +1715,9 @@ const SUITES: Record<string, Suite> = {
   },
 };
 
+/** For each test that waits for the comparison of a whole suite with Postgres. */
+const COMPARISON_TIMEOUT_MS = 120_000;
+
 for (const [title, suite] of Object.entries(SUITES)) {
   describe(`live SQL answers are Postgres' answers in ${title}`, { skip: !pgAvailable }, () => {
     const tag = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
@@ -1787,7 +1790,15 @@ for (const [title, suite] of Object.entries(SUITES)) {
         publicationName: `ets_lsv_pub_${tag}`,
         livePollTimeoutMs: 300,
       });
+    });
 
+    // Asking every query, and again after the changes, takes longer than the 5 s Bun gives a
+    // hook (it has no option to give one more), so the tests below start it and wait for it.
+    let comparing: Promise<void> | undefined;
+    const compared = () => (comparing ??= compareAll());
+
+    async function compareAll(): Promise<void> {
+      if (unavailable) return;
       const all = [...suite.answered, ...suite.refused.map(([sql]) => sql)];
       for (const sql of all) answers.set(sql, { status: 0, body: "", handle: "", offset: "-1", rows: new Map() });
       await pullAll(all);
@@ -1798,7 +1809,7 @@ for (const [title, suite] of Object.entries(SUITES)) {
       await compare("first answer", suite.answered);
 
       // New rows, changed rows and a deleted row: everything now arrives through replication.
-      await admin.query(CHANGES);
+      await admin!.query(CHANGES);
       const open = suite.answered.filter((sql) => answers.get(sql)!.status === 200);
       let differing = open;
       for (const deadline = Date.now() + 20_000; differing.length > 0 && Date.now() < deadline; ) {
@@ -1806,23 +1817,28 @@ for (const [title, suite] of Object.entries(SUITES)) {
         await pullAll(differing);
         differing = await compare("after changes", differing);
       }
-    });
+    }
 
     after(async () => {
+      // A comparison that is still going must not outlive the server it asks.
+      await comparing?.catch(() => {});
       await electric?.stop().catch(() => {});
       await admin?.close().catch(() => {});
       await owner?.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`).catch(() => {});
       await owner?.close().catch(() => {});
     });
 
-    it(`answers ${suite.answered.length} queries exactly as Postgres does, before and after changes`, (t) => {
+    it(`answers ${suite.answered.length} queries exactly as Postgres does, before and after changes`, { timeout: COMPARISON_TIMEOUT_MS }, async (t) => {
       if (unavailable) return t.skip(unavailable);
+      await compared();
       const report = [...problems].map(([sql, lines]) => `${sql}\n    ${lines.join("\n    ")}`);
       assert.deepEqual(report, [], `${report.length} of ${suite.answered.length} queries differ from Postgres`);
     });
 
-    it("infers numeric types for untyped parameters in common branches", async (t) => {
+    it("infers numeric types for untyped parameters in common branches", { timeout: COMPARISON_TIMEOUT_MS }, async (t) => {
       if (unavailable) return t.skip(unavailable);
+      // After the comparison: its changes to the rows are part of what this one reads.
+      await compared();
       const sql = `SELECT id, coalesce($1, 0.5) / 2 AS v,
         (CASE WHEN id IS NOT NULL THEN $2 ELSE 0.5 END) / 2 AS w,
         greatest(0.5, $3) / 2 AS g FROM t`;
@@ -1835,8 +1851,9 @@ for (const [title, suite] of Object.entries(SUITES)) {
       assert.deepEqual(sorted([...answer.rows.values()].map(canonicalRow)), sorted(expected.map(canonicalRow)));
     });
 
-    it(`refuses ${suite.refused.length} queries it cannot answer as Postgres would with a 400`, (t) => {
+    it(`refuses ${suite.refused.length} queries it cannot answer as Postgres would with a 400`, { timeout: COMPARISON_TIMEOUT_MS }, async (t) => {
       if (unavailable) return t.skip(unavailable);
+      await compared();
       const wrong: string[] = [];
       for (const [sql, message] of suite.refused) {
         const answer = answers.get(sql)!;
