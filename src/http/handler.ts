@@ -445,7 +445,6 @@ export function createSlipstreamCoreHandler(
           JSON.stringify({
             level: "error",
             msg: "auth shape hook threw an exception",
-            error: err instanceof Error ? err.message : String(err),
           })
         );
         return jsonErrorPlan(
