@@ -145,7 +145,7 @@ describe("shapes with a column list", { skip: pgAvailable ? false : "needs a liv
       );
     }
     await admin.query(`ALTER TABLE "${tables.full}" REPLICA IDENTITY FULL`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     for (const shape of shapes) {
       await shape.follower.catchUp();

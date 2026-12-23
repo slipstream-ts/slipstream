@@ -255,7 +255,7 @@ describe("live queries: query structures give the rows Postgres gives", { skip: 
     );
     await admin.query(`CREATE TABLE "${copy}" (LIKE "${child}" INCLUDING ALL)`);
     await admin.query(`INSERT INTO "${copy}" SELECT * FROM "${child}"`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const followers: ShapeMirror[] = [];
     for (const [k, [sql]] of QUERIES.entries()) {

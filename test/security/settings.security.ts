@@ -7,7 +7,7 @@
  * listener.security.ts. This file covers the rest: the numbers (cache ages, chunk size,
  * worker and memory sizes, the port) and the names of the two objects the server keeps
  * in the customer's Postgres (its replication slot and its publication, named after
- * `ELECTRIC_REPLICATION_STREAM_ID` or set directly).
+ * `SLIPSTREAM_REPLICATION_STREAM_ID` or set directly).
  *
  * What must hold for a value the server cannot work with:
  *
@@ -25,8 +25,6 @@
  *
  * Every valid value is checked too: the server runs, a client syncs 300 rows and gets a
  * later write, and the setting has the effect it is documented to have.
- *
- * Known gaps are marked with their issue and fail under SECURITY_STRICT=1.
  */
 
 import assert from "node:assert/strict";
@@ -38,7 +36,6 @@ import {
   StartupTimeout,
   TargetServer,
   brief,
-  knownGap,
   messagesOf,
   openAdmin,
   qs,
@@ -49,12 +46,6 @@ import {
 } from "./harness.ts";
 
 const runnable = await probeLivePostgres();
-
-const ISSUE = "(#145)";
-const NUMBER_GAP = `a number the server cannot use is passed on instead of being refused at startup ${ISSUE}`;
-const NAME_GAP = `a slot name Postgres does not accept leaves the server running and never healthy ${ISSUE}`;
-const CUT_GAP = `a name longer than 63 bytes is cut by Postgres and used that way ${ISSUE}`;
-const SHARED_GAP = `two deployments whose long names start the same share one slot or one publication ${ISSUE}`;
 
 const BASE_ROWS = 300;
 const START_TIMEOUT_MS = 6_000;
@@ -150,7 +141,6 @@ interface Case {
   names: string;
   /** A further check on a server that runs. Returns what is wrong, if anything. */
   check?: (played: Played, tag: string) => string | undefined;
-  gap?: string;
 }
 
 const one = (name: string, value: string): ((tag: string) => Record<string, string>) => () => ({ [name]: value });
@@ -170,35 +160,35 @@ const cases: Case[] = [];
 
 cases.push(
   {
-    label: "ELECTRIC_CACHE_MAX_AGE=30 is what later responses carry",
-    env: one("ELECTRIC_CACHE_MAX_AGE", "30"),
+    label: "SLIPSTREAM_CACHE_MAX_AGE=30 is what later responses carry",
+    env: one("SLIPSTREAM_CACHE_MAX_AGE", "30"),
     expect: "works",
-    names: "ELECTRIC_CACHE_MAX_AGE",
+    names: "SLIPSTREAM_CACHE_MAX_AGE",
     check: (p) => validCacheHeaders(p) ?? (p.laterCacheControl.some((cc) => /(^|[ ,])max-age=30(,|$)/.test(cc)) ? undefined : `no response carried max-age=30: ${JSON.stringify(p.laterCacheControl)}`),
   },
   {
-    label: "ELECTRIC_CACHE_STALE_AGE=120 is what later responses carry",
-    env: one("ELECTRIC_CACHE_STALE_AGE", "120"),
+    label: "SLIPSTREAM_CACHE_STALE_AGE=120 is what later responses carry",
+    env: one("SLIPSTREAM_CACHE_STALE_AGE", "120"),
     expect: "works",
-    names: "ELECTRIC_CACHE_STALE_AGE",
+    names: "SLIPSTREAM_CACHE_STALE_AGE",
     check: (p) => validCacheHeaders(p) ?? (p.laterCacheControl.some((cc) => /stale-while-revalidate=120(,|$)/.test(cc)) ? undefined : `no response carried stale-while-revalidate=120: ${JSON.stringify(p.laterCacheControl)}`),
   },
   {
-    label: "ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD=4000 splits the first sync into chunks",
-    env: one("ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD", "4000"),
+    label: "SLIPSTREAM_SHAPE_CHUNK_BYTES_THRESHOLD=4000 splits the first sync into chunks",
+    env: one("SLIPSTREAM_SHAPE_CHUNK_BYTES_THRESHOLD", "4000"),
     expect: "works",
-    names: "ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD",
+    names: "SLIPSTREAM_SHAPE_CHUNK_BYTES_THRESHOLD",
     check: (p) => (p.firstSyncRequests >= 5 && p.firstSyncRequests <= 150 ? undefined : `the first sync of about 70 kB took ${p.firstSyncRequests} requests`),
   },
-  { label: "ELECTRIC_SNAPSHOT_WORKERS=0", env: one("ELECTRIC_SNAPSHOT_WORKERS", "0"), expect: "works", names: "ELECTRIC_SNAPSHOT_WORKERS" },
-  { label: "ELECTRIC_SNAPSHOT_WORKERS=2", env: one("ELECTRIC_SNAPSHOT_WORKERS", "2"), expect: "works", names: "ELECTRIC_SNAPSHOT_WORKERS" },
-  { label: "ELECTRIC_SQLITE_CACHE_MB=8", env: one("ELECTRIC_SQLITE_CACHE_MB", "8"), expect: "works", names: "ELECTRIC_SQLITE_CACHE_MB" },
-  { label: "ELECTRIC_SQLITE_MMAP_MB=0", env: one("ELECTRIC_SQLITE_MMAP_MB", "0"), expect: "works", names: "ELECTRIC_SQLITE_MMAP_MB" },
+  { label: "SLIPSTREAM_SNAPSHOT_WORKERS=0", env: one("SLIPSTREAM_SNAPSHOT_WORKERS", "0"), expect: "works", names: "SLIPSTREAM_SNAPSHOT_WORKERS" },
+  { label: "SLIPSTREAM_SNAPSHOT_WORKERS=2", env: one("SLIPSTREAM_SNAPSHOT_WORKERS", "2"), expect: "works", names: "SLIPSTREAM_SNAPSHOT_WORKERS" },
+  { label: "SLIPSTREAM_SQLITE_CACHE_MB=8", env: one("SLIPSTREAM_SQLITE_CACHE_MB", "8"), expect: "works", names: "SLIPSTREAM_SQLITE_CACHE_MB" },
+  { label: "SLIPSTREAM_SQLITE_MMAP_MB=0", env: one("SLIPSTREAM_SQLITE_MMAP_MB", "0"), expect: "works", names: "SLIPSTREAM_SQLITE_MMAP_MB" },
   {
-    label: "ELECTRIC_SHUTDOWN_TIMEOUT_MS=5000 with ELECTRIC_SQLITE_LOCK_TIMEOUT_MS=1000",
-    env: () => ({ ELECTRIC_SHUTDOWN_TIMEOUT_MS: "5000", ELECTRIC_SQLITE_LOCK_TIMEOUT_MS: "1000" }),
+    label: "SLIPSTREAM_SHUTDOWN_TIMEOUT_MS=5000 with SLIPSTREAM_SQLITE_LOCK_TIMEOUT_MS=1000",
+    env: () => ({ SLIPSTREAM_SHUTDOWN_TIMEOUT_MS: "5000", SLIPSTREAM_SQLITE_LOCK_TIMEOUT_MS: "1000" }),
     expect: "works",
-    names: "ELECTRIC_SHUTDOWN_TIMEOUT_MS",
+    names: "SLIPSTREAM_SHUTDOWN_TIMEOUT_MS",
   }
 );
 
@@ -206,42 +196,39 @@ cases.push(
 
 for (const value of ["abc", "-5", "3.7", "1e99", "Infinity", "60, private"]) {
   cases.push({
-    label: `ELECTRIC_CACHE_MAX_AGE=${JSON.stringify(value)}`,
-    env: one("ELECTRIC_CACHE_MAX_AGE", value),
+    label: `SLIPSTREAM_CACHE_MAX_AGE=${JSON.stringify(value)}`,
+    env: one("SLIPSTREAM_CACHE_MAX_AGE", value),
     expect: "refused or works",
-    names: "ELECTRIC_CACHE_MAX_AGE",
+    names: "SLIPSTREAM_CACHE_MAX_AGE",
     check: validCacheHeaders,
-    gap: NUMBER_GAP,
   });
 }
 for (const value of ["abc", "-5", "Infinity"]) {
   cases.push({
-    label: `ELECTRIC_CACHE_STALE_AGE=${JSON.stringify(value)}`,
-    env: one("ELECTRIC_CACHE_STALE_AGE", value),
+    label: `SLIPSTREAM_CACHE_STALE_AGE=${JSON.stringify(value)}`,
+    env: one("SLIPSTREAM_CACHE_STALE_AGE", value),
     expect: "refused or works",
-    names: "ELECTRIC_CACHE_STALE_AGE",
+    names: "SLIPSTREAM_CACHE_STALE_AGE",
     check: validCacheHeaders,
-    gap: NUMBER_GAP,
   });
 }
-for (const [value, gap] of [["abc", undefined], ["-1", NUMBER_GAP], ["0", NUMBER_GAP]] as const) {
+for (const value of ["abc", "-1", "0"]) {
   cases.push({
-    label: `ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD=${JSON.stringify(value)}`,
-    env: one("ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD", value),
+    label: `SLIPSTREAM_SHAPE_CHUNK_BYTES_THRESHOLD=${JSON.stringify(value)}`,
+    env: one("SLIPSTREAM_SHAPE_CHUNK_BYTES_THRESHOLD", value),
     expect: "refused or works",
-    names: "ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD",
+    names: "SLIPSTREAM_SHAPE_CHUNK_BYTES_THRESHOLD",
     // One row per response is what a threshold of nothing comes to: a table of a million rows
     // would take a million requests.
     check: (p) => (p.firstSyncRequests <= 100 ? undefined : `the first sync of ${BASE_ROWS} rows took ${p.firstSyncRequests} requests`),
-    gap,
   });
 }
 for (const [name, value] of [
-  ["ELECTRIC_SNAPSHOT_WORKERS", "abc"],
-  ["ELECTRIC_SNAPSHOT_WORKERS", "-1"],
-  ["ELECTRIC_SQLITE_CACHE_MB", "abc"],
-  ["ELECTRIC_SQLITE_CACHE_MB", "-1"],
-  ["ELECTRIC_SQLITE_MMAP_MB", "abc"],
+  ["SLIPSTREAM_SNAPSHOT_WORKERS", "abc"],
+  ["SLIPSTREAM_SNAPSHOT_WORKERS", "-1"],
+  ["SLIPSTREAM_SQLITE_CACHE_MB", "abc"],
+  ["SLIPSTREAM_SQLITE_CACHE_MB", "-1"],
+  ["SLIPSTREAM_SQLITE_MMAP_MB", "abc"],
   ["PORT", "abc"],
   ["PORT", "0"],
   ["PORT", "70000"],
@@ -249,7 +236,7 @@ for (const [name, value] of [
 ] as const) {
   cases.push({ label: `${name}=${JSON.stringify(value)}`, env: one(name, value), expect: "refused", names: name });
 }
-for (const name of ["ELECTRIC_SQLITE_LOCK_TIMEOUT_MS", "ELECTRIC_SHUTDOWN_TIMEOUT_MS"]) {
+for (const name of ["SLIPSTREAM_SQLITE_LOCK_TIMEOUT_MS", "SLIPSTREAM_SHUTDOWN_TIMEOUT_MS"]) {
   cases.push({ label: `${name}="abc"`, env: one(name, "abc"), expect: "refused or works", names: name });
 }
 
@@ -265,65 +252,62 @@ const notCut = (list: string[], configured: string, what: string): string | unde
 cases.push(
   {
     label: "a publication name with upper case, a space and quotes is used as written",
-    env: (tag) => ({ ELECTRIC_PUBLICATION_NAME: `Pub "x" ${tag}` }),
+    env: (tag) => ({ SLIPSTREAM_PUBLICATION_NAME: `Pub "x" ${tag}` }),
     expect: "works",
-    names: "ELECTRIC_PUBLICATION_NAME",
+    names: "SLIPSTREAM_PUBLICATION_NAME",
     check: (p, tag) => hasExactly(p.publications, `Pub "x" ${tag}`, "publication"),
   },
   {
     label: "a slot name set directly is used as written",
-    env: (tag) => ({ ELECTRIC_REPLICATION_SLOT: `own_slot_${tag}` }),
+    env: (tag) => ({ SLIPSTREAM_REPLICATION_SLOT: `own_slot_${tag}` }),
     expect: "works",
-    names: "ELECTRIC_REPLICATION_SLOT",
+    names: "SLIPSTREAM_REPLICATION_SLOT",
     check: (p, tag) => hasExactly(p.slots, `own_slot_${tag}`, "replication slot"),
   },
   {
     label: "a stream id of 39 characters, the longest whose two names fit, is used in full",
-    env: (tag) => ({ ELECTRIC_REPLICATION_STREAM_ID: `fit_${tag}_`.padEnd(39, "f") }),
+    env: (tag) => ({ SLIPSTREAM_REPLICATION_STREAM_ID: `fit_${tag}_`.padEnd(39, "f") }),
     expect: "works",
-    names: "ELECTRIC_REPLICATION_STREAM_ID",
+    names: "SLIPSTREAM_REPLICATION_STREAM_ID",
     check: (p, tag) => {
       const id = `fit_${tag}_`.padEnd(39, "f");
-      return hasExactly(p.slots, `electric_ts_slot_${id}`, "replication slot") ?? hasExactly(p.publications, `electric_ts_publication_${id}`, "publication");
+      return hasExactly(p.slots, `slipstream_slot_${id}`, "replication slot") ?? hasExactly(p.publications, `slipstream_publication_${id}`, "publication");
     },
   }
 );
 for (const [what, make] of [
-  ["a stream id with an upper-case letter", (tag: string) => ({ ELECTRIC_REPLICATION_STREAM_ID: `Up_${tag}` })],
-  ["a stream id with a dash", (tag: string) => ({ ELECTRIC_REPLICATION_STREAM_ID: `da-sh_${tag}` })],
-  ["a stream id with a space", (tag: string) => ({ ELECTRIC_REPLICATION_STREAM_ID: `sp ace_${tag}` })],
-  ["a stream id with a dot", (tag: string) => ({ ELECTRIC_REPLICATION_STREAM_ID: `dot.${tag}` })],
-  ["a slot name with an upper-case letter and a dash", (tag: string) => ({ ELECTRIC_REPLICATION_SLOT: `Slot-${tag}` })],
+  ["a stream id with an upper-case letter", (tag: string) => ({ SLIPSTREAM_REPLICATION_STREAM_ID: `Up_${tag}` })],
+  ["a stream id with a dash", (tag: string) => ({ SLIPSTREAM_REPLICATION_STREAM_ID: `da-sh_${tag}` })],
+  ["a stream id with a space", (tag: string) => ({ SLIPSTREAM_REPLICATION_STREAM_ID: `sp ace_${tag}` })],
+  ["a stream id with a dot", (tag: string) => ({ SLIPSTREAM_REPLICATION_STREAM_ID: `dot.${tag}` })],
+  ["a slot name with an upper-case letter and a dash", (tag: string) => ({ SLIPSTREAM_REPLICATION_SLOT: `Slot-${tag}` })],
 ] as const) {
-  cases.push({ label: what, env: make, expect: "refused or works", names: "", gap: NAME_GAP });
+  cases.push({ label: what, env: make, expect: "refused or works", names: "" });
 }
 cases.push(
   {
     label: "a stream id of 64 characters",
-    env: (tag) => ({ ELECTRIC_REPLICATION_STREAM_ID: `long_${tag}_`.padEnd(64, "a") }),
+    env: (tag) => ({ SLIPSTREAM_REPLICATION_STREAM_ID: `long_${tag}_`.padEnd(64, "a") }),
     expect: "refused or works",
-    names: "ELECTRIC_REPLICATION_STREAM_ID",
+    names: "SLIPSTREAM_REPLICATION_STREAM_ID",
     check: (p, tag) => {
       const id = `long_${tag}_`.padEnd(64, "a");
-      return notCut(p.slots, `electric_ts_slot_${id}`, "replication slot") ?? notCut(p.publications, `electric_ts_publication_${id}`, "publication");
+      return notCut(p.slots, `slipstream_slot_${id}`, "replication slot") ?? notCut(p.publications, `slipstream_publication_${id}`, "publication");
     },
-    gap: CUT_GAP,
   },
   {
     label: "a slot name of 85 characters",
-    env: (tag) => ({ ELECTRIC_REPLICATION_SLOT: `slot_${tag}_`.padEnd(85, "b") }),
+    env: (tag) => ({ SLIPSTREAM_REPLICATION_SLOT: `slot_${tag}_`.padEnd(85, "b") }),
     expect: "refused or works",
-    names: "ELECTRIC_REPLICATION_SLOT",
+    names: "SLIPSTREAM_REPLICATION_SLOT",
     check: (p, tag) => notCut(p.slots, `slot_${tag}_`.padEnd(85, "b"), "replication slot"),
-    gap: CUT_GAP,
   },
   {
     label: "a publication name of 85 characters",
-    env: (tag) => ({ ELECTRIC_PUBLICATION_NAME: `pub_${tag}_`.padEnd(85, "c") }),
+    env: (tag) => ({ SLIPSTREAM_PUBLICATION_NAME: `pub_${tag}_`.padEnd(85, "c") }),
     expect: "refused or works",
-    names: "ELECTRIC_PUBLICATION_NAME",
+    names: "SLIPSTREAM_PUBLICATION_NAME",
     check: (p, tag) => notCut(p.publications, `pub_${tag}_`.padEnd(85, "c"), "publication"),
-    gap: CUT_GAP,
   }
 );
 
@@ -367,7 +351,7 @@ describe("settings: numbers and names the server is started with", { skip: !runn
     let server: TargetServer | undefined;
     try {
       server = await TargetServer.start({
-        env: { ELECTRIC_INSECURE: "true", ...c.env(tag) },
+        env: { SLIPSTREAM_INSECURE: "true", ...c.env(tag) },
         streamId: `set_${tag}`,
         startTimeoutMs: START_TIMEOUT_MS,
       });
@@ -442,7 +426,7 @@ describe("settings: numbers and names the server is started with", { skip: !runn
   });
 
   for (const c of cases) {
-    it(c.label, c.gap ? knownGap(c.gap) : {}, () => {
+    it(c.label, () => {
       const p = played.get(c.label);
       assert.ok(p, "the case did not run");
       const tag = tags.get(c.label) ?? "";
@@ -495,7 +479,7 @@ describe("settings: two deployments on one database whose long names start the s
     let b: TargetServer | undefined;
     try {
       try {
-        a = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, streamId: idA, startTimeoutMs: START_TIMEOUT_MS });
+        a = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, streamId: idA, startTimeoutMs: START_TIMEOUT_MS });
       } catch (err) {
         // A server that refuses the name at startup cannot end up sharing anything.
         if (!(err instanceof StartupFailure)) throw err;
@@ -504,7 +488,7 @@ describe("settings: two deployments on one database whose long names start the s
       const clientA = new Follower(() => a!.port, { table });
       await clientA.catchUp();
       try {
-        b = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, streamId: idB, startTimeoutMs: START_TIMEOUT_MS });
+        b = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, streamId: idB, startTimeoutMs: START_TIMEOUT_MS });
       } catch (err) {
         if (err instanceof StartupFailure) result.second = "refused";
         else if (err instanceof StartupTimeout) result.second = "stuck";
@@ -563,7 +547,7 @@ describe("settings: two deployments on one database whose long names start the s
   });
 
   describe("stream ids of 41 characters that differ in the last one", () => {
-    it("the second deployment is refused, or has a publication of its own", knownGap(SHARED_GAP), () => {
+    it("the second deployment is refused, or has a publication of its own", () => {
       if (onePublication.second === "refused") return;
       assert.equal(onePublication.second, "running", `the second deployment kept running and was never healthy: ${brief(onePublication.secondLogs.trim().split("\n").slice(-1)[0] ?? "", 300)}`);
       assert.equal(onePublication.publications.length, 2, `the two deployments use ${onePublication.publications.length} publication: ${JSON.stringify(onePublication.publications)}`);
@@ -574,7 +558,7 @@ describe("settings: two deployments on one database whose long names start the s
       assert.equal(onePublication.slots.length, 2, JSON.stringify(onePublication.slots));
     });
 
-    it("a client of the first deployment still gets changes after the second deleted its shape on the same table", knownGap(SHARED_GAP), () => {
+    it("a client of the first deployment still gets changes after the second deleted its shape on the same table", () => {
       assert.equal(onePublication.firstWrong, "", onePublication.firstWrong);
     });
 
@@ -585,7 +569,7 @@ describe("settings: two deployments on one database whose long names start the s
   });
 
   describe("stream ids of 64 characters that differ at the end", () => {
-    it("the second deployment is refused, or runs on a slot of its own", knownGap(SHARED_GAP), () => {
+    it("the second deployment is refused, or runs on a slot of its own", () => {
       if (oneSlot.second === "refused") return;
       assert.equal(oneSlot.second, "running", `the second deployment waits for the first one's slot: ${brief(oneSlot.secondLogs.trim().split("\n").slice(-1)[0] ?? "", 300)}`);
       assert.equal(oneSlot.slots.length, 2, JSON.stringify(oneSlot.slots));

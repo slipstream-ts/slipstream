@@ -91,7 +91,7 @@ describe("a subset snapshot and the log after it cover every change", { skip: !p
     admin = await openAdmin();
     await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, n int NOT NULL, name text)`);
     await admin.query(`INSERT INTO "${t}" SELECT g, g, 'name ' || g FROM generate_series(1, 300) g`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
     // The shape exists before anything is written.
     await request(server.port, `/v1/shape?${qs({ table: t, offset: "-1" })}`);
     quiet = await snapshot({ offset: "now" });

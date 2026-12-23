@@ -21,7 +21,7 @@ import { after, before, describe, it } from "node:test";
 import tls from "node:tls";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { knownGap, openAdmin, qs, rawRequest, request, rowsOf, SERVER_RUNTIME, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { openAdmin, qs, rawRequest, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { ShapeMirror, type Row } from "./mirror.ts";
 import { makeCertificates, opensslAvailable, type TestCertificates } from "./tls-certs.ts";
 
@@ -86,7 +86,7 @@ describe("the server's log cannot be written by a caller", { skip: !pgAvailable 
     admin = await openAdmin();
     await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, v text)`);
     await admin.query(`INSERT INTO "${t}" VALUES (1, 'a')`);
-    server = await TargetServer.start({ env: { ELECTRIC_SECRET: SECRET } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_SECRET: SECRET } });
   });
 
   after(async () => {
@@ -209,7 +209,7 @@ describe("the HTTPS port's log cannot be written by a caller", { skip: !pgAvaila
     certs = makeCertificates();
     admin = await openAdmin();
     server = await TargetServer.start({
-      env: { ELECTRIC_SECRET: SECRET, ELECTRIC_TLS_CERT: certs.good.certPath, ELECTRIC_TLS_KEY: certs.good.keyPath },
+      env: { SLIPSTREAM_SECRET: SECRET, SLIPSTREAM_TLS_CERT: certs.good.certPath, SLIPSTREAM_TLS_KEY: certs.good.keyPath },
       https: true,
     });
   });
@@ -241,9 +241,6 @@ describe("the HTTPS port's log cannot be written by a caller", { skip: !pgAvaila
   });
 });
 
-/** On Node the next log line ends the server with an uncaught EPIPE. Bun keeps running. */
-const LOST_READER_GAP = SERVER_RUNTIME === "node" ? knownGap("#323: on Node the server exits at its next log line once the reader of its log is gone") : {};
-
 describe("the reader of the server's log goes away", { skip: !pgAvailable }, () => {
   const tag = uniqueTag();
   const t = `ll_r_${tag}`;
@@ -254,7 +251,7 @@ describe("the reader of the server's log goes away", { skip: !pgAvailable }, () 
   before(async () => {
     admin = await openAdmin();
     await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, v text)`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
     follower = new ShapeMirror(() => server.port, { table: t });
     await follower.catchUp();
   });
@@ -266,7 +263,7 @@ describe("the reader of the server's log goes away", { skip: !pgAvailable }, () 
     await admin?.close();
   });
 
-  it("the server keeps running when the reader of its log goes away, and still reconnects to Postgres", LOST_READER_GAP, async () => {
+  it("the server keeps running when the reader of its log goes away, and still reconnects to Postgres", async () => {
     server.loseLogReader();
     await sleep(300);
     assert.equal(server.ended(), undefined, "the server ended as soon as the reader was gone");

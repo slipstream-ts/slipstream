@@ -157,7 +157,7 @@ export class Walks {
   }
 
   async start(): Promise<void> {
-    this.server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    this.server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
   }
 
   async stop(): Promise<void> {
@@ -274,7 +274,7 @@ export class Walks {
         await this.ask(rollback ? "ROLLBACK" : "COMMIT");
         written.push(`BEGIN; ${statements.join("; ")}; ${rollback ? "ROLLBACK" : "COMMIT"}`);
       }
-      if (down) this.server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: down });
+      if (down) this.server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: down });
       await compare(`step ${step}${transactions > 1 ? ` (${transactions} transactions back to back)` : ""}${down ? " (written while the server was stopped)" : ""}`, written);
       if (down) followed.forEach((f, i) => void (f.refetchesAcrossRestart = Math.max(0, f.mirror.refetches - refetchesBefore[i]!)));
       if (step % CHECKPOINT === 0 || step === this.steps) {

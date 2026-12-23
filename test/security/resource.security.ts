@@ -16,8 +16,9 @@
  * group; the bomb servers run with `--liftoff-only` so that it cannot be mistaken for
  * the cost of a request.
  *
- * This is the one file where failures are expected today; they are tracked as
- * `knownGap`s and listed in the scorecard the last test prints.
+ * Since the per-request limits (#70) every single bomb is answered or refused in time.
+ * What is left is tracked as `knownGap`s (#368: queries that arrive together; #372: the
+ * memory of one refused cross join) and listed in the scorecard the last test prints.
  */
 
 import assert from "node:assert/strict";
@@ -45,6 +46,9 @@ const MEMORY_BUDGET_MB = 150;
 const DISK_BUDGET_MB = 32;
 /** How long the suite waits on a bomb before declaring the server hung. */
 const GIVE_UP_MS = 6_000;
+/** Queries sent at once in the burst case, and how long that case waits for any one answer. */
+const BURST = 12;
+const BURST_GIVE_UP_MS = 30_000;
 
 /** Most memory the whole server may use while it answers its first query. */
 const COLD_START_BUDGET_MB = 300;
@@ -149,47 +153,45 @@ interface QueryBomb {
 }
 
 const a40 = "a".repeat(40);
-const NO_REGEX_LIMIT = "client regular expressions run on a backtracking engine with no step limit (#70)";
-const NO_VALUE_LIMIT = "no limit on the size of a value an expression may build (#70)";
-const NO_RESULT_LIMIT = "no limit on the size of a query result held in memory and written to disk (#70)";
-const NO_CPU_LIMIT = "query evaluation runs on the event loop without a time budget (#70)";
-const NO_STATEMENT_LIMIT = "statement size and nesting are not limited before planning (stack overflow, slow planning) (#70)";
+/** Left open when the per-request limits landed (PR #80 names it); tracked with the burst below. */
+const TUPLE_BUDGET_GAP = "a cross join is refused only after 500,000 tuples, by when the process has grown by 160 to 270 MB (#372)";
+const BURST_GAP = "queries that arrive together are evaluated one after another with no other request served in between, so everyone waits for their combined time (#368)";
 
 const QUERY_BOMBS: QueryBomb[] = [
   // Catastrophic backtracking: about 100 bytes that never finish.
-  { name: "regex match with nested quantifiers", sql: () => `select 1 as x where '${a40}b' ~ '^(a+)+$'`, gap: NO_REGEX_LIMIT },
-  { name: "case-insensitive regex match with nested quantifiers", sql: () => `select 1 as x where '${a40}b' ~* '^(a|aa)+$'`, gap: NO_REGEX_LIMIT },
-  { name: "regexp_replace with nested quantifiers", sql: () => `select regexp_replace('${a40}b', '(a+)+$', 'x') as x`, gap: NO_REGEX_LIMIT },
+  { name: "regex match with nested quantifiers", sql: () => `select 1 as x where '${a40}b' ~ '^(a+)+$'` },
+  { name: "case-insensitive regex match with nested quantifiers", sql: () => `select 1 as x where '${a40}b' ~* '^(a|aa)+$'` },
+  { name: "regexp_replace with nested quantifiers", sql: () => `select regexp_replace('${a40}b', '(a+)+$', 'x') as x` },
   { name: "regex match against every row of a table", sql: (pub) => `select id from ${pub} where (title || '${a40}') ~ '^([a-zA-Z0-9]+)*!$'` },
   // Amplification: a short expression that builds a huge value.
-  { name: "repeat() building a 100 MB string and discarding it", sql: () => `select length(repeat(repeat('a', 10000), 10000)) as n`, gap: NO_VALUE_LIMIT },
-  { name: "repeat() returning a 50 MB string", sql: () => `select repeat('ab', 25000000) as r`, gap: NO_VALUE_LIMIT },
-  { name: "lpad() to 200 million characters", sql: () => `select length(lpad('', 200000000, 'a')) as n`, gap: NO_VALUE_LIMIT },
-  { name: "rpad() to 200 million characters", sql: () => `select length(rpad('', 200000000, 'a')) as n`, gap: NO_VALUE_LIMIT },
+  { name: "repeat() building a 100 MB string and discarding it", sql: () => `select length(repeat(repeat('a', 10000), 10000)) as n` },
+  { name: "repeat() returning a 50 MB string", sql: () => `select repeat('ab', 25000000) as r` },
+  { name: "lpad() to 200 million characters", sql: () => `select length(lpad('', 200000000, 'a')) as n` },
+  { name: "rpad() to 200 million characters", sql: () => `select length(rpad('', 200000000, 'a')) as n` },
   { name: "string concatenation doubling 28 times", sql: () => `select length(${"(".repeat(28)}'ab'${" || repeat('a', 2))".repeat(28)}) as n` },
-  { name: "string_agg over 100,000 generated rows", sql: () => `select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g`, gap: NO_RESULT_LIMIT },
-  { name: "array_agg over 100,000 generated rows", sql: () => `select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g`, gap: NO_RESULT_LIMIT },
+  { name: "string_agg over 100,000 generated rows", sql: () => `select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g` },
+  { name: "array_agg over 100,000 generated rows", sql: () => `select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g` },
   // Large results: each row is cheap, the total is not.
-  { name: "100,000 generated rows", sql: () => `select g, g + 1 as h from generate_series(1, 100000) g`, gap: NO_RESULT_LIMIT },
-  { name: "100,000 generated rows of 1 kB", sql: () => `select g, repeat('x', 1000) as pad from generate_series(1, 100000) g`, gap: NO_RESULT_LIMIT },
+  { name: "100,000 generated rows", sql: () => `select g, g + 1 as h from generate_series(1, 100000) g` },
+  { name: "100,000 generated rows of 1 kB", sql: () => `select g, repeat('x', 1000) as pad from generate_series(1, 100000) g` },
   { name: "a generated series beyond the cap", sql: () => `select g from generate_series(1, 2000000000) g` },
   { name: "a generated series with a tiny step", sql: () => `select g from generate_series(0, 1, 0.0000001) g` },
   // Work: joins and recursion.
-  { name: "cross join of two generated series", sql: () => `select count(*) as n from generate_series(1, 100000) a, generate_series(1, 100000) b`, gap: NO_CPU_LIMIT },
-  { name: "eight-way cross join of a table", sql: (pub) => `select count(*) as n from ${Array.from({ length: 8 }, (_, i) => `${pub} t${i}`).join(", ")}`, gap: NO_CPU_LIMIT },
+  { name: "cross join of two generated series", sql: () => `select count(*) as n from generate_series(1, 100000) a, generate_series(1, 100000) b`, gap: TUPLE_BUDGET_GAP },
+  { name: "eight-way cross join of a table", sql: (pub) => `select count(*) as n from ${Array.from({ length: 8 }, (_, i) => `${pub} t${i}`).join(", ")}`, gap: TUPLE_BUDGET_GAP },
   { name: "recursive CTE with no end", sql: () => `with recursive t(n) as (select 1 union all select n + 1 from t) select n from t` },
-  { name: "recursive CTE that doubles a string", sql: () => `with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t`, gap: NO_VALUE_LIMIT },
-  { name: "LIKE with many wildcards against 100,000 long rows", sql: () => `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, gap: NO_CPU_LIMIT },
-  { name: "sorting 100,000 rows by a computed key", sql: () => `select g from generate_series(1, 100000) g order by (g * 7919) % 100003`, gap: NO_RESULT_LIMIT },
-  { name: "window function over 100,000 rows", sql: () => `select g, sum(g) over (order by g) as s from generate_series(1, 100000) g`, gap: NO_RESULT_LIMIT },
+  { name: "recursive CTE that doubles a string", sql: () => `with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t` },
+  { name: "LIKE with many wildcards against 100,000 long rows", sql: () => `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'` },
+  { name: "sorting 100,000 rows by a computed key", sql: () => `select g from generate_series(1, 100000) g order by (g * 7919) % 100003` },
+  { name: "window function over 100,000 rows", sql: () => `select g, sum(g) over (order by g) as s from generate_series(1, 100000) g` },
   // Parser and planner: statements that are expensive before they run.
   { name: "50,000 nested parentheses", post: true, sql: () => `select ${"(".repeat(50000)}1${")".repeat(50000)} as x` },
   { name: "5,000 nested subqueries", post: true, sql: () => `select * from ${"(select * from ".repeat(5000)}(select 1 as x) s${Array.from({ length: 5000 }, (_, i) => `) s${i}`).join("")}` },
   { name: "a 100,000-term sum", post: true, sql: () => `select ${Array.from({ length: 100000 }, () => "1").join(" + ")} as x` },
-  { name: "a 100,000-item IN list", post: true, sql: (pub) => `select id from ${pub} where id in (${Array.from({ length: 100000 }, (_, i) => i).join(",")})`, gap: NO_STATEMENT_LIMIT },
-  { name: "20,000 output columns", post: true, sql: () => `select ${Array.from({ length: 20000 }, (_, i) => `1 as c${i}`).join(", ")}`, gap: NO_STATEMENT_LIMIT },
-  { name: "5,000 UNION ALL branches", post: true, sql: () => Array.from({ length: 5000 }, () => "select 1 as x").join(" union all "), gap: NO_STATEMENT_LIMIT },
-  { name: "2,000 chained CTEs", post: true, sql: () => `with ${Array.from({ length: 2000 }, (_, i) => `c${i} as (select ${i === 0 ? "1 as x" : `x from c${i - 1}`})`).join(", ")} select x from c1999`, gap: NO_STATEMENT_LIMIT },
+  { name: "a 100,000-item IN list", post: true, sql: (pub) => `select id from ${pub} where id in (${Array.from({ length: 100000 }, (_, i) => i).join(",")})` },
+  { name: "20,000 output columns", post: true, sql: () => `select ${Array.from({ length: 20000 }, (_, i) => `1 as c${i}`).join(", ")}` },
+  { name: "5,000 UNION ALL branches", post: true, sql: () => Array.from({ length: 5000 }, () => "select 1 as x").join(" union all ") },
+  { name: "2,000 chained CTEs", post: true, sql: () => `with ${Array.from({ length: 2000 }, (_, i) => `c${i} as (select ${i === 0 ? "1 as x" : `x from c${i - 1}`})`).join(", ")} select x from c1999` },
   { name: "a 900 kB string literal", post: true, sql: () => `select length('${"a".repeat(900_000)}') as n` },
 ];
 
@@ -204,7 +206,7 @@ describe("one query cannot take the server down", { skip: !pgAvailable }, () => 
     admin = await openAdmin();
     fx = new Fixture();
     await fx.create(admin);
-    authDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-auth-"));
+    authDir = fs.mkdtempSync(path.join(os.tmpdir(), "slipstream-sec-auth-"));
     authFile = fx.writeAuthFile(authDir);
   });
 
@@ -220,7 +222,7 @@ describe("one query cannot take the server down", { skip: !pgAvailable }, () => 
 
   /** A server that has already answered one query of each kind and gone quiet. */
   async function warmServer(): Promise<TargetServer> {
-    const server = await TargetServer.start({ env: { ELECTRIC_AUTH: authFile }, nodeArgs: STEADY_STATE });
+    const server = await TargetServer.start({ env: { SLIPSTREAM_CONFIG: authFile }, nodeArgs: STEADY_STATE });
     servers.push(server);
     for (const sql of ["select 1 as x", `select count(*) as n from ${fx.pub}`]) {
       const res = await request(server.port, `/v1/query?${qs({ offset: "-1", sql })}`);
@@ -267,11 +269,54 @@ describe("one query cannot take the server down", { skip: !pgAvailable }, () => 
     });
   }
 
+  // One request is bounded (the cases above). A burst of them must not add up for everyone else.
+  it(
+    `a burst of ${BURST} refused queries does not hold other requests for their combined time`,
+    knownGap(BURST_GAP),
+    async (ctx) => {
+      const server = await warmServer();
+      const memoryBefore = server.rssMb();
+      const waits: number[] = [];
+      let watching = true;
+      const watcher = (async () => {
+        while (watching) {
+          const health = await server.health(BURST_GIVE_UP_MS);
+          waits.push(health.ok ? health.ms : BURST_GIVE_UP_MS);
+          await sleep(25);
+        }
+      })();
+      await sleep(100);
+      const started = Date.now();
+      // Each with another text, so that nothing the server remembers about one helps with the next.
+      const answers = await Promise.all(
+        Array.from({ length: BURST }, (_, i) =>
+          request(server.port, `/v1/query?${qs({ offset: "-1", sql: `select count(*) as n${i} from generate_series(1, 100000) a, generate_series(1, 100000) b` })}`, { timeoutMs: BURST_GIVE_UP_MS })
+        )
+      );
+      const tookMs = Date.now() - started;
+      watching = false;
+      await watcher;
+      const alive = server.alive();
+      const memoryMb = Math.round(server.rssMb() - memoryBefore);
+      await retire(server);
+      const worst = Math.round(Math.max(...waits));
+      const statuses = [...new Set(answers.map((a) => a.status))];
+      const problems = worst <= STALL_BUDGET_MS ? [] : [`other requests waited ${worst} ms (budget ${STALL_BUDGET_MS} ms)`];
+      scorecard.push({ name: `a burst of ${BURST} cross joins at once`, ok: problems.length === 0, status: statuses[0] ?? 0, answerMs: tookMs, worstHealthMs: worst, memoryMb, diskMb: 0, problems });
+      ctx.diagnostic(`${BURST} queries answered ${statuses.join(", ")} in ${tookMs} ms; the slowest health check meanwhile took ${worst} ms`);
+      assert.ok(alive, "the server process died");
+      for (const answer of answers) {
+        assert.ok((answer.status >= 400 && answer.status < 500) || answer.status === 503, `a query of the burst was answered ${answer.status}: ${brief(answer.body, 120)}`);
+      }
+      assert.deepEqual(problems, []);
+    }
+  );
+
   it(
     `answers its first query after a start within ${COLD_START_BUDGET_MB} MB`,
     async () => {
       // Default flags, no warm-up: what a freshly deployed server does on a small machine.
-      const server = await TargetServer.start({ env: { ELECTRIC_AUTH: authFile } });
+      const server = await TargetServer.start({ env: { SLIPSTREAM_CONFIG: authFile } });
       servers.push(server);
       let peak = server.rssMb();
       let watching = true;
@@ -312,7 +357,7 @@ describe("the HTTP layer cannot be exhausted without credentials", { skip: !pgAv
     admin = await openAdmin();
     fx = new Fixture();
     await fx.create(admin);
-    server = await TargetServer.start({ env: { ELECTRIC_SECRET: secret }, nodeArgs: STEADY_STATE });
+    server = await TargetServer.start({ env: { SLIPSTREAM_SECRET: secret }, nodeArgs: STEADY_STATE });
     const warm = await request(server.port, `/v1/query?${qs({ offset: "-1", sql: "select 1 as x", secret })}`);
     assert.equal(warm.status, 200, brief(warm.body, 200));
     await settle(server);
@@ -487,7 +532,7 @@ describe("clients that stop reading cannot exhaust the server", { skip: !pgAvail
       `CREATE TABLE "${table}" (id int PRIMARY KEY, v text);
        INSERT INTO "${table}" SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, ${ROWS}) g`
     );
-    server = await TargetServer.start({ env: { ELECTRIC_SECRET: secret }, nodeArgs: STEADY_STATE });
+    server = await TargetServer.start({ env: { SLIPSTREAM_SECRET: secret }, nodeArgs: STEADY_STATE });
     // Build the shape first, so the test measures serving it and not the snapshot.
     const first = await request(server.port, shapeTarget(), { timeoutMs: 60_000 });
     assert.equal(first.status, 200, brief(first.body, 200));

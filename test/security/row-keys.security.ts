@@ -45,7 +45,7 @@ const DECIMAL_SUBQUERY_GAP =
 
 const TAG = uniqueTag().toLowerCase().replace(/[^a-z0-9_]/g, "_");
 const P = `rk_${TAG}`;
-const ENV = { ELECTRIC_INSECURE: "true" };
+const ENV = { SLIPSTREAM_INSECURE: "true" };
 
 const PHASES = [
   "the first sync",

@@ -241,9 +241,72 @@ function tlsHealth(port: number, timeoutMs: number): Promise<{ ok: boolean; ms: 
   });
 }
 
+/**
+ * What an operator writes in `slipstream.config.ts` beside the access rules: the browser
+ * origins that may read answers, the dashboard, and limits on live queries.
+ */
+export interface FileSettings {
+  cors?: { origins?: string[]; credentials?: boolean };
+  dashboard?: { enabled?: boolean; password?: string; path?: string };
+  limits?: Record<string, number>;
+}
+
+/** The names a checkout of this repository uses for its settings and replication objects. */
+interface ReleaseNames {
+  envPrefix: string;
+  configSetting: string;
+  slotPrefix: string;
+  publicationPrefix: string;
+}
+
+const PRESENT_NAMES: ReleaseNames = {
+  envPrefix: "SLIPSTREAM_",
+  configSetting: "SLIPSTREAM_CONFIG",
+  slotPrefix: "slipstream_slot_",
+  publicationPrefix: "slipstream_publication_",
+};
+
+/** Releases from before the project was renamed read `ELECTRIC_*` and name their slot `electric_ts_slot_*`. */
+const NAMES_BEFORE_RENAME: ReleaseNames = {
+  envPrefix: "ELECTRIC_",
+  configSetting: "ELECTRIC_AUTH",
+  slotPrefix: "electric_ts_slot_",
+  publicationPrefix: "electric_ts_publication_",
+};
+
+const namesByRoot = new Map<string, ReleaseNames>();
+
+function namesOf(root: string): ReleaseNames {
+  let names = namesByRoot.get(root);
+  if (!names) {
+    const cli = fs.readFileSync(path.join(root, "src/cli.ts"), "utf8");
+    names = cli.includes(PRESENT_NAMES.envPrefix) ? PRESENT_NAMES : NAMES_BEFORE_RENAME;
+    namesByRoot.set(root, names);
+  }
+  return names;
+}
+
+/** Tests name settings as the present release does; an older checkout gets them under its own names. */
+function envFor(names: ReleaseNames, env: Record<string, string>): Record<string, string> {
+  if (names === PRESENT_NAMES) return env;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key === PRESENT_NAMES.configSetting) out[names.configSetting] = value;
+    else if (key.startsWith(PRESENT_NAMES.envPrefix)) out[names.envPrefix + key.slice(PRESENT_NAMES.envPrefix.length)] = value;
+    else out[key] = value;
+  }
+  return out;
+}
+
 export interface TargetOptions {
   /** Server configuration, exactly as an operator would set it. */
   env: Record<string, string>;
+  /**
+   * Settings that are written in `slipstream.config.ts`, for a server whose access rule is the
+   * shared secret. The harness writes the file and names it in `SLIPSTREAM_CONFIG`. A server
+   * with a policy file takes them in that file instead (`Fixture.writeAuthFile`).
+   */
+  settings?: FileSettings;
   databaseUrl?: string;
   /** Extra flags for the Node binary (ignored when the server runs under Bun). */
   nodeArgs?: string[];
@@ -276,8 +339,8 @@ export interface TargetOptions {
    */
   storageDir?: string;
   /**
-   * The environment makes the server listen with TLS (ELECTRIC_TLS_CERT and
-   * ELECTRIC_TLS_KEY, or ELECTRIC_HTTPS): ask for its health over TLS.
+   * The environment makes the server listen with TLS (SLIPSTREAM_TLS_CERT and
+   * SLIPSTREAM_TLS_KEY, or SLIPSTREAM_HTTPS): ask for its health over TLS.
    */
   https?: boolean;
   /**
@@ -348,15 +411,17 @@ export class TargetServer {
     streamId: string,
     proc: ChildProcess,
     https: boolean,
-    sharedStorage = false
+    sharedStorage = false,
+    names: ReleaseNames = PRESENT_NAMES,
+    named: { slot?: string; publication?: string } = {}
   ) {
     this.sharedStorage = sharedStorage;
     this.https = https;
     this.port = port;
     this.storageDir = storageDir;
     this.streamId = streamId;
-    this.slotName = `electric_ts_slot_${streamId}`;
-    this.publicationName = `electric_ts_publication_${streamId}`;
+    this.slotName = named.slot ?? names.slotPrefix + streamId;
+    this.publicationName = named.publication ?? names.publicationPrefix + streamId;
     this.proc = proc;
     const capture = (d: Buffer) => {
       this.output += d.toString();
@@ -372,35 +437,55 @@ export class TargetServer {
       opts.resume?.storageDir ??
       opts.beside?.storageDir ??
       opts.storageDir ??
-      fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
+      fs.mkdtempSync(path.join(os.tmpdir(), "slipstream-sec-"));
     if (opts.storageDir && !opts.resume) fs.mkdirSync(storageDir, { recursive: true, mode: 0o700 });
     if (opts.storageDirMode !== undefined && !opts.resume) fs.chmodSync(storageDir, opts.storageDirMode);
     const streamId = opts.resume?.streamId ?? opts.beside?.streamId ?? opts.streamId ?? `sec_${uniqueTag()}`;
-    // Start from a clean environment so that the developer's own ELECTRIC_* settings
-    // (a secret, an auth file) cannot change what is being tested.
+    // Start from a clean environment so that the developer's own SLIPSTREAM_* settings
+    // (a secret, a config file) cannot change what is being tested.
     const inherited: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (value === undefined) continue;
-      if (/^(ELECTRIC_|DATABASE_URL$|SQLITE_PATH$|PORT$|HOST$)/.test(key)) continue;
+      if (/^(SLIPSTREAM_|ELECTRIC_|DATABASE_URL$|SQLITE_PATH$|PORT$|HOST$)/.test(key)) continue;
       inherited[key] = value;
     }
     const runtime = opts.runtime ?? SERVER_RUNTIME;
     const runtimeArgs = runtime === "node" ? (opts.nodeArgs ?? []) : [];
-    const proc = spawn(serverCommand(runtime), [...runtimeArgs, path.join(opts.root ?? REPO_ROOT, "src/cli.ts")], {
-      // Not the repo root: the CLI auto-discovers `electric.auth.ts` and `.env` in its cwd.
+    const root = opts.root ?? REPO_ROOT;
+    const names = namesOf(root);
+    const fromFile: Record<string, string> = {};
+    if (opts.settings) {
+      if (names !== PRESENT_NAMES) throw new Error("TargetOptions.settings: a release from before the rename has no slipstream.config.ts");
+      if (opts.env[PRESENT_NAMES.configSetting]) {
+        throw new Error("TargetOptions.settings: this server already has a config file; write the settings in that file");
+      }
+      // Not under a name the CLI discovers by itself: a later start on this storage gets
+      // only the settings it is given.
+      const file = path.join(storageDir, `settings.${uniqueTag()}.config.ts`);
+      fs.writeFileSync(file, `export default ${JSON.stringify(opts.settings, null, 2)};\n`, { mode: 0o600 });
+      fromFile[PRESENT_NAMES.configSetting] = file;
+    }
+    const proc = spawn(serverCommand(runtime), [...runtimeArgs, path.join(root, "src/cli.ts")], {
+      // Not the repo root: the CLI auto-discovers `slipstream.config.ts` and `.env` in its cwd.
       cwd: storageDir,
       env: {
         ...inherited,
         DATABASE_URL: opts.databaseUrl ?? LIVE_PG_URL,
         PORT: String(port),
         HOST: "127.0.0.1",
-        ELECTRIC_STORAGE_DIR: storageDir,
-        ELECTRIC_REPLICATION_STREAM_ID: streamId,
-        ...opts.env,
+        ...envFor(names, {
+          SLIPSTREAM_STORAGE_DIR: storageDir,
+          SLIPSTREAM_REPLICATION_STREAM_ID: streamId,
+          ...fromFile,
+          ...opts.env,
+        }),
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const server = new TargetServer(port, storageDir, streamId, proc, opts.https ?? opts.resume?.https ?? false, Boolean(opts.beside));
+    const server = new TargetServer(port, storageDir, streamId, proc, opts.https ?? opts.resume?.https ?? false, Boolean(opts.beside), names, {
+      slot: opts.env.SLIPSTREAM_REPLICATION_SLOT,
+      publication: opts.env.SLIPSTREAM_PUBLICATION_NAME,
+    });
     const startedAt = Date.now();
     const deadline = startedAt + (opts.startTimeoutMs ?? 30_000);
     for (;;) {
@@ -498,6 +583,18 @@ export class TargetServer {
   }
 
   /** SIGTERM, then SIGKILL after 10 s. */
+  /**
+   * Settings for a later release that takes over this server's storage. A release from
+   * before the rename named its slot and publication `electric_ts_*`; the present one keeps
+   * the stream only when it is told those names (the upgrade note of the rename says so).
+   * Empty when this server already uses the present names.
+   */
+  namesToKeep(): Record<string, string> {
+    const presentDefault = PRESENT_NAMES.slotPrefix + this.streamId;
+    if (this.slotName === presentDefault) return {};
+    return { SLIPSTREAM_REPLICATION_SLOT: this.slotName, SLIPSTREAM_PUBLICATION_NAME: this.publicationName };
+  }
+
   async stop(): Promise<void> {
     await this.signalAndWait("SIGTERM", 10_000);
   }
@@ -544,23 +641,27 @@ export class TargetServer {
  * (`TargetOptions.streamId`). For starts that failed or timed out, which return no server.
  */
 export async function dropReplicationObjects(admin: PostgresWireClient, streamId: string): Promise<void> {
-  const slotName = `electric_ts_slot_${streamId}`;
+  // Under the present names and those of releases from before the rename: an upgrade test
+  // runs both on one stream id.
+  const slots = [PRESENT_NAMES, NAMES_BEFORE_RENAME].map((names) => `'${names.slotPrefix}${streamId}'`).join(", ");
   for (let attempt = 0; attempt < 30; attempt++) {
     try {
       await admin.query(
         `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots
-          WHERE slot_name = '${slotName}' AND active_pid IS NOT NULL`
+          WHERE slot_name IN (${slots}) AND active_pid IS NOT NULL`
       );
       await admin.query(
         `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
-          WHERE slot_name = '${slotName}'`
+          WHERE slot_name IN (${slots})`
       );
       break;
     } catch {
       await sleep(100);
     }
   }
-  await admin.query(`DROP PUBLICATION IF EXISTS "electric_ts_publication_${streamId}"`).catch(() => {});
+  for (const names of [PRESENT_NAMES, NAMES_BEFORE_RENAME]) {
+    await admin.query(`DROP PUBLICATION IF EXISTS "${names.publicationPrefix}${streamId}"`).catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------

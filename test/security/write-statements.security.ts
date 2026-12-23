@@ -28,7 +28,7 @@ import { ShapeMirror, canonicalRow } from "./mirror.ts";
 import { PostgresWireClient } from "../../src/pg/wire.ts";
 
 const pgAvailable = await probeLivePostgres();
-const ENV = { ELECTRIC_INSECURE: "true" };
+const ENV = { SLIPSTREAM_INSECURE: "true" };
 
 interface Tables {
   parents: string;

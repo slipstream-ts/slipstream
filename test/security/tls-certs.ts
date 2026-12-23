@@ -50,7 +50,7 @@ export function opensslAvailable(): boolean {
 }
 
 export function makeCertificates(): TestCertificates {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-tls-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slipstream-sec-tls-"));
   const run = (...args: string[]): void => {
     execFileSync("openssl", args, { cwd: dir, stdio: ["ignore", "ignore", "pipe"] });
   };

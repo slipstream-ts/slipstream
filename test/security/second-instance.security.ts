@@ -36,7 +36,7 @@ import { TargetServer, openAdmin, qs, request, rowsOf, sleep, uniqueTag } from "
 import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
-const ENV = { ELECTRIC_INSECURE: "true" };
+const ENV = { SLIPSTREAM_INSECURE: "true" };
 
 /** An instance that can have the slot is expected to be healthy within this time. */
 const TAKEOVER_LIMIT_MS = 10_000;

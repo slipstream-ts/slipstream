@@ -190,7 +190,7 @@ describe("many live queries at once", { skip: !pgAvailable }, () => {
   const sqlFor = (k: number) => `select id, v from ${table} where tenant = ${k}`;
 
   before(async () => {
-    target = await PerfTarget.start({ ELECTRIC_INSECURE: "true", ELECTRIC_LIVE_MAX_QUERIES: "512" });
+    target = await PerfTarget.start({ SLIPSTREAM_INSECURE: "true", SLIPSTREAM_LIVE_MAX_QUERIES: "512" });
     await target.admin.query(`
       CREATE TABLE "${table}" (id int PRIMARY KEY, tenant int NOT NULL, v text);
       INSERT INTO "${table}" SELECT g, g % ${RESIDENTS + NEWCOMERS}, md5(g::text) FROM generate_series(1, ${(RESIDENTS + NEWCOMERS) * 5}) g;

@@ -16,15 +16,15 @@
  * - shapes and live queries over long polling and over server-sent events hold what
  *   Postgres holds, with the secret as a parameter and as a preflighted header,
  * - a page without the secret gets nothing,
- * - with `ELECTRIC_CORS_ORIGIN` set, a page on the listed origin syncs and the browser
- *   keeps a page on another origin out, even when that page knows the secret,
+ * - with `cors.origins` naming the page's origin, the page syncs and the browser keeps a
+ *   page on another origin out, even when that page knows the secret; with no `cors`
+ *   setting, which is the default, the browser keeps every page out,
  * - a reloaded page (same URLs, the browser's cache in between) holds what Postgres holds,
  * - a page that was offline while rows changed catches up,
  * - a hidden tab that was told to pause (`backgroundPauseDelayMs`) sends nothing while
  *   hidden and catches up when it is shown again,
- * - a shape deleted on the server under an open page is started over: with server-sent
- *   events it is; with long polling the page asks for the first page the browser's cache
- *   still holds, in a loop (#302, marked),
+ * - a shape deleted on the server under an open page is started over, with server-sent
+ *   events and with long polling (where the browser's cache still holds the first page),
  * - the values the page holds are the values the same client holds in Node,
  * - over the server's own HTTPS port the browser speaks HTTP/2 and twelve shapes on
  *   twelve tables in one page each get their change at once. (Over plain HTTP a browser
@@ -45,7 +45,7 @@ import { after, before, describe, it } from "node:test";
 import { LiveQuery, Shape, ShapeStream } from "../../src/client/index.ts";
 import { probeLivePostgres } from "../live-pg.ts";
 import { browserSkip, findChromium, launchOrReason, type Browser, type Context, type Page, type Requested } from "./chromium.ts";
-import { knownGap, openAdmin, qs, REPO_ROOT, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { openAdmin, qs, REPO_ROOT, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { makeCertificates, opensslAvailable } from "./tls-certs.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -55,7 +55,6 @@ const skip = !pgAvailable ? "no Postgres" : browserSkip(chromium) || (!opensslAv
 
 const SECRET = "real-browser-secret";
 const WAIT_MS = 10_000;
-const REPLACED_GAP = "#302: after a shape is replaced, the client asks for the first page the browser's cache still holds, in a loop";
 
 /** What the page keeps: one entry per opened shape or live query. */
 interface Opened {
@@ -82,6 +81,8 @@ describe("the packaged client in a real browser", { skip }, () => {
   let plain: TargetServer;
   let secure: TargetServer;
   let listed: TargetServer;
+  /** No `cors` setting: the default. */
+  let closed: TargetServer;
   let pages: http.Server;
   let pageUrl = "";
   let browser: Browser;
@@ -185,11 +186,15 @@ describe("the packaged client in a real browser", { skip }, () => {
     }
 
     const certs = makeCertificates();
-    plain = await TargetServer.start({ env: { ELECTRIC_SECRET: SECRET } });
+    // The page is on another origin than the servers, so they are told to let pages read.
+    const anyOrigin = { cors: { origins: ["*"] } };
+    plain = await TargetServer.start({ env: { SLIPSTREAM_SECRET: SECRET }, settings: anyOrigin });
     secure = await TargetServer.start({
-      env: { ELECTRIC_SECRET: SECRET, ELECTRIC_TLS_CERT: certs.good.certPath, ELECTRIC_TLS_KEY: certs.good.keyPath },
+      env: { SLIPSTREAM_SECRET: SECRET, SLIPSTREAM_TLS_CERT: certs.good.certPath, SLIPSTREAM_TLS_KEY: certs.good.keyPath },
+      settings: anyOrigin,
       https: true,
     });
+    closed = await TargetServer.start({ env: { SLIPSTREAM_SECRET: SECRET } });
 
     // The page's own origin: one HTML page and the client's source files with the types stripped.
     pages = http.createServer((req, res) => {
@@ -216,7 +221,7 @@ describe("the packaged client in a real browser", { skip }, () => {
     pageUrl = `http://localhost:${(pages.address() as { port: number }).port}/`;
 
     // A third server that lets only the page's origin read.
-    listed = await TargetServer.start({ env: { ELECTRIC_SECRET: SECRET, ELECTRIC_CORS_ORIGIN: new URL(pageUrl).origin } });
+    listed = await TargetServer.start({ env: { SLIPSTREAM_SECRET: SECRET }, settings: { cors: { origins: [new URL(pageUrl).origin] } } });
 
     context = await browser.newContext({ ignoreHTTPSErrors: true });
     page = await context.newPage();
@@ -229,7 +234,7 @@ describe("the packaged client in a real browser", { skip }, () => {
     await browser?.close().catch(() => {});
     pages?.close();
     if (!admin) return;
-    for (const server of [plain, secure, listed]) {
+    for (const server of [plain, secure, listed, closed]) {
       await server?.stop().catch(() => {});
       await server?.dropReplicationObjects(admin).catch(() => {});
     }
@@ -239,7 +244,7 @@ describe("the packaged client in a real browser", { skip }, () => {
 
   inBrowser("the client loads from its own files, with nothing from Node", () => {
     assert.deepEqual(pageErrors, []);
-    const outside = [...served].filter((file) => !/^\/src\/(client\/[\w-]+|types|offset|pg\/oids|http\/headers)\.ts$/.test(file));
+    const outside = [...served].filter((file) => !/^\/src\/(client\/[\w-]+|types|offset|own-keys|pg\/oids|http\/headers)\.ts$/.test(file));
     assert.deepEqual(outside, [], "the client pulled in files beyond the ones a browser build is said to need");
     for (const file of served) {
       const source = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
@@ -324,6 +329,22 @@ describe("the packaged client in a real browser", { skip }, () => {
     for (const name of ["unlisted", "unlisted-bearer", "unlisted-live"]) {
       const { rows } = await held(name);
       assert.equal(rows.length, 0, `${name}: a page on an origin that is not listed holds ${rows.length} rows`);
+    }
+  });
+
+  inBrowser("with no origins configured, the browser keeps every page out, even one that knows the secret", async () => {
+    const url = `http://127.0.0.1:${closed.port}/v1/shape`;
+    // The server itself answers a caller with the secret: only the browser stands in between.
+    const direct = await request(closed.port, `/v1/shape?${qs({ table: t, offset: "-1", secret: SECRET })}`, { headers: { origin: new URL(pageUrl).origin } });
+    assert.equal(direct.status, 200, direct.body);
+    await loadPage();
+    await open("closed", { kind: "shape", url, params: { table: t, where: "id < 10" }, liveSse: false, secret: SECRET });
+    await open("closed-bearer", { kind: "shape", url, params: { table: t, where: "id < 5" }, liveSse: true, bearer: SECRET });
+    await open("closed-live", { kind: "live", url: url.replace("/v1/shape", "/v1/query"), sql: `SELECT id FROM "${t}"`, liveSse: false, secret: SECRET });
+    await sleep(1_500);
+    for (const name of ["closed", "closed-bearer", "closed-live"]) {
+      const { rows } = await held(name);
+      assert.equal(rows.length, 0, `${name}: a page holds ${rows.length} rows of a server that names no origin`);
     }
   });
 
@@ -466,7 +487,6 @@ describe("the packaged client in a real browser", { skip }, () => {
       const wheres = { poll: { where: "id <= 11", liveSse: false }, subquery: { where: `id IN (SELECT id FROM "${o}")`, liveSse: false } };
       assert.deepEqual(await deletedUnderThePage(wheres, 50, 4_000), []);
     },
-    knownGap(REPLACED_GAP),
   );
 
   inBrowser("the page holds the values the same client holds in Node", async () => {

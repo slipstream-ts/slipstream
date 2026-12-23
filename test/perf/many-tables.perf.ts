@@ -45,7 +45,7 @@ describe("many tables on one server", { skip: !pgAvailable }, () => {
   async function published(): Promise<number> {
     const rows = await rowsOf(
       target.admin,
-      `SELECT count(*)::int AS n FROM pg_publication_tables WHERE pubname LIKE 'electric_ts%' AND tablename LIKE '${prefix}\\_%'`
+      `SELECT count(*)::int AS n FROM pg_publication_tables WHERE pubname LIKE 'slipstream%' AND tablename LIKE '${prefix}\\_%'`
     );
     return Number(rows[0]!.n);
   }

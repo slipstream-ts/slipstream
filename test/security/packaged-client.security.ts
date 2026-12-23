@@ -199,7 +199,7 @@ describe("the packaged client holds what Postgres holds", { skip: !pgAvailable }
     await admin.query(`INSERT INTO "${n.o}" SELECT g, CASE WHEN g % 2 = 0 THEN 'pro' ELSE 'free' END FROM generate_series(1, 4) g`);
     await admin.query(`INSERT INTO "${n.p}" SELECT g, CASE WHEN g % 5 = 0 THEN NULL ELSE 1 + g % 5 END, g % 3 <> 0, g % 3 FROM generate_series(1, 10) g`);
     await admin.query(`INSERT INTO "${n.c}" SELECT g, CASE WHEN g % 9 = 0 THEN NULL ELSE 1 + g % 14 END, 1 + g % 12, (g * 37) % 101, 'l' || (g % 5) FROM generate_series(1, 60) g`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     shape("a whole table", { table: n.c }, `SELECT * FROM "${n.c}"`);
     shape("a whole table", { table: n.p }, `SELECT * FROM "${n.p}"`, true);
@@ -236,7 +236,7 @@ describe("the packaged client holds what Postgres holds", { skip: !pgAvailable }
     const down = server;
     await down.end("SIGTERM");
     const written = [await transaction(), await transaction(), await transaction()];
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: down });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: down });
     assert.deepEqual(await settle(), [], `written while stopped: ${brief(written.join(" "), 400)}`);
     assert.deepEqual(await steps(5, "after the restart"), []);
   });
@@ -246,7 +246,7 @@ describe("the packaged client holds what Postgres holds", { skip: !pgAvailable }
     const down = server;
     await down.end("SIGKILL");
     written.push(await transaction(), await transaction());
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: down });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: down });
     assert.deepEqual(await settle(), [], `written around the crash: ${brief(written.join(" "), 400)}`);
     assert.deepEqual(await steps(5, "after the crash"), []);
   });

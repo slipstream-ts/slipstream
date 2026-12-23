@@ -223,7 +223,7 @@ async function play(loss: Loss, streamId: string): Promise<Outcome> {
   let undone = false;
   const out = { role } as Outcome;
   try {
-    server = await TargetServer.start({ databaseUrl: urlFor(role), streamId, env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ databaseUrl: urlFor(role), streamId, env: { SLIPSTREAM_INSECURE: "true" } });
     const port = (): number => server!.port;
     const follower = new ShapeMirror(port, { table });
     const sub = new ShapeMirror(port, { table, where: subWhere });

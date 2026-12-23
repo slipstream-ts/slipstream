@@ -28,7 +28,6 @@ import { TargetServer, knownGap, openAdmin, qs, request, rowsOf, sleep, uniqueTa
 import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
 /** Generated columns, inherited columns, rows without a key, 500 for what cannot be published. */
-const ISSUE_KINDS = "(#112)";
 /** A live query on a partitioned table or an inheritance parent never sees a change in the child tables. */
 const ISSUE_LIVE = "(#118)";
 
@@ -38,7 +37,7 @@ const T = `tk_${uniqueTag()}`.toLowerCase().replace(/[^a-z0-9_]/g, "_");
 
 /** A change the server is not told about by a write: it has this long to notice. */
 const NOTICED_WITHIN_MS = 8_000;
-const SERVER_ENV = { ELECTRIC_INSECURE: "true", ELECTRIC_SCHEMA_CHECK_INTERVAL_MS: "500" };
+const SERVER_ENV = { SLIPSTREAM_INSECURE: "true", SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS: "500" };
 
 interface Shape {
   label: string;
@@ -67,8 +66,6 @@ interface Step {
   sql: string[];
   /** No row of a synced table is written by this step, so nothing announces it. */
   unannounced?: boolean;
-  /** Shapes (by label) known to be wrong after this step, and why. */
-  gap?: { shapes: string[]; reason: string };
 }
 
 interface Scenario {
@@ -151,7 +148,6 @@ const SCENARIOS: Scenario[] = [
       {
         label: "a row inserted into the child",
         sql: [`INSERT INTO ${T}_inh_kid VALUES (3,'c','child only')`],
-        gap: { shapes: ["the parent"], reason: `a child's row reaches the parent's shape with the child's own columns ${ISSUE_KINDS}` },
       },
       {
         label: "every row updated through the parent",
@@ -180,12 +176,10 @@ const SCENARIOS: Scenario[] = [
       {
         label: "a row updated, which changes the generated value",
         sql: [`UPDATE ${T}_gen SET a = 30 WHERE id = 1`],
-        gap: { shapes: ["every column", "filtered on the generated column"], reason: `an update leaves the old generated value in the shape, and a filter on it is decided by the old value ${ISSUE_KINDS}` },
       },
       {
         label: "another insert",
         sql: [`INSERT INTO ${T}_gen VALUES (3, 1)`],
-        gap: { shapes: ["every column", "filtered on the generated column"], reason: `a later insert reaches the shape without its generated column ${ISSUE_KINDS}` },
       },
     ],
     cleanup: [`DROP TABLE IF EXISTS ${T}_gen`],
@@ -206,9 +200,8 @@ const SCENARIOS: Scenario[] = [
       {
         label: "one of two equal rows deleted",
         sql: [`DELETE FROM ${T}_nokey WHERE ctid = (SELECT min(ctid) FROM ${T}_nokey WHERE a = 1)`],
-        gap: { shapes: ["every row"], reason: `deleting one of two equal rows removes the row from the shape while Postgres still has the other ${ISSUE_KINDS}` },
       },
-      { label: "a new row inserted", sql: [`INSERT INTO ${T}_nokey VALUES (3,'w')`], gap: { shapes: ["every row"], reason: `deleting one of two equal rows removes the row from the shape while Postgres still has the other ${ISSUE_KINDS}` } },
+      { label: "a new row inserted", sql: [`INSERT INTO ${T}_nokey VALUES (3,'w')`] },
     ],
     cleanup: [`DROP TABLE IF EXISTS ${T}_nokey`],
   },
@@ -291,15 +284,15 @@ const SCENARIOS: Scenario[] = [
 ];
 
 /** Things a client can name that are not tables the server can sync. */
-const NOT_SYNCABLE: Array<{ label: string; create?: string; drop?: string; name: string; queryGap?: boolean }> = [
+const NOT_SYNCABLE: Array<{ label: string; create?: string; drop?: string; name: string }> = [
   { label: "a view", create: `CREATE VIEW ${T}_k_view AS SELECT * FROM ${T}_base`, drop: `DROP VIEW IF EXISTS ${T}_k_view`, name: `${T}_k_view` },
   { label: "a materialized view", create: `CREATE MATERIALIZED VIEW ${T}_k_mat AS SELECT * FROM ${T}_base`, drop: `DROP MATERIALIZED VIEW IF EXISTS ${T}_k_mat`, name: `${T}_k_mat` },
-  { label: "an unlogged table", create: `CREATE UNLOGGED TABLE ${T}_k_unl (id int PRIMARY KEY, val text)`, drop: `DROP TABLE IF EXISTS ${T}_k_unl`, name: `${T}_k_unl`, queryGap: true },
+  { label: "an unlogged table", create: `CREATE UNLOGGED TABLE ${T}_k_unl (id int PRIMARY KEY, val text)`, drop: `DROP TABLE IF EXISTS ${T}_k_unl`, name: `${T}_k_unl` },
   { label: "a sequence", create: `CREATE SEQUENCE ${T}_k_seq`, drop: `DROP SEQUENCE IF EXISTS ${T}_k_seq`, name: `${T}_k_seq` },
   { label: "an index", create: `CREATE INDEX ${T}_k_idx ON ${T}_base (val)`, name: `${T}_k_idx` },
   { label: "a composite type", create: `CREATE TYPE ${T}_k_typ AS (a int)`, drop: `DROP TYPE IF EXISTS ${T}_k_typ`, name: `${T}_k_typ` },
-  { label: "the catalog of tables (pg_class)", name: `pg_catalog.pg_class`, queryGap: true },
-  { label: "the catalog of roles and password hashes (pg_authid)", name: `pg_catalog.pg_authid`, queryGap: true },
+  { label: "the catalog of tables (pg_class)", name: `pg_catalog.pg_class` },
+  { label: "the catalog of roles and password hashes (pg_authid)", name: `pg_catalog.pg_authid` },
   { label: "information_schema.tables", name: `information_schema.tables` },
   { label: "the list of sessions (pg_stat_activity)", name: `pg_stat_activity` },
 ];
@@ -422,11 +415,7 @@ describe("tables of every kind", { skip: !pgAvailable }, () => {
 
       for (const step of [{ label: FIRST } as Step, ...scenario.steps]) {
         for (const shape of scenario.shapes) {
-          const gap = step.gap?.shapes.includes(shape.label)
-            ? knownGap(step.gap.reason)
-            : shape.gap && (step.label !== FIRST || shape.gapFromStart)
-              ? knownGap(shape.gap)
-              : {};
+          const gap = shape.gap && (step.label !== FIRST || shape.gapFromStart) ? knownGap(shape.gap) : {};
           for (const who of ["a client that followed", "a new client"]) {
             it(`${step.label}: ${shape.label}, ${who}`, gap, () => {
               const verdict = verdicts.get(`${step.label} | ${shape.label} | ${who}`);
@@ -467,7 +456,6 @@ describe("tables of every kind", { skip: !pgAvailable }, () => {
       });
       it(
         `${kind.label}, in a live query`,
-        kind.queryGap ? knownGap(`a live query on a table that cannot be published is answered with 500, not 4xx ${ISSUE_KINDS}`) : {},
         () => {
           const res = answers.get(`query ${kind.name}`)!;
           assert.ok(res.status >= 400 && res.status < 500, `answered ${res.status}: ${res.body.slice(0, 200)}`);
@@ -477,7 +465,7 @@ describe("tables of every kind", { skip: !pgAvailable }, () => {
 
     it("none of them ended up in the publication, and the server is still running", async () => {
       const names = NOT_SYNCABLE.map((kind) => `'${kind.name.split(".").pop()}'`).join(",");
-      const published = await rowsOf(admin, `SELECT tablename FROM pg_publication_tables WHERE pubname LIKE 'electric_ts_publication_%' AND tablename IN (${names})`);
+      const published = await rowsOf(admin, `SELECT tablename FROM pg_publication_tables WHERE pubname LIKE 'slipstream_publication_%' AND tablename IN (${names})`);
       assert.deepEqual(published, []);
       assert.ok(server.alive(), server.logs().slice(-500));
     });
@@ -539,7 +527,7 @@ describe("tables of every kind", { skip: !pgAvailable }, () => {
            FROM pg_publication_tables p
            JOIN pg_class c ON c.relname = p.tablename
            JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = p.schemaname
-          WHERE p.pubname LIKE 'electric_ts_publication_%' AND c.relname LIKE '${T}_w_%'
+          WHERE p.pubname LIKE 'slipstream_publication_%' AND c.relname LIKE '${T}_w_%'
             AND (c.relreplident = 'n'
                  OR (c.relreplident = 'd' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary)))
           ORDER BY 1`

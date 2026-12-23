@@ -20,25 +20,21 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
-import { knownGap, openAdmin, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { openAdmin, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { ShapeMirror } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
 
-const ISSUE = "(#318)";
-const ROWS_GAP = `on a table without a primary key the delete names the row with its value in another form than the insert, so deleted and updated rows stay ${ISSUE}`;
-const VALUES_GAP = `on a table without a primary key the shape sends this type's values in another form than on a table with one ${ISSUE}`;
-
 type Admin = Awaited<ReturnType<typeof openAdmin>>;
 
 /** Column type ("{mood}" is an enum made for the run), sample values as SQL, and which of the two checks differ today. */
-const TYPES: Array<[type: string, values: string[], gaps?: { rows?: boolean; values?: boolean }]> = [
+const TYPES: Array<[type: string, values: string[]]> = [
   ["int", ["-2147483648", "7"]],
   ["bigint", ["9007199254740993", "-9223372036854775808"]],
-  ["numeric", ["1.50", "12345678901234567890.123456789", "'NaN'", "0.000", "1e30", "-0.10", "7"], { rows: true }],
-  ["numeric(10,2)", ["19.90", "100", "-0.01"], { rows: true }],
-  ["real", ["0.1", "1e10", "'NaN'", "-0"], { values: true }],
-  ["float8", ["0.1", "1e300", "'-Infinity'", "1.2345678901234568e+20"], { values: true }],
+  ["numeric", ["1.50", "12345678901234567890.123456789", "'NaN'", "0.000", "1e30", "-0.10", "7"]],
+  ["numeric(10,2)", ["19.90", "100", "-0.01"]],
+  ["real", ["0.1", "1e10", "'NaN'", "-0"]],
+  ["float8", ["0.1", "1e300", "'-Infinity'", "1.2345678901234568e+20"]],
   ["money", ["'12.50'", "'-1'"]],
   ["text", ["''", "'a b'", "'ünï 😀'", "'\"quoted\"/slash'", "'1.50'"]],
   ["varchar(5)", ["'a'", "'a  '"]],
@@ -51,12 +47,12 @@ const TYPES: Array<[type: string, values: string[], gaps?: { rows?: boolean; val
   ["interval", ["'1 day'", "'24 hours'", "'1 mon 2 days 03:04:05.5'"]],
   ["uuid", ["'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'", "'00000000-0000-0000-0000-000000000000'"]],
   ["bytea", ["'\\x41ff'", "'\\x'"]],
-  ["json", [`'{"b": 2,  "a": 1}'`, `'{"a":1,"b":2}'`, `'[1, 2.50, "x"]'`, `'"s"'`, `'null'`, `'9007199254740993'`], { rows: true, values: true }],
-  ["jsonb", [`'{"b": 2,  "a": 1}'`, `'[1, 2.50, "x"]'`, `'9007199254740993'`], { values: true }],
-  ["int[]", ["'{1,2,NULL}'", "'{}'", "'{{1,2},{3,4}}'"], { values: true }],
+  ["json", [`'{"b": 2,  "a": 1}'`, `'{"a":1,"b":2}'`, `'[1, 2.50, "x"]'`, `'"s"'`, `'null'`, `'9007199254740993'`]],
+  ["jsonb", [`'{"b": 2,  "a": 1}'`, `'[1, 2.50, "x"]'`, `'9007199254740993'`]],
+  ["int[]", ["'{1,2,NULL}'", "'{}'", "'{{1,2},{3,4}}'"]],
   ["text[]", [`'{a,NULL,"b c","x,y"}'`, "'{}'"]],
-  ["numeric[]", ["'{1.50,2.0}'"], { values: true }],
-  ["bool[]", ["'{t,f,NULL}'"], { values: true }],
+  ["numeric[]", ["'{1.50,2.0}'"]],
+  ["bool[]", ["'{t,f,NULL}'"]],
   ["{mood}", ["'sad'", "'happy'"]],
   ["inet", ["'10.0.0.1'", "'10.0.0.0/8'"]],
   ["bit(4)", ["B'1010'"]],
@@ -143,7 +139,7 @@ describe("tables without a primary key", { skip: pgAvailable ? false : "needs Po
       const rows = `${values.flatMap((value, i) => [`(${i + 1}, ${value})`, `(${i + 301}, ${value})`]).join(", ")}, (999, NULL)`;
       for (const table of [keyed(k), keyless(k)]) await admin.query(`INSERT INTO "${table}" VALUES ${rows}`);
     }
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const followers: Array<{ reference: ShapeMirror; plain: ShapeMirror; withSubquery: ShapeMirror }> = [];
     for (const [k] of TYPES.entries()) {
@@ -171,11 +167,10 @@ describe("tables without a primary key", { skip: pgAvailable ? false : "needs Po
         await admin.query(`UPDATE "${table}" SET n = n + 100 WHERE n BETWEEN 301 AND 400`);
       }
     }
-    for (const [k, [, , gaps]] of TYPES.entries()) {
+    for (const k of TYPES.keys()) {
       const want = await wanted(k);
       const { reference, plain, withSubquery } = followers[k]!;
-      // A type that is expected to differ gets a short wait, so that a strict run stays short.
-      const waitMs = gaps?.rows ? 1_500 : 15_000;
+      const waitMs = 15_000;
       await settle(reference, want, 15_000);
       await settle(plain, want, waitMs);
       await settle(withSubquery, want, waitMs);
@@ -202,14 +197,14 @@ describe("tables without a primary key", { skip: pgAvailable ? false : "needs Po
     await admin.close();
   });
 
-  for (const [k, [type, , gaps]] of TYPES.entries()) {
+  for (const [k, [type]] of TYPES.entries()) {
     const name = type.replace("{mood}", "an enum");
-    it(`${name}: deleted and updated rows leave the shape`, gaps?.rows ? knownGap(ROWS_GAP) : {}, () => {
+    it(`${name}: deleted and updated rows leave the shape`, () => {
       assert.ok(ran.has(k), "the comparison did not run");
       const found = rowProblems.get(k)!;
       assert.equal(found.length, 0, found.join("; "));
     });
-    it(`${name}: values are sent as on a table with a primary key`, gaps?.values ? knownGap(VALUES_GAP) : {}, () => {
+    it(`${name}: values are sent as on a table with a primary key`, () => {
       assert.ok(ran.has(k), "the comparison did not run");
       const found = valueProblems.get(k)!;
       assert.equal(found.length, 0, found.join("; "));

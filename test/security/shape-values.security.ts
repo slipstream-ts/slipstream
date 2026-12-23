@@ -138,7 +138,7 @@ describe("a shape with a subquery sends the rows the plain shape sends", { skip:
     const control = `sv_${tag}_n`;
     await admin.query(`CREATE TABLE "${control}" (id int PRIMARY KEY, c real, n numeric)`);
     await admin.query(`INSERT INTO "${control}" VALUES (1, 0.1, 1.50), (2, 1e10, NULL)`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const followers: Array<[ShapeMirror, ShapeMirror]> = [];
     for (const [k, [, values]] of TYPES.entries()) {

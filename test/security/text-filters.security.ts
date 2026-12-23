@@ -185,7 +185,7 @@ describe("shape filters on text beyond ASCII select the rows Postgres selects", 
     admin = await openAdmin();
     await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, s text)`);
     await admin.query(`INSERT INTO "${table}" VALUES ${TEXTS.map((text, k) => `(${k}, ${quoted(text)})`).join(", ")}`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const followers = new Map(FILTERS.map((f) => [f, mirror(f)]));
     await settle(followers);

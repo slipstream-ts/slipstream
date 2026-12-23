@@ -2,7 +2,7 @@
  * What the server's own HTTPS port costs.
  *
  * Every other file in this directory talks to the server over plain HTTP/1.1. A server
- * that is reached directly (`ELECTRIC_TLS_CERT` and `ELECTRIC_TLS_KEY`) spends CPU on
+ * that is reached directly (`SLIPSTREAM_TLS_CERT` and `SLIPSTREAM_TLS_KEY`) spends CPU on
  * things those files never exercise: TLS handshakes, encrypting what it sends, and
  * HTTP/2, where a browser puts every long-poll of a tab on one connection. This file
  * measures the same work over each of the three (`transports.ts`): a new connection, a
@@ -306,7 +306,7 @@ describe("the HTTPS port: handshakes, large responses, HTTP/2 under load", { ski
     ca = fs.readFileSync(certs.caPath);
     plain = await PerfTarget.start();
     secure = await PerfTarget.start(
-      { ELECTRIC_INSECURE: "true", ELECTRIC_TLS_CERT: certs.good.certPath, ELECTRIC_TLS_KEY: certs.good.keyPath },
+      { SLIPSTREAM_INSECURE: "true", SLIPSTREAM_TLS_CERT: certs.good.certPath, SLIPSTREAM_TLS_KEY: certs.good.keyPath },
       { https: true }
     );
     await secure.admin.query(

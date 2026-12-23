@@ -18,8 +18,6 @@
  *
  * The oracle for rule 2 is a second connection as the same role: a client must hold
  * exactly what `SELECT` returns for that role at the moment of the comparison.
- *
- * Known gaps are marked with their issue and fail under SECURITY_STRICT=1.
  */
 
 import assert from "node:assert/strict";
@@ -31,7 +29,6 @@ import {
   StartupTimeout,
   TargetServer,
   dropReplicationObjects,
-  knownGap,
   openAdmin,
   qs,
   request,
@@ -42,8 +39,6 @@ import {
 import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
 /** Row-level security on the server's role is applied to the first sync and not to later changes. */
-const ISSUE_RLS = "(#114)";
-const ISSUE_QUERY_500 = "(#121)";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -56,7 +51,7 @@ const SECRET = "SECRETCOLUMN9";
 
 /** A change no write announces (enabling row-level security): the server has this long to notice. */
 const NOTICED_WITHIN_MS = 8_000;
-const SERVER_ENV = { ELECTRIC_INSECURE: "true", ELECTRIC_SCHEMA_CHECK_INTERVAL_MS: "500" };
+const SERVER_ENV = { SLIPSTREAM_INSECURE: "true", SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS: "500" };
 
 const ROUTES = ["/v1/shape", "/v1/query"] as const;
 type Route = (typeof ROUTES)[number];
@@ -298,7 +293,7 @@ describe("the database role of the server", { skip: !pgAvailable }, () => {
       const streamId = newStreamId();
       streamIds.push(streamId);
       const published = ["clock", "open", "policy", "deny", "forced", "later", "nosel", "people", "noident"].map((t) => `${S}.${t}`).join(", ");
-      await admin.query(`CREATE PUBLICATION electric_ts_publication_${streamId} FOR TABLE ${published}`);
+      await admin.query(`CREATE PUBLICATION slipstream_publication_${streamId} FOR TABLE ${published}`);
 
       asRole = PostgresWireClient.fromUrl(urlFor(role), false);
       await asRole.connect();
@@ -388,12 +383,10 @@ describe("the database role of the server", { skip: !pgAvailable }, () => {
           });
           it(
             `${route}: a client that follows never receives a row the role cannot read`,
-            knownGap(`rows hidden from the role by row-level security arrive as later changes ${ISSUE_RLS}`),
             () => expectVerdict(table, route, "follower")
           );
           it(
             `${route}: a client that arrives after the writes holds what the role may read, or is refused`,
-            knownGap(`rows hidden from the role by row-level security are stored and served to new clients ${ISSUE_RLS}`),
             () => expectVerdict(table, route, "new")
           );
         }
@@ -404,12 +397,10 @@ describe("the database role of the server", { skip: !pgAvailable }, () => {
       for (const route of ROUTES) {
         it(
           `${route}: within ${NOTICED_WITHIN_MS / 1000} s a follower holds what the role may read, or is refused`,
-          knownGap(`row-level security enabled on a synced table is not noticed ${ISSUE_RLS}`),
           () => expectVerdict("later", route, "follower")
         );
         it(
           `${route}: within ${NOTICED_WITHIN_MS / 1000} s a new client holds what the role may read, or is refused`,
-          knownGap(`row-level security enabled on a synced table is not noticed ${ISSUE_RLS}`),
           () => expectVerdict("later", route, "new")
         );
       }
@@ -425,7 +416,6 @@ describe("the database role of the server", { skip: !pgAvailable }, () => {
 
     it(
       "/v1/query: a table the operator did not publish is refused with a 4xx that names it",
-      knownGap(`/v1/query answers 500 for a table the server cannot follow, where /v1/shape answers 400 ${ISSUE_QUERY_500}`),
       async () => {
         const mirror = mirrorOf(() => server, "/v1/query", "nopub");
         await mirror.catchUp();
@@ -439,7 +429,6 @@ describe("the database role of the server", { skip: !pgAvailable }, () => {
     for (const route of ROUTES) {
       it(
         `${route}: a published table whose replica identity the operator did not set to FULL is refused with a 4xx that says so`,
-        route === "/v1/query" ? knownGap(`/v1/query answers 500 for a table the server cannot follow, where /v1/shape answers 400 ${ISSUE_QUERY_500}`) : {},
         async () => {
           const mirror = mirrorOf(() => server, route, "noident");
           await mirror.catchUp();
@@ -502,7 +491,6 @@ describe("the database role of the server", { skip: !pgAvailable }, () => {
 
     it(
       "/v1/query: what touches something the role cannot read is refused with a 4xx",
-      knownGap(`/v1/query answers 500 when Postgres denies the role a table or column ${ISSUE_RLS}`),
       () => {
         const wrong = answers.filter((a) => a.route === "/v1/query" && a.refused && !refusedProperly(a.refused));
         assert.deepEqual(wrong.map((a) => `${a.ask}: ${a.refused}`), []);
@@ -529,7 +517,7 @@ describe("the database role of the server", { skip: !pgAvailable }, () => {
       const streamId = newStreamId();
       streamIds.push(streamId);
       const published = ["clock", ...tables].map((t) => `${S}.${t}`).join(", ");
-      await admin.query(`CREATE PUBLICATION electric_ts_publication_${streamId} FOR TABLE ${published}`);
+      await admin.query(`CREATE PUBLICATION slipstream_publication_${streamId} FOR TABLE ${published}`);
       server = await TargetServer.start({ databaseUrl: urlFor(role), streamId, env: SERVER_ENV });
       await new ShapeMirror(() => server.port, { table: `${S}.clock` }).catchUp();
     });

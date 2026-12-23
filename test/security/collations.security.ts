@@ -271,7 +271,7 @@ async function play(kind: Kind, admin: PostgresWireClient, cleanup: Array<() => 
     await db.query(`INSERT INTO t VALUES ${nine.map((i) => tuple(i, valueOf(i))).join(", ")}`);
     await db.query(`INSERT INTO p VALUES ${nine.map((i) => parent(i, valueOf(i))).join(", ")}`);
 
-    const server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, databaseUrl: url.toString() });
+    const server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, databaseUrl: url.toString() });
     cleanup.push(async () => {
       await server.stop().catch(() => {});
       await server.dropReplicationObjects(db).catch(() => {});

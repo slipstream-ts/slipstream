@@ -161,7 +161,7 @@ describe("fixed-width text is compared as Postgres compares it", { skip: !pgAvai
          (4, NULL, NULL, NULL, NULL), (5, '', '', '', ''), (6, 'a b', 'a b', 'a b', 'a b'), (7, 'A', 'A', 'A', 'A')`
     );
     await admin.query(`INSERT INTO "${u}" VALUES ('a'), ('abc')`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const followers = CHECKS.map((check) => new ShapeMirror(port, check.params(t, u), check.route));
     for (const [i, check] of CHECKS.entries()) await compare(check, followers[i]!, "at first sync");

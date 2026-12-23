@@ -21,7 +21,8 @@
  *   - The server starts again on the same storage, and a new client gets what Postgres
  *     holds.
  *
- * The setting is passed under the name upstream Electric uses, `ELECTRIC_MAX_SHAPES`.
+ * The limit is `limits.maxQueries` in `slipstream.config.ts`: a shape is kept by the same
+ * engine as a live query and counts as one.
  *
  * A second, smaller scenario measures the other cost of many shapes. A filter that is a
  * plain `column = constant` is found through an index when a row changes. Any other
@@ -40,7 +41,6 @@ import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
 
-const LIMIT_SETTING = "ELECTRIC_MAX_SHAPES";
 const LIMIT = 2_000;
 const HEAP_MB = 128;
 const REQUESTS = 30_000;
@@ -61,7 +61,8 @@ describe("a client cannot create shapes without end", { skip: skipShapeCount }, 
   const tag = uniqueTag();
   const busy = `shapes_${tag}`;
   const other = `beside_${tag}`;
-  const env = { ELECTRIC_INSECURE: "true", NODE_OPTIONS: `--max-old-space-size=${HEAP_MB}`, [LIMIT_SETTING]: String(LIMIT) };
+  const env = { SLIPSTREAM_INSECURE: "true", NODE_OPTIONS: `--max-old-space-size=${HEAP_MB}` };
+  const settings = { limits: { maxQueries: LIMIT } };
 
   let admin: PostgresWireClient;
   let server: TargetServer;
@@ -109,7 +110,7 @@ describe("a client cannot create shapes without end", { skip: skipShapeCount }, 
         await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, n int NOT NULL, name text NOT NULL)`);
         await admin.query(`INSERT INTO "${table}" SELECT g, g, 'row ' || g FROM generate_series(1, 200) g`);
       }
-      server = await TargetServer.start({ env });
+      server = await TargetServer.start({ env, settings });
       follower = new ShapeMirror(() => server.port, { table: other });
       const start = await difference(follower, other, 10_000);
       if (start) throw new Error(`the follower's first sync differs: ${start}`);
@@ -164,7 +165,7 @@ describe("a client cannot create shapes without end", { skip: skipShapeCount }, 
       // A restart on the same storage.
       if (aliveAfterStorm) await server.end("SIGTERM");
       try {
-        again = await TargetServer.start({ env, resume: server, startTimeoutMs: 60_000 });
+        again = await TargetServer.start({ env, settings, resume: server, startTimeoutMs: 60_000 });
         restart = "healthy";
         newClientAfterRestart = await difference(new ShapeMirror(() => again!.port, { table: other }), other, 10_000);
       } catch (err) {
@@ -248,7 +249,7 @@ describe("thousands of shapes whose filter no index can route", { skip: !pgAvail
       await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, n int NOT NULL, name text NOT NULL)`);
       await admin.query(`INSERT INTO "${table}" SELECT g, g, 'row ' || g FROM generate_series(1, 1000) g`);
     }
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
   });
 
   after(async () => {

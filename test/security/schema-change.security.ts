@@ -29,7 +29,7 @@ const pgAvailable = await probeLivePostgres();
  * asks it to look often (a server that does not know the setting ignores it).
  */
 const NOTICED_WITHIN_MS = 8_000;
-const SERVER_ENV = { ELECTRIC_INSECURE: "true", ELECTRIC_SCHEMA_CHECK_INTERVAL_MS: "500" };
+const SERVER_ENV = { SLIPSTREAM_INSECURE: "true", SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS: "500" };
 
 type Route = "/v1/shape" | "/v1/query";
 type When = "running" | "down";

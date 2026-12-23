@@ -18,7 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
-import { databasePassword, REPO_ROOT, rowsOf, uniqueTag } from "./harness.ts";
+import { databasePassword, REPO_ROOT, rowsOf, uniqueTag, type FileSettings } from "./harness.ts";
 
 export const ORGS = [0, 1, 2] as const;
 export const ROWS_PER_TABLE = 30;
@@ -72,17 +72,23 @@ export class Fixture {
   }
 
   /**
-   * Writes an `electric.auth.ts` for this fixture and returns its path.
-   * The policy is the documented `defineAuth({ authenticate, tables })` form.
+   * Writes a `slipstream.config.ts` for this fixture and returns its path.
+   * The policy is the documented `defineConfig({ authenticate, tables })` form; `settings`
+   * adds the browser origins, dashboard and limits an operator writes in the same file.
    */
-  writeAuthFile(dir: string): string {
-    const file = path.join(dir, `electric.auth.${this.tag}.ts`);
+  writeAuthFile(dir: string, settings?: FileSettings): string {
+    const file = path.join(dir, `slipstream.config.${this.tag}${settings ? `.${uniqueTag()}` : ""}.ts`);
+    const extra = settings
+      ? Object.entries(settings)
+          .map(([key, value]) => `  ${key}: ${JSON.stringify(value)},\n`)
+          .join("")
+      : "";
     const entry = pathToFileURL(path.join(REPO_ROOT, "src/index.ts")).href;
     fs.writeFileSync(
       file,
-      `import { defineAuth } from ${JSON.stringify(entry)};
+      `import { defineConfig } from ${JSON.stringify(entry)};
 
-export default defineAuth({
+export default defineConfig({
   authenticate: (request: Request) => {
     const user = request.headers.get(${JSON.stringify(USER_HEADER)});
     return user !== null && /^[0-9]+$/.test(user) ? { org: Number(user) } : null;
@@ -98,7 +104,7 @@ export default defineAuth({
     },
     ${JSON.stringify(this.pub)}: { public: true },
   },
-});
+${extra}});
 `
     );
     return file;

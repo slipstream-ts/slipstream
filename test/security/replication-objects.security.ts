@@ -39,7 +39,7 @@ const TAG = uniqueTag().toLowerCase().replace(/[^a-z0-9_]/g, "_");
 const NOTICED_WITHIN_MS = 8_000;
 /** Reconnects allowed in that time when the stream fails for a reason that will not go away. */
 const MAX_RETRIES = 12;
-const SERVER_ENV = { ELECTRIC_INSECURE: "true", ELECTRIC_SCHEMA_CHECK_INTERVAL_MS: "500" };
+const SERVER_ENV = { SLIPSTREAM_INSECURE: "true", SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS: "500" };
 
 interface Names {
   publication: string;

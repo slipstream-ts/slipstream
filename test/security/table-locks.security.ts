@@ -105,7 +105,7 @@ describe("the server does not block the application's own queries", { skip: !pgA
 
   before(async () => {
     admin = await openAdmin();
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
   });
 
   after(async () => {

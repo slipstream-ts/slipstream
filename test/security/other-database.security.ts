@@ -33,7 +33,7 @@ import { ShapeMirror, type Row } from "./mirror.ts";
 import { OwnPostgres } from "./own-postgres.ts";
 
 const pgAvailable = await probeLivePostgres();
-const ENV = { ELECTRIC_INSECURE: "true" };
+const ENV = { SLIPSTREAM_INSECURE: "true" };
 /** Every text value of the first database starts with this; the second database never holds it. */
 const FIRST = "row of the first database";
 
@@ -165,7 +165,7 @@ function scenario(title: string, copy: "no publication" | "publication" | "anoth
         }
         await first.end("SIGTERM");
 
-        if (copy !== "no publication") await second.query(`CREATE PUBLICATION "electric_ts_publication_${first.streamId}" FOR TABLE "${t}", "${o}"`);
+        if (copy !== "no publication") await second.query(`CREATE PUBLICATION "slipstream_publication_${first.streamId}" FOR TABLE "${t}", "${o}"`);
         server = await TargetServer.start({ env: ENV, resume: first, databaseUrl: secondUrl, startTimeoutMs: 6_000, keepUnhealthy: true });
         ready = (await server.health(1_000).catch(() => ({ ok: false }))).ok;
       } catch (err) {

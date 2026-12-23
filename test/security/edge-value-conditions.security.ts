@@ -24,9 +24,8 @@
  * 400 from the start is a safe answer and passes.
  *
  * The constants of part two are ones the server reads. A constant before Christ or past
- * the year 9999 in the "beside" place stops replication for every table (#321), which
- * would fail every other case here for that reason; those are in
- * `replication-survives-filters.security.ts`.
+ * the year 9999 in the "beside" place used to stop replication for every table (#321,
+ * fixed); those are kept apart in `replication-survives-filters.security.ts`.
  *
  * Known gaps are marked with their issue and fail under SECURITY_STRICT=1.
  */
@@ -193,7 +192,7 @@ function suite(part: Part): void {
       await admin.query(`INSERT INTO "${o}" SELECT g FROM generate_series(1, 100) g`);
       await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, ${part.columns}, note text)`);
       await admin.query(`INSERT INTO "${t}" VALUES ${part.rows.map((values, i) => `(${i + 1}, ${values}, 'first')`).join(", ")}`);
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
       const followers = CHECKS.map(mirrorOf);
       for (const [k, check] of CHECKS.entries()) await compare(check, followers[k]!, "at first sync");

@@ -1,8 +1,8 @@
 /**
  * A caller who may read may not write, run functions or reach the server.
  *
- * The server runs with `ELECTRIC_SECRET`, and the attacker has the secret: the position
- * of a compromised or buggy backend, or of any client in `ELECTRIC_INSECURE` mode. Every
+ * The server runs with `SLIPSTREAM_SECRET`, and the attacker has the secret: the position
+ * of a compromised or buggy backend, or of any client in `SLIPSTREAM_INSECURE` mode. Every
  * parameter of `/v1/shape` and `/v1/query` is fed SQL that would create a table, take an
  * advisory lock or change rows if any fragment of it reached Postgres as code. Afterwards
  * the database must be byte-for-byte what it was.
@@ -33,7 +33,7 @@ describe("a caller who may read cannot write or execute", { skip: !pgAvailable }
     admin = await openAdmin();
     fx = new Fixture();
     await fx.create(admin);
-    server = await TargetServer.start({ env: { ELECTRIC_SECRET: secret } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_SECRET: secret } });
     untouched = await fx.fingerprint(admin);
   });
 

@@ -34,7 +34,7 @@ import { makeCertificates, opensslAvailable, type KeyPair, type TestCertificates
 
 const pgAvailable = await probeLivePostgres();
 const haveOpenssl = opensslAvailable();
-if (pgAvailable && !haveOpenssl && /^(1|true|yes)$/i.test(process.env.ELECTRIC_TEST_REQUIRE_PG ?? "")) {
+if (pgAvailable && !haveOpenssl && /^(1|true|yes)$/i.test(process.env.SLIPSTREAM_TEST_REQUIRE_PG ?? "")) {
   throw new Error("the TLS tests need the `openssl` command to make certificates, and it is not installed");
 }
 const runnable = pgAvailable && haveOpenssl;
@@ -157,7 +157,7 @@ async function connectThrough(behaviour: TlsBehaviour, opts: ConnectOptions = {}
   if (opts.password !== undefined) url.password = opts.password;
   if (opts.mode !== undefined) url.searchParams.set("sslmode", opts.mode);
   for (const [name, value] of Object.entries(opts.params ?? {})) url.searchParams.set(name, value);
-  const env: Record<string, string> = { ELECTRIC_INSECURE: "true", ...opts.env };
+  const env: Record<string, string> = { SLIPSTREAM_INSECURE: "true", ...opts.env };
   if ((opts.trust ?? "process") === "process") env.NODE_EXTRA_CA_CERTS = certs.caPath;
   try {
     const server = await TargetServer.start({ databaseUrl: url.href, env });
@@ -815,7 +815,7 @@ describe("Postgres out of reach while the server runs", { skip: !runnable }, () 
       try {
         server = await TargetServer.start({
           databaseUrl: url.href,
-          env: { ELECTRIC_INSECURE: "true" },
+          env: { SLIPSTREAM_INSECURE: "true" },
           startTimeoutMs: 20_000,
         });
         assert.fail("the server reported healthy without a database");

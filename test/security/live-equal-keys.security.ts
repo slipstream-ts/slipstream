@@ -246,7 +246,7 @@ describe("live queries: values that are equal in Postgres are equal in a live qu
       await admin.query(`CREATE TABLE "${names[key]}" ${MIXED_DDL}`);
       await admin.query(`INSERT INTO "${names[key]}" VALUES ${MIXED_ROWS.map((row, k) => `(${k + 1}, ${row})`).join(", ")}`);
     }
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     for (const set of sets) {
       const followers = new Map<Check, ShapeMirror>();

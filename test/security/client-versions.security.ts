@@ -143,7 +143,7 @@ function pair(title: string, which: "previous client, present server" | "present
         await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, v text, n int, ok boolean); CREATE TABLE "${o}" (id int PRIMARY KEY, w text)`);
         await admin.query(`INSERT INTO "${t}" SELECT g, 'v' || g, g, g % 3 = 0 FROM generate_series(1, 30) g`);
         await admin.query(`INSERT INTO "${o}" SELECT g * 2, 'w' || g FROM generate_series(1, 6) g`);
-        server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, root: serverRoot });
+        server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, root: serverRoot });
         follow(client, () => `http://127.0.0.1:${server!.port}`);
       } catch (err) {
         setupError = String((err as Error)?.stack ?? err).slice(0, 900);
@@ -192,7 +192,7 @@ function pair(title: string, which: "previous client, present server" | "present
       const stopped = server!;
       await stopped.end("SIGTERM");
       await write(3);
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: stopped, root: serverRoot });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: stopped, root: serverRoot });
       assert.deepEqual(await settle(), []);
       await write(4);
       assert.deepEqual(await settle(), []);

@@ -30,7 +30,7 @@ import { clearShapeCaches, LiveQuery, Shape, ShapeStream, type ShapeStreamParams
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
 import { asUser, Fixture } from "./fixtures.ts";
-import { brief, knownGap, openAdmin, qs, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { brief, openAdmin, qs, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import type { Row } from "./mirror.ts";
 import { SharedCache } from "./shared-cache.ts";
 import { differenceOf, generator, statement, type Names } from "./walk.ts";
@@ -82,7 +82,7 @@ const VARIANTS: Variant[] = [
   { title: "with the default ages, following by server-sent events", env: {}, liveSse: true, pauseMs: 0, steps: STEPS, expectStale: false },
   {
     title: "with answers that go stale within a second, following by long polls",
-    env: { ELECTRIC_CACHE_MAX_AGE: "1", ELECTRIC_CACHE_STALE_AGE: "3" },
+    env: { SLIPSTREAM_CACHE_MAX_AGE: "1", SLIPSTREAM_CACHE_STALE_AGE: "3" },
     liveSse: false,
     pauseMs: 1_300,
     steps: Math.max(4, Math.ceil(STEPS / 2)),
@@ -92,7 +92,7 @@ const VARIANTS: Variant[] = [
 
 for (const variant of VARIANTS) describe(`clients behind a shared cache hold what Postgres holds, ${variant.title}`, { skip: !pgAvailable }, () => {
   const secret = `Sc_${uniqueTag()}_k9`;
-  const env = { ELECTRIC_SECRET: secret, ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD: CHUNK_BYTES, ...variant.env };
+  const env = { SLIPSTREAM_SECRET: secret, SLIPSTREAM_SHAPE_CHUNK_BYTES_THRESHOLD: CHUNK_BYTES, ...variant.env };
   let admin: PostgresWireClient;
   let server: TargetServer;
   let cache: SharedCache;
@@ -274,7 +274,7 @@ describe("clients that follow by long polls through a shared cache share one req
 
   before(async () => {
     admin = await openAdmin();
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
   });
 
   after(async () => {
@@ -351,11 +351,9 @@ describe("clients that follow by long polls through a shared cache share one req
  * handle and is told to start over (409). It then has to ask for the first page in a way
  * the cache has not stored, or it is handed the same old page again.
  *
- * The packaged client does that after a `must-refetch` that arrives inside a stream
- * (`expired_handle`), and not after a 409 answer (#302): it asks for plain `offset=-1`
- * again, at once, for as long as the old page is stored.
+ * The packaged client does that after a `must-refetch` that arrives inside a stream and
+ * after a 409 answer (`expired_handle`).
  */
-const REFETCH_GAP = "#302: after a 409 the client asks for the stored first page again, without pause";
 
 interface Replaced {
   title: string;
@@ -364,7 +362,6 @@ interface Replaced {
   cause: "deleted" | "truncated" | "column added";
   /** The client under test: one that was following, or one that arrives afterwards and has never seen the shape. */
   who: "following" | "new, minutes later";
-  gap?: boolean;
   /** The cache leaves these parameters out of its key, so the client cannot get past the stored page. */
   cacheIgnores?: string[];
 }
@@ -372,15 +369,15 @@ interface Replaced {
 const REPLACED: Replaced[] = [
   { title: "a shape followed by server-sent events, deleted", kind: "shape", liveSse: true, cause: "deleted", who: "following" },
   { title: "a shape followed by server-sent events, its table truncated", kind: "shape", liveSse: true, cause: "truncated", who: "following" },
-  { title: "a shape followed by long polls, deleted", kind: "shape", liveSse: false, cause: "deleted", who: "following", gap: true },
-  { title: "a shape followed by long polls, its table truncated", kind: "shape", liveSse: false, cause: "truncated", who: "following", gap: true },
-  { title: "a new client of a deleted shape (server-sent events, the default)", kind: "shape", liveSse: true, cause: "deleted", who: "new, minutes later", gap: true },
-  { title: "a new client of a shape whose table was truncated (server-sent events, the default)", kind: "shape", liveSse: true, cause: "truncated", who: "new, minutes later", gap: true },
-  { title: "a deleted shape behind a cache that ignores the parameters a client adds to get past it", kind: "shape", liveSse: true, cause: "deleted", who: "new, minutes later", gap: true, cacheIgnores: ["expired_handle", "cache-buster"] },
+  { title: "a shape followed by long polls, deleted", kind: "shape", liveSse: false, cause: "deleted", who: "following" },
+  { title: "a shape followed by long polls, its table truncated", kind: "shape", liveSse: false, cause: "truncated", who: "following" },
+  { title: "a new client of a deleted shape (server-sent events, the default)", kind: "shape", liveSse: true, cause: "deleted", who: "new, minutes later" },
+  { title: "a new client of a shape whose table was truncated (server-sent events, the default)", kind: "shape", liveSse: true, cause: "truncated", who: "new, minutes later" },
+  { title: "a deleted shape behind a cache that ignores the parameters a client adds to get past it", kind: "shape", liveSse: true, cause: "deleted", who: "new, minutes later", cacheIgnores: ["expired_handle", "cache-buster"] },
   { title: "a live query followed by long polls, its table truncated", kind: "live query", liveSse: false, cause: "truncated", who: "following" },
-  { title: "a live query followed by long polls, a column added to its table", kind: "live query", liveSse: false, cause: "column added", who: "following", gap: true },
+  { title: "a live query followed by long polls, a column added to its table", kind: "live query", liveSse: false, cause: "column added", who: "following" },
   { title: "a live query followed by server-sent events, a column added to its table", kind: "live query", liveSse: true, cause: "column added", who: "following" },
-  { title: "a new client of a live query after a column was added to its table", kind: "live query", liveSse: true, cause: "column added", who: "new, minutes later", gap: true },
+  { title: "a new client of a live query after a column was added to its table", kind: "live query", liveSse: true, cause: "column added", who: "new, minutes later" },
 ];
 
 describe("a client behind a shared cache starts over when its shape is replaced on the server", { skip: !pgAvailable }, () => {
@@ -392,7 +389,7 @@ describe("a client behind a shared cache starts over when its shape is replaced 
 
   before(async () => {
     admin = await openAdmin();
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
   });
 
   after(async () => {
@@ -402,7 +399,7 @@ describe("a client behind a shared cache starts over when its shape is replaced 
     await admin?.close().catch(() => {});
   });
 
-  for (const c of REPLACED) it(`${c.title}: the client ${c.who === "following" ? "that was following" : "that arrives minutes later"} ${c.cacheIgnores ? "ends with Postgres' rows or gives up with an error" : "ends with Postgres' rows"}`, c.gap ? knownGap(REFETCH_GAP) : {}, async (t) => {
+  for (const c of REPLACED) it(`${c.title}: the client ${c.who === "following" ? "that was following" : "that arrives minutes later"} ${c.cacheIgnores ? "ends with Postgres' rows or gives up with an error" : "ends with Postgres' rows"}`, async (t) => {
     const table = `sc_replaced_${uniqueTag()}`;
     tables.push(table);
     await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, v int NOT NULL)`);
@@ -522,7 +519,7 @@ describe("a shared cache does not hand one tenant's rows to another", { skip: !p
     fx = new Fixture();
     await fx.create(admin);
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "shared-cache-"));
-    server = await TargetServer.start({ env: { ELECTRIC_AUTH: fx.writeAuthFile(dir) } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_CONFIG: fx.writeAuthFile(dir) } });
     cache = new SharedCache(() => server.port);
   });
 

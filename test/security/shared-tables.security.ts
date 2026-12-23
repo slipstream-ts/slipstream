@@ -22,13 +22,10 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
-import { knownGap, openAdmin, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { openAdmin, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { ShapeMirror, type Row } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
-
-const NEIGHBOUR_GAP =
-  "a definition whose filter fails on a later row stops replication, so every other definition on the same tables goes stale (#321)";
 
 type Admin = Awaited<ReturnType<typeof openAdmin>>;
 
@@ -92,7 +89,7 @@ function shuffled<T>(list: T[], seed: number): T[] {
  * Asks for the definitions in the given order on a fresh server, writes, and records per
  * definition what differed from Postgres.
  */
-function scenario(title: string, order: Definition[], checked: Definition[], waitMs: number, gap: string | undefined): void {
+function scenario(title: string, order: Definition[], checked: Definition[], waitMs: number): void {
   describe(title, () => {
     const tag = uniqueTag();
     const o = `sh_o_${tag}`;
@@ -144,7 +141,7 @@ function scenario(title: string, order: Definition[], checked: Definition[], wai
       await admin.query(`INSERT INTO "${o}" SELECT g, g FROM generate_series(1, 8) g`);
       await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, i int, g text)`);
       await admin.query(`INSERT INTO "${t}" VALUES (1, 1, 'a'), (2, 5, 'a'), (3, 3, 'b'), (4, 4, 'b'), (5, 9, 'a'), (20, 2, 'a')`);
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
       const note = (d: Definition, phase: string, diff: string | undefined): void => {
         if (diff) differences.set(d.name, [...(differences.get(d.name) ?? []), `${phase}: ${diff}`]);
@@ -175,15 +172,6 @@ function scenario(title: string, order: Definition[], checked: Definition[], wai
       await admin.close();
     });
 
-    if (gap) {
-      // With replication stopped, which of the others still look right depends on which were
-      // started over from Postgres, so they are judged together.
-      it("every other definition holds what Postgres answers", knownGap(gap), () => {
-        const wrong = checked.filter((d) => differences.has(d.name)).map((d) => `${d.name}: ${differences.get(d.name)![0]}`);
-        assert.deepEqual(wrong, []);
-      });
-      return;
-    }
     for (const d of checked) {
       it(`${d.name}: holds what Postgres answers`, () => {
         assert.deepEqual(differences.get(d.name) ?? [], []);
@@ -193,15 +181,15 @@ function scenario(title: string, order: Definition[], checked: Definition[], wai
 }
 
 describe("definitions that share tables, asked for in different orders", { skip: !pgAvailable && "no Postgres" }, () => {
-  scenario("in the order listed", DEFINITIONS, DEFINITIONS, 10_000, undefined);
-  scenario("in reverse order", [...DEFINITIONS].reverse(), DEFINITIONS, 10_000, undefined);
-  scenario("shuffled (1)", shuffled(DEFINITIONS, 1), DEFINITIONS, 10_000, undefined);
-  scenario("shuffled (2)", shuffled(DEFINITIONS, 2), DEFINITIONS, 10_000, undefined);
+  scenario("in the order listed", DEFINITIONS, DEFINITIONS, 10_000);
+  scenario("in reverse order", [...DEFINITIONS].reverse(), DEFINITIONS, 10_000);
+  scenario("shuffled (1)", shuffled(DEFINITIONS, 1), DEFINITIONS, 10_000);
+  scenario("shuffled (2)", shuffled(DEFINITIONS, 2), DEFINITIONS, 10_000);
 });
 
 describe("definitions that share tables with one whose filter fails on a later row", { skip: !pgAvailable && "no Postgres" }, () => {
   for (const failing of FAILING) {
-    scenario(`beside ${failing.name}, asked for first`, [failing, ...DEFINITIONS], DEFINITIONS, 2_000, NEIGHBOUR_GAP);
-    scenario(`beside ${failing.name}, asked for last`, [...DEFINITIONS, failing], DEFINITIONS, 2_000, NEIGHBOUR_GAP);
+    scenario(`beside ${failing.name}, asked for first`, [failing, ...DEFINITIONS], DEFINITIONS, 10_000);
+    scenario(`beside ${failing.name}, asked for last`, [...DEFINITIONS, failing], DEFINITIONS, 10_000);
   }
 });

@@ -19,52 +19,49 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { LiveQuery, Shape, ShapeStream } from "../../src/client/index.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { brief, knownGap, openAdmin, qs, request, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { brief, openAdmin, qs, request, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { ShapeMirror } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
 
-const ISSUE = "#313";
-const GAP = `a live query is answered with 500 for a value Postgres cannot read, and the client retries it for good (${ISSUE})`;
-
 type Admin = Awaited<ReturnType<typeof openAdmin>>;
 
-/** Filters Postgres rejects. `true` marks those a live query answers with 5xx today. */
-const REJECTED: Array<[filter: string, gapLive?: boolean]> = [
-  ["u = ''", true],
-  ["u = 'not-a-uuid'", true],
-  ["i = 'x'", true],
-  ["n = 'abc'", true],
-  ["d = 'not a date'", true],
-  ["d = '2024-02-30'", true],
-  ["ts = 'garbage'", true],
-  ["ts > '2024-13-01'", true],
-  ["b = 'maybe'", true],
-  ["iv = 'forever'", true],
-  ["by = '\\xZZ'", true],
-  ["j = '{bad'", true],
-  ["j @> '{bad'", true],
-  ["ia = '{1,x}'", true],
-  ["ia = '{1,2'", true],
-  ["ir = 'junk'", true],
-  ["ir = '[5,1)'", true],
-  ["m = 'nope'", true],
-  ["m IN ('sad', 'nope')", true],
-  ["m > 'nope'", true],
-  ["tx::int = 1", true],
-  ["tx::uuid = u", true],
-  ["tx::date = d", true],
-  ["tx::numeric > 1", true],
-  ["tx::bool", true],
-  ["tx::jsonb = j", true],
-  ["tx ~ '('", true],
-  ["regexp_replace(tx, '(', '') = ''", true],
+/** Filters Postgres rejects. */
+const REJECTED: string[] = [
+  "u = ''",
+  "u = 'not-a-uuid'",
+  "i = 'x'",
+  "n = 'abc'",
+  "d = 'not a date'",
+  "d = '2024-02-30'",
+  "ts = 'garbage'",
+  "ts > '2024-13-01'",
+  "b = 'maybe'",
+  "iv = 'forever'",
+  "by = '\\xZZ'",
+  "j = '{bad'",
+  "j @> '{bad'",
+  "ia = '{1,x}'",
+  "ia = '{1,2'",
+  "ir = 'junk'",
+  "ir = '[5,1)'",
+  "m = 'nope'",
+  "m IN ('sad', 'nope')",
+  "m > 'nope'",
+  "tx::int = 1",
+  "tx::uuid = u",
+  "tx::date = d",
+  "tx::numeric > 1",
+  "tx::bool",
+  "tx::jsonb = j",
+  "tx ~ '('",
+  "regexp_replace(tx, '(', '') = ''",
   // Refused with 4xx on both routes today.
-  ["i = 1/0"],
-  ["nosuchcol = 1"],
-  ["nosuchfn(i) = 1"],
-  ["tx SIMILAR TO '['"],
-  ["cast(tx as nosuchtype) = 1"],
+  "i = 1/0",
+  "nosuchcol = 1",
+  "nosuchfn(i) = 1",
+  "tx SIMILAR TO '['",
+  "cast(tx as nosuchtype) = 1",
 ];
 
 describe("a filter the server cannot evaluate is answered with 4xx", { skip: !pgAvailable && "needs a live Postgres" }, () => {
@@ -95,9 +92,9 @@ describe("a filter the server cannot evaluate is answered with 4xx", { skip: !pg
     await admin.query(`INSERT INTO "${later}" VALUES (1, '1', 1), (2, '2', 2)`);
     await admin.query(`CREATE TABLE "${beside}" (id int PRIMARY KEY, v text)`);
     await admin.query(`INSERT INTO "${beside}" VALUES (1, 'first')`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
-    for (const [filter] of REJECTED) {
+    for (const filter of REJECTED) {
       const shape = await request(port(), `/v1/shape?${qs({ table: t, where: filter, offset: "-1" })}`, { timeoutMs: 20_000 });
       shapeStatus.set(filter, `${shape.status} ${brief(shape.body, 100)}`);
       const live = await request(port(), `/v1/query?${qs({ sql: `SELECT id FROM "${t}" WHERE ${filter}`, offset: "-1" })}`, { timeoutMs: 20_000 });
@@ -114,18 +111,18 @@ describe("a filter the server cannot evaluate is answered with 4xx", { skip: !pg
     await admin.close();
   });
 
-  for (const [filter, gapLive] of REJECTED) {
+  for (const filter of REJECTED) {
     it(`a shape where ${filter} is refused with 4xx`, () => {
       const answer = shapeStatus.get(filter) ?? "no answer";
       assert.match(answer, /^4\d\d /, answer);
     });
-    it(`a live query WHERE ${filter} is not answered with 5xx`, gapLive ? knownGap(GAP) : {}, () => {
+    it(`a live query WHERE ${filter} is not answered with 5xx`, () => {
       const answer = liveStatus.get(filter) ?? "no answer";
       assert.match(answer, /^[1-4]\d\d /, answer);
     });
   }
 
-  it("a live query on a range column with @> is not answered with 5xx", knownGap(GAP), async () => {
+  it("a live query on a range column with @> is not answered with 5xx", async () => {
     // Postgres accepts this one: the answer is the row, or a refusal.
     const res = await request(port(), `/v1/query?${qs({ sql: `SELECT id FROM "${t}" WHERE ir @> 3`, offset: "-1" })}`, { timeoutMs: 20_000 });
     assert.ok(res.status > 0 && res.status < 500, `${res.status} ${brief(res.body, 120)}`);
@@ -159,7 +156,7 @@ describe("a filter the server cannot evaluate is answered with 4xx", { skip: !pg
     assert.deepEqual(seen, [400]);
   });
 
-  it("the packaged client asks once for a live query with an empty id and stops", knownGap(GAP), async () => {
+  it("the packaged client asks once for a live query with an empty id and stops", async () => {
     const { seen, fetchClient } = counting();
     const stop = new AbortController();
     const query = new LiveQuery({
@@ -210,11 +207,11 @@ describe("a filter the server cannot evaluate is answered with 4xx", { skip: !pg
       assert.ok(!other.refused, `the other table's shape was refused: ${other.refused}`);
     });
 
-    it("a follower of a query with a cast is not answered with 5xx", knownGap(GAP), () => {
+    it("a follower of a query with a cast is not answered with 5xx", () => {
       assert.ok(!(cast.refused ?? "").startsWith("5"), brief(cast.refused ?? "", 140));
     });
 
-    it("a new client of a query with a cast is not answered with 5xx", knownGap(GAP), async () => {
+    it("a new client of a query with a cast is not answered with 5xx", async () => {
       const res = await request(port(), `/v1/query?${qs({ sql: `SELECT id FROM "${later}" WHERE tx::int = 1`, offset: "-1" })}`, { timeoutMs: 20_000 });
       assert.ok(res.status > 0 && res.status < 500, `${res.status} ${brief(res.body, 120)}`);
     });

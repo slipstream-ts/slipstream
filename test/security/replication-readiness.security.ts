@@ -39,7 +39,7 @@ import { PostgresWireClient } from "../../src/pg/wire.ts";
 const ISSUE = "(#142)";
 const EXIT_GAP = `when the replication connection is refused at startup the server ends with status 0 after one warning ${ISSUE}`;
 
-const ENV = { ELECTRIC_INSECURE: "true" };
+const ENV = { SLIPSTREAM_INSECURE: "true" };
 /** How long a server gets to show what it does before it is examined. */
 const WATCH_MS = 6_000;
 

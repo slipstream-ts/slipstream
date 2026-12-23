@@ -25,7 +25,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
-import { startElectricServer } from "../../src/http/server.ts";
+import { startServer } from "../../src/http/server.ts";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import type { RelationInfo } from "../../src/types.ts";
 import { TargetServer, knownGap, messagesOf, openAdmin, qs, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
@@ -51,7 +51,7 @@ describe("every 409 a running server sends names another handle", { skip: !pgAva
       INSERT INTO "${p}" VALUES (1, true), (2, false);
       ${fill};
     `);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
   });
 
   after(async () => {
@@ -142,7 +142,7 @@ describe("after compaction with purgeTombstones (in process)", () => {
       { name: "v", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
     ],
   };
-  let server: Awaited<ReturnType<typeof startElectricServer>>;
+  let server: Awaited<ReturnType<typeof startServer>>;
   let held = { handle: "", offset: "" };
   /** The table as a query would find it now: a server that starts the shape over reads it again. */
   const table = new Map<string, string>([["1", "a"], ["2", "b"], ["3", "c"]]);
@@ -161,7 +161,7 @@ describe("after compaction with purgeTombstones (in process)", () => {
   };
 
   before(async () => {
-    server = await startElectricServer({
+    server = await startServer({
       listenHttp: false,
       livePollTimeoutMs: 300,
       snapshotProvider: {
@@ -169,7 +169,7 @@ describe("after compaction with purgeTombstones (in process)", () => {
           return { relation, lsn: 1n, rows: [...table].map(([id, v]) => ({ id, v })) };
         },
       },
-    } as Parameters<typeof startElectricServer>[0]);
+    } as Parameters<typeof startServer>[0]);
     const first = await get({ offset: "-1" });
     held = { handle: first.handle ?? "", offset: first.offset ?? "" };
     let lsn = 100n;

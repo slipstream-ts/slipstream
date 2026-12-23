@@ -3,7 +3,7 @@
  *
  * The dashboard lists every table, filter, column list and live SQL text that clients
  * sync. A client chooses most of that text, and whoever may create a table chooses its
- * name. The operator who opens the dashboard holds the server secret in that tab. So
+ * name. The operator who opens the dashboard holds the dashboard's password in that tab. So
  * text from a client must stay text: markup in a name must not become an element, run a
  * script, or send the operator's browser anywhere.
  *
@@ -36,7 +36,10 @@ const pgAvailable = await probeLivePostgres();
 const chromium = findChromium();
 const skip = !pgAvailable ? "no Postgres" : browserSkip(chromium);
 
+/** The dashboard's own password, which its page calls the secret. */
 const SECRET = "dashboard-browser-secret-0123456789";
+/** The secret that clients sync with; the operator's browser never holds it. */
+const SYNC_SECRET = "dashboard-browser-sync-secret-9876543210";
 
 type Admin = Awaited<ReturnType<typeof openAdmin>>;
 
@@ -93,13 +96,16 @@ describe("the dashboard in a real browser, shown hostile names", { skip }, () =>
       await admin.query(`CREATE TABLE ${quoted(name)} (id int PRIMARY KEY, v text, ${quoted(column)} text)`);
       await admin.query(`INSERT INTO ${quoted(name)} VALUES (1, '<script>window.__xss=9</script>', '<img src=x onerror=window.__xss=10>')`);
     }
-    server = await TargetServer.start({ env: { ELECTRIC_SECRET: SECRET } });
+    server = await TargetServer.start({
+      env: { SLIPSTREAM_SECRET: SYNC_SECRET },
+      settings: { dashboard: { enabled: true, password: SECRET } },
+    });
     for (const name of names) {
       const targets = [
-        `/v1/shape?${qs({ table: quoted(name), offset: "-1", secret: SECRET })}`,
-        `/v1/shape?${qs({ table: quoted(name), offset: "-1", secret: SECRET, where })}`,
-        `/v1/shape?${qs({ table: quoted(name), offset: "-1", secret: SECRET, columns: `id,${quoted(column)}` })}`,
-        `/v1/query?${qs({ sql: liveSql(name), offset: "-1", secret: SECRET })}`,
+        `/v1/shape?${qs({ table: quoted(name), offset: "-1", secret: SYNC_SECRET })}`,
+        `/v1/shape?${qs({ table: quoted(name), offset: "-1", secret: SYNC_SECRET, where })}`,
+        `/v1/shape?${qs({ table: quoted(name), offset: "-1", secret: SYNC_SECRET, columns: `id,${quoted(column)}` })}`,
+        `/v1/query?${qs({ sql: liveSql(name), offset: "-1", secret: SYNC_SECRET })}`,
       ];
       for (const target of targets) {
         const res = await request(server.port, target);

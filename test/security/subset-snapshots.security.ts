@@ -301,7 +301,7 @@ describe("subset snapshots return what Postgres returns", { skip: !pgAvailable }
           'note ' || g
         FROM generate_series(1, 60) g`);
       await admin.query(`INSERT INTO "${table}" (id, tenant, name, n, note) VALUES (61, 1, 'x'' OR ''1''=''1', 5, 'costs $1')`);
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
       await round(PHASES[0]);
 

@@ -158,7 +158,7 @@ function scenario(title: string, how: "SIGTERM" | "SIGKILL" | "rolling" | "rollb
       await admin.query(`INSERT INTO "${k}" SELECT g, 'k' || g, CASE WHEN g >= 9 THEN g + 0.5 ELSE g + 0.25 END FROM generate_series(1, 12) g`);
 
       // The older release: clients follow, rows change, the clients catch up.
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, root: FROM, runtime: FROM_RUNTIME });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, root: FROM, runtime: FROM_RUNTIME });
       for (const def of defs) {
         const mirror = new ShapeMirror(() => server.port, def.params, def.route);
         followers.set(def.name, mirror);
@@ -179,7 +179,7 @@ function scenario(title: string, how: "SIGTERM" | "SIGKILL" | "rolling" | "rollb
         if (how === "rolling") {
           // The present code starts beside the older server and waits; the older one is
           // stopped, with writes on its heels, and the present code takes over.
-          const next = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, beside: older, startTimeoutMs: 3_000, keepUnhealthy: true });
+          const next = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true", ...older.namesToKeep() }, beside: older, startTimeoutMs: 3_000, keepUnhealthy: true });
           server = next;
           await older.end("SIGTERM");
           await write(2);
@@ -193,7 +193,7 @@ function scenario(title: string, how: "SIGTERM" | "SIGKILL" | "rolling" | "rollb
           // Stop it, change rows while nothing runs, start the present code on what it left.
           await older.end(how === "rollback" ? "SIGTERM" : how);
           await write(2);
-          server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: older });
+          server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true", ...older.namesToKeep() }, resume: older });
           if (how === "rollback") {
             // The present code serves every client, then the deploy is taken back.
             for (const def of defs) {
@@ -202,7 +202,7 @@ function scenario(title: string, how: "SIGTERM" | "SIGKILL" | "rolling" | "rollb
             }
             await server.end("SIGTERM");
             await write(4);
-            server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: older, root: FROM, runtime: FROM_RUNTIME });
+            server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: older, root: FROM, runtime: FROM_RUNTIME });
           }
         }
       } catch (err) {

@@ -411,7 +411,7 @@ describe("a client's copy begins exactly where the changes continue", { skip: !p
     );
     await admin.query(`CREATE TABLE "${table}_p" (id int PRIMARY KEY, scope int NOT NULL, grp int NOT NULL, active boolean NOT NULL)`);
     await admin.query(`INSERT INTO "${table}_p" SELECT b + g, b, g, true FROM unnest(ARRAY[${bases.join(", ")}]) b, generate_series(1, 2) g`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const wholeTable: Kind[] = [
       { label: "a shape", params: (t) => ({ table: t }), truth: (t) => `SELECT * FROM "${t}"` },
@@ -559,7 +559,7 @@ describe("a client that comes back after the log was compacted", { skip: !pgAvai
     admin = await openAdmin();
     await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, n int, body text)`);
     await admin.query(`INSERT INTO "${table}" SELECT g, 0, 'row ' || g FROM generate_series(1, 6000) g`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
     for (const kind of kinds) followers.set(kind, new ShapeMirror(() => server.port, kind.params(table, 0, 0), kind.route));
     await Promise.all([...followers.values()].map((m) => m.catchUp()));
     for (let round = 0; round < 2; round++) {

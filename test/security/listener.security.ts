@@ -1,5 +1,5 @@
 /**
- * The server's own HTTPS port (`ELECTRIC_TLS_CERT` and `ELECTRIC_TLS_KEY`, or `ELECTRIC_HTTPS`).
+ * The server's own HTTPS port (`SLIPSTREAM_TLS_CERT` and `SLIPSTREAM_TLS_KEY`, or `SLIPSTREAM_HTTPS`).
  *
  * `tls.security.ts` covers the connection from the server to Postgres. This file covers
  * the other side: what a client, or someone on the network path, can make the listener do.
@@ -126,7 +126,7 @@ describe("the HTTPS port", { skip: !runnable }, () => {
   before(async () => {
     certs = makeCertificates();
     server = await TargetServer.start({
-      env: { ELECTRIC_SECRET: SECRET, ELECTRIC_TLS_CERT: certs.good.certPath, ELECTRIC_TLS_KEY: certs.good.keyPath },
+      env: { SLIPSTREAM_SECRET: SECRET, SLIPSTREAM_TLS_CERT: certs.good.certPath, SLIPSTREAM_TLS_KEY: certs.good.keyPath },
       https: true,
     });
     port = server.port;
@@ -262,7 +262,7 @@ describe("the HTTPS port: wrong settings", { skip: !runnable }, () => {
     // A start that fails returns no server to clean up after, so the name is chosen here.
     const streamId = `sec_${uniqueTag()}`;
     try {
-      server = await TargetServer.start({ env: { ELECTRIC_SECRET: SECRET, ...env }, https: probe === "tls", startTimeoutMs: 4_000, streamId });
+      server = await TargetServer.start({ env: { SLIPSTREAM_SECRET: SECRET, ...env }, https: probe === "tls", startTimeoutMs: 4_000, streamId });
       return probe;
     } catch (err) {
       if (err instanceof StartupFailure) {
@@ -281,12 +281,12 @@ describe("the HTTPS port: wrong settings", { skip: !runnable }, () => {
   it("refuses to start with half a key pair, unreadable files, or a key that does not match", async () => {
     const good = certs.good;
     const cases: Array<[string, Record<string, string>]> = [
-      ["a certificate without a key", { ELECTRIC_TLS_CERT: good.certPath }],
-      ["a key without a certificate", { ELECTRIC_TLS_KEY: good.keyPath }],
-      ["files that do not exist", { ELECTRIC_TLS_CERT: "/nonexistent/cert.pem", ELECTRIC_TLS_KEY: "/nonexistent/key.pem" }],
-      ["a certificate file that is not a certificate", { ELECTRIC_TLS_CERT: path.join(certs.dir, "garbage.pem"), ELECTRIC_TLS_KEY: good.keyPath }],
-      ["a key that belongs to another certificate", { ELECTRIC_TLS_CERT: good.certPath, ELECTRIC_TLS_KEY: certs.wrongHost.keyPath }],
-      ["ELECTRIC_HTTPS=true with no certificate to be found", { ELECTRIC_HTTPS: "true" }],
+      ["a certificate without a key", { SLIPSTREAM_TLS_CERT: good.certPath }],
+      ["a key without a certificate", { SLIPSTREAM_TLS_KEY: good.keyPath }],
+      ["files that do not exist", { SLIPSTREAM_TLS_CERT: "/nonexistent/cert.pem", SLIPSTREAM_TLS_KEY: "/nonexistent/key.pem" }],
+      ["a certificate file that is not a certificate", { SLIPSTREAM_TLS_CERT: path.join(certs.dir, "garbage.pem"), SLIPSTREAM_TLS_KEY: good.keyPath }],
+      ["a key that belongs to another certificate", { SLIPSTREAM_TLS_CERT: good.certPath, SLIPSTREAM_TLS_KEY: certs.wrongHost.keyPath }],
+      ["SLIPSTREAM_HTTPS=true with no certificate to be found", { SLIPSTREAM_HTTPS: "true" }],
     ];
     const findings = new Findings();
     for (const [name, env] of cases) {
@@ -297,21 +297,21 @@ describe("the HTTPS port: wrong settings", { skip: !runnable }, () => {
   });
 
   it(
-    "refuses to start when ELECTRIC_HTTPS has a value it does not understand",
+    "refuses to start when SLIPSTREAM_HTTPS has a value it does not understand",
     knownGap(`only "true" and "1" turn HTTPS on; TRUE, yes, on and any other value are read as "off" and the server serves plain HTTP (${HTTPS_TYPO})`),
     async () => {
       const findings = new Findings();
       for (const value of ["TRUE", "yes", "on", "enabled", "ture"]) {
-        const result = await outcome({ ELECTRIC_HTTPS: value }, "plain");
-        if (result !== "refused") findings.add(`ELECTRIC_HTTPS=${value}: the server started and serves ${result === "plain" ? "plain HTTP" : "TLS"}`);
+        const result = await outcome({ SLIPSTREAM_HTTPS: value }, "plain");
+        if (result !== "refused") findings.add(`SLIPSTREAM_HTTPS=${value}: the server started and serves ${result === "plain" ? "plain HTTP" : "TLS"}`);
       }
-      findings.assertNone("a mistyped ELECTRIC_HTTPS was not rejected");
+      findings.assertNone("a mistyped SLIPSTREAM_HTTPS was not rejected");
     }
   );
 
   it("with HTTP/2 switched off, serves HTTP/1.1 over TLS only", async () => {
     const server = await TargetServer.start({
-      env: { ELECTRIC_SECRET: SECRET, ELECTRIC_TLS_CERT: certs.good.certPath, ELECTRIC_TLS_KEY: certs.good.keyPath, ELECTRIC_HTTP2: "false" },
+      env: { SLIPSTREAM_SECRET: SECRET, SLIPSTREAM_TLS_CERT: certs.good.certPath, SLIPSTREAM_TLS_KEY: certs.good.keyPath, SLIPSTREAM_HTTP2: "false" },
       https: true,
     });
     try {

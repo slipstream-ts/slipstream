@@ -29,7 +29,7 @@ import { OwnPostgres } from "./own-postgres.ts";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 
 const pgAvailable = await probeLivePostgres();
-const ENV = { ELECTRIC_INSECURE: "true" };
+const ENV = { SLIPSTREAM_INSECURE: "true" };
 
 /** A fast shutdown that takes longer than this was held up. Alone, Postgres needs a fraction of a second. */
 const SHUTDOWN_LIMIT_S = 10;

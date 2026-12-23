@@ -135,7 +135,7 @@ describe("several writers at once: every client arrives at what Postgres holds",
     await admin.query(`CREATE TABLE "${children}" (id int PRIMARY KEY, parent_id int NOT NULL, body text, n int NOT NULL)`);
     await admin.query(`INSERT INTO "${parents}" SELECT g, g % 2 = 0, g % 3 FROM generate_series(1, ${PARENTS}) g`);
     await admin.query(`INSERT INTO "${children}" SELECT g, 1 + g % ${PARENTS}, 'child ' || g, g % 100 FROM generate_series(1, 200) g`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const followers = new Map(CLIENTS.map((c) => [c, mirrorOf(c)]));
     for (const [c, m] of followers) firstSync.set(c.label, await difference(m, await truthOf(c)));

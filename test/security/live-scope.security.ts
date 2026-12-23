@@ -88,8 +88,8 @@ describe("the policy holds for live changes", { skip: !pgAvailable }, () => {
     admin = await openAdmin();
     fx = new Fixture();
     await fx.create(admin);
-    authDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-auth-"));
-    server = await TargetServer.start({ env: { ELECTRIC_AUTH: fx.writeAuthFile(authDir) } });
+    authDir = fs.mkdtempSync(path.join(os.tmpdir(), "slipstream-sec-auth-"));
+    server = await TargetServer.start({ env: { SLIPSTREAM_CONFIG: fx.writeAuthFile(authDir) } });
   });
 
   after(async () => {

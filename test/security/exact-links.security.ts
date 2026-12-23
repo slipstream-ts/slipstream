@@ -139,7 +139,7 @@ describe("values that differ past the precision of a double, as the link between
       await admin.query(`INSERT INTO "${outerTable(k)}" VALUES ${outer.map((v, i) => `(${i + 1}, ${v}, 'row ${i + 1}')`).join(", ")}`);
       await admin.query(`INSERT INTO "${innerTable(k)}" VALUES ${inner.map((v, i) => `(${i + 1}, ${v})`).join(", ")}`);
     }
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const followers = TYPES.map((_, k) => readers(k));
     for (const [k] of TYPES.entries()) {

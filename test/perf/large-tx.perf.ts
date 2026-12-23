@@ -176,7 +176,7 @@ describe("a transaction larger than the server's memory", { skip: !pgAvailable }
     async () => {
       // A small machine: 256 MiB of heap. The transaction is 1.5 million rows, about 250 MB
       // in Postgres, none of them wanted by the one shape.
-      const options = { env: { ELECTRIC_INSECURE: "true" }, nodeArgs: ["--max-old-space-size=256"], streamId };
+      const options = { env: { SLIPSTREAM_INSECURE: "true" }, nodeArgs: ["--max-old-space-size=256"], streamId };
       server = await TargetServer.start(options);
       const shape = `/v1/shape?table=${table}&where=${encodeURIComponent("tenant = 7")}`;
       const first = await request(server.port, `${shape}&offset=-1`);

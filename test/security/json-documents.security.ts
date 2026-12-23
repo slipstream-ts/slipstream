@@ -283,7 +283,7 @@ describe("JSON documents arrive as Postgres holds them", { skip: !pgAvailable &&
       await admin.query(`INSERT INTO "${d}" (id, j) VALUES (${i + 1}, '${doc.replaceAll("'", "''")}')`);
       await admin.query(`INSERT INTO "${u}" VALUES (${i + 1})`);
     }
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const followers = new Map(READERS.map((reader) => [reader.label, followerOf(reader)]));
     await compareAll(followers, "at first sync");

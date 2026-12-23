@@ -167,7 +167,7 @@ describe("the server at its limit of open file descriptors", { skip }, () => {
       await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, v text)`);
       await admin.query(`INSERT INTO "${table}" SELECT g, 'v' || g FROM generate_series(1, 50) g`);
     }
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
     follower = new ShapeMirror(() => server.port, { table: t });
     await follower.catchUp();
     for (let i = 0; i < 4; i++) kept.push(await KeptConnection.open(server.port));
@@ -260,9 +260,21 @@ describe("the server at its limit of open file descriptors", { skip }, () => {
     assert.deepEqual(follower.repeatedInserts, []);
   });
 
-  it("new shapes and live queries work again", async () => {
+  it("new shapes and live queries work again within seconds", async (ctx) => {
+    // At the limit the server cannot read how much memory is free and takes that for none.
+    // It reads again every second, so for that long it may still answer 503 (never a 5xx
+    // of another kind, and never with its inside showing).
+    const started = Date.now();
     const shape = new ShapeMirror(() => server.port, { table: u });
-    await shape.catchUp();
+    for (;;) {
+      await shape.catchUp();
+      if (!shape.refused) break;
+      assert.match(shape.refused, /^503 /, `a new shape was refused with something other than 503: ${shape.refused}`);
+      assert.doesNotMatch(shape.refused, /EMFILE|ENFILE|node:internal/);
+      assert.ok(Date.now() - started < 5_000, `new shapes are still refused 5 s after the connections were closed: ${shape.refused}`);
+      await sleep(200);
+    }
+    ctx.diagnostic(`a new shape was accepted ${Date.now() - started} ms after the server was healthy`);
     assert.equal(held(shape), await truth(u));
     const live = new ShapeMirror(() => server.port, { sql: `SELECT id, v FROM "${w}" WHERE id < 5` }, "/v1/query");
     await live.catchUp();

@@ -715,7 +715,7 @@ function suite(title: string, CASES: Case[], setup: Setup): void {
       }
       await admin.query(setup.create(table));
       await admin.query(setup.rows(table));
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, ...(databaseUrl ? { databaseUrl } : {}) });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, ...(databaseUrl ? { databaseUrl } : {}) });
       // Postgres' answers are read in the session settings the server uses for its own.
       await admin.query(`SET bytea_output = 'hex'; SET DateStyle = 'ISO, DMY'; SET TimeZone = 'UTC'; SET extra_float_digits = 1; SET IntervalStyle = 'iso_8601'`);
 

@@ -401,7 +401,7 @@ describe("every way of reading a shape ends with the rows Postgres holds", { ski
       await admin.query(`ALTER TABLE "${t}" ALTER COLUMN big SET STORAGE EXTERNAL`);
       await admin.query(`INSERT INTO "${p}" SELECT g, g % 2 = 0 FROM generate_series(1, 6) g`);
       await admin.query(`INSERT INTO "${t}" SELECT g, 1 + g % 6, g, 'row ' || g, CASE WHEN g % 4 = 0 THEN ${BIG} END FROM generate_series(1, 100) g`);
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
       for (const shape of SHAPES) for (const mode of MODES) readers.push(new Reader(() => server.port, shape, mode, t, p));
       for (const reader of readers) await reader.start();
       await settle(phases[0]!, 10_000);
@@ -421,7 +421,7 @@ describe("every way of reading a shape ends with the rows Postgres holds", { ski
         const counts = readers.map((r) => ({ refetches: r.refetches, pushed: r.pushed }));
         if (down) await down.end(round.restart!);
         for (const sql of round.sql(t, p)) await admin.query(sql);
-        if (down) server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: down });
+        if (down) server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: down });
         for (const shape of SHAPES) {
           const was = before.get(shape)!;
           const changed = (await truthOf(shape)).filter((row) => was.get(String(row.id)) !== canonicalRow(row)).map((row) => String(row.id));

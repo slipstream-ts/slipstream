@@ -1,7 +1,7 @@
 /**
  * A tenant cannot read past its policy.
  *
- * The server runs with a `defineAuth({ authenticate, tables })` policy file: rows of
+ * The server runs with a `defineConfig({ authenticate, tables })` policy file: rows of
  * `items` and `docs` belong to an org, some columns are hidden, one table is public and
  * one is not listed at all. Each test plays a signed-in user of org 1 (or an anonymous
  * caller) who sends every escape in the corpus, and then searches the raw bytes of every
@@ -59,8 +59,8 @@ describe("a tenant cannot read past its policy", { skip: !pgAvailable }, () => {
     admin = await openAdmin();
     fx = new Fixture();
     await fx.create(admin);
-    authDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-auth-"));
-    server = await TargetServer.start({ env: { ELECTRIC_AUTH: fx.writeAuthFile(authDir) } });
+    authDir = fs.mkdtempSync(path.join(os.tmpdir(), "slipstream-sec-auth-"));
+    server = await TargetServer.start({ env: { SLIPSTREAM_CONFIG: fx.writeAuthFile(authDir) } });
     untouched = await fx.fingerprint(admin);
   });
 

@@ -1,7 +1,7 @@
 /**
  * A shared secret guards every data route.
  *
- * The server runs with `ELECTRIC_SECRET` and no policy file, the documented setup behind
+ * The server runs with `SLIPSTREAM_SECRET` and no policy file, the documented setup behind
  * a trusted backend. A caller without the exact secret must get no data from any route,
  * by any method, over HTTP/1.1 or HTTP/2, however the request is spelled.
  */
@@ -77,7 +77,7 @@ describe("a shared secret guards every data route", { skip: !pgAvailable }, () =
     admin = await openAdmin();
     fx = new Fixture();
     await fx.create(admin);
-    server = await TargetServer.start({ env: { ELECTRIC_SECRET: secret } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_SECRET: secret } });
   });
 
   after(async () => {
@@ -268,10 +268,10 @@ describe("a shared secret guards every data route", { skip: !pgAvailable }, () =
 describe("the server refuses to start unprotected", { skip: !pgAvailable }, () => {
   const cases: Array<[string, Record<string, string>]> = [
     ["no secret, no policy file and no insecure flag", {}],
-    ["an empty secret", { ELECTRIC_SECRET: "" }],
-    ["a secret made of white space", { ELECTRIC_SECRET: "   " }],
-    ["ELECTRIC_INSECURE set to something other than true", { ELECTRIC_INSECURE: "yes please" }],
-    ["a policy file that does not exist", { ELECTRIC_AUTH: "/nonexistent/electric.auth.ts" }],
+    ["an empty secret", { SLIPSTREAM_SECRET: "" }],
+    ["a secret made of white space", { SLIPSTREAM_SECRET: "   " }],
+    ["SLIPSTREAM_INSECURE set to something other than true", { SLIPSTREAM_INSECURE: "yes please" }],
+    ["a policy file that does not exist", { SLIPSTREAM_CONFIG: "/nonexistent/slipstream.config.ts" }],
   ];
   for (const [name, env] of cases) {
     it(`exits instead of listening with ${name}`, async () => {

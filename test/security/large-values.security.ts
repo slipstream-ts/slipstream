@@ -141,7 +141,7 @@ describe("large values arrive whole and do not hold up other tables", { skip: !p
     await admin.query(`INSERT INTO "${v}" (id) VALUES (5)`);
     await admin.query(`INSERT INTO "${o}" VALUES (1, 'before')`);
 
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
     startMb = peakMb(server);
     const beside = new ShapeMirror(port, { table: o });
     await beside.catchUp();
@@ -173,7 +173,7 @@ describe("large values arrive whole and do not hold up other tables", { skip: !p
 
     const down = server;
     await server.end("SIGTERM");
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: down });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: down });
     await admin.query(`UPDATE "${v}" SET b = ${binaryOf("10203040", 4)} WHERE id = 5`);
     for (const reader of READERS) await compare(reader, new ShapeMirror(port, reader.params, reader.route), STAGES[3]);
   });
@@ -229,7 +229,7 @@ describe(
     const files = `files_${tag}`;
     const notes = `notes_${tag}`;
     const wide = `halves_${tag}`;
-    const env = { ELECTRIC_INSECURE: "true" };
+    const env = { SLIPSTREAM_INSECURE: "true" };
     let admin: Admin;
     let server: TargetServer;
     const port = (): number => server.port;

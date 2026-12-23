@@ -326,7 +326,7 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
         await admin.query(`CREATE TABLE ${S}.${name} (k ${type} PRIMARY KEY, n int, note text);
           INSERT INTO ${S}.${name} VALUES ${keys.map((key, i) => `(${key}, ${i}, 'n${i}')`).join(", ")}`);
       }
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
       const port = (): number => server.port;
 
       const all = new ShapeMirror(port, { table: T });

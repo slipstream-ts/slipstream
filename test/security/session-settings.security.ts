@@ -56,7 +56,7 @@ const TAG = uniqueTag().toLowerCase().replace(/[^a-z0-9_]/g, "_");
 const P = `ss_${TAG}`;
 /** Every role of this file has this password. It contains no character a URL would escape. */
 const PASSWORD = `pw${TAG}`;
-const ENV = { ELECTRIC_INSECURE: "true" };
+const ENV = { SLIPSTREAM_INSECURE: "true" };
 
 function urlFor(role: string): string {
   const url = new URL(LIVE_PG_URL);

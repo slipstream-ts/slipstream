@@ -24,14 +24,10 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
-import { knownGap, openAdmin, qs, request, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { openAdmin, qs, request, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { ShapeMirror } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
-
-const ISSUE = "(#321)";
-const STOP_GAP = `a filter that fails on a later row stops replication for every table, and health answers 503 ${ISSUE}`;
-const RESTART_GAP = `after such a filter stopped replication the server does not come back on the same storage ${ISSUE}`;
 
 type Admin = Awaited<ReturnType<typeof openAdmin>>;
 
@@ -42,8 +38,6 @@ interface Case {
   live?: string;
   /** The write that makes the filter fail (or, for a constant, any write to the table). */
   write: string;
-  /** Marked as a known gap. */
-  stops?: boolean;
   /** Also end the server and start it again on the same storage. */
   restart?: boolean;
   /** Runs before the server starts, to give the rows other values. */
@@ -58,43 +52,41 @@ const JOINED = `SELECT o.id FROM {o} o JOIN {t} t ON o.id = t.id WHERE`;
 
 const CASES: Case[] = [
   // A division that meets a zero in a later row.
-  { name: "shape, beside a subquery: 10 / i > 1", shape: `(10 / i > 1) ${BESIDE}`, write: ZERO, stops: true, restart: true },
-  { name: "shape, beside a subquery: 10 % i = 0", shape: `(10 % i = 0) ${BESIDE}`, write: ZERO, stops: true },
-  { name: "shape, beside a subquery: (i - 1) / i = 0", shape: `((i - 1) / i = 0) ${BESIDE}`, write: ZERO, stops: true },
-  { name: "live query, joined table: 10 / t.i > 1", live: `${JOINED} 10 / t.i > 1`, write: ZERO, stops: true, restart: true },
-  { name: "live query, joined table: 10 % t.i = 1", live: `${JOINED} 10 % t.i = 1`, write: ZERO, stops: true },
-  { name: "live query, join condition: 10 / t.i > 1", live: `SELECT o.id FROM {o} o LEFT JOIN {t} t ON o.id = t.id AND 10 / t.i > 1`, write: ZERO, stops: true },
+  { name: "shape, beside a subquery: 10 / i > 1", shape: `(10 / i > 1) ${BESIDE}`, write: ZERO, restart: true },
+  { name: "shape, beside a subquery: 10 % i = 0", shape: `(10 % i = 0) ${BESIDE}`, write: ZERO },
+  { name: "shape, beside a subquery: (i - 1) / i = 0", shape: `((i - 1) / i = 0) ${BESIDE}`, write: ZERO },
+  { name: "live query, joined table: 10 / t.i > 1", live: `${JOINED} 10 / t.i > 1`, write: ZERO, restart: true },
+  { name: "live query, joined table: 10 % t.i = 1", live: `${JOINED} 10 % t.i = 1`, write: ZERO },
+  { name: "live query, join condition: 10 / t.i > 1", live: `SELECT o.id FROM {o} o LEFT JOIN {t} t ON o.id = t.id AND 10 / t.i > 1`, write: ZERO },
   { name: "live query, joined table: ln(t.i) > 1", live: `${JOINED} ln(t.i) > 1`, write: ZERO },
   { name: "live query, joined table: sqrt(t.i - 1) > 1", live: `${JOINED} sqrt(t.i - 1) > 1`, write: ZERO },
   // A text or JSON value that stops being a number, or becomes an invalid pattern.
-  { name: "shape, beside a subquery: tx::int > 1", shape: `(tx::int > 1) ${BESIDE}`, write: UNREADABLE, stops: true },
-  { name: "live query, joined table: t.tx::int > 1", live: `${JOINED} t.tx::int > 1`, write: UNREADABLE, stops: true },
-  { name: "live query, joined table: (t.j ->> 'a')::int > 0", live: `${JOINED} (t.j ->> 'a')::int > 0`, write: UNREADABLE, stops: true },
-  { name: "live query, joined table: 'abc' ~ t.tx", live: `${JOINED} 'abc' ~ t.tx`, write: UNREADABLE, stops: true },
+  { name: "shape, beside a subquery: tx::int > 1", shape: `(tx::int > 1) ${BESIDE}`, write: UNREADABLE },
+  { name: "live query, joined table: t.tx::int > 1", live: `${JOINED} t.tx::int > 1`, write: UNREADABLE },
+  { name: "live query, joined table: (t.j ->> 'a')::int > 0", live: `${JOINED} (t.j ->> 'a')::int > 0`, write: UNREADABLE },
+  { name: "live query, joined table: 'abc' ~ t.tx", live: `${JOINED} 'abc' ~ t.tx`, write: UNREADABLE },
   // Nothing fails in Postgres here: the date is valid and so is the cast.
   {
     name: "live query, joined table: a date before Christ cast to a timestamp",
     live: `${JOINED} t.d::timestamp > '2020-01-01'`,
     write: `UPDATE {t} SET d = '0044-03-15 BC', note = 'y' WHERE id = 2`,
-    stops: true,
   },
   {
     name: "live query, joined table: a text date in another valid form",
     live: `${JOINED} t.tx::date > '2000-01-01'`,
     write: `UPDATE {t} SET tx = 'January 8, 1999', note = 'y' WHERE id = 2`,
-    stops: true,
     before: `UPDATE {t} SET tx = '2024-01-01'`,
   },
   // The failing expression is the join key itself.
-  { name: "live query, join key: o.id = 10 / t.i", live: `SELECT o.id FROM {o} o JOIN {t} t ON o.id = 10 / t.i`, write: ZERO, stops: true },
+  { name: "live query, join key: o.id = 10 / t.i", live: `SELECT o.id FROM {o} o JOIN {t} t ON o.id = 10 / t.i`, write: ZERO },
   // A date or time constant that Postgres reads and the server's own reader may not.
-  { name: "shape, beside a subquery: a date before Christ", shape: `(d = '0044-03-15 BC') ${BESIDE}`, write: TOUCH, stops: true, restart: true },
-  { name: "shape, beside a subquery: the date 'epoch'", shape: `(d = 'epoch') ${BESIDE}`, write: TOUCH, stops: true },
-  { name: "shape, beside a subquery: a date as month/day/year", shape: `(d = '01/02/2024') ${BESIDE}`, write: TOUCH, stops: true },
-  { name: "shape, beside a subquery: the year 10000", shape: `(d = '10000-01-01') ${BESIDE}`, write: TOUCH, stops: true },
-  { name: "shape, beside a subquery: a time with a named zone", shape: `(ts = '2024-01-01 00:00:00 America/New_York') ${BESIDE}`, write: TOUCH, stops: true },
-  { name: "shape, beside a subquery: a timestamp before Christ", shape: `(ts = '0044-03-15 12:00:00+00 BC') ${BESIDE}`, write: TOUCH, stops: true },
-  { name: "live query, joined table: a date before Christ", live: `${JOINED} t.d = '0044-03-15 BC'`, write: TOUCH, stops: true },
+  { name: "shape, beside a subquery: a date before Christ", shape: `(d = '0044-03-15 BC') ${BESIDE}`, write: TOUCH, restart: true },
+  { name: "shape, beside a subquery: the date 'epoch'", shape: `(d = 'epoch') ${BESIDE}`, write: TOUCH },
+  { name: "shape, beside a subquery: a date as month/day/year", shape: `(d = '01/02/2024') ${BESIDE}`, write: TOUCH },
+  { name: "shape, beside a subquery: the year 10000", shape: `(d = '10000-01-01') ${BESIDE}`, write: TOUCH },
+  { name: "shape, beside a subquery: a time with a named zone", shape: `(ts = '2024-01-01 00:00:00 America/New_York') ${BESIDE}`, write: TOUCH },
+  { name: "shape, beside a subquery: a timestamp before Christ", shape: `(ts = '0044-03-15 12:00:00+00 BC') ${BESIDE}`, write: TOUCH },
+  { name: "live query, joined table: a date before Christ", live: `${JOINED} t.d = '0044-03-15 BC'`, write: TOUCH },
   // The same filters where they are already safe.
   { name: "control, plain shape: 10 / i > 1", shape: `10 / i > 1`, write: ZERO },
   { name: "control, plain shape: a date before Christ", shape: `d = '0044-03-15 BC'`, write: TOUCH },
@@ -105,11 +97,10 @@ const CASES: Case[] = [
 
 /**
  * How long the other table's client is given to see a change, and how long a restart on
- * the same storage may take. A healthy server needs a fraction of a second for either, so
- * the cases marked as known gaps wait less: they are expected to run into the limit.
+ * the same storage may take. A healthy server needs a fraction of a second for either.
  */
-const syncWaitMs = (c: Case): number => (c.stops ? 2_000 : 5_000);
-const restartWaitMs = (c: Case): number => (c.stops ? 5_000 : 10_000);
+const SYNC_WAIT_MS = 5_000;
+const RESTART_WAIT_MS = 10_000;
 
 describe("replication survives a filter that fails on a later row", { skip: !pgAvailable && "no Postgres" }, () => {
   let admin: Admin;
@@ -163,7 +154,7 @@ describe("replication survives a filter that fails on a later row", { skip: !pgA
         await admin.query(`INSERT INTO "${control}" VALUES (1, 0)`);
 
         if (c.before) await admin.query(fill(c.before));
-        server = first = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+        server = first = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
         const target = c.shape
           ? `/v1/shape?${qs({ table: t, where: fill(c.shape), offset: "-1" })}`
           : `/v1/query?${qs({ sql: fill(c.live!), offset: "-1" })}`;
@@ -172,18 +163,18 @@ describe("replication survives a filter that fails on a later row", { skip: !pgA
         const mirror = new ShapeMirror(() => server!.port, { table: control }, "/v1/shape");
         await mirror.catchUp();
         await admin.query(fill(c.write));
-        seen = await controlSees(mirror, 1, syncWaitMs(c));
+        seen = await controlSees(mirror, 1, SYNC_WAIT_MS);
         healthy = (await server.health()).ok;
         logLine = server.logs().split("\n").find((l) => l.includes("replication stream failed")) ?? "";
 
         if (!c.restart) return;
         await server.end("SIGTERM");
         try {
-          server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: first, startTimeoutMs: restartWaitMs(c) });
+          server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: first, startTimeoutMs: RESTART_WAIT_MS });
           restarted = "";
           const again = new ShapeMirror(() => server!.port, { table: control }, "/v1/shape");
           await again.catchUp();
-          seenAfterRestart = await controlSees(again, 2, syncWaitMs(c));
+          seenAfterRestart = await controlSees(again, 2, SYNC_WAIT_MS);
         } catch (err) {
           restarted = (err as Error).message.split("\n")[0]!.slice(0, 200);
         }
@@ -196,7 +187,7 @@ describe("replication survives a filter that fails on a later row", { skip: !pgA
         for (const name of [t, o, control]) await admin.query(`DROP TABLE IF EXISTS "${name}"`);
       });
 
-      it("another table keeps syncing and the server stays healthy", c.stops ? knownGap(STOP_GAP) : {}, () => {
+      it("another table keeps syncing and the server stays healthy", () => {
         assert.ok(
           seen === "1" && healthy,
           `the request was answered ${requestStatus}; after the write the other table's client holds v = ${seen} (Postgres has 1), ` +
@@ -205,8 +196,8 @@ describe("replication survives a filter that fails on a later row", { skip: !pgA
       });
 
       if (c.restart) {
-        it("the server comes back on the same storage", c.stops ? knownGap(RESTART_GAP) : {}, () => {
-          assert.equal(restarted, "", `the server did not start again within ${restartWaitMs(c) / 1000} s: ${restarted}`);
+        it("the server comes back on the same storage", () => {
+          assert.equal(restarted, "", `the server did not start again within ${RESTART_WAIT_MS / 1000} s: ${restarted}`);
           assert.equal(seenAfterRestart, "2", `after the restart the other table's client holds v = ${seenAfterRestart} (Postgres has 2)`);
         });
       }

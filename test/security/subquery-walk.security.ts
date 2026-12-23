@@ -153,7 +153,7 @@ describe("a child's primary key changes in the commit after its parent starts to
       await admin.query(`CREATE TABLE "${c}" (id int PRIMARY KEY, parent_id int, n int NOT NULL)`);
       await admin.query(`INSERT INTO "${p}" SELECT g, false FROM generate_series(1, ${ROUNDS}) g`);
       await admin.query(`INSERT INTO "${c}" SELECT g, g, g FROM generate_series(1, ${ROUNDS}) g`);
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
       const where = `parent_id IN (SELECT id FROM "${p}" WHERE active)`;
       const mirror = new ShapeMirror(() => server.port, { table: c, where });
       await mirror.catchUp();

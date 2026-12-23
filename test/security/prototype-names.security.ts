@@ -32,17 +32,10 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { LiveQuery, Shape, ShapeStream } from "../../src/client/index.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { brief, knownGap, openAdmin, qs, REPO_ROOT, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { brief, openAdmin, qs, REPO_ROOT, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { ShapeMirror } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
-
-const ISSUE = "#306";
-const STUCK_GAP = `a row with a JSON member named __proto__ is never withdrawn: it is served although it is on the exclusion list, and after it is deleted (${ISSUE})`;
-const MEMBER_GAP = `a member named __proto__ is missing from the JSON value (${ISSUE})`;
-const COLUMN_GAP = `a column named __proto__ is missing from the rows, filters on it match nothing and its changes are not sent (${ISSUE})`;
-const ALIAS_GAP = `a live query column named or read from __proto__ is missing, or is an empty object (${ISSUE})`;
-const THROW_GAP = `a JSON document with a member named toString makes the query answer 500 (${ISSUE})`;
 
 const NAMES = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty", "__defineGetter__", "then", "length", "plain"];
 const PATIENCE_MS = 8_000;
@@ -60,7 +53,6 @@ interface Check {
   truth: string;
   /** The columns a client must hold, by the name the server gives them. */
   cols: Array<[name: string, kind: Kind]>;
-  gap?: string;
 }
 
 /** A JSON value as text with its members in one order. It builds no object, so no name is special. */
@@ -100,22 +92,20 @@ function fromPostgres(v: string | null | undefined, kind: Kind): string {
   return v === null || v === undefined ? "null" : canon(JSON.parse(v));
 }
 
-const shape = (label: string, where: string | undefined, table: "t" | "m" | "c", cols: Check["cols"], gap?: string, columns?: string): Check => ({
+const shape = (label: string, where: string | undefined, table: "t" | "m" | "c", cols: Check["cols"], columns?: string): Check => ({
   label: `shape${where ? ` where ${where}` : ", the whole table"}${columns ? ` (columns ${columns})` : ""}: ${label}`,
   route: "/v1/shape",
   params: { table: `{${table}}`, ...(where ? { where } : {}), ...(columns ? { columns } : {}) },
   truth: `SELECT ${cols.map(([name]) => `"${name}"`).join(", ")} FROM {${table}}${where ? ` WHERE ${where}` : ""}`,
   cols,
-  gap,
 });
 
-const query = (label: string, sql: string, cols: Check["cols"], gap?: string, truth?: string): Check => ({
+const query = (label: string, sql: string, cols: Check["cols"], truth?: string): Check => ({
   label: `live query ${sql}: ${label}`,
   route: "/v1/query",
   params: { sql },
   truth: truth ?? sql,
   cols,
-  gap,
 });
 
 const T_ROW: Check["cols"] = [["id", "text"], ["grp", "text"], ["n", "text"]];
@@ -147,18 +137,17 @@ const CHECKS: Check[] = [
 
   // The names as members of JSON documents.
   shape("documents", undefined, "m", T_DOC),
-  shape("documents of a shape with a subquery", `id IN (SELECT k FROM {u})`, "m", T_DOC, MEMBER_GAP),
-  shape("rows with such documents, on a list in another table", `id IN (SELECT k FROM {u})`, "m", T_KEY, STUCK_GAP),
-  shape("rows with such documents, not on a list in another table", `id NOT IN (SELECT k FROM {u})`, "m", T_KEY, STUCK_GAP),
-  query("documents", `SELECT id, j FROM {m}`, T_DOC, MEMBER_GAP),
+  shape("documents of a shape with a subquery", `id IN (SELECT k FROM {u})`, "m", T_DOC),
+  shape("rows with such documents, on a list in another table", `id IN (SELECT k FROM {u})`, "m", T_KEY),
+  shape("rows with such documents, not on a list in another table", `id NOT IN (SELECT k FROM {u})`, "m", T_KEY),
+  query("documents", `SELECT id, j FROM {m}`, T_DOC),
   query("rows without their documents, not on a list", `SELECT id, n FROM {m} WHERE id NOT IN (SELECT k FROM {u})`, T_KEY),
-  query("rows with their documents, not on a list", `SELECT id, j FROM {m} WHERE id NOT IN (SELECT k FROM {u})`, [["id", "text"]], STUCK_GAP, `SELECT id FROM {m} WHERE id NOT IN (SELECT k FROM {u})`),
-  query("rows with their documents, on a list", `SELECT id, j FROM {m} WHERE id IN (SELECT k FROM {u})`, [["id", "text"]], STUCK_GAP, `SELECT id FROM {m} WHERE id IN (SELECT k FROM {u})`),
+  query("rows with their documents, not on a list", `SELECT id, j FROM {m} WHERE id NOT IN (SELECT k FROM {u})`, [["id", "text"]], `SELECT id FROM {m} WHERE id NOT IN (SELECT k FROM {u})`),
+  query("rows with their documents, on a list", `SELECT id, j FROM {m} WHERE id IN (SELECT k FROM {u})`, [["id", "text"]], `SELECT id FROM {m} WHERE id IN (SELECT k FROM {u})`),
   query(
     "rows with their documents and no row in the other table",
     `SELECT id, j FROM {m} WHERE NOT EXISTS (SELECT 1 FROM {u} WHERE {u}.k = {m}.id)`,
     [["id", "text"]],
-    STUCK_GAP,
     `SELECT id FROM {m} WHERE NOT EXISTS (SELECT 1 FROM {u} WHERE {u}.k = {m}.id)`
   ),
   query(
@@ -166,26 +155,26 @@ const CHECKS: Check[] = [
     `SELECT id, j -> '__proto__' AS a, j -> 'constructor' AS b, j ->> 'toString' AS c, j ? 'hasOwnProperty' AS d, j -> 'nested' -> '__proto__' AS e, j #>> '{nested,valueOf}' AS f FROM {m}`,
     [["id", "text"], ["a", "json"], ["b", "json"], ["c", "text"], ["d", "text"], ["e", "json"], ["f", "text"]]
   ),
-  query("a document built from the key", `SELECT id, jsonb_build_object(id, n) AS v FROM {t}`, [["id", "text"], ["v", "json"]], MEMBER_GAP),
-  query("a document built from a literal name", `SELECT id, jsonb_build_object('__proto__', n, 'constructor', id) AS v FROM {t}`, [["id", "text"], ["v", "json"]], MEMBER_GAP),
-  query("documents gathered per group", `SELECT n % 2 AS g, jsonb_agg(j ORDER BY n) AS v FROM {m} GROUP BY n % 2`, [["g", "text"], ["v", "json"]], MEMBER_GAP),
+  query("a document built from the key", `SELECT id, jsonb_build_object(id, n) AS v FROM {t}`, [["id", "text"], ["v", "json"]]),
+  query("a document built from a literal name", `SELECT id, jsonb_build_object('__proto__', n, 'constructor', id) AS v FROM {t}`, [["id", "text"], ["v", "json"]]),
+  query("documents gathered per group", `SELECT n % 2 AS g, jsonb_agg(j ORDER BY n) AS v FROM {m} GROUP BY n % 2`, [["g", "text"], ["v", "json"]]),
 
   // The names as column names.
-  shape("every column", undefined, "c", C_ROW, COLUMN_GAP),
-  shape("the other columns", undefined, "c", C_SAFE, undefined, `id,"constructor","toString","hasOwnProperty"`),
-  shape("two chosen columns", undefined, "c", [["id", "text"], ["__proto__", "text"]], COLUMN_GAP, `id,"__proto__"`),
-  shape("a filter on the column", `"__proto__" = 'p1'`, "c", C_SAFE, COLUMN_GAP),
-  shape("a filter on the column being NULL", `"__proto__" IS NULL`, "c", C_SAFE, COLUMN_GAP),
+  shape("every column", undefined, "c", C_ROW),
+  shape("the other columns", undefined, "c", C_SAFE, `id,"constructor","toString","hasOwnProperty"`),
+  shape("two chosen columns", undefined, "c", [["id", "text"], ["__proto__", "text"]], `id,"__proto__"`),
+  shape("a filter on the column", `"__proto__" = 'p1'`, "c", C_SAFE),
+  shape("a filter on the column being NULL", `"__proto__" IS NULL`, "c", C_SAFE),
   shape("a filter on the column not being NULL", `"__proto__" IS NOT NULL`, "c", C_SAFE),
   shape("a filter on another such column", `"constructor" > 7`, "c", C_SAFE),
   shape("a pattern on another such column", `"toString" LIKE 's%'`, "c", C_SAFE),
   shape("a boolean column", `"hasOwnProperty"`, "c", C_SAFE),
-  query("the columns", `SELECT id, "__proto__", "constructor", "toString" FROM {c}`, [["id", "text"], ["__proto__", "text"], ["constructor", "text"], ["toString", "text"]], ALIAS_GAP),
+  query("the columns", `SELECT id, "__proto__", "constructor", "toString" FROM {c}`, [["id", "text"], ["__proto__", "text"], ["constructor", "text"], ["toString", "text"]]),
   query("the other columns", `SELECT id, "constructor", "toString", "hasOwnProperty" FROM {c}`, C_SAFE),
-  query("the column under another name", `SELECT id, "__proto__" AS p FROM {c}`, [["id", "text"], ["p", "text"]], ALIAS_GAP),
-  query("another column under that name", `SELECT id, "constructor" AS "__proto__" FROM {c}`, [["id", "text"], ["__proto__", "text"]], ALIAS_GAP),
-  query("a filter on the column", `SELECT id FROM {c} WHERE "__proto__" = 'p1'`, [["id", "text"]], ALIAS_GAP),
-  query("groups by the column", `SELECT "__proto__" AS p, count(*) AS c FROM {c} GROUP BY "__proto__"`, [["p", "text"], ["c", "text"]], ALIAS_GAP),
+  query("the column under another name", `SELECT id, "__proto__" AS p FROM {c}`, [["id", "text"], ["p", "text"]]),
+  query("another column under that name", `SELECT id, "constructor" AS "__proto__" FROM {c}`, [["id", "text"], ["__proto__", "text"]]),
+  query("a filter on the column", `SELECT id FROM {c} WHERE "__proto__" = 'p1'`, [["id", "text"]]),
+  query("groups by the column", `SELECT "__proto__" AS p, count(*) AS c FROM {c} GROUP BY "__proto__"`, [["p", "text"], ["c", "text"]]),
   query("other columns under such names", `SELECT id AS "toString", "constructor" AS "valueOf", "toString" AS "constructor" FROM {c}`, [["toString", "text"], ["valueOf", "text"], ["constructor", "text"]]),
 ];
 
@@ -290,7 +279,7 @@ describe("names every JavaScript object has, as values, JSON members and column 
     await admin.query(`INSERT INTO "${d}" VALUES (1, '{"a": 1}'), (2, '{"a": 2, "c": [1]}')`);
 
     prototypeBefore = Object.getOwnPropertyNames(Object.prototype).sort();
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
     const base = `http://127.0.0.1:${server.port}`;
 
     const followers = new Map(CHECKS.map((check) => [check.label, mirrorOf(check)]));
@@ -369,7 +358,7 @@ describe("names every JavaScript object has, as values, JSON members and column 
   });
 
   for (const check of CHECKS) {
-    it(bare(check.label), check.gap ? knownGap(check.gap) : {}, (ctx) => {
+    it(bare(check.label), (ctx) => {
       ctx.diagnostic(`${compared.get(check.label) ?? 0} comparisons with Postgres`);
       assert.deepEqual((findings.get(check.label) ?? []).slice(0, 4), []);
       assert.equal(compared.get(check.label), 4, "the comparisons did not run");
@@ -377,8 +366,7 @@ describe("names every JavaScript object has, as values, JSON members and column 
   }
 
   for (const sql of THROWERS) {
-    const affected = /\|\| '\{|j - '|concat\(j/.test(sql);
-    it(`a live query is not a server error because of a document's member names: ${bare(sql)}`, affected ? knownGap(THROW_GAP) : {}, () => {
+    it(`a live query is not a server error because of a document's member names: ${bare(sql)}`, () => {
       assert.deepEqual(throwers.get(sql) ?? [], []);
     });
   }
@@ -397,7 +385,6 @@ describe("names every JavaScript object has, as values, JSON members and column 
   });
 });
 
-const POLICY_GAP = `a table that the policies do not name is served in full when its name is one every object has (${ISSUE})`;
 const TABLE_NAMES = ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__", "isPrototypeOf"];
 
 describe("tables with such names are refused by access rules that do not name them", { skip: !pgAvailable && "no Postgres" }, () => {
@@ -426,13 +413,13 @@ describe("tables with such names are refused by access rules that do not name th
       await admin.query(`CREATE TABLE public."${name}" (id int PRIMARY KEY, body text)`);
       await admin.query(`INSERT INTO public."${name}" VALUES (1, '${SECRET}')`);
     }
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-names-"));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "slipstream-sec-names-"));
     // The rules as a hook that returns one policy per permitted table.
     const hookFile = path.join(dir, `hook.${tag}.ts`);
     fs.writeFileSync(
       hookFile,
-      `import { defineAuth } from ${JSON.stringify(entry)};
-export default defineAuth({
+      `import { defineConfig } from ${JSON.stringify(entry)};
+export default defineConfig({
   query: () => ({ tablePolicies: { ${JSON.stringify(allowed)}: { columns: ["id", "org", "name"], where: { sql: "org = $1", params: [1] } } } }),
 });
 `
@@ -441,15 +428,15 @@ export default defineAuth({
     const tablesFile = path.join(dir, `tables.${tag}.ts`);
     fs.writeFileSync(
       tablesFile,
-      `import { defineAuth } from ${JSON.stringify(entry)};
-export default defineAuth({
+      `import { defineConfig } from ${JSON.stringify(entry)};
+export default defineConfig({
   authenticate: () => ({ org: 1 }),
   tables: { ${JSON.stringify(allowed)}: { where: (user) => ({ org: user.org }), columns: ["id", "org", "name"] } },
 });
 `
     );
-    hooked = await TargetServer.start({ env: { ELECTRIC_AUTH: hookFile } });
-    declared = await TargetServer.start({ env: { ELECTRIC_AUTH: tablesFile } });
+    hooked = await TargetServer.start({ env: { SLIPSTREAM_CONFIG: hookFile } });
+    declared = await TargetServer.start({ env: { SLIPSTREAM_CONFIG: tablesFile } });
   });
 
   after(async () => {
@@ -480,8 +467,7 @@ export default defineAuth({
     });
 
     for (const name of TABLE_NAMES) {
-      const gap = form === "a hook that returns policies" ? knownGap(POLICY_GAP) : {};
-      it(`${form}: a live query on the table "${name}" is refused`, gap, async () => {
+      it(`${form}: a live query on the table "${name}" is refused`, async () => {
         const plain = await ask(server(), `/v1/query?${qs({ sql: `SELECT id, body FROM "${name}"`, offset: "-1" })}`);
         const joined = await ask(server(), `/v1/query?${qs({ sql: `SELECT a.id, s.body FROM "${allowed}" a JOIN "${name}" s ON s.id = a.id`, offset: "-1" })}`);
         const inFilter = await ask(server(), `/v1/query?${qs({ sql: `SELECT id, name FROM "${allowed}" WHERE EXISTS (SELECT 1 FROM "${name}" s WHERE s.body LIKE 'secret-%')`, offset: "-1" })}`);

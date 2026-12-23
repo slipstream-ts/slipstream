@@ -255,7 +255,7 @@ describe("a condition selects the same rows inside or beside a subquery as at th
     await admin.query(`INSERT INTO "${o}" SELECT g FROM generate_series(1, 6) g`);
     await admin.query(`INSERT INTO "${t}" VALUES ${row(1, false)}, ${row(2, true)}`);
     await admin.query(`INSERT INTO "${t}" (id) VALUES (3)`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
 
     const followers = CHECKS.map((check) => new ShapeMirror(port, paramsOf(check), routeOf(check)));
     for (const [k, check] of CHECKS.entries()) await compare(check, followers[k]!, "at first sync");

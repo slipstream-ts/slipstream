@@ -59,7 +59,7 @@ function digest(n: unknown, pad: unknown): string {
 describe("clients reading a large shape page by page while it changes", { skip: !pgAvailable }, () => {
   let admin: Admin;
   let server: TargetServer;
-  const env = { ELECTRIC_INSECURE: "true", ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD: PAGE_BYTES };
+  const env = { SLIPSTREAM_INSECURE: "true", SLIPSTREAM_SHAPE_CHUNK_BYTES_THRESHOLD: PAGE_BYTES };
   const tables: string[] = [];
   const readers = new Map<Kind, Reader[]>();
   const truth = new Map<Kind, Map<string, string>>();

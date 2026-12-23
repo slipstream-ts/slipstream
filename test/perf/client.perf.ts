@@ -135,7 +135,7 @@ describe("client costs", { skip: !pgAvailable }, () => {
   before(async () => {
     calibrate();
     admin = await openAdmin();
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
     await admin.query(`
       CREATE TABLE "${table}" (id int PRIMARY KEY, grp int NOT NULL, v int NOT NULL, label text NOT NULL);
       INSERT INTO "${table}" SELECT g, g % 100, 0, 'label number ' || g FROM generate_series(1, ${ROWS}) g;

@@ -72,7 +72,7 @@ interface Held {
 describe("a live query with ORDER BY holds Postgres' rows in Postgres' order", { skip: !pgAvailable }, () => {
   let admin: Admin;
   let server: TargetServer;
-  const env = { ELECTRIC_INSECURE: "true" };
+  const env = { SLIPSTREAM_INSECURE: "true" };
   const t = `ord_${uniqueTag()}`;
   const p = `ordp_${uniqueTag()}`;
   const followers: Held[] = [];

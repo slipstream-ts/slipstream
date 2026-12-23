@@ -24,7 +24,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { brief, type HttpResult, openAdmin, qs, rawRequest, request, rowsOf, TargetServer, uniqueTag } from "./harness.ts";
+import { brief, type FileSettings, type HttpResult, openAdmin, qs, rawRequest, request, rowsOf, TargetServer, uniqueTag } from "./harness.ts";
 import { SharedCache, sharedCacheVerdict } from "./shared-cache.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -114,13 +114,22 @@ function noticed(res: HttpResult): string {
 interface Mode {
   title: string;
   env: Record<string, string>;
+  settings?: FileSettings;
   secret?: string;
 }
 
 const SECRET = `Cp_${uniqueTag()}_x7`;
+const dashboard = { enabled: true, password: `Cd_${uniqueTag()}_k3` };
 const MODES: Mode[] = [
-  { title: "an open server", env: { ELECTRIC_INSECURE: "true" } },
-  { title: "a server with a secret in the address", env: { ELECTRIC_SECRET: SECRET }, secret: SECRET },
+  { title: "an open server", env: { SLIPSTREAM_INSECURE: "true" } },
+  { title: "a server with a secret in the address", env: { SLIPSTREAM_SECRET: SECRET }, settings: { dashboard }, secret: SECRET },
+  // The answers to a listed origin differ from the answers to everyone else, so a cache must key on it.
+  {
+    title: "a server that lets the asking origin read",
+    env: { SLIPSTREAM_SECRET: SECRET },
+    settings: { dashboard, cors: { origins: ["https://evil.example", "https://app.example"] } },
+    secret: SECRET,
+  },
 ];
 
 for (const mode of MODES) describe(`nothing a cache does not key on changes an answer that a cache would store, ${mode.title}`, { skip: !pgAvailable }, () => {
@@ -138,7 +147,7 @@ for (const mode of MODES) describe(`nothing a cache does not key on changes an a
     table = `cp_${uniqueTag()}`;
     await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, v text NOT NULL)`);
     await admin.query(`INSERT INTO "${table}" SELECT g, 'row ' || g FROM generate_series(1, 5) g`);
-    server = await TargetServer.start({ env: mode.env });
+    server = await TargetServer.start({ env: mode.env, settings: mode.settings });
     const sql = `SELECT id, v FROM "${table}"`;
     const first = await request(server.port, `/v1/shape?${qs({ table, offset: "-1", ...s })}`);
     const query = await request(server.port, `/v1/query?${qs({ sql, offset: "-1", ...s })}`);

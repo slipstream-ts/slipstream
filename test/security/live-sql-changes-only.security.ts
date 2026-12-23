@@ -203,7 +203,7 @@ describe("a live query read with log=changes_only is told every change, and noth
     await admin.query(`INSERT INTO "${n.o}" SELECT g, CASE WHEN g % 2 = 0 THEN 'pro' ELSE 'free' END FROM generate_series(1, 4) g`);
     await admin.query(`INSERT INTO "${n.p}" SELECT g, CASE WHEN g % 5 = 0 THEN NULL ELSE 1 + g % 5 END, g % 3 <> 0, g % 3 FROM generate_series(1, 10) g`);
     await admin.query(`INSERT INTO "${n.c}" SELECT g, CASE WHEN g % 9 = 0 THEN NULL ELSE 1 + g % 14 END, 1 + g % 12, (g * 37) % 101, 'l' || (g % 5) FROM generate_series(1, 60) g`);
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
     for (const [label, text] of QUERIES) {
       const sql = text.replaceAll("{o}", `"${n.o}"`).replaceAll("{p}", `"${n.p}"`).replaceAll("{c}", `"${n.c}"`);
       followed.push({ label, sql, full: new ShapeMirror(port, { sql }, "/v1/query"), readers: [], wrong: [], startedOver: 0 });
@@ -268,7 +268,7 @@ describe("a live query read with log=changes_only is told every change, and noth
     const down = server;
     await down.end("SIGTERM");
     const written = [await transaction(), await transaction(), await transaction()];
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: down });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: down });
     await compare("after the restart", written);
     await addReaders("after a restart");
     await steps(Math.ceil(STEPS / 2), "after the restart");
@@ -281,7 +281,7 @@ describe("a live query read with log=changes_only is told every change, and noth
     const down = server;
     await down.end("SIGKILL");
     written.push(await transaction(), await transaction());
-    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: down });
+    server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" }, resume: down });
     await compare("after the crash", written);
     await steps(Math.ceil(STEPS / 3), "after the crash");
     assert.deepEqual(wrongSince(from), []);

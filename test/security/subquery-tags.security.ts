@@ -148,7 +148,7 @@ describe("row tags as the TanStack client reads them", { skip: !pgAvailable }, (
         INSERT INTO "${p}" SELECT g, g % 3 <> 0 FROM generate_series(1, 6) g;
         INSERT INTO "${c}" SELECT g, 1 + g % 6, 1 + g % 4, g FROM generate_series(1, 48) g;
       `);
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+      server = await TargetServer.start({ env: { SLIPSTREAM_INSECURE: "true" } });
       for (const filter of FILTERS) {
         clients.set(filter.label, new TagClient(() => server.port, { table: c, where: filter.where }));
         wrong.set(filter.label, []);

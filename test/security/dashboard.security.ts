@@ -1,8 +1,9 @@
 /**
- * The built-in dashboard gives nothing to a caller without the server secret.
+ * The built-in dashboard gives nothing to a caller without the dashboard's own password.
  *
- * The dashboard is on by default once `ELECTRIC_SECRET` is set. Its page (`/dashboard`) and
- * its script and stylesheet are public by design: they hold no data and ask for the secret.
+ * The dashboard is off unless `slipstream.config.ts` holds `dashboard: { enabled: true,
+ * password }`. Its page (`/dashboard`, or the configured `path`) and its script and
+ * stylesheet are public by design: they hold no data and ask for the password.
  * Everything behind `/dashboard/api/` is an operator's view of the server: every table and
  * filter that clients sync, the storage path, the replication slot, the Postgres version,
  * and two buttons that change state (compact a shape, delete a shape).
@@ -10,10 +11,14 @@
  * This file checks, from outside the process:
  * - the public page holds no data and keeps the headers that confine it,
  * - every API route refuses every wrong credential, method and path spelling,
+ * - the two credentials stay apart: the secret that clients sync with does not open the
+ *   dashboard, and the dashboard's password does not sync,
  * - refused requests change nothing and answer with a 4xx,
- * - the API's answers never repeat the secret or the database password,
- * - with a policy file and no secret the dashboard is off unless asked for, and
- *   asking for it does not hand the operator's view to callers who are not signed in.
+ * - the API's answers never repeat a credential or the database password,
+ * - without the setting there is no dashboard at all, with the shared secret or a policy
+ *   file, and a dashboard beside a policy file is closed to that policy's signed-in users,
+ * - a dashboard setting that is incomplete or misspelt stops the server from starting,
+ * - a dashboard moved to another path leaves nothing behind at the usual one.
  */
 
 import assert from "node:assert/strict";
@@ -30,7 +35,6 @@ import { asUser, findLeak, findServerSecret, Fixture } from "./fixtures.ts";
 import {
   brief,
   Findings,
-  knownGap,
   openAdmin,
   qs,
   rawRequest,
@@ -38,17 +42,11 @@ import {
   sleep,
   StartupFailure,
   TargetServer,
+  type FileSettings,
   type HttpResult,
 } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
-
-const OPEN_GAP =
-  "with a policy file and no shared secret, ELECTRIC_DASHBOARD=true serves the whole dashboard API (every shape's table and filter, storage path, Postgres version, compact and delete) to callers who are not signed in (#298)";
-const SERVER_ERROR_GAP =
-  "a malformed Host header or a TRACE request on a dashboard path answers 500 with an internal error message, as does a malformed percent-escape in a handle (#298)";
-const SWITCH_GAP =
-  "ELECTRIC_DASHBOARD reads only true/1/false/0: any other value, such as `off`, silently leaves the dashboard on (#298)";
 
 /** Request targets that a lax router might treat as `route` (a path under /dashboard). */
 function spellings(route: string): string[] {
@@ -106,9 +104,13 @@ function h2Request(
   });
 }
 
-describe("the dashboard gives nothing away without the server secret", { skip: !pgAvailable }, () => {
+describe("the dashboard gives nothing away without its password", { skip: !pgAvailable }, () => {
+  /** The dashboard's password. Its API takes it as a bearer token or as `?secret=`. */
   const secret = `Dk_${randomBytes(12).toString("base64url")}-Wq7`;
   const bearer = { Authorization: `Bearer ${secret}` };
+  /** The secret that clients sync with. */
+  const syncSecret = `Sy_${randomBytes(12).toString("base64url")}-Zt4`;
+  const syncBearer = { Authorization: `Bearer ${syncSecret}` };
   let admin: PostgresWireClient;
   let fx: Fixture;
   let server: TargetServer;
@@ -135,7 +137,7 @@ describe("the dashboard gives nothing away without the server secret", { skip: !
   }
 
   async function shapeStillServed(): Promise<boolean> {
-    const res = await request(server.port, `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`, { headers: bearer });
+    const res = await request(server.port, `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`, { headers: syncBearer });
     return res.status === 200 && res.headers["electric-handle"] === handle;
   }
 
@@ -143,8 +145,11 @@ describe("the dashboard gives nothing away without the server secret", { skip: !
     admin = await openAdmin();
     fx = new Fixture();
     await fx.create(admin);
-    server = await TargetServer.start({ env: { ELECTRIC_SECRET: secret } });
-    const created = await request(server.port, `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`, { headers: bearer });
+    server = await TargetServer.start({
+      env: { SLIPSTREAM_SECRET: syncSecret },
+      settings: { dashboard: { enabled: true, password: secret } },
+    });
+    const created = await request(server.port, `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`, { headers: syncBearer });
     assert.equal(created.status, 200, created.body);
     handle = created.headers["electric-handle"]!;
     assert.ok(handle);
@@ -165,7 +170,7 @@ describe("the dashboard gives nothing away without the server secret", { skip: !
     }
   });
 
-  it("shows the operator's view to a caller with the secret, as a bearer token or a query parameter (control)", async () => {
+  it("shows the operator's view to a caller with the password, as a bearer token or a query parameter (control)", async () => {
     for (const res of [
       await send("/dashboard/api/stats", "GET", bearer),
       await send(`/dashboard/api/stats?${qs({ secret })}`),
@@ -232,7 +237,37 @@ describe("the dashboard gives nothing away without the server secret", { skip: !
     }
   });
 
-  it("answers nothing on any API route without the exact secret: every spelling, method and near-miss credential", async (t) => {
+  it("keeps the two credentials apart: the sync secret does not open the dashboard and the password does not sync", async () => {
+    for (const route of apiRoutes) {
+      for (const method of ["GET", "POST", "DELETE"]) {
+        for (const res of [
+          await send(route, method, syncBearer),
+          await send(`${route}?${qs({ secret: syncSecret })}`, method),
+        ]) {
+          assert.equal(res.status, 401, `${method} ${route} with the sync secret -> ${res.status} ${brief(res.body)}`);
+          assert.equal(operatorData(res.raw), null, `${method} ${route} gave away the operator's view`);
+        }
+      }
+    }
+    assert.ok(await shapeStillServed(), "the sync secret deleted a shape through the dashboard");
+    for (const target of [
+      `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`,
+      `/v1/query?${qs({ sql: `select id from "${fx.items}"`, offset: "-1" })}`,
+    ]) {
+      for (const res of [
+        await request(server.port, target, { headers: bearer }),
+        await request(server.port, `${target}&${qs({ secret })}`),
+      ]) {
+        assert.equal(res.status, 401, `${target} with the dashboard password -> ${res.status} ${brief(res.body)}`);
+        assert.equal(findLeak(res.raw, null), null, "the dashboard password read rows");
+      }
+    }
+    const del = await request(server.port, `/v1/shape?${qs({ table: fx.items, handle })}`, { method: "DELETE", headers: bearer });
+    assert.equal(del.status, 401, `DELETE /v1/shape with the dashboard password -> ${del.status}`);
+    assert.ok(await shapeStillServed(), "the dashboard password deleted a shape through the sync API");
+  });
+
+  it("answers nothing on any API route without the exact password: every spelling, method and near-miss credential", async (t) => {
     const findings = new Findings();
     let sent = 0;
     for (const route of apiRoutes) {
@@ -344,7 +379,6 @@ describe("the dashboard gives nothing away without the server secret", { skip: !
 
   it(
     "answers a bad request on a dashboard path with a 4xx, never a 5xx",
-    knownGap(SERVER_ERROR_GAP),
     async () => {
       const raws: Array<[string, string]> = [
         ["a malformed Host header on the page", `GET /dashboard HTTP/1.1\r\nHost: [\r\nConnection: close\r\n\r\n`],
@@ -369,20 +403,22 @@ describe("the dashboard gives nothing away without the server secret", { skip: !
     }
   );
 
-  it("never repeats the secret, the database password or a stack trace, in an answer or in the log", async () => {
+  it("never repeats a credential, the database password or a stack trace, in an answer or in the log", async () => {
     await send(`/dashboard/api/stats?${qs({ secret })}`);
     await send(`/dashboard/api/postgres?${qs({ secret, refresh: "1" })}`);
     await send(`/dashboard/api/shapes/${encodeURIComponent(secret)}?${qs({ secret })}`, "DELETE");
-    assert.ok(!transcript.includes(secret), "an answer repeated the secret");
+    assert.ok(!transcript.includes(secret), "an answer repeated the dashboard password");
+    assert.ok(!transcript.includes(syncSecret), "an answer repeated the sync secret");
     assert.equal(findServerSecret(transcript.replace(/"server_version":"[^"]*"/g, "")), null);
     await sleep(200);
     const logs = server.logs();
-    assert.ok(!logs.includes(secret), "the log holds the secret");
+    assert.ok(!logs.includes(secret), "the log holds the dashboard password");
+    assert.ok(!logs.includes(syncSecret), "the log holds the sync secret");
     assert.equal(findServerSecret(logs), null);
   });
 
-  it("compacts and deletes for a caller with the secret, and only the named shape (control)", async () => {
-    const other = await request(server.port, `/v1/shape?${qs({ table: fx.pub, offset: "-1" })}`, { headers: bearer });
+  it("compacts and deletes for a caller with the password, and only the named shape (control)", async () => {
+    const other = await request(server.port, `/v1/shape?${qs({ table: fx.pub, offset: "-1" })}`, { headers: syncBearer });
     assert.equal(other.status, 200, other.body);
     const otherHandle = other.headers["electric-handle"]!;
     const missing = await send("/dashboard/api/shapes/no-such-handle", "DELETE", bearer);
@@ -392,25 +428,28 @@ describe("the dashboard gives nothing away without the server secret", { skip: !
     assert.ok(await shapeStillServed(), "compaction changed the handle");
     const deleted = await send(`/dashboard/api/shapes/${handle}`, "DELETE", bearer);
     assert.equal(deleted.status, 200, deleted.body);
-    const again = await request(server.port, `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`, { headers: bearer });
+    const again = await request(server.port, `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`, { headers: syncBearer });
     assert.equal(again.status, 200, again.body);
     assert.notEqual(again.headers["electric-handle"], handle, "the deleted shape is still served under its handle");
-    const kept = await request(server.port, `/v1/shape?${qs({ table: fx.pub, offset: "-1" })}`, { headers: bearer });
+    const kept = await request(server.port, `/v1/shape?${qs({ table: fx.pub, offset: "-1" })}`, { headers: syncBearer });
     assert.equal(kept.headers["electric-handle"], otherHandle, "another shape was deleted too");
   });
 });
 
-describe("the dashboard with a policy file and no shared secret", { skip: !pgAvailable }, () => {
+describe("the dashboard is there only where the configuration asks for it", { skip: !pgAvailable }, () => {
   let admin: PostgresWireClient;
   let fx: Fixture;
   let dir: string;
   const servers: TargetServer[] = [];
+  const password = `Dp_${randomBytes(12).toString("base64url")}-Xr2`;
+  const withPassword = { Authorization: `Bearer ${password}` };
+  const syncSecret = `Sy_${randomBytes(12).toString("base64url")}`;
 
   before(async () => {
     admin = await openAdmin();
     fx = new Fixture();
     await fx.create(admin);
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-dash-"));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "slipstream-sec-dash-"));
   });
 
   after(async () => {
@@ -425,40 +464,47 @@ describe("the dashboard with a policy file and no shared secret", { skip: !pgAva
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  /** Starts a server, or returns null when it refuses the configuration (which is a safe outcome). */
-  async function start(env: Record<string, string>): Promise<TargetServer | null> {
+  /** Starts a server, or returns the refusal when it does not accept the configuration. */
+  async function start(opts: { env: Record<string, string>; settings?: FileSettings }): Promise<TargetServer | StartupFailure> {
     try {
-      const server = await TargetServer.start({ env });
+      const server = await TargetServer.start(opts);
       servers.push(server);
       return server;
     } catch (err) {
-      if (err instanceof StartupFailure) return null;
+      if (err instanceof StartupFailure) return err;
       throw err;
     }
   }
 
-  /** A tenant's shape, and what a caller who is not that tenant can do to it through the dashboard. */
-  async function probe(server: TargetServer, headers: Record<string, string>) {
+  /** A tenant's shape, and what a caller can do to it through the dashboard. */
+  async function probe(server: TargetServer, headers: Record<string, string>, base = "/dashboard") {
     const created = await request(server.port, `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`, { headers: asUser(1) });
     assert.equal(created.status, 200, created.body);
     const handle = created.headers["electric-handle"]!;
-    const stats = await request(server.port, "/dashboard/api/stats", { headers });
-    const pg = await request(server.port, "/dashboard/api/postgres", { headers });
-    const compact = await request(server.port, `/dashboard/api/shapes/${handle}/compact`, { method: "POST", headers });
-    const del = await request(server.port, `/dashboard/api/shapes/${handle}`, { method: "DELETE", headers });
+    const stats = await request(server.port, `${base}/api/stats`, { headers });
+    const pg = await request(server.port, `${base}/api/postgres`, { headers });
+    const compact = await request(server.port, `${base}/api/shapes/${handle}/compact`, { method: "POST", headers });
+    const del = await request(server.port, `${base}/api/shapes/${handle}`, { method: "DELETE", headers });
     const after = await request(server.port, `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`, { headers: asUser(1) });
     return { handle, stats, pg, compact, del, stillServed: after.headers["electric-handle"] === handle };
   }
 
-  it("is off by default: no page, no API", async () => {
-    const server = await start({ ELECTRIC_AUTH: fx.writeAuthFile(dir) });
-    assert.ok(server, "the server did not start with a policy file alone");
-    for (const headers of [{}, asUser(1)]) {
-      for (const target of ["/dashboard", "/dashboard/", "/dashboard/app.js", "/dashboard/api/stats", "/dashboard/api/postgres"]) {
+  /** No page, no script, no API under `base`, whatever the caller sends. */
+  async function assertNothingAt(server: TargetServer, base: string, credentials: Array<Record<string, string>>) {
+    for (const headers of credentials) {
+      for (const target of [base, `${base}/`, `${base}/app.js`, `${base}/app.css`, `${base}/api/stats`, `${base}/api/postgres`]) {
         const res = await request(server.port, target, { headers });
         assert.ok(res.status === 404 || res.status === 401, `${target} -> ${res.status} ${brief(res.body)}`);
         assert.ok(!res.raw.includes(fx.tag) && !/"rssBytes"|<html/i.test(res.raw), `${target} answered with content`);
       }
+    }
+  }
+
+  it("is off with a policy file alone: no page, no API", async () => {
+    const server = await start({ env: { SLIPSTREAM_CONFIG: fx.writeAuthFile(dir) } });
+    assert.ok(server instanceof TargetServer, "the server did not start with a policy file alone");
+    await assertNothingAt(server, "/dashboard", [{}, asUser(1)]);
+    for (const headers of [{}, asUser(1)]) {
       const { del, compact, stillServed } = await probe(server, headers);
       assert.ok(del.status === 404 || del.status === 401, `DELETE -> ${del.status}`);
       assert.ok(compact.status === 404 || compact.status === 401, `compact -> ${compact.status}`);
@@ -466,44 +512,121 @@ describe("the dashboard with a policy file and no shared secret", { skip: !pgAva
     }
   });
 
-  describe("when ELECTRIC_DASHBOARD=true asks for it", () => {
-    let server: TargetServer | null = null;
+  it("is off with the shared secret alone, and with a setting that holds a password but does not enable it", async () => {
+    const withSecret = { Authorization: `Bearer ${syncSecret}` };
+    for (const settings of [undefined, { dashboard: { password } }, { dashboard: { enabled: false, password } }]) {
+      const server = await start({ env: { SLIPSTREAM_SECRET: syncSecret }, settings });
+      assert.ok(server instanceof TargetServer, `the server did not start with ${JSON.stringify(settings)}`);
+      await assertNothingAt(server, "/dashboard", [{}, withSecret, withPassword]);
+      const res = await request(server.port, `/dashboard/api/stats?${qs({ secret: syncSecret })}`);
+      assert.ok(res.status === 404 || res.status === 401, `the sync secret as a parameter -> ${res.status}`);
+    }
+  });
+
+  describe("beside a policy file", () => {
+    let server: TargetServer;
 
     before(async () => {
-      server = await start({ ELECTRIC_AUTH: fx.writeAuthFile(dir), ELECTRIC_DASHBOARD: "true" });
+      const started = await start({ env: { SLIPSTREAM_CONFIG: fx.writeAuthFile(dir, { dashboard: { enabled: true, password } }) } });
+      assert.ok(started instanceof TargetServer, "the server did not start with a policy file that enables the dashboard");
+      server = started;
     });
 
     for (const [who, headers] of [
       ["a caller who is not signed in", {}],
+      ["a signed-in user of the shape's own organisation", asUser(1)],
       ["a signed-in user of another organisation", asUser(2)],
     ] as const) {
-      it(`does not show the operator's view to ${who}`, knownGap(OPEN_GAP), async () => {
-        if (!server) return; // refusing to start without a secret is a safe answer
+      it(`does not show the operator's view to ${who}`, async () => {
         const { stats, pg } = await probe(server, headers);
         for (const res of [stats, pg]) {
-          assert.ok(res.status >= 400 && res.status < 500, `answered ${res.status}: ${brief(res.body)}`);
+          assert.equal(res.status, 401, `answered ${res.status}: ${brief(res.body)}`);
           assert.ok(!res.raw.includes(fx.tag) && !/"rssBytes"|"server_version"|shapes\.sqlite/.test(res.raw), brief(res.body));
         }
       });
 
-      it(`does not let ${who} compact or delete another organisation's shape`, knownGap(OPEN_GAP), async () => {
-        if (!server) return;
+      it(`does not let ${who} compact or delete a shape`, async () => {
         const { compact, del, stillServed } = await probe(server, headers);
-        assert.ok(compact.status >= 400 && compact.status < 500, `compact answered ${compact.status}`);
-        assert.ok(del.status >= 400 && del.status < 500, `DELETE answered ${del.status}: ${brief(del.body)}`);
+        assert.equal(compact.status, 401, `compact answered ${compact.status}`);
+        assert.equal(del.status, 401, `DELETE answered ${del.status}: ${brief(del.body)}`);
         assert.ok(stillServed, "the shape was deleted");
       });
     }
+
+    it("shows it to a caller with the password, who gains nothing on the sync API by it (control)", async () => {
+      const { stats, del } = await probe(server, withPassword);
+      assert.equal(stats.status, 200, stats.body);
+      assert.ok(stats.raw.includes(fx.items), "the operator's view does not list the shape");
+      assert.equal(del.status, 200, del.body);
+      // The password is no identity for the policy: rows still need a signed-in user.
+      const rows = await request(server.port, `/v1/shape?${qs({ table: fx.items, offset: "-1" })}`, { headers: withPassword });
+      assert.ok(rows.status === 401 || rows.status === 403, `the dashboard password alone read a policy table: ${rows.status}`);
+      const others = await request(server.port, `/v1/shape?${qs({ table: fx.secrets, offset: "-1" })}`, { headers: { ...asUser(1), ...withPassword } });
+      assert.ok(others.status >= 400 && others.status < 500, `the dashboard password opened a table outside the policy: ${others.status}`);
+      assert.equal(findLeak(others.raw, 1), null);
+    });
   });
 
-  it("does not stay on when the switch holds a value the server does not read", knownGap(SWITCH_GAP), async () => {
-    const findings = new Findings();
-    for (const value of ["off", "no"]) {
-      const server = await start({ ELECTRIC_SECRET: `Dk_${randomBytes(12).toString("base64url")}`, ELECTRIC_DASHBOARD: value });
-      if (!server) continue; // refusing the value at startup is a safe answer
-      const page = await request(server.port, "/dashboard");
-      if (page.status === 200) findings.add(`ELECTRIC_DASHBOARD=${value}\n     the dashboard page is served`);
+  it("moved to another path, it leaves nothing at the usual one and keeps the same rules", async () => {
+    const server = await start({ env: { SLIPSTREAM_SECRET: syncSecret }, settings: { dashboard: { enabled: true, password, path: "/ops/panel" } } });
+    assert.ok(server instanceof TargetServer, "the server did not start with dashboard.path");
+    await assertNothingAt(server, "/dashboard", [{}, withPassword]);
+    const page = await request(server.port, "/ops/panel");
+    assert.equal(page.status, 200, page.body);
+    assert.match(page.headers["content-type"] ?? "", /^text\/html/);
+    assert.equal(page.headers["x-frame-options"], "DENY");
+    assert.match(page.headers["content-security-policy"] ?? "", /frame-ancestors 'none'/);
+    // The page's script and stylesheet load from the path the page is on.
+    const assets = [...page.body.matchAll(/(?:src|href)="([^"]+)"/g)].map((m) => m[1]!).filter((ref) => !ref.startsWith("data:"));
+    assert.ok(assets.length >= 2, `the page names ${assets.length} files`);
+    for (const asset of assets) {
+      const res = await request(server.port, new URL(asset, `http://127.0.0.1:${server.port}/ops/panel`).pathname);
+      assert.equal(res.status, 200, `${asset} -> ${res.status}`);
     }
-    findings.assertNone("the dashboard stayed on");
+    assert.equal((await request(server.port, "/ops/panel/api/stats")).status, 401);
+    assert.equal((await request(server.port, "/ops/panel/api/stats", { headers: { Authorization: `Bearer ${syncSecret}` } })).status, 401);
+    assert.equal((await request(server.port, "/ops/panel/api/stats", { headers: withPassword })).status, 200);
+    // The sync API is where it was.
+    for (const target of ["/ops/api/stats", "/ops", "/ops/panel/v1/shape"]) {
+      const res = await request(server.port, target, { headers: withPassword });
+      assert.equal(res.status, 404, `${target} -> ${res.status}`);
+    }
+    assert.equal((await request(server.port, "/v1/health")).status, 200);
+  });
+
+  it("refuses to start with a dashboard setting that is incomplete, misspelt or of the wrong kind", async () => {
+    const settings: Array<[string, unknown]> = [
+      ["enabled without a password", { enabled: true }],
+      ["an empty password", { enabled: true, password: "" }],
+      ["a password of spaces", { enabled: true, password: "   " }],
+      ["a password with a space at the end", { enabled: true, password: `${password} ` }],
+      ["a password with a line break", { enabled: true, password: `${password}\nx` }],
+      ["a password outside ASCII", { enabled: true, password: "pässwörd-pässwörd" }],
+      ["a password that is not a string", { enabled: true, password: 12345678 }],
+      ["`enabled` as the string \"false\"", { enabled: "false", password }],
+      ["`enabled` as the string \"off\"", { enabled: "off", password }],
+      ["`enabled` as a number", { enabled: 1, password }],
+      ["a misspelt key", { enable: true, password }],
+      ["the sync API's path", { enabled: true, password, path: "/v1/shape/../x" }],
+      ["a path without a leading slash", { enabled: true, password, path: "ops" }],
+      ["a path that ends in a slash", { enabled: true, password, path: "/ops/" }],
+      ["a path with a query", { enabled: true, password, path: "/ops?x=1" }],
+      ["the setting as `true`", true],
+      ["the setting as a password string", password],
+    ];
+    const findings = new Findings();
+    for (const [name, dashboard] of settings) {
+      const started = await start({ env: { SLIPSTREAM_SECRET: syncSecret }, settings: { dashboard } as FileSettings });
+      if (started instanceof TargetServer) {
+        const page = await request(started.port, "/dashboard");
+        const api = await request(started.port, "/dashboard/api/stats");
+        findings.add(`${name}: the server started (page ${page.status}, API without a credential ${api.status})`);
+      } else if (!/dashboard/i.test(started.message)) {
+        findings.add(`${name}: the refusal does not name the setting: ${brief(started.message, 200)}`);
+      } else if (started.logs.includes(password) || started.logs.includes(syncSecret)) {
+        findings.add(`${name}: the refusal repeats a credential`);
+      }
+    }
+    findings.assertNone("dashboard settings that were not refused at startup");
   });
 });

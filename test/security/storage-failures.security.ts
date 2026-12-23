@@ -51,7 +51,7 @@ const pgAvailable = await probeLivePostgres();
 
 const DAMAGE_GAP = "a damaged storage file is not rebuilt from Postgres (#131)";
 
-const ENV = { ELECTRIC_INSECURE: "true" };
+const ENV = { SLIPSTREAM_INSECURE: "true" };
 
 interface Client {
   label: string;
@@ -166,13 +166,13 @@ interface Outage {
   outlivesTheProcess: boolean;
 }
 
-const MOUNT_POINT = path.join(os.tmpdir(), `electric-sec-vol-${process.pid}`);
+const MOUNT_POINT = path.join(os.tmpdir(), `slipstream-sec-vol-${process.pid}`);
 let mountPrefix = "";
 
 function mountUnusable(): string | false {
   if (process.platform !== "linux") return "needs Linux (a tmpfs with a size limit)";
   if (process.env.SECURITY_NO_MOUNT === "1") return "SECURITY_NO_MOUNT=1";
-  const probe = path.join(os.tmpdir(), `electric-sec-volprobe-${process.pid}`);
+  const probe = path.join(os.tmpdir(), `slipstream-sec-volprobe-${process.pid}`);
   fs.mkdirSync(probe, { recursive: true });
   try {
     for (const prefix of ["", "sudo -n "]) {

@@ -60,7 +60,7 @@ export class PerfTarget {
   }
 
   /** `https`: the environment gives the server a certificate, so its health is asked for over TLS. */
-  static async start(env: Record<string, string> = { ELECTRIC_INSECURE: "true" }, opts: { https?: boolean } = {}): Promise<PerfTarget> {
+  static async start(env: Record<string, string> = { SLIPSTREAM_INSECURE: "true" }, opts: { https?: boolean } = {}): Promise<PerfTarget> {
     const admin = await openAdmin();
     const proxy = await startPgProxy(LIVE_PG_URL);
     try {

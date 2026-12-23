@@ -17,11 +17,9 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { databasePassword, knownGap, openAdmin, qs, request, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { databasePassword, openAdmin, qs, request, sleep, TargetServer, uniqueTag } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
-
-const WORLD_READABLE = "#87";
 
 interface StoredFile {
   name: string;
@@ -60,7 +58,7 @@ describe("data at rest", { skip: !pgAvailable || process.platform === "win32" },
 
   /** Starts a server, syncs a shape and a live query, and lets a change arrive. */
   async function serverWithData(storageDirMode?: number): Promise<TargetServer> {
-    const server = await TargetServer.start({ env: { ELECTRIC_SECRET: secret }, storageDirMode });
+    const server = await TargetServer.start({ env: { SLIPSTREAM_SECRET: secret }, storageDirMode });
     servers.push(server);
     const shape = await request(server.port, `/v1/shape?${qs({ table, offset: "-1", secret })}`);
     assert.equal(shape.status, 200, shape.body);
@@ -97,7 +95,6 @@ describe("data at rest", { skip: !pgAvailable || process.platform === "win32" },
 
   it(
     "in a storage directory that others can enter, the files are still private",
-    knownGap(`the shape log is created with mode 0644, so in a directory the operator made (0755) any local account can read every synced row (${WORLD_READABLE})`),
     async () => {
       const server = await serverWithData(0o755);
       const files = storedFiles(server.storageDir, { row: "DISKROW", secrets: [] });

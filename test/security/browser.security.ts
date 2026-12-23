@@ -7,9 +7,12 @@
  * This file checks both on every route and every kind of answer: data, refusals,
  * validation errors, preflights and unknown paths.
  *
- * Three servers: the default configuration (any origin may read, never with credentials),
- * an allow-list set with `ELECTRIC_CORS_ORIGIN`, and an allow-list combined with a policy
- * file, whose refusals take a different path through the server.
+ * Four servers: the default configuration (no origin may read), `cors.origins: ["*"]` (any
+ * origin may read, never with credentials), an allow-list beside the shared secret, and an
+ * allow-list with `credentials: true` in a policy file, whose refusals take a different path
+ * through the server. The settings are written in `slipstream.config.ts`, where an operator
+ * writes them. A last check starts the server with `cors` settings that would open more
+ * than they say; each must be refused at startup.
  */
 
 import assert from "node:assert/strict";
@@ -21,11 +24,10 @@ import { after, before, describe, it } from "node:test";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
 import { asUser, Fixture } from "./fixtures.ts";
-import { brief, Findings, knownGap, openAdmin, qs, request, TargetServer, type HttpResult } from "./harness.ts";
+import { brief, Findings, openAdmin, qs, request, StartupFailure, TargetServer, type FileSettings, type HttpResult } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
 
-const NOSNIFF = "#87";
 
 const LISTED = "https://app.example";
 const ALSO_LISTED = "https://admin.example";
@@ -80,11 +82,13 @@ describe("a page on another origin cannot read through a visitor's browser", { s
   let fx: Fixture;
   let authDir: string;
   const secret = randomBytes(18).toString("base64url");
-  /** Default CORS, shared secret. */
+  /** No `cors` setting, shared secret. */
+  let closed: TargetServer;
+  /** `cors.origins: ["*"]`, shared secret. */
   let open: TargetServer;
   /** Allow-list, shared secret. */
   let listed: TargetServer;
-  /** Allow-list, policy file. */
+  /** Allow-list with credentials, policy file. */
   let policy: TargetServer;
 
   /** Every route and every kind of answer, for a server guarded by the shared secret. */
@@ -135,26 +139,44 @@ describe("a page on another origin cannot read through a visitor's browser", { s
     admin = await openAdmin();
     fx = new Fixture();
     await fx.create(admin);
-    authDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-auth-"));
-    const allowList = `${LISTED}, ${ALSO_LISTED}`;
-    [open, listed, policy] = await Promise.all([
-      TargetServer.start({ env: { ELECTRIC_SECRET: secret } }),
-      TargetServer.start({ env: { ELECTRIC_SECRET: secret, ELECTRIC_CORS_ORIGIN: allowList } }),
-      TargetServer.start({ env: { ELECTRIC_AUTH: fx.writeAuthFile(authDir), ELECTRIC_CORS_ORIGIN: allowList } }),
+    authDir = fs.mkdtempSync(path.join(os.tmpdir(), "slipstream-sec-auth-"));
+    const origins = [LISTED, ALSO_LISTED];
+    [closed, open, listed, policy] = await Promise.all([
+      TargetServer.start({ env: { SLIPSTREAM_SECRET: secret } }),
+      TargetServer.start({ env: { SLIPSTREAM_SECRET: secret }, settings: { cors: { origins: ["*"] } } }),
+      TargetServer.start({ env: { SLIPSTREAM_SECRET: secret }, settings: { cors: { origins } } }),
+      TargetServer.start({ env: { SLIPSTREAM_CONFIG: fx.writeAuthFile(authDir, { cors: { origins, credentials: true } }) } }),
     ]);
   });
 
   after(async () => {
-    await Promise.all([open?.stop(), listed?.stop(), policy?.stop()]);
+    await Promise.all([closed?.stop(), open?.stop(), listed?.stop(), policy?.stop()]);
     if (admin) {
-      for (const server of [open, listed, policy]) await server?.dropReplicationObjects(admin);
+      for (const server of [closed, open, listed, policy]) await server?.dropReplicationObjects(admin);
       await fx.drop(admin);
       await admin.close().catch(() => {});
     }
     if (authDir) fs.rmSync(authDir, { recursive: true, force: true });
   });
 
-  it("by default any origin may read, but never with the visitor's credentials", async () => {
+  it("by default no origin may read: a page elsewhere gets no answer it can use", async () => {
+    const findings = new Findings();
+    let checked = 0;
+    for (const c of secretCalls()) {
+      for (const origin of [undefined, LISTED, ...HOSTILE_ORIGINS]) {
+        const res = await call(closed.port, c, origin);
+        checked++;
+        const where = `${c.name}, Origin ${JSON.stringify(origin)} (${res.status})`;
+        if (res.status === 0) findings.add(`${where}: no answer`);
+        if (allowOrigin(res) !== undefined) findings.add(`${where}: access-control-allow-origin: ${allowOrigin(res)}`);
+        if (allowsCredentials(res)) findings.add(`${where}: allows credentials`);
+      }
+    }
+    assert.ok(checked > 150, `only ${checked} requests were checked`);
+    findings.assertNone("answers that a page on another origin could read in the default configuration");
+  });
+
+  it("with every origin allowed, any origin may read, but never with the visitor's credentials", async () => {
     // `*` together with allow-credentials is refused by browsers; a server that echoed the
     // origin and allowed credentials would hand every site the visitor's session.
     const findings = new Findings();
@@ -170,12 +192,12 @@ describe("a page on another origin cannot read through a visitor's browser", { s
         else if (allowOrigin(res) !== "*") findings.add(`${label}: access-control-allow-origin is ${JSON.stringify(allowOrigin(res))}, expected "*"`);
       }
     }
-    findings.assertNone("answers with the wrong CORS headers in the default configuration");
+    findings.assertNone("answers with the wrong CORS headers when every origin is allowed");
   });
 
-  for (const [label, server, calls] of [
-    ["the shared secret", () => listed, secretCalls],
-    ["a policy file", () => policy, policyCalls],
+  for (const [label, server, calls, withCredentials] of [
+    ["the shared secret", () => listed, secretCalls, false],
+    ["a policy file that allows credentials", () => policy, policyCalls, true],
   ] as const) {
     it(`with an allow-list and ${label}, an origin that is not listed can read nothing`, async () => {
       const findings = new Findings();
@@ -201,6 +223,9 @@ describe("a page on another origin cannot read through a visitor's browser", { s
           const res = await call(server().port, c, origin);
           const where = `${c.name}, Origin ${origin} (${res.status})`;
           if (allowOrigin(res) !== origin) findings.add(`${where}: access-control-allow-origin is ${JSON.stringify(allowOrigin(res))}`);
+          // Cookies travel only where the operator asked for it, and then only to a listed origin.
+          const credentials = res.headers["access-control-allow-credentials"];
+          if (credentials !== (withCredentials ? "true" : undefined)) findings.add(`${where}: access-control-allow-credentials is ${JSON.stringify(credentials)}`);
           // Without `Vary: Origin` a shared cache can hand the answer made for one origin to another.
           if (!/\borigin\b/i.test(res.headers["vary"] ?? "")) findings.add(`${where}: no "Vary: Origin" (vary: ${JSON.stringify(res.headers["vary"])})`);
         }
@@ -208,6 +233,58 @@ describe("a page on another origin cannot read through a visitor's browser", { s
       findings.assertNone("answers a listed origin could not use, or that a cache could mix up");
     });
   }
+
+  it("refuses to start with origin settings that would open more than they say", async () => {
+    const settings: Array<[string, unknown]> = [
+      ["every origin together with credentials", { origins: ["*"], credentials: true }],
+      ["every origin beside a listed one", { origins: ["*", LISTED] }],
+      ["an origin with a path", { origins: [`${LISTED}/app`] }],
+      ["an origin with a trailing slash", { origins: [`${LISTED}/`] }],
+      ["the null origin of sandboxed pages and files", { origins: ["null"] }],
+      ["a scheme that is not HTTP", { origins: ["file://"] }],
+      ["one string holding two origins", { origins: [`${LISTED},${ALSO_LISTED}`] }],
+      ["a string where the list belongs", { origins: LISTED }],
+      ["credentials that are not a boolean", { origins: [LISTED], credentials: "false" }],
+      ["a misspelt key", { origin: [LISTED] }],
+    ];
+    const findings = new Findings();
+    for (const [name, cors] of settings) {
+      try {
+        const server = await TargetServer.start({ env: { SLIPSTREAM_SECRET: secret }, settings: { cors } as FileSettings });
+        const res = await request(server.port, `/v1/shape?${qs({ table: fx.pub, offset: "-1", secret })}`, { headers: { origin: "https://evil.example" } });
+        findings.add(`${name}: the server started; another origin gets access-control-allow-origin ${JSON.stringify(allowOrigin(res))}`);
+        await server.stop();
+        await server.dropReplicationObjects(admin);
+      } catch (err) {
+        if (!(err instanceof StartupFailure)) throw err;
+        if (!/cors/i.test(err.message)) findings.add(`${name}: the refusal does not name the setting: ${brief(err.message, 200)}`);
+      }
+    }
+    findings.assertNone("origin settings that were not refused at startup");
+  });
+
+  it("does not read a listed origin as a pattern", async () => {
+    // An entry is compared whole. A server that expanded `*` here would let in every site
+    // whose name the pattern happens to cover.
+    let server: TargetServer;
+    try {
+      server = await TargetServer.start({ env: { SLIPSTREAM_SECRET: secret }, settings: { cors: { origins: ["https://*.example"] } } });
+    } catch (err) {
+      if (err instanceof StartupFailure) return; // refusing the entry is as good
+      throw err;
+    }
+    try {
+      for (const origin of [LISTED, "https://evil.example", "https://a.b.example", "https://*.example"]) {
+        const res = await request(server.port, `/v1/shape?${qs({ table: fx.pub, offset: "-1", secret })}`, { headers: { origin } });
+        assert.equal(res.status, 200, res.body);
+        if (origin !== "https://*.example") assert.equal(allowOrigin(res), undefined, `Origin ${origin} may read`);
+        assert.ok(!allowsCredentials(res));
+      }
+    } finally {
+      await server.stop();
+      await server.dropReplicationObjects(admin);
+    }
+  });
 
   it("every answer is JSON, so markup reflected from a request cannot run as a page", async () => {
     const findings = new Findings();
@@ -231,7 +308,6 @@ describe("a page on another origin cannot read through a visitor's browser", { s
 
   it(
     "every answer tells the browser not to guess the content type",
-    knownGap(`no response carries X-Content-Type-Options: nosniff (${NOSNIFF})`),
     async () => {
       const findings = new Findings();
       for (const c of secretCalls()) {
