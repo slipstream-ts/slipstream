@@ -707,13 +707,33 @@ export function parsePgTimestampMicros(raw: string): ParsedPgTimestamp | null {
   };
 }
 
+/**
+ * Recently parsed texts. A query compares or casts the same constant for every row, and
+ * parsing it took ten times as long as the comparison. Parsing depends on the text alone and
+ * the result is immutable. The map is emptied when full: it is for a few constants, not for
+ * the values of a column.
+ */
+const parsedTemporalTexts = new Map<string, ParsedPgTimestamp>();
+const MAX_PARSED_TEMPORAL_TEXTS = 256;
+
+function parseTemporalTextCached(raw: string): ParsedPgTimestamp | null {
+  const cached = parsedTemporalTexts.get(raw);
+  if (cached) return cached;
+  const parsed = parsePgTimestampMicros(raw);
+  if (parsed && raw.length <= 64) {
+    if (parsedTemporalTexts.size >= MAX_PARSED_TEMPORAL_TEXTS) parsedTemporalTexts.clear();
+    parsedTemporalTexts.set(raw, parsed);
+  }
+  return parsed;
+}
+
 function extractTemporalMicros(val: unknown): bigint | null {
   if (val instanceof SqlTimestamp) return val.micros;
   if (val instanceof Date) {
     const ms = val.getTime();
     return Number.isNaN(ms) ? null : BigInt(ms) * 1000n;
   }
-  const parsed = parsePgTimestampMicros(String(val));
+  const parsed = parseTemporalTextCached(String(val));
   if (!parsed) {
     throw new LiveSqlValidationError(
       `invalid input syntax for type timestamp: "${String(val)}"`
@@ -1010,7 +1030,7 @@ function castScalarType(val: unknown, baseType: string): unknown {
         );
       }
       const rawStr = String(val);
-      const parsed = parsePgTimestampMicros(rawStr);
+      const parsed = parseTemporalTextCached(rawStr);
       if (!parsed) {
         throw new LiveSqlValidationError(
           `invalid input syntax for type ${baseType}: "${rawStr}"`
