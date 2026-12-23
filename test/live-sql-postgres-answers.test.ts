@@ -342,4 +342,50 @@ describe("live SQL gives PostgreSQL's answer", () => {
       assert.ok(elapsed < 1000, `${elapsed} ms`);
     });
   });
+
+  it("to_jsonb(t.*) and json_agg(t.*) work for a table no outer join can leave out", async () => {
+    const x = { id: 1, tid: 1 };
+    const y = { id: 2, tid: 1 };
+    const z = { id: 3, tid: 4 };
+    const col = async (sql: string) => (await rows(sql)).map((r) => r[0]);
+    assert.deepEqual(await col("SELECT to_jsonb(u.*) AS j FROM u"), [x, y, z]);
+    assert.deepEqual(await col("SELECT to_json(u.*) AS j FROM t JOIN u ON u.tid = t.id"), [x, y, z]);
+    assert.deepEqual(await col("SELECT to_jsonb(u.*) AS j FROM t, u WHERE u.tid = t.id AND t.id = 4"), [z]);
+    assert.deepEqual(await col("SELECT json_agg(u.* ORDER BY u.id DESC) AS j FROM u"), [[z, y, x]]);
+    assert.deepEqual(await col("SELECT jsonb_agg(u.*) FILTER (WHERE id > 2) AS j FROM u"), [[z]]);
+    assert.deepEqual(await col("SELECT json_agg(u.*) AS j FROM u WHERE id > 9"), [null]);
+    // The side of an outer join that is always there, on the left and on the right.
+    assert.deepEqual(await col("SELECT to_jsonb(u.*) AS j FROM u LEFT JOIN t ON t.id = u.tid + 9"), [x, y, z]);
+    assert.deepEqual(await col("SELECT to_jsonb(u.*) AS j FROM t RIGHT JOIN u ON t.id = u.tid + 9"), [x, y, z]);
+    // A derived table's row exists even when all its columns are NULL.
+    assert.deepEqual(
+      await col("SELECT to_jsonb(q.*) AS j FROM (SELECT u.id FROM t LEFT JOIN u ON u.tid = t.id WHERE t.id = 2) q"),
+      [{ id: null }]
+    );
+    assert.deepEqual(
+      await rows("SELECT t.id, (SELECT jsonb_agg(u.* ORDER BY u.id) FROM u WHERE u.tid = t.id) AS j FROM t WHERE t.id < 3"),
+      [[1, [x, y]], [2, null]]
+    );
+  });
+
+  it("to_jsonb(t.*) is refused where an outer join can leave the table out", async () => {
+    for (const from of [
+      "t LEFT JOIN u ON u.tid = t.id",
+      "u RIGHT JOIN t ON u.tid = t.id",
+      "t FULL JOIN u ON u.tid = t.id",
+      "u FULL JOIN t ON u.tid = t.id",
+      "t LEFT JOIN (t t2 JOIN u ON u.tid = t2.id) ON t2.id = t.id",
+      "t LEFT JOIN (SELECT id FROM u) u ON u.id = t.id",
+    ]) {
+      for (const expr of ["to_json(u.*)", "to_jsonb(u.*)", "json_agg(u.*)", "jsonb_agg(u.*)", "count(u.*)"]) {
+        await refused(`SELECT ${expr} AS j FROM ${from}`, /whole row/);
+      }
+    }
+    await refused("SELECT id FROM u WHERE u.* IS NULL", /whole row/);
+    await refused("SELECT id FROM u WHERE u.* IS NOT NULL", /whole row/);
+    await refused("SELECT id FROM u WHERE u.* = u.*", /whole row/);
+    await refused("SELECT jsonb_agg(DISTINCT u.*) AS j FROM u", /whole row/);
+    await refused("SELECT to_jsonb(p.*) AS j FROM u AS p(a, b)", /whole row/);
+    assert.deepEqual(await rows("SELECT count(p.*) AS c FROM u AS p(a, b)"), [[3]]);
+  });
 });
