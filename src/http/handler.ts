@@ -124,6 +124,7 @@ export interface SlipstreamHttpHandlerOptions {
   isReady?: () => boolean;
   auth?: SlipstreamAuthConfig | NormalizedSlipstreamAuth;
   cors?: CorsConfig;
+  /** Responses are `Cache-Control: private` with this set, unless `sendCacheHeaders` is true. */
   authorizeRequest?: (
     req: Request,
     def: ShapeDefinition
@@ -155,7 +156,9 @@ export function createSlipstreamCoreHandler(
     ? normalizeSlipstreamAuth(options.auth as SlipstreamAuthConfig)
     : undefined;
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
-  const defaultSendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
+  // A URL does not say who asked, so answers that a hook allowed must not be shared.
+  const defaultSendCacheHeaders =
+    options.sendCacheHeaders ?? !(normalizedAuth || options.authorizeRequest);
   const cors = normalizeCors(options.cors ?? normalizedAuth?.cors);
   const subsetAnswerOffsets = new SubsetAnswerOffsets();
   const shapeManager: ShapeBackend = options.liveQueryManager
