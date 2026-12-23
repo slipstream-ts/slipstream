@@ -152,4 +152,18 @@ describe("live SQL gives PostgreSQL's answer", () => {
     await refused("(SELECT id FROM t) UNION (SELECT id FROM u) ORDER BY id FETCH FIRST 1 ROWS WITH TIES", /WITH TIES/);
     assert.deepEqual(await rows("SELECT id FROM t ORDER BY id FETCH FIRST 1 ROWS ONLY"), [[1]]);
   });
+
+  it("t.* is refused as a value, and still works as a target and in count()", async () => {
+    const join = "FROM t LEFT JOIN u ON u.tid = t.id";
+    await refused(`SELECT count(u.*) ${join}`, /whole row/);
+    await refused(`SELECT t.id ${join} WHERE u.* IS NULL`, /whole row/);
+    await refused(`SELECT t.id, to_jsonb(u.*) AS j ${join}`, /whole row/);
+    await refused(`SELECT t.id, json_agg(u.*) AS j ${join} GROUP BY t.id`, /whole row/);
+    await refused("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.* IS NULL)", /whole row/);
+    await refused("SELECT count(t.*) FROM u RIGHT JOIN (u x FULL JOIN t ON true) ON true", /whole row/);
+    assert.deepEqual(await rows(`SELECT count(t.*) AS c ${join}`), [[6]]);
+    assert.deepEqual(await rows("SELECT count(u.*) AS c FROM t JOIN u ON u.tid = t.id"), [[3]]);
+    assert.deepEqual(await rows(`SELECT u.* ${join} WHERE t.id = 4`), [[3, 4]]);
+    assert.deepEqual(await ids("EXISTS (SELECT u.* FROM u WHERE u.tid = t.id)"), [1, 4]);
+  });
 });
