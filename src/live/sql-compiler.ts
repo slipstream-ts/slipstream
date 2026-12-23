@@ -78,6 +78,7 @@ import {
   staticArrayTypeName,
   staticNumberTypeName,
   staticAggregateTypeName,
+  staticIntervalOrBoolTypeName,
   staticPrintedTypeName,
   staticJsonTypeName,
   numberOrTimeTypeName,
@@ -1888,7 +1889,8 @@ function inferProjectedSlotType(
     inferProjectedColumnType(target, layout) ??
     staticJsonTypeName(target.expr, layout) ??
     staticArrayTypeName(target.expr, layout) ??
-    staticPrintedTypeName(target.expr, layout)
+    staticPrintedTypeName(target.expr, layout) ??
+    staticIntervalOrBoolTypeName(target.expr, layout)
   );
 }
 

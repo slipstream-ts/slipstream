@@ -789,6 +789,16 @@ const PRINTED_VALUE_CASES: string[] = [
   "SELECT max(tm) + interval '1 hour' AS v, min(tm) - interval '1 hour' AS w, sum(length(by)) AS n, count(*) FILTER (WHERE bt = X'A') AS c FROM k",
   "SELECT tm + interval '30 minutes' AS x, count(*) AS n FROM k GROUP BY tm + interval '30 minutes'",
   "SELECT id, lag(tm) OVER (ORDER BY id) + interval '1 hour' AS v FROM k",
+  // A quoted default beside a time, uuid or bytea value is a value of that type, and so is a
+  // quoted value beside such a default; GREATEST and LEAST read it before they compare.
+  "SELECT id, lag(time '16:05', 1, '16:05') OVER (ORDER BY id) = time '16:05' AS v FROM k",
+  "SELECT id, (lag(tm, 1, '9:5') OVER (ORDER BY id))::text AS v, lead(tm, 1, '09:05:00.50') OVER (ORDER BY id) = time '09:05:00.5' AS w FROM k",
+  `SELECT id, (lag(tmz, 1, '9:05+02') OVER (ORDER BY id))::text AS v, (lag(u, 1, '${UPPER_UUID}') OVER (ORDER BY id))::text AS w FROM k`,
+  "SELECT id, (lag(by, 1, '\\x0A') OVER (ORDER BY id))::text AS v, (lead(bt, 2, '1111') OVER (ORDER BY id))::text AS w FROM k",
+  "SELECT id, (lag('9:5', 1, tm) OVER (ORDER BY id))::text AS v, lead('9:5', 1, tm) OVER (ORDER BY id) = '09:05' AS w FROM k",
+  "SELECT id, (greatest(tm, '9:5'))::text AS v, (least('9:5', tm))::text AS w, greatest(tm, '9:5') = '9:05' AS x FROM k",
+  `SELECT id, (greatest(u, '${UPPER_UUID}'))::text AS v, (least(by, '\\x01FF00'))::text AS w, (greatest(ia, '{9}'))::text AS x FROM k`,
+  `SELECT id FROM k WHERE greatest(tm, '9:5') = '9:05' OR least(u, '${UPPER_UUID}') = '${UPPER_UUID}'`,
   "SELECT DISTINCT length(by) AS n FROM k",
   // Inside a subquery, which is how a shape with a subquery filter runs.
   "SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE length(by) = 1 AND bt = B'1010')",
@@ -1016,6 +1026,12 @@ const ANSWERED: string[] = [
   "SELECT id, lag(i, 1, '3') OVER (ORDER BY id) / 2 AS v, lag(r, 2, 2.5) OVER (ORDER BY id) AS w FROM t",
   "SELECT id, lag(2147483647, 1, 0.5) OVER (ORDER BY id) + i AS v, lag(i) OVER (ORDER BY id) / 2 AS w FROM t",
   "SELECT id, coalesce(lag(i, 1, 0.5) OVER (ORDER BY id), 0) / 2 AS v, lead(s, 1, 'none') OVER (ORDER BY id) AS w FROM t",
+  // The same beside an interval or a boolean value, also one computed in a subquery or a group.
+  "SELECT id, (lag(iv, 1, '24 hours') OVER (ORDER BY id))::text AS v, (lead(flag, 1, 'yes') OVER (ORDER BY id))::text AS w, (lead(NOT flag, 2, 'no') OVER (ORDER BY id))::text AS x FROM t",
+  "SELECT id, (lag('24 hours', 1, iv) OVER (ORDER BY id))::text AS v, (lead('yes', 1, flag) OVER (ORDER BY id))::text AS w FROM t",
+  "SELECT q.id, (coalesce(q.v, '36 hours'))::text AS v, (coalesce(q.f, 'no'))::text AS w, (least(q.v, '3 hours'))::text AS x FROM (SELECT id, iv + interval '1 hour' AS v, i > 5 AS f FROM t) q",
+  "SELECT flag, (least(max(iv), '3 hours'))::text AS v, (coalesce(bool_and(n > 3), 'yes'))::text AS w, (coalesce(min(iv), '36 hours'))::text AS x FROM t GROUP BY flag",
+  "SELECT id FROM t WHERE coalesce(flag, 'yes') AND coalesce(iv, '1 day') >= '24 hours'",
   "SELECT q.id, q.v / 2 AS v, coalesce(q.n, q.v) / 2 AS w FROM (SELECT id, n, abs('3') AS v FROM t) q",
   // The same for arrays: the value and the default are arrays of one element type.
   "SELECT id, (lag(ARRAY[2147483647], 1, ARRAY[0.5]) OVER (ORDER BY id))[1] + 1 AS v, (lead(ARRAY[i], 1, ARRAY[0.5]) OVER (ORDER BY id))[1] / 2 AS w FROM t",
@@ -1145,6 +1161,14 @@ const ANSWERED: string[] = [
     // Prefix + on a quoted value is the float8 operator too (prefix - on one is refused).
     "coalesce(2147483647, +'1') + 1", "coalesce(i, +'-1.5') / 2", "CASE WHEN flag THEN i ELSE +'3' END / 2", "greatest(i, +'1.5')",
     "(+'1') / 3", "+'0.1' + 0.2", "i + +'1.5'", "+ i", "+ a", "(+ f)::text", "- iv", "- (-i)", "+ NULL",
+    // mod of a quoted value and a typed one is the typed one's mod.
+    "mod('7', 2.0)", "coalesce(2147483647, mod('1', 1.0)) + 1", "mod(i, '2')", "mod(big, '3')", "mod(a, '2')", "coalesce(i, mod('7', 2.0)) / 2",
+    "coalesce(32767::smallint, mod('1', 2::smallint)) + 1", "CASE WHEN i IS NULL THEN mod('9', 2.0) ELSE i END / 2",
+    // A quoted branch beside an interval or a boolean one is a value of that type.
+    "(coalesce(iv, '24 hours'))::text", "(greatest(iv, '3 hours'))::text", "(least(iv, '3 hours'))::text", "(CASE WHEN id = 1 THEN '36 hours' ELSE iv END)::text",
+    "(coalesce(flag, 'yes'))::text", "(greatest(flag, 'no'))::text", "(coalesce(NOT flag, 'no'))::text", "(CASE WHEN id = 1 THEN 'no' ELSE flag END)::text",
+    "(coalesce(n IS NULL, 'no'))::text", "(coalesce(n > 3, 'f'))::text", "coalesce(iv, '24 hours') = interval '1 day'", "(coalesce(- iv, '36 hours'))::text",
+    "(coalesce(nullif(flag, true), 'yes'))::text", "NOT coalesce(flag, 'no')", "(coalesce(s, 'yes'))", "(greatest(s, 'yes'))",
     // Arrays of one element type are compared; COALESCE and GREATEST convert, comparison does not.
     "ARRAY[i] = ARRAY[j]", "ARRAY[i]::numeric[] = ARRAY[a]", "ARRAY[i, 2] = ARRAY[j, n]", "ARRAY[a] = ARRAY[p]", "ARRAY[f] = ARRAY[g]",
     "ARRAY[i] IN (SELECT ARRAY[j] FROM t t2)", "ARRAY[a] IN (ARRAY[p], ARRAY[0.1])", "ARRAY[d] = ARRAY[d]", "ARRAY[i] @> ARRAY[j]",
@@ -1433,6 +1457,12 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("(ARRAY(SELECT i, a FROM t t2 WHERE t2.id = 1))::text"), /subquery must return only one column/],
   // Postgres does not choose between the prefix minus of numbers and the one of intervals
   // for a quoted value, and has no sign for text or prefix plus for an interval.
+  // A quoted value that is not one of the type beside it.
+  [value("lag(flag, 1, 'maybe') OVER (ORDER BY id)"), /invalid input syntax for type boolean/],
+  [value("(greatest(iv, 'soon'))::text"), /invalid input syntax for type interval/],
+  ["SELECT id, lag(u, 1, 'junk') OVER (ORDER BY id) AS v FROM k", /invalid input syntax for type uuid/],
+  ["SELECT id, greatest(tm, 'junk') AS v FROM k", /invalid input syntax for type time/],
+  [value("mod('7', '2')"), /is not unique/],
   [value("-'1'"), /operator is not unique: - unknown/],
   [value("i - -'1'"), /operator is not unique: - unknown/],
   [value("- NULL"), /operator is not unique: - unknown/],

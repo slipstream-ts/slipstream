@@ -1332,10 +1332,16 @@ export function evalSqlExpr(
     // Every argument is converted to the common type before any two are compared:
     // `greatest(2, '10.0', 0.0)` compares three numerics, not the text '10.0' with 2.
     const commonType = branchTypeOf(node, ctx.layout);
+    // Beside a uuid, time, bytea, interval or boolean argument a quoted one is a value of that
+    // type, read before it is compared: `greatest(tm, '9:05')` compares two times, not two texts.
+    const printedType = inputFormTypeOf(node, ctx.layout) ?? intervalOrBoolTypeOf(node, ctx.layout);
     let best: unknown = null;
     for (const arg of node.MinMaxExpr.args ?? []) {
-      const v = widenToStaticType(evalSqlExpr(arg, tuple, ctx), commonType);
+      let v = widenToStaticType(evalSqlExpr(arg, tuple, ctx), commonType);
       if (v === null || v === undefined) continue;
+      if (typeof v === "string" && printedType !== undefined && isUntypedOperand(arg, ctx.layout)) {
+        v = readConstantInput(v, printedType);
+      }
       if (best === null) {
         best = v;
       } else {
@@ -2151,8 +2157,10 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
       if (first === "numeric") return "numeric";
       return isNumberStaticType(first) || first === "unknown" ? "float8" : undefined;
     case "mod": {
+      // A quoted argument is of the other one's type: `mod('7', 2.0)` is the numeric mod.
       const second = arg(1);
-      if (!first || !second || !isNumberStaticType(first) || !isNumberStaticType(second)) return undefined;
+      const fits = (t: StaticType | undefined) => t === "unknown" || isNumberStaticType(t);
+      if (!first || !second || !fits(first) || !fits(second)) return undefined;
       return staticArithmeticType("%", first, second);
     }
     case "sum":
@@ -2848,7 +2856,7 @@ export function staticAggregateTypeName(node: Node, layout: RowLayout): string |
   if (scalar !== undefined) return scalar;
   const element = staticArrayElementType(node, layout);
   if (isNumberStaticType(element) || isTemporalStaticType(element)) return `${element}[]`;
-  return staticJsonTypeName(node, layout) ?? staticPrintedTypeName(node, layout);
+  return staticJsonTypeName(node, layout) ?? staticPrintedTypeName(node, layout) ?? intervalOrBoolTypeOf(node, layout);
 }
 
 /**
@@ -2858,6 +2866,11 @@ export function staticAggregateTypeName(node: Node, layout: RowLayout): string |
  */
 export function staticPrintedTypeName(node: Node, layout: RowLayout): string | undefined {
   return printedScalarTypeOf(node, layout);
+}
+
+/** "interval" or "bool" for a computed column the expression says is one (`i > 5`, `iv + iv`). */
+export function staticIntervalOrBoolTypeName(node: Node, layout: RowLayout): string | undefined {
+  return intervalOrBoolTypeOf(node, layout);
 }
 
 /** A type name, when it names a number, date or timestamp type. */
@@ -2878,8 +2891,9 @@ function toBranchType(val: unknown, node: Node, layout: RowLayout, picked?: Node
     return castSqlScalar(val, "jsonb", []);
   }
   if (typeof val === "string" && picked && isUntypedOperand(picked, layout)) {
-    // Among uuid, time or bytea branches an untyped literal is a value of that type.
-    const typeName = inputFormTypeOf(node, layout);
+    // Among uuid, time, bytea, interval or boolean branches an untyped literal is a value
+    // of that type: `coalesce(flag, 'yes')` is true.
+    const typeName = inputFormTypeOf(node, layout) ?? intervalOrBoolTypeOf(node, layout);
     if (typeName !== undefined) {
       const read = readConstantInput(val, typeName);
       if (!Array.isArray(read)) return read;
@@ -3458,7 +3472,11 @@ function inputFormTypeOf(node: Node, layout: RowLayout): string | undefined {
     // The functions that hand a value on as it is.
     const name = extractQualifiedNameLast(node.FuncCall.funcname ?? []).toLowerCase();
     const first = node.FuncCall.args?.[0];
-    if (first && PASS_THROUGH_FUNCTIONS.has(name)) result = inputFormTypeOf(first, layout);
+    if (first && PASS_THROUGH_FUNCTIONS.has(name)) {
+      // `lag('9:05', 1, tm)` is a time: the value and the default have one type.
+      const args = node.FuncCall.args ?? [];
+      result = (name === "lag" || name === "lead") && args.length >= 3 ? firstTyped([first, args[2]]) : inputFormTypeOf(first, layout);
+    }
   } else if ("ColumnRef" in node && node.ColumnRef) {
     const fields = node.ColumnRef.fields ?? [];
     const colName = extractPgString(fields[fields.length - 1]);
@@ -3708,6 +3726,70 @@ function declaredTypeNameOf(node: Node, layout: RowLayout): string | undefined {
   }
   if ("TypeCast" in node && node.TypeCast?.typeName && !node.TypeCast.typeName.arrayBounds?.length) {
     return lastTypeName(node.TypeCast.typeName)?.toLowerCase();
+  }
+  return undefined;
+}
+
+const BOOLEAN_OPERATOR_NAMES = new Set(["=", "<>", "!=", "<", "<=", ">", ">="]);
+const BOOLEAN_AEXPR_KINDS = new Set([
+  "AEXPR_IN", "AEXPR_LIKE", "AEXPR_ILIKE", "AEXPR_SIMILAR", "AEXPR_DISTINCT", "AEXPR_NOT_DISTINCT",
+  "AEXPR_OP_ANY", "AEXPR_OP_ALL", "AEXPR_BETWEEN", "AEXPR_NOT_BETWEEN", "AEXPR_BETWEEN_SYM", "AEXPR_NOT_BETWEEN_SYM",
+]);
+
+/**
+ * "interval" or "bool" where the expression says that `node` is of that type: a column, a
+ * cast, a condition, or a COALESCE, CASE, GREATEST or LEAST with such a branch. A quoted
+ * literal beside it is then a value of that type: `coalesce(flag, 'yes')` is true, and
+ * `greatest(iv, '3 hours')` compares two intervals.
+ */
+function intervalOrBoolTypeOf(node: Node | undefined, layout: RowLayout, depth = 0): "interval" | "bool" | undefined {
+  if (!node || depth > 64) return undefined;
+  const named = (name: string | undefined): "interval" | "bool" | undefined =>
+    name === "interval" ? "interval" : name === "bool" || name === "boolean" ? "bool" : undefined;
+  const slot = declaredStaticTypeNames.get(node);
+  if (slot !== undefined) return named(slot.toLowerCase());
+  const declared = named(declaredTypeNameOf(node, layout));
+  if (declared !== undefined) return declared;
+  if (("BoolExpr" in node && node.BoolExpr) || ("NullTest" in node && node.NullTest) || ("BooleanTest" in node && node.BooleanTest)) {
+    return "bool";
+  }
+  if ("A_Const" in node && node.A_Const) {
+    return (node.A_Const as { boolval?: unknown; isnull?: boolean }).boolval !== undefined && !node.A_Const.isnull ? "bool" : undefined;
+  }
+  if ("A_Expr" in node && node.A_Expr) {
+    const expr = node.A_Expr;
+    const kind = expr.kind as string;
+    if (BOOLEAN_AEXPR_KINDS.has(kind)) return "bool";
+    if (kind === "AEXPR_NULLIF") return intervalOrBoolTypeOf(expr.lexpr, layout, depth + 1);
+    if (kind !== "AEXPR_OP") return undefined;
+    const op = extractQualifiedNameLast(expr.name);
+    if (BOOLEAN_OPERATOR_NAMES.has(op)) return "bool";
+    // The sum or the difference of two intervals, and a negated one.
+    if (op === "+" || op === "-") {
+      const r = intervalOrBoolTypeOf(expr.rexpr, layout, depth + 1);
+      if (r !== "interval") return undefined;
+      return !expr.lexpr || intervalOrBoolTypeOf(expr.lexpr, layout, depth + 1) === "interval" ? "interval" : undefined;
+    }
+    return undefined;
+  }
+  if ("SubLink" in node && node.SubLink) {
+    const type = node.SubLink.subLinkType as string;
+    return type === "EXISTS_SUBLINK" || type === "ANY_SUBLINK" || type === "ALL_SUBLINK" ? "bool" : undefined;
+  }
+  if ("FuncCall" in node && node.FuncCall) {
+    const name = extractQualifiedNameLast(node.FuncCall.funcname ?? []).toLowerCase();
+    const args = node.FuncCall.args ?? [];
+    if (name === "bool_and" || name === "bool_or" || name === "every") return "bool";
+    if (name === "sum" || name === "avg") {
+      return intervalOrBoolTypeOf(args[0], layout, depth + 1) === "interval" ? "interval" : undefined;
+    }
+    if (!PASS_THROUGH_FUNCTIONS.has(name) || !args[0]) return undefined;
+    const first = intervalOrBoolTypeOf(args[0], layout, depth + 1);
+    return first ?? ((name === "lag" || name === "lead") && args[2] ? intervalOrBoolTypeOf(args[2], layout, depth + 1) : undefined);
+  }
+  for (const branch of conditionalBranchNodes(node) ?? []) {
+    const t = intervalOrBoolTypeOf(branch, layout, depth + 1);
+    if (t !== undefined) return t;
   }
   return undefined;
 }
@@ -5035,7 +5117,12 @@ export function evaluateWindowCallForPartition(
       const isLead = fnName === "lead";
       const out = new Array<unknown>(n);
       const untypedJsonSide = args.length >= 3 ? untypedSideOfJsonPair(args[0]!, args[2]!, ctx.layout) : undefined;
-      const fromDefault = untypedJsonSide === undefined ? undefined : new Array<boolean>(n);
+      // A quoted value or default beside one of a type the engine reads itself (uuid, time,
+      // bytea, bit strings, intervals, booleans) is a value of that type.
+      const valueUntyped = args.length >= 3 && isUntypedOperand(args[0]!, ctx.layout);
+      const defaultUntyped = args.length >= 3 && isUntypedOperand(args[2]!, ctx.layout);
+      const untypedSide = valueUntyped === defaultUntyped ? undefined : valueUntyped ? "value" : "default";
+      const fromDefault = untypedSide === undefined ? undefined : new Array<boolean>(n);
       for (let i = 0; i < n; i++) {
         const offset =
           args.length >= 2
@@ -5056,11 +5143,32 @@ export function evaluateWindowCallForPartition(
       if (args.length >= 3) {
         // Beside a json/jsonb value a quoted default is a document written as text, and so is
         // a quoted value beside a json/jsonb default: `lag(j, 1, '[1, 2]')` is the array.
-        if (fromDefault) {
+        if (fromDefault && untypedJsonSide !== undefined) {
           const textSide = untypedJsonSide === "default";
           return out.map((v, i) =>
             typeof v === "string" && (fromDefault[i] === true) === textSide ? castSqlScalar(v, "jsonb", []) : v
           );
+        }
+        if (fromDefault && untypedSide !== undefined) {
+          const textSide = untypedSide === "default";
+          const typedNode = textSide ? args[0]! : args[2]!;
+          let typeName = inputFormTypeOf(typedNode, ctx.layout) ?? intervalOrBoolTypeOf(typedNode, ctx.layout);
+          if (typeName === undefined && declaredTypeNameOf(typedNode, ctx.layout) === undefined) {
+            // The expression does not say: the type of the first value the typed side gave.
+            for (let i = 0; i < n; i++) {
+              const v: unknown = out[i];
+              if ((fromDefault[i] === true) === textSide || v === null || v === undefined) continue;
+              const runtime = runtimeConstantTypeName(v);
+              if (runtime === "interval" || runtime === "bool") typeName = runtime;
+              break;
+            }
+          }
+          if (typeName !== undefined) {
+            for (let i = 0; i < n; i++) {
+              const v: unknown = out[i];
+              if (typeof v === "string" && (fromDefault[i] === true) === textSide) out[i] = readConstantInput(v, typeName);
+            }
+          }
         }
         // Arrays of two number types: every row gets an array of the common element type.
         const element = commonArrayElementType([args[0], args[2]], ctx.layout);
