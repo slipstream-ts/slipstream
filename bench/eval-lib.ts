@@ -60,14 +60,19 @@ export class LatencyTracker {
   private totalCount = 0;
   private maxVal = 0;
   private readonly maxSamples: number;
+  private readonly window: number[] = [];
+  private readonly windowSize: number;
 
-  constructor(maxSamples = 250_000) {
+  constructor(maxSamples = 250_000, windowSize = 0) {
+    this.windowSize = windowSize;
     this.maxSamples = maxSamples;
   }
 
   record(ms: number): void {
     if (!Number.isFinite(ms)) return;
     const clamped = Math.max(0, ms);
+    // Reservoir positions lose time order once full. Only the load progress log needs a window.
+    if (this.windowSize) this.window[this.totalCount % this.windowSize] = clamped;
     this.totalCount++;
     if (clamped > this.maxVal) this.maxVal = clamped;
     if (this.buf.length < this.maxSamples) {
@@ -79,8 +84,8 @@ export class LatencyTracker {
     }
   }
 
-  recent(limit = 5000): number[] {
-    return this.buf.length <= limit ? this.buf : this.buf.slice(-limit);
+  recentPercentile(p: number): number {
+    return percentile(this.window, p);
   }
 
   summarize(): LatencySummary {

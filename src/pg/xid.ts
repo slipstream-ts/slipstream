@@ -92,8 +92,15 @@ export function formatPgSnapshotWire(snap: PgSnapshot): PostgresSnapshotWire {
  */
 export function isVisibleInSnapshot(
   xidInput: number | bigint,
-  snapshot: PgSnapshot
+  snapshot: PgSnapshot,
+  commitEndLsn?: bigint
 ): boolean {
+  // A long-lived snapshot can outlive the signed half-range of a 32-bit
+  // WAL XID. A commit ending after snapshot capture cannot be visible,
+  // regardless of its XID. At or below the bound still check the XID:
+  // a concurrent transaction could have been in progress at capture.
+  if (commitEndLsn !== undefined && snapshot.walInsertLsn !== undefined &&
+      commitEndLsn > snapshot.walInsertLsn) return false;
   const xid = BigInt(xidInput);
   if (xid <= 0n) return false;
 

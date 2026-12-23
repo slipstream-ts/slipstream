@@ -38,6 +38,22 @@ function quoteIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+/** Match the dashboard's confirmed flush lag. A missing or inactive slot
+ * has no current sample and must not be reported as recovered. */
+export async function readSlotLag(
+  read: PostgresWireClient["query"],
+  slotName: string
+): Promise<number | undefined> {
+  const [result] = await read(
+    `SELECT pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), confirmed_flush_lsn)::text AS lag_bytes
+     FROM pg_catalog.pg_replication_slots WHERE active AND slot_name = ${quoteLiteral(slotName)}`
+  );
+  const value = result?.rows[0]?.lag_bytes;
+  if (value == null) return;
+  const bytes = Number(value);
+  return Number.isFinite(bytes) && bytes >= 0 ? bytes : undefined;
+}
+
 async function readSlot(
   client: PostgresWireClient,
   slotName: string

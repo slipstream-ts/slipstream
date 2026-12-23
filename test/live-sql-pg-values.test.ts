@@ -18,10 +18,10 @@ import {
   LiveQueryManager,
   PostgresWireClient,
   SqliteShapeLogStore,
-  startElectricServer,
+  startServer,
   type RelationInfo,
   type RowData,
-  type RunningElectricServer,
+  type RunningSlipstreamServer,
   type SnapshotProvider,
 } from "../src/index.ts";
 import { rowMayContainToastedValues } from "../src/live/live-query-instance.ts";
@@ -1132,6 +1132,17 @@ const ANSWERED: string[] = [
   `SELECT id FROM t WHERE (jsonb_build_object('a', i) || '{"b": 1}') @> '{"a": 7, "b": 1}'`,
   "SELECT q.id, q.v::text AS v, q.w AS w FROM (SELECT id, jsonb_build_array(i) || to_jsonb(c) AS v, to_jsonb(c) || s AS w FROM t) q",
   `SELECT id, (jb || '{"zz": 1}') ->> 'zz' AS v, (jb || jb) = jb AS e, ((jb || '[1.50]') -> -1)::text AS w, (js -> 'small') || 'x' AS x FROM k`,
+  // jsonb - text, text[] and integer: the member of that name, the strings of an array that
+  // equal it, the array element at that place (from the end when negative).
+  ...[
+    "(jsonb_build_object('a', i, 'b', c) - 'a')::text", "(jsonb_build_object('a', i, 'b', c, 'cc', a) - ARRAY['a', 'cc', NULL])::text",
+    "(jsonb_build_array(c, i, 'apple', c) - c)::text", "(jsonb_build_array(i, c, a) - 1)::text", "(jsonb_build_array(i, c, a) - (-1))::text",
+    "(jsonb_build_array(i, c) - 5)::text", "(jsonb_build_object('a', i, 'apple', 1) - s)::text", "(jsonb_build_object('a', i) - NULL::text)::text",
+    "(jsonb_build_object('a', i, 'b', 1) - 'a' - 'b')::text", "jsonb_build_object('a', i) - 'a' = '{}'", "(jsonb_build_array(i, j, n, a) - j)::text",
+    `(('{"__proto__": [1.50], "k": 2}'::jsonb - 'k') -> '__proto__')::text`,
+  ].map(value),
+  `SELECT id FROM t WHERE jsonb_build_object('a', i, 'b', 1) - 'a' = '{"b": 1}'`,
+  "SELECT q.id, (q.v - 'a')::text AS v, (q.v - 'z') ->> 'a' AS w FROM (SELECT id, jsonb_build_object('a', i, 'z', a) AS v FROM t) q",
   // A member named __proto__ is a member like any other, also in a row an ordered query or
   // a group keeps (those rows are stored and read back).
   `SELECT q.id, q.f, (q.v -> '__proto__')::text AS p, q.v ? '__proto__' AS h FROM (SELECT id, f, '{"__proto__": [1.50], "k": {"__proto__": 1}}'::jsonb AS v FROM t ORDER BY id LIMIT 4) q`,
@@ -1338,6 +1349,11 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("jsonb_build_object('k', i)::float8"), /cannot cast jsonb object to type double precision/],
   [value("to_jsonb(i)::date"), /cannot cast type jsonb to date/],
   [value("jsonb_build_array(i)::int[]"), /cannot cast type jsonb to/],
+  // jsonb -: errors of Postgres' own, and the operand types it has no operator for.
+  [value("(to_jsonb(n) - 'a')::text"), /cannot delete from scalar/],
+  [value("(jsonb_build_object('a', i) - 1)::text"), /cannot delete from object using integer index/],
+  [value("(jsonb_build_array(i) - big)::text"), /operator does not exist: jsonb - bigint/],
+  [value("(jsonb_build_array(i) - jsonb_build_array(i))::text"), /operator does not exist: jsonb - jsonb/],
   [value("i + 2147483647"), /out of range/],
   [filter("i + 2147483647 > 0"), /out of range/],
   [value("big * 4"), /out of range/],
@@ -1538,7 +1554,7 @@ for (const [title, suite] of Object.entries(SUITES)) {
     const database = `ets_lsv_${tag}`;
     let owner: PostgresWireClient | undefined;
     let admin: PostgresWireClient | undefined;
-    let electric: RunningElectricServer | undefined;
+    let electric: RunningSlipstreamServer | undefined;
     let unavailable: string | undefined;
     const answers = new Map<string, LiveAnswer>();
     const problems = new Map<string, string[]>();
@@ -1596,7 +1612,7 @@ for (const [title, suite] of Object.entries(SUITES)) {
       await admin.query(CREATE_TABLE);
       await admin.query(INITIAL_ROWS);
 
-      electric = await startElectricServer({
+      electric = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: url.toString(),

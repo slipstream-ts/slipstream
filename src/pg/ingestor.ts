@@ -20,6 +20,7 @@ import {
   resolvePgTypeOid,
 } from "./oids.ts";
 import { BacklogPacer, TurnBudget } from "../event-loop.ts";
+import { hasOwn, setOwn } from "../own-keys.ts";
 import {
   decodePgOutputMessage,
   type PgOutputMessage,
@@ -234,8 +235,8 @@ export class PgOutputTransactionAssembler {
 
         if (oldRow && unchangedColumns.size > 0) {
           for (const colName of unchangedColumns) {
-            if (colName in oldRow) {
-              newRow[colName] = oldRow[colName];
+            if (hasOwn(oldRow, colName)) {
+              setOwn(newRow, colName, oldRow[colName]);
             }
           }
         }
@@ -441,20 +442,20 @@ function decodeTupleRowOnly(
     switch (cell.kind) {
       case "null":
         if (!onlyDefinedCols || colMeta.isKey) {
-          row[colMeta.name] = null;
+          setOwn(row, colMeta.name, null);
         }
         break;
       case "unchanged":
         break;
       case "text":
-        row[colMeta.name] = normalizeWireValue(
-          cell.value,
-          colMeta.typeName,
-          colMeta.dimensions ?? 0
+        setOwn(
+          row,
+          colMeta.name,
+          normalizeWireValue(cell.value, colMeta.typeName, colMeta.dimensions ?? 0)
         );
         break;
       case "binary":
-        row[colMeta.name] = bytesToPgHexBytea(cell.bytes);
+        setOwn(row, colMeta.name, bytesToPgHexBytea(cell.bytes));
         break;
     }
   }
@@ -477,7 +478,7 @@ function decodeTupleToRow(
     switch (cell.kind) {
       case "null": {
         if (!onlyDefinedCols || colMeta.isKey) {
-          row[colMeta.name] = null;
+          setOwn(row, colMeta.name, null);
         }
         break;
       }
@@ -487,15 +488,15 @@ function decodeTupleToRow(
         break;
       }
       case "text": {
-        row[colMeta.name] = normalizeWireValue(
-          cell.value,
-          colMeta.typeName,
-          colMeta.dimensions ?? 0
+        setOwn(
+          row,
+          colMeta.name,
+          normalizeWireValue(cell.value, colMeta.typeName, colMeta.dimensions ?? 0)
         );
         break;
       }
       case "binary": {
-        row[colMeta.name] = bytesToPgHexBytea(cell.bytes);
+        setOwn(row, colMeta.name, bytesToPgHexBytea(cell.bytes));
         break;
       }
     }

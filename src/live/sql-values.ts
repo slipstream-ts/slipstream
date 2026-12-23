@@ -590,6 +590,10 @@ export function compareSqlNumbers(x: SqlNumber, y: SqlNumber): number {
   } else if (isDocumentDecimal(y)) {
     if (typeof x === "bigint" || x instanceof PgNumeric) return toPgNumeric(x).compare(documentDecimal(y));
   }
+  // An integer beside a plain number that is infinite or NaN is ordered without being rounded
+  // to a double first: sort keys order such a pair exactly (`numberSortParts`).
+  if (typeof x === "bigint" && typeof y === "number" && !Number.isFinite(y)) return y === -Infinity ? 1 : -1;
+  if (typeof y === "bigint" && typeof x === "number" && !Number.isFinite(x)) return x === -Infinity ? -1 : 1;
   const a = normNumber(x);
   const b = normNumber(y);
   const rank = Math.max(numberRank(a), numberRank(b));
@@ -784,7 +788,7 @@ export function jsonbText(v: unknown): string {
 }
 
 /** A JSON object, as opposed to an array, a scalar or one of the engine's typed values. */
-function isJsonObjectValue(v: unknown): v is Record<string, unknown> {
+export function isJsonObjectValue(v: unknown): v is Record<string, unknown> {
   if (v === null || typeof v !== "object" || Array.isArray(v) || v === JSON_NULL) return false;
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
@@ -806,6 +810,31 @@ export function concatJsonb(l: unknown, r: unknown): unknown {
   }
   const elements = (v: unknown): unknown[] => (Array.isArray(v) ? v : [v === JSON_NULL ? null : v]);
   return [...elements(l), ...elements(r)];
+}
+
+/**
+ * `jsonb - text`, `jsonb - text[]` and `jsonb - integer`. A text removes the member of that
+ * name from an object and the strings equal to it from an array; an integer removes the
+ * array element at that place, counted from the end when it is negative.
+ */
+export function deleteFromJsonb(doc: unknown, what: unknown): unknown {
+  const isObject = isJsonObjectValue(doc);
+  if (!isObject && !Array.isArray(doc)) throw new LiveSqlValidationError("cannot delete from scalar");
+  if (typeof what === "number" && Number.isInteger(what)) {
+    if (isObject) throw new LiveSqlValidationError("cannot delete from object using integer index");
+    const at = what < 0 ? doc.length + what : what;
+    return at < 0 || at >= doc.length ? doc : doc.filter((_, i) => i !== at);
+  }
+  let names: unknown[];
+  if (typeof what === "string") names = [what];
+  else if (Array.isArray(what) && what.every((n) => n === null || typeof n === "string")) names = what;
+  else throw new LiveSqlValidationError(`operator does not exist: jsonb - ${sqlTypeNameOf(what)}`);
+  if (!isObject) return doc.filter((el) => typeof el !== "string" || !names.includes(el));
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(doc)) {
+    if (!names.includes(k)) setOwn(out, k, doc[k]);
+  }
+  return out;
 }
 
 /** True when a JSON document holds a value `JSON.stringify` cannot write as it stands. */

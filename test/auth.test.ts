@@ -8,14 +8,14 @@ import { SHAPE_HANDLE_HEADER } from "../src/http/headers.ts";
 import {
   applyAuthTransformToDefinition,
   compileWhereRecordToSql,
-  defineAuth,
-  discoverAuthFilePath,
-  normalizeElectricAuth,
+  defineConfig,
+  discoverConfigFilePath,
+  normalizeSlipstreamAuth,
   shiftSqlPositionalParams,
-  type ElectricShapeAuthTransform,
+  type SlipstreamShapeAuthTransform,
 } from "../src/http/auth.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { PostgresSnapshotProvider, PostgresWireClient } from "../src/pg/wire.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
@@ -71,7 +71,7 @@ const seedRows = [
   { id: "4", user_id: "user_bob", title: "costs $1", done: "true" },
 ];
 
-describe("In-Process Auth & Row Scoping (`electric.auth.ts`)", () => {
+describe("In-Process Auth & Row Scoping (`slipstream.config.ts`)", () => {
   it("shifts SQL positional parameters without touching string literals", () => {
     const shifted = shiftSqlPositionalParams(
       `user_id = $1 AND note != 'keep $1 literal' AND org_id = $2`,
@@ -89,10 +89,10 @@ describe("In-Process Auth & Row Scoping (`electric.auth.ts`)", () => {
       ["clerk_tok_bob", { userId: "user_bob" }],
     ]);
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       secret: "backend_admin_secret",
-      auth: defineAuth({
+      auth: defineConfig({
         async onRequest(request) {
           const url = new URL(request.url);
           if (url.pathname === "/v1/whoami") {
@@ -144,13 +144,13 @@ describe("In-Process Auth & Row Scoping (`electric.auth.ts`)", () => {
       // 1. Custom `onRequest` route works
       const whoami = await doFetch(`${server.url}/v1/whoami`);
       assert.equal(whoami.status, 200);
-      assert.equal(whoami.headers.get("access-control-allow-origin"), "*");
+      assert.equal(whoami.headers.get("access-control-allow-origin"), null);
       assert.deepEqual(await whoami.json(), { ok: true });
 
-      // 2. Missing / invalid Clerk token returns 401 with CORS headers intact
+      // 2. Missing / invalid Clerk token returns 401 without a cross-origin grant
       const unauth = await doFetch(`${server.url}/v1/shape?table=todos&offset=-1`);
       assert.equal(unauth.status, 401);
-      assert.equal(unauth.headers.get("access-control-allow-origin"), "*");
+      assert.equal(unauth.headers.get("access-control-allow-origin"), null);
 
       const badTok = await doFetch(`${server.url}/v1/shape?table=todos&offset=-1`, {
         headers: { authorization: "Bearer invalid_jwt" },
@@ -218,7 +218,7 @@ describe("In-Process Auth & Row Scoping (`electric.auth.ts`)", () => {
       const bobHandle = hijackAttempt.headers.get(SHAPE_HANDLE_HEADER);
       assert.ok(bobHandle && bobHandle !== aliceHandle);
 
-      // 7. Client DELETE without ELECTRIC_SECRET is blocked (403), while backend admin secret succeeds (202)
+      // 7. Client DELETE without SLIPSTREAM_SECRET is blocked (403), while backend admin secret succeeds (202)
       const clientDelete = await doFetch(
         `${server.url}/v1/shape?handle=${encodeURIComponent(aliceHandle)}`,
         {
@@ -238,18 +238,18 @@ describe("In-Process Auth & Row Scoping (`electric.auth.ts`)", () => {
     }
   });
 
-  it("auto-discovers and dynamically loads an external `electric.auth.ts` module", async () => {
+  it("auto-discovers and dynamically loads an external `slipstream.config.ts` module", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-auth-test-"));
     const indexImportHref = pathToFileURL(
       path.resolve(import.meta.dirname, "../src/index.ts")
     ).href;
-    const authFilePath = path.join(tmpDir, "electric.auth.ts");
-    const namedAuthPath = path.join(tmpDir, "named.auth.ts");
+    const configFilePath = path.join(tmpDir, "slipstream.config.ts");
+    const namedConfigPath = path.join(tmpDir, "named.config.ts");
 
     writeFileSync(
-      authFilePath,
-      `import { defineAuth } from ${JSON.stringify(indexImportHref)};
-export default defineAuth(async ({ request }) => {
+      configFilePath,
+      `import { defineConfig } from ${JSON.stringify(indexImportHref)};
+export default defineConfig(async ({ request }) => {
   const userId = request.headers.get("x-user-id");
   if (!userId) {
     return new Response(JSON.stringify({ error: "No x-user-id" }), {
@@ -268,11 +268,12 @@ export default defineAuth(async ({ request }) => {
     );
 
     writeFileSync(
-      namedAuthPath,
+      namedConfigPath,
       `export function authenticate(request) {
   const userId = request.headers.get("x-user-id");
   return userId ? { userId } : null;
 }
+export const cors = { origins: ["https://app.example.com"] };
 export const tables = {
   todos: {
     where: (user) => ({ user_id: user.userId }),
@@ -284,12 +285,12 @@ export const tables = {
     );
 
     try {
-      const discovered = discoverAuthFilePath(undefined, tmpDir);
-      assert.equal(discovered, authFilePath);
+      const discovered = discoverConfigFilePath(undefined, tmpDir);
+      assert.equal(discovered, configFilePath);
 
-      const server = await startElectricServer({
+      const server = await startServer({
         listenHttp: false,
-        authFile: discovered!,
+        configFile: discovered!,
         snapshotProvider: {
           async queryTableSnapshot() {
             return {
@@ -324,9 +325,9 @@ export const tables = {
       }
 
       // Named exports (`export const authenticate` + `export const tables`) also load cleanly
-      const policyServer = await startElectricServer({
+      const policyServer = await startServer({
         listenHttp: false,
-        authFile: namedAuthPath,
+        configFile: namedConfigPath,
         snapshotProvider: {
           async queryTableSnapshot() {
             return { relation: todosRel, lsn: 601n, rows: seedRows };
@@ -338,10 +339,12 @@ export const tables = {
         const aliceRes = await policyServer.handler(
           new Request(
             `${policyServer.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("done = false")}`,
-            { headers: { "x-user-id": "user_alice" } }
+            { headers: { "x-user-id": "user_alice", origin: "https://app.example.com" } }
           )
         );
         assert.equal(aliceRes.status, 200);
+        assert.equal(aliceRes.headers.get("access-control-allow-origin"), "https://app.example.com");
+        assert.equal(aliceRes.headers.get("access-control-allow-credentials"), null);
         const rows = ((await aliceRes.json()) as ShapeLogMessage[])
           .filter(isChangeMessage)
           .map((m) => m.value);
@@ -356,11 +359,13 @@ export const tables = {
     }
   });
 
-  it("restricts CORS origins and enables credentials when corsOrigin is configured", async () => {
-    const server = await startElectricServer({
+  it("allows credentials only for explicitly trusted origins", async () => {
+    const server = await startServer({
       listenHttp: false,
-      corsOrigin: "https://app.example.com, http://localhost:3000",
-      auth: defineAuth(async () => ({})),
+      auth: defineConfig({
+        cors: { origins: ["https://app.example.com", "http://localhost:3000"], credentials: true },
+        shape: () => ({}),
+      }),
       snapshotProvider: {
         async queryTableSnapshot() {
           return {
@@ -406,9 +411,9 @@ export const tables = {
   });
 
   it("allows opting into public CDN Cache-Control per shape with `cache: 'public'`", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
-      auth: defineAuth(async ({ shape }) => {
+      auth: defineConfig(async ({ shape }) => {
         if (shape.table === "todos") {
           return { cache: "public" };
         }
@@ -640,9 +645,9 @@ export const tables = {
 
     let snapshotQueryCount = 0;
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
-      auth: defineAuth({
+      auth: defineConfig({
         async authenticate(request) {
           const tok = request.headers
             .get("authorization")
@@ -739,7 +744,7 @@ export const tables = {
               relation: announcementsRel,
               lsn: 900n,
               rows: [
-                { id: "1", headline: "Welcome to electric-ts", project_id: "p1" },
+                { id: "1", headline: "Welcome to slipstream-ts", project_id: "p1" },
                 { id: "2", headline: "Draft announcement", project_id: "p2" },
               ],
             };
@@ -761,14 +766,14 @@ export const tables = {
         .filter(isChangeMessage)
         .map((m) => m.value);
       assert.deepEqual(pubRows, [
-        { id: "1", headline: "Welcome to electric-ts", project_id: "p1" },
+        { id: "1", headline: "Welcome to slipstream-ts", project_id: "p1" },
         { id: "2", headline: "Draft announcement", project_id: "p2" },
       ]);
 
       // 2. Non-public table without token returns 401
       const unauth = await doFetch("/v1/shape?table=todos&offset=-1");
       assert.equal(unauth.status, 401);
-      assert.equal(unauth.headers.get("access-control-allow-origin"), "*");
+      assert.equal(unauth.headers.get("access-control-allow-origin"), null);
 
       // 3. Unlisted table AND same-named table in another schema (`other.todos`) fail closed with 403
       const beforeForbiddenCount = snapshotQueryCount;
@@ -1038,7 +1043,7 @@ export const tables = {
     // Unknown policy key (`clientwhere` typo) throws at startup
     assert.throws(
       () =>
-        normalizeElectricAuth({
+        normalizeSlipstreamAuth({
           tables: {
             todos: {
               public: true,
@@ -1052,7 +1057,7 @@ export const tables = {
     // Duplicate table policy (`todos` and `public.todos`) throws at startup
     assert.throws(
       () =>
-        normalizeElectricAuth({
+        normalizeSlipstreamAuth({
           tables: {
             todos: { public: true },
             "public.todos": { public: true },
@@ -1063,9 +1068,9 @@ export const tables = {
 
     // Low-level hook: misspelled key `{ andwhere: ... }` denies with 500 instead of failing open,
     // thrown error hides internal message, and POST body remains readable via `request.json()`
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
-      auth: defineAuth(async ({ request, method }) => {
+      auth: defineConfig(async ({ request, method }) => {
         const mode = request.headers.get("x-test-mode");
         if (mode === "typo") {
           return { andwhere: "user_id = 'nobody'" } as unknown as Record<
@@ -1136,8 +1141,8 @@ export const tables = {
   });
 
   it("rewrites 3-level nested `IN (SELECT ...)` subqueries with per-table parameterized policies in ascending `$1..$N` order", async () => {
-    const normalized = normalizeElectricAuth(
-      defineAuth({
+    const normalized = normalizeSlipstreamAuth(
+      defineConfig({
         authenticate: () => ({
           userId: "user_alice",
           orgId: "org_1",
@@ -1185,7 +1190,7 @@ export const tables = {
     assert.ok(authRes && typeof authRes === "object" && !(authRes instanceof Response));
     const transformed = applyAuthTransformToDefinition(
       clientShape,
-      authRes as ElectricShapeAuthTransform
+      authRes as SlipstreamShapeAuthTransform
     );
 
     // Every nested subquery receives its own table's policy (`$3` for workspaces, `$4` for projects, `$5` for outer todos),
@@ -1236,7 +1241,7 @@ export const tables = {
     assert.ok(crossRes && typeof crossRes === "object" && !(crossRes instanceof Response));
     const crossTransformed = applyAuthTransformToDefinition(
       crossSchemaShape,
-      crossRes as ElectricShapeAuthTransform
+      crossRes as SlipstreamShapeAuthTransform
     );
     assert.ok(
       crossTransformed.where?.includes(
@@ -1285,10 +1290,10 @@ export const tables = {
     };
 
     const sqliteStore = new SqliteShapeLogStore(":memory:");
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       store: sqliteStore,
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate(request) {
           const mode = request.headers.get("x-user");
           if (mode === "alice") {
@@ -1469,9 +1474,9 @@ export const tables = {
       ],
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
-      auth: defineAuth({
+      auth: defineConfig({
         tables: {
           pkless_notes: {
             public: true,
@@ -1532,9 +1537,9 @@ export const tables = {
   });
 
   it("canonicalizes aliased subqueries (`FROM tbl AS p`) for table-qualified SQL policies and blocks correlated outer-column probing via subqueries", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: () => ({ userId: "user_alice", orgId: "org_1" }),
         tables: {
           todos: {
@@ -1700,10 +1705,10 @@ export const tables = {
         (2, 'user_alice', 'p2', 'Other org task', 'OTHER_HIDDEN');
     `);
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: pgSnapshots,
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: () => ({ userId: "user_alice", orgId: "org_1" }),
         tables: {
           [`${schemaName}.todos`]: {
@@ -1873,9 +1878,9 @@ export const tables = {
       ["tok_admin", { id: "u_admin", orgIds: ["org_1", "org_2"], isAdmin: true }],
     ]);
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
-      auth: defineAuth({
+      auth: defineConfig({
         async authenticate(req) {
           const tok = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
           return tok ? (sessions.get(tok) ?? null) : null;

@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createElectricHttpHandler } from "../src/http/handler.ts";
+import { createSlipstreamHttpHandler } from "../src/http/handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
@@ -207,7 +207,7 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
         },
       }),
     });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
     try {
       const first = await read(handler, "prices", where);
       const initial = byKey(first.changes);
@@ -283,7 +283,7 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
         "public.tags": { relation: tagsRel, rows: [{ v: "a" }, { v: "b" }] },
       }),
     });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
     try {
       const first = await read(handler, "docs", where);
       const initial = byKey(first.changes);
@@ -343,7 +343,7 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
         "public.tags": { relation: tagsRel, rows: [{ v: "a" }, { v: "b" }] },
       }),
     });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
     try {
       const first = await read(handler, "prices", where);
       assert.equal(first.changes.length, 2);
@@ -394,7 +394,7 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
         "public.tags": { relation: tagsRel, rows: [{ v: "a" }, { v: "b" }, { v: "c" }] },
       }),
     });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
     const key = (id: string): string => `"public"."notes"/"${id}"`;
     try {
       const first = await read(handler, "notes", where);
@@ -470,7 +470,7 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
         "public.tags": { relation: tagsRel, rows: [{ v: "a" }, { v: "b" }] },
       }),
     });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
     const update = (old: RowData, next: RowData) => ({
       kind: "update" as const, relation: notesRel, oldRow: { ...old }, keyRow: { id: old.id },
       newRow: { ...next }, unchangedToastColumns: new Set<string>(),
@@ -540,7 +540,7 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
         "public.tags": { relation: tagsRel, rows: [{ v: "a" }, { v: "b" }] },
       }),
     });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
     try {
       const first = await read(handler, "loose", where);
       assert.equal(first.changes.length, 2);
@@ -625,7 +625,7 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
         "public.items": { relation: itemsRel, rows: items },
       }),
     });
-    const handler = createElectricHttpHandler({ liveQueryManager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager });
     try {
       const positions = new Map<string, { handle: string; offset: string }>();
       for (const [condition, params] of conditions) {
@@ -704,7 +704,7 @@ describe("a shape with a subquery and a column list", () => {
           "public.items": { relation: itemsRel, rows: [{ id: "1", ref: null }, { id: "2", ref: null }, { id: "3", ref: null }] },
         }),
       });
-      const handler = createElectricHttpHandler({ liveQueryManager });
+      const handler = createSlipstreamHttpHandler({ liveQueryManager });
       const extra = { columns: "id,a", ...(replica === "full" ? { replica: "full" } : {}) };
       const bodies: string[] = [];
       const follow = async (position?: { handle: string; offset: string }) => {

@@ -14,6 +14,7 @@ import type {
 } from "libpg-query";
 import type { RowData } from "../types.ts";
 import { JSON_NULL, pgArrayParser } from "../pg/oids.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 import {
   codePointLength,
   matchSqlLike,
@@ -23,6 +24,8 @@ import {
 import { parsePgJsonb, pgJsonbContains, pgJsonbEquals, type PgJson } from "../where/jsonb.ts";
 import type { PgCollationInfo } from "../types.ts";
 import { compareCodePoints } from "../where/numeric.ts";
+import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
+import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -78,6 +81,8 @@ import {
   bitStringToInteger,
   concatBytea,
   concatJsonb,
+  deleteFromJsonb,
+  isJsonObjectValue,
   sizeOfPrintedValue,
   timeAsInterval,
   timeDifference,
@@ -1098,6 +1103,7 @@ export function evalSqlExpr(
   ctx: EvalContext
 ): unknown {
   if (!node) return null;
+  chargeEvalSteps();
 
   if (ctx.precomputedNodeValues?.has(node)) {
     return ctx.precomputedNodeValues.get(node);
@@ -1131,7 +1137,7 @@ export function evalSqlExpr(
       if ("A_Star" in fields[0]!) {
         const obj: Record<string, unknown> = {};
         for (const col of ctx.layout.expandStar()) {
-          obj[col.name] = tuple[col.index] ?? null;
+          setOwn(obj, col.name, tuple[col.index] ?? null);
         }
         return obj;
       }
@@ -1145,7 +1151,7 @@ export function evalSqlExpr(
       if ("A_Star" in last) {
         const obj: Record<string, unknown> = {};
         for (const col of ctx.layout.expandStar(qualifier)) {
-          obj[col.name] = tuple[col.index] ?? null;
+          setOwn(obj, col.name, tuple[col.index] ?? null);
         }
         return obj;
       }
@@ -1448,7 +1454,7 @@ export function evalSqlExpr(
           }
           cur = cur.elements[position - 1] ?? null;
         } else if (isJsonContainer(cur) && !Array.isArray(cur)) {
-          cur = (cur as Record<string, unknown>)[field] ?? null;
+          cur = getOwn(cur as Record<string, unknown>, field) ?? null;
         } else {
           throw new LiveSqlValidationError(
             `column notation .${field} applied to a value that is not a row`
@@ -3173,6 +3179,18 @@ function evalAExpr(
     const printed = evalPrintedOperator(opName, l, r, expr.lexpr, expr.rexpr, ctx.layout);
     if (printed !== undefined) return printed.value;
   }
+  if (
+    opName === "-" && expr.lexpr && expr.rexpr &&
+    isJsonTypedExpr(expr.lexpr, ctx.layout) && !isPlainJsonExpr(expr.lexpr, ctx.layout)
+  ) {
+    // jsonb - text, text[] or integer. Postgres has no such operator for json, nor for a
+    // jsonb value on the right.
+    if (isJsonTypedExpr(expr.rexpr, ctx.layout) || isJsonArrayTypedExpr(expr.rexpr, ctx.layout)) {
+      throw new LiveSqlValidationError("operator does not exist: jsonb - jsonb");
+    }
+    if (l === null || l === undefined || r === null || r === undefined) return null;
+    return deleteFromJsonb(l, r);
+  }
   if (opName === "||" && expr.rexpr) {
     const lJson = isJsonTypedExpr(expr.lexpr, ctx.layout);
     const rJson = isJsonTypedExpr(expr.rexpr, ctx.layout);
@@ -3182,7 +3200,10 @@ function evalAExpr(
       // A quoted literal beside a jsonb value is a document written as text.
       const document = (v: unknown, isJson: boolean) =>
         typeof v === "string" && !isJson ? castSqlScalar(v, "jsonb", []) : v;
-      return concatJsonb(document(l, lJson), document(r, rJson));
+      const lDoc = document(l, lJson);
+      const rDoc = document(r, rJson);
+      chargeJsonbConcat(lDoc, rDoc);
+      return concatJsonb(lDoc, rDoc);
     }
     // A JSON value beside text (and a json value beside anything): its JSON text is joined,
     // so a string keeps its quotes and an array is `[1, 2]`. An SQL array on the other side
@@ -3748,10 +3769,21 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
 
   switch (op) {
     case "||": {
+      if (Array.isArray(l) || Array.isArray(r)) {
+        chargeBuiltValue(approxValueBytes(l) + approxValueBytes(r), "the || operator");
+      }
       if (Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
       if (Array.isArray(l)) return [...l, r];
       if (Array.isArray(r)) return [l, ...r];
-      return sqlValueToText(l, true) + sqlValueToText(r, true);
+      if (isJsonObjectValue(l) && isJsonObjectValue(r)) {
+        // Two JSON objects whose type the query did not show: jsonb || jsonb, as above.
+        chargeJsonbConcat(l, r);
+        return concatJsonb(l, r);
+      }
+      const ls = sqlValueToText(l, true);
+      const rs = sqlValueToText(r, true);
+      chargeBuiltValue(ls.length + rs.length, "the || operator");
+      return ls + rs;
     }
     case "+":
     case "-":
@@ -3775,14 +3807,15 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
     case "!~~*":
       return !matchSqlLike(sqlValueToText(l), sqlValueToText(r), true);
 
+    // Client patterns never reach `RegExp`: it backtracks without limit (#70).
     case "~":
-      return new RegExp(String(r)).test(String(l));
+      return regexTest(String(l), String(r), false);
     case "!~":
-      return !new RegExp(String(r)).test(String(l));
+      return !regexTest(String(l), String(r), false);
     case "~*":
-      return new RegExp(String(r), "i").test(String(l));
+      return regexTest(String(l), String(r), true);
     case "!~*":
-      return !new RegExp(String(r), "i").test(String(l));
+      return !regexTest(String(l), String(r), true);
 
     // JSON / JSONB extraction & containment operators
     case "->": {
@@ -3856,7 +3889,16 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
       }
       const jlText = typeof l === "string" ? l : jsonElementText(l);
       const jrText = typeof r === "string" ? r : jsonElementText(r);
-      return pgJsonbContains(jlText, jrText) === true;
+      try {
+        return pgJsonbContains(jlText, jrText) === true;
+      } catch (err) {
+        // A value that is not jsonb (a range, for one: `ir @> 3`). Containment is modelled
+        // for jsonb and arrays only, so the query cannot be answered: 400, not 500 (#313).
+        throw new LiveSqlValidationError(
+          `${err instanceof Error ? err.message : String(err)} ` +
+            "(operator @> in a live query compares jsonb or arrays only)"
+        );
+      }
     }
     case "<@": {
       return evalBinaryOperator("@>", r, l);
@@ -3879,6 +3921,21 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
     default:
       throw new LiveSqlValidationError(`Unsupported SQL operator "${op}"`);
   }
+}
+
+/**
+ * Charges `jsonb || jsonb` for what it builds: the members kept when both are objects (the
+ * right one wins, so a member it replaces is not part of the result), both values otherwise.
+ */
+function chargeJsonbConcat(l: unknown, r: unknown): void {
+  let bytes = approxValueBytes(l) + approxValueBytes(r);
+  if (isJsonObjectValue(l) && isJsonObjectValue(r)) {
+    bytes -= 8;
+    for (const k of Object.keys(r)) {
+      if (Object.hasOwn(l, k)) bytes -= k.length + approxValueBytes(l[k]);
+    }
+  }
+  chargeBuiltValue(bytes, "the || operator");
 }
 
 function safeJsonParse(raw: string): unknown {
@@ -3990,16 +4047,24 @@ function evalScalarFuncCall(
 
   // Non-strict functions (handle NULL args themselves)
   switch (fnName) {
-    case "concat":
-      return args.map((a) => (a === null || a === undefined ? "" : sqlValueToText(a))).join("");
+    case "concat": {
+      const parts = args.map((a) => (a === null || a === undefined ? "" : sqlValueToText(a)));
+      chargeBuiltValue(totalLength(parts), "concat()");
+      return parts.join("");
+    }
     case "concat_ws": {
       const sep = args[0];
       if (sep === null || sep === undefined) return null;
-      return args
+      const parts = args
         .slice(1)
         .filter((a) => a !== null && a !== undefined)
-        .map((a) => sqlValueToText(a))
-        .join(sqlValueToText(sep));
+        .map((a) => sqlValueToText(a));
+      const sepText = sqlValueToText(sep);
+      chargeBuiltValue(
+        totalLength(parts) + sepText.length * Math.max(0, parts.length - 1),
+        "concat_ws()"
+      );
+      return parts.join(sepText);
     }
     case "json_build_object":
     case "jsonb_build_object": {
@@ -4009,7 +4074,7 @@ function evalScalarFuncCall(
         if (k === null || k === undefined) {
           throw new LiveSqlValidationError("null value not allowed for object key");
         }
-        out[sqlValueToText(k)] = sqlValueToJsonDocument(args[i + 1]);
+        setOwn(out, sqlValueToText(k), sqlValueToJsonDocument(args[i + 1]));
       }
       return out;
     }
@@ -4129,8 +4194,19 @@ function evalScalarFuncCall(
       if (n > 0) return chars.slice(-n).join("");
       return chars.slice(Math.min(chars.length, -n)).join("");
     }
-    case "replace":
-      return sqlValueToText(args[0]).split(sqlValueToText(args[1])).join(sqlValueToText(args[2]));
+    case "replace": {
+      const source = sqlValueToText(args[0]);
+      const search = sqlValueToText(args[1]);
+      // PostgreSQL returns the string unchanged when it or the search string is empty.
+      if (source.length === 0 || search.length === 0) return source;
+      const parts = source.split(search);
+      const replacement = sqlValueToText(args[2]);
+      chargeBuiltValue(
+        totalLength(parts) + replacement.length * (parts.length - 1),
+        "replace()"
+      );
+      return parts.join(replacement);
+    }
     case "split_part": {
       const parts = sqlValueToText(args[0]).split(sqlValueToText(args[1]));
       const idx = toPlainNumber(args[2]);
@@ -4153,44 +4229,40 @@ function evalScalarFuncCall(
       return sqlValueToText(args[0]).startsWith(sqlValueToText(args[1]));
     case "reverse":
       return [...sqlValueToText(args[0])].reverse().join("");
-    case "repeat":
-      return sqlValueToText(args[0]).repeat(Math.max(0, toPlainNumber(args[1])));
-    case "lpad": {
-      const chars = [...sqlValueToText(args[0])];
-      const len = Math.max(0, toPlainNumber(args[1]));
-      const fillChars = [...(args.length >= 3 ? sqlValueToText(args[2]) : " ")];
-      if (chars.length >= len) return chars.slice(0, len).join("");
-      if (fillChars.length === 0) return chars.join("");
-      const needed = len - chars.length;
-      const prefix: string[] = [];
-      for (let i = 0; i < needed; i++) {
-        prefix.push(fillChars[i % fillChars.length]!);
-      }
-      return prefix.join("") + chars.join("");
+    case "repeat": {
+      const unit = sqlValueToText(args[0]);
+      const times = Math.max(0, Math.floor(toPlainNumber(args[1])) || 0);
+      chargeBuiltValue(unit.length * times, "repeat()");
+      return unit.repeat(times);
     }
+    case "lpad":
     case "rpad": {
-      const chars = [...sqlValueToText(args[0])];
-      const len = Math.max(0, toPlainNumber(args[1]));
-      const fillChars = [...(args.length >= 3 ? sqlValueToText(args[2]) : " ")];
-      if (chars.length >= len) return chars.slice(0, len).join("");
-      if (fillChars.length === 0) return chars.join("");
-      const needed = len - chars.length;
-      const suffix: string[] = [];
-      for (let i = 0; i < needed; i++) {
-        suffix.push(fillChars[i % fillChars.length]!);
+      const len = Math.max(0, Math.floor(toPlainNumber(args[1])) || 0);
+      const str = sqlValueToText(args[0]);
+      const fill = args.length >= 3 ? sqlValueToText(args[2]) : " ";
+      // PostgreSQL counts code points. Budget the UTF-16 units before repeating.
+      const input = textPrefix(str, len);
+      const needed = len - input.count;
+      if (!needed || !fill) {
+        chargeBuiltValue(input.end, `${fnName}()`);
+        return str.slice(0, input.end);
       }
-      return chars.join("") + suffix.join("");
+      const prefix = textPrefix(fill, needed);
+      const copies = Math.floor(needed / prefix.count);
+      const tail = textPrefix(fill, needed % prefix.count).end;
+      chargeBuiltValue(str.length + copies * prefix.end + tail, `${fnName}()`);
+      const pad = fill.slice(0, prefix.end).repeat(copies) + fill.slice(0, tail);
+      return fnName === "lpad" ? pad + str : str + pad;
     }
     case "regexp_replace": {
-      const s = sqlValueToText(args[0]);
-      const pat = sqlValueToText(args[1]);
-      const rep = sqlValueToText(args[2]);
+      // PostgreSQL semantics: `\1`..`\9` and `\&` in the replacement, flags g i c n m s p w q.
       const flagsRaw = args.length >= 4 ? sqlValueToText(args[3]) : "";
-      let jsFlags = "";
-      if (flagsRaw.includes("g")) jsFlags += "g";
-      if (flagsRaw.includes("i")) jsFlags += "i";
-      if (flagsRaw.includes("m") || flagsRaw.includes("n")) jsFlags += "m";
-      return s.replace(new RegExp(pat, jsFlags), rep);
+      return regexReplace(
+        sqlValueToText(args[0]),
+        sqlValueToText(args[1]),
+        sqlValueToText(args[2]),
+        flagsRaw
+      );
     }
 
     // Math functions: each keeps the type Postgres gives its result.
@@ -4265,6 +4337,22 @@ function evalScalarFuncCall(
         `Unsupported scalar SQL function "${fnName}()"`
       );
   }
+}
+
+function textPrefix(s: string, limit: number): { count: number; end: number } {
+  let count = 0, end = 0;
+  for (const ch of s) {
+    if (count === limit) break;
+    count++;
+    end += ch.length;
+  }
+  return { count, end };
+}
+
+function totalLength(parts: readonly string[]): number {
+  let n = 0;
+  for (const p of parts) n += p.length;
+  return n;
 }
 
 // ============================================================================
@@ -4441,14 +4529,14 @@ export function evaluateAggregateCall(
     case "jsonb_agg": {
       // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
       if (matchingTuples.length === 0) return null;
-      // A JSON aggregate holds each value as it sits in a JSON document.
+      // A JSON aggregate holds each value as it sits in a JSON document. `values` holds each
+      // matching row's argument (deduplicated under DISTINCT).
       const element = fnName === "array_agg" ? (v: unknown) => v ?? null : sqlValueToJsonDocument;
-      if (isDistinct) {
-        return values.map((v) => element(v.val));
-      }
-      return matchingTuples.map((t) =>
-        firstArg ? element(evalSqlExpr(firstArg, t, ctx)) : null
-      );
+      const items = values.map((v) => element(v.val));
+      let bytes = 8;
+      for (const item of items) bytes += approxValueBytes(item);
+      chargeBuiltValue(bytes, `${fnName}()`);
+      return items;
     }
     case "string_agg": {
       const secondArg = argExprs[1];
@@ -4460,6 +4548,7 @@ export function evaluateAggregateCall(
         if (pieces.length > 0) pieces.push(sqlValueToText(sep));
         pieces.push(sqlValueToText(item.val));
       }
+      chargeBuiltValue(totalLength(pieces), "string_agg()");
       return pieces.length === 0 && values.every((v) => v.val === null || v.val === undefined)
         ? null
         : pieces.join("");
