@@ -1475,6 +1475,28 @@ const ANSWERED: string[] = [
   ].map(kValue),
   "SELECT id FROM t WHERE i IN (1, 7, 8, 100, 30000, -1, 5, 6, 9) OR c IN ('apple ', 'b', 'c', 'd', 'e', 'f', 'g', 'h')",
   "SELECT id FROM t WHERE i NOT IN (1, 7, 8, 100, 30000, -1, 5, 6, 9)",
+  // A quoted value or NULL in date/time arithmetic takes its type from the other side: added
+  // to a timestamp it is an interval, taken from a timestamp, a date or a time it is one of
+  // those, beside an interval it is an interval. The result has a type the branches of a
+  // COALESCE or CASE and the columns of a subquery are converted to.
+  "SELECT id, coalesce(date '2024-01-01', timestamp '2024-01-02' + '1 day') - date '2023-12-31' AS v FROM t",
+  ...[
+    "(coalesce(d, ts + '1 day') - date '2023-12-31')::text", "(coalesce(d, '1 day' + ts))::text", "(coalesce(d, tz + '1 day'))::text",
+    "(coalesce(d, '1 day' + tz) - date '2023-12-31')::text", "(coalesce(ts - '2024-01-01', '1 hour'))::text",
+    "(coalesce(tz - '2024-01-01', '1 hour'))::text", "(coalesce('2024-01-05' - ts, '1 hour'))::text",
+    "coalesce(d - '2023-12-01', 0.5) / 2", "coalesce('2024-02-01' - d, 0.5) / 2", "coalesce(d - NULL, 0.5) / 2",
+    "(coalesce(iv + '1 hour', '2 days'))::text", "(coalesce(iv - '1 hour', '2 days'))::text", "(coalesce('1 day' - iv, '2 days'))::text",
+    "(coalesce('1 day' + iv, '2 days'))::text", "(coalesce(- iv, '2 days'))::text", "(coalesce(d, ts + NULL))::text",
+    "(coalesce(ts - NULL, '1 hour'))::text", "(coalesce(iv + NULL, '1 hour'))::text",
+    "(CASE WHEN id = 1 THEN d ELSE ts + '1 day' END - date '2023-12-31')::text", "(greatest(ts - '2024-01-01', '1 hour'))::text",
+    "(lag(iv + '1 hour', 1, '2 days') OVER (ORDER BY id))::text", "(ARRAY[d] || (ts + '1 day'))::text",
+    "(coalesce(d, (ts + '1 day') + '1 hour'))::text", "(coalesce(d, d + iv + '1 hour'))::text",
+  ].map(value),
+  "SELECT q.id, (q.v - date '2023-12-31')::text AS v, q.w::text AS w, q.x / 2 AS x FROM (SELECT id, coalesce(d, ts + '1 day') AS v, coalesce(ts - '2024-01-01', '1 hour') AS w, coalesce(d - '2023-12-01', 0.5) AS x FROM t) q",
+  ...[
+    "(coalesce(tm - '1:00', '2 days'))::text", "(coalesce('11:00' - tm, '2 days'))::text", "(coalesce(tm - time '09:00', '2 days'))::text",
+    "(coalesce(tm + '1 hour', '9:5'))::text",
+  ].map(kValue),
   // Window aggregates over a frame that starts at the first row are computed in one pass,
   // with the types and the exact sums of the aggregates themselves.
   ...[

@@ -2070,13 +2070,18 @@ function staticArithmeticType(op: string, l: StaticType, r: StaticType): StaticT
   const isStamp = (t: StaticType) => t === "timestamp" || t === "timestamptz";
   if (isStamp(l) || isStamp(r)) {
     // An interval (which is "other" here) added to or taken from a timestamp gives a
-    // timestamp of the same kind; the difference of two timestamps is an interval.
-    if (op === "+" && (l === "other" || r === "other")) return isStamp(l) ? l : r;
+    // timestamp of the same kind; the difference of two timestamps is an interval. A quoted
+    // value or NULL added to a timestamp is an interval (`ts + '1 day'`); one taken from a
+    // timestamp, or that a timestamp is taken from, is a timestamp, and the result an interval.
+    const isInterval = (t: StaticType) => t === "other" || t === "unknown";
+    if (op === "+" && (isInterval(l) || isInterval(r))) return isStamp(l) ? l : r;
     if (op === "-" && isStamp(l) && r === "other") return l;
     return "other";
   }
   if (l === "date" || r === "date") {
-    if (op === "-" && l === "date" && r === "date") return "int4";
+    // A quoted value or NULL on the other side of a date's minus is a date.
+    const isDate = (t: StaticType) => t === "date" || t === "unknown";
+    if (op === "-" && isDate(l) && isDate(r)) return "int4";
     const other = l === "date" ? r : l;
     if ((op === "+" || (op === "-" && l === "date")) && (other === "int2" || other === "int4")) return "date";
     // A date and an interval or a time give a timestamp.
@@ -3914,17 +3919,27 @@ function intervalOrBoolTypeOf(node: Node | undefined, layout: RowLayout, depth =
     if (kind !== "AEXPR_OP") return undefined;
     const op = extractQualifiedNameLast(expr.name);
     if (BOOLEAN_OPERATOR_NAMES.has(op)) return "bool";
-    // The sum or the difference of two intervals, and a negated one.
+    // The sum or the difference of two intervals, and a negated one. A quoted value or NULL
+    // beside an interval is an interval (`iv + '1 hour'`, `'1 day' - iv`).
     if (op === "+" || op === "-") {
       const r = intervalOrBoolTypeOf(expr.rexpr, layout, depth + 1);
-      if (r === "interval") {
-        return !expr.lexpr || intervalOrBoolTypeOf(expr.lexpr, layout, depth + 1) === "interval" ? "interval" : undefined;
-      }
-      // The difference of two timestamps, or of a timestamp and a date (two dates: a number of days).
-      if (op !== "-" || !expr.lexpr || !expr.rexpr) return undefined;
+      if (r === "interval" && !expr.lexpr) return "interval";
+      if (!expr.lexpr || !expr.rexpr) return undefined;
+      const l = intervalOrBoolTypeOf(expr.lexpr, layout, depth + 1);
       const lt = staticTypeOf(expr.lexpr, layout);
       const rt = staticTypeOf(expr.rexpr, layout);
-      return isTemporalStaticType(lt) && isTemporalStaticType(rt) && !(lt === "date" && rt === "date") ? "interval" : undefined;
+      if (r === "interval") return l === "interval" || lt === "unknown" ? "interval" : undefined;
+      if (l === "interval") return rt === "unknown" ? "interval" : undefined;
+      if (op !== "-") return undefined;
+      // The difference of two timestamps, or of a timestamp and a date (two dates: a number
+      // of days). A quoted value or NULL beside a timestamp is a timestamp there.
+      if (isTemporalStaticType(lt) && isTemporalStaticType(rt)) return lt === "date" && rt === "date" ? undefined : "interval";
+      const isStamp = (t: StaticType | undefined) => t === "timestamp" || t === "timestamptz";
+      if ((isStamp(lt) && rt === "unknown") || (lt === "unknown" && isStamp(rt))) return "interval";
+      // The difference of two times, one of which may be a quoted value.
+      const lTime = inputFormTypeOf(expr.lexpr, layout) === "time";
+      const rTime = inputFormTypeOf(expr.rexpr, layout) === "time";
+      return (lTime && (rTime || rt === "unknown")) || (rTime && lt === "unknown") ? "interval" : undefined;
     }
     // An interval times or divided by a number.
     if ((op === "*" || op === "/") && expr.lexpr && expr.rexpr) {
