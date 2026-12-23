@@ -56,6 +56,8 @@ function fileBytes(db: DatabaseSync, file: string): number {
   return fs.statSync(file).size;
 }
 
+const timer = (v: unknown) => (v as { timer: unknown }).timer;
+
 async function settle(done: () => boolean): Promise<void> {
   for (let i = 0; i < 200 && !done(); i++) await delay(50);
 }
@@ -145,8 +147,65 @@ describe("disk space of deleted rows", () => {
         await delay(100);
         assert.ok(most < 8 * MB, `the WAL took ${most}`);
         assert.ok(fs.statSync(file).size <= before - 9 * MB, "all nine slices left the file");
+        const free = pragma(db, "freelist_count");
+        await delay(300);
+        assert.equal(timer(vacuum), null, "gives up while there is no room");
+        vacuum.slice = slice;
+        store.deleteShape("none");
+        await settle(() => pragma(db, "freelist_count") < free);
+        assert.ok(pragma(db, "freelist_count") < free, "goes on after the next deletion");
       } finally {
         store.close();
+      }
+    });
+  });
+
+  it("goes on by itself when the first slices make the room for the rest", { timeout: 60_000 }, async () => {
+    await withFile(async (file) => {
+      const store = new SqliteShapeLogStore(file);
+      const { db } = store.getSharedSqliteHandle();
+      const vacuum = (store as unknown as { vacuum: { slice(): boolean } }).vacuum;
+      const slice = vacuum.slice.bind(vacuum);
+      try {
+        addShape(store, "gone", 40);
+        store.deleteShape("gone");
+        let calls = 0;
+        // Room for two slices after each checkpoint, and none for the first.
+        vacuum.slice = () => {
+          if (calls++ % 3 === 0) throw new Error("database or disk is full");
+          return slice();
+        };
+        await settle(() => pragma(db, "freelist_count") <= 2048);
+        assert.ok(pragma(db, "freelist_count") <= 2048);
+      } finally {
+        store.close();
+      }
+    });
+  });
+
+  it("does not grow the WAL while another connection reads an older state", { timeout: 60_000 }, async () => {
+    await withFile(async (file) => {
+      const ivm = new SqliteIvmStateStore(file);
+      const { db } = ivm as unknown as { db: DatabaseSync };
+      const reader = new DatabaseSync(file);
+      try {
+        ivm.runInTransaction(() => {
+          for (let i = 0; i < 40_000; i++) {
+            ivm.putPkBaseRow("q", "public.items", String(i), { id: i, text: "x".repeat(1000) });
+          }
+        });
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        reader.exec("BEGIN");
+        reader.prepare("SELECT count(*) FROM ivm_base_rows").get();
+        ivm.deleteQueryAll("q");
+        const deleted = pragma(db, "freelist_count");
+        await settle(() => pragma(db, "freelist_count") < deleted);
+        await delay(1_500);
+        const freed = (deleted - pragma(db, "freelist_count")) * 4096;
+        assert.ok(freed > 0 && freed <= 4 * MB, `stops after four slices: ${freed}`);
+      } finally {
+        reader.close();
+        ivm.close();
       }
     });
   });
@@ -161,7 +220,6 @@ describe("disk space of deleted rows", () => {
            INSERT INTO t SELECT zeroblob(1000) FROM n; DELETE FROM t`
         );
       const free = () => pragma(db, "freelist_count");
-      const timer = (v: IdleVacuum) => (v as unknown as { timer: unknown }).timer;
 
       fill(10);
       const small = free();

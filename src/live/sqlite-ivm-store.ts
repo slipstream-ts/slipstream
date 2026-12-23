@@ -1174,6 +1174,7 @@ export class SqliteIvmStateStore {
       `),
     };
     this.vacuum = this.ownsDatabase && this.isPersistentDisk() ? new IdleVacuum(this.db) : null;
+    this.scheduleVacuum(); // For the inflight rows of a crashed snapshot, deleted above.
   }
 
   /**
