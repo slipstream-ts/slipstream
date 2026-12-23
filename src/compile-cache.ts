@@ -30,13 +30,13 @@ function isPrivatePath(dir: string, uid: number): boolean {
 
 /**
  * Creates `<storageDir>/compile-cache` with mode 0700 and returns its path, or returns
- * undefined when it cannot be made or is not safe. Never throws.
+ * undefined when it cannot be made or is not safe. Never throws. A missing `storageDir` is
+ * not created: it can be a volume that is not mounted, and must stay an error.
  */
 export function prepareCompileCacheDir(storageDir: string): string | undefined {
   const uid = process.getuid?.();
   if (uid === undefined) return undefined;
   try {
-    fs.mkdirSync(storageDir, { recursive: true, mode: 0o700 });
     const parent = fs.realpathSync(storageDir);
     if (!isPrivatePath(parent, uid)) return undefined;
     const dir = path.join(parent, DIRECTORY_NAME);

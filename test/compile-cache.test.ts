@@ -18,6 +18,7 @@ describe("compile cache directory", { skip: process.platform === "win32" }, () =
 
   it("creates a private directory inside the storage directory, and reuses it", () => {
     const storage = path.join(root, "data");
+    fs.mkdirSync(storage);
     const dir = prepareCompileCacheDir(storage);
     assert.equal(dir, path.join(storage, "compile-cache"));
     assert.equal(fs.statSync(dir!).mode & 0o777, 0o700);
@@ -34,7 +35,7 @@ describe("compile cache directory", { skip: process.platform === "win32" }, () =
 
   it("refuses when a directory further up can be replaced by others", () => {
     const open = path.join(root, "open");
-    fs.mkdirSync(open);
+    fs.mkdirSync(path.join(open, "data"), { recursive: true });
     fs.chmodSync(open, 0o777);
     assert.equal(prepareCompileCacheDir(path.join(open, "data")), undefined);
   });
@@ -52,6 +53,12 @@ describe("compile cache directory", { skip: process.platform === "win32" }, () =
     fs.mkdirSync(cache);
     fs.chmodSync(cache, 0o755);
     assert.equal(prepareCompileCacheDir(root), undefined);
+  });
+
+  it("does not create a missing storage directory", () => {
+    const missing = path.join(root, "volume", "data");
+    assert.equal(prepareCompileCacheDir(missing), undefined);
+    assert.deepEqual(fs.readdirSync(root), []);
   });
 
   it("gives no cache, and no error, when the directory cannot be made", () => {
@@ -87,6 +94,8 @@ describe("compile cache directory", { skip: process.platform === "win32" }, () =
       const env: NodeJS.ProcessEnv = { ...process.env, STORAGE: root };
       delete env.NODE_COMPILE_CACHE;
       delete env.NODE_DISABLE_COMPILE_CACHE;
+      delete env.SLIPSTREAM_LIFTOFF_ONLY;
+      delete env.SLIPSTREAM_LIFTOFF_RELAUNCHED;
       const dir = path.join(root, "compile-cache");
       const start = () => spawnSync(process.execPath, [script], { env, encoding: "utf8" });
       assert.equal(start().stdout.trim(), dir);

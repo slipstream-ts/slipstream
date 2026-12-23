@@ -43,7 +43,7 @@ function resolveStorageDir(): string {
 /** The directory that already holds synced rows, if they are kept on disk. */
 function compileCacheParent(): string | undefined {
   const file = process.env.SQLITE_PATH;
-  if (!file) return resolveStorageDir();
+  if (!file) return path.dirname(resolveSqlitePath());
   return file === ":memory:" || file.startsWith("file:") ? undefined : path.dirname(path.resolve(file));
 }
 
