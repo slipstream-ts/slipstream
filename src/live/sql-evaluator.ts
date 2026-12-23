@@ -1791,15 +1791,34 @@ function operandNumber(v: unknown): number {
   return Number(v);
 }
 
+/** PostgreSQL's numeric holds at most 131072 digits before the decimal point. */
+const NUMERIC_LIMIT = 10n ** 131072n;
+
 function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
+  // int8 shifts keep 64 bits and use the low 6 bits of the count, as PostgreSQL does. An
+  // unbounded BigInt shift would build a number of `r` bits: gigabytes for one row.
+  if (
+    typeof l === "bigint" &&
+    (op === "<<" || op === ">>") &&
+    (typeof r === "bigint" || Number.isInteger(r))
+  ) {
+    const count = BigInt(r as number | bigint) & 63n;
+    return op === "<<" ? BigInt.asIntN(64, l << count) : BigInt.asIntN(64, l) >> count;
+  }
   if (typeof l === "bigint" && typeof r === "bigint") {
     switch (op) {
       case "+":
         return l + r;
       case "-":
         return l - r;
-      case "*":
-        return l * r;
+      case "*": {
+        // Repeated squaring doubles the digits each time, so it needs a bound too.
+        const product = l * r;
+        if (product >= NUMERIC_LIMIT || product <= -NUMERIC_LIMIT) {
+          throw new LiveSqlValidationError("value overflows numeric format");
+        }
+        return product;
+      }
       case "/":
         if (r === 0n) throw new LiveSqlValidationError("division by zero");
         return l / r;
@@ -1812,10 +1831,6 @@ function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
         return l | r;
       case "#":
         return l ^ r;
-      case "<<":
-        return l << r;
-      case ">>":
-        return l >> r;
     }
   }
 

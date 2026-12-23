@@ -110,4 +110,18 @@ describe("live SQL gives PostgreSQL's answer", () => {
     assert.deepEqual((await rows("SELECT id, ntile(NULL) OVER (ORDER BY id) AS b FROM t")).map((r) => r[1]), [null, null, null, null, null]);
     await refused("SELECT id, ntile(0) OVER (ORDER BY id) AS b FROM t", /argument of ntile must be greater than zero/);
   });
+
+  it("bigint shifts keep 64 bits and products stay within numeric's range", async () => {
+    const one = async (expr: string): Promise<string> =>
+      String((await rows(`SELECT id, ${expr} AS v FROM t WHERE id = 1`))[0]![1]);
+    assert.equal(await one("1::bigint << 1000000000"), "1");
+    assert.equal(await one("1::bigint << 1000000000::bigint"), "1");
+    assert.equal(await one("1::bigint << 40"), String(2 ** 40));
+    assert.equal(await one("1::bigint << 63"), "-9223372036854775808");
+    assert.equal(await one("(-8)::bigint >> 1"), "-4");
+    assert.equal(await one("4294967296::bigint >> 65"), "2147483648");
+    let squares = "SELECT id, 9007199254740993 AS v FROM t";
+    for (let k = 0; k < 24; k++) squares = `SELECT id, v * v AS v FROM (${squares}) q${k}`;
+    await refused(squares, /overflow/);
+  });
 });
