@@ -544,19 +544,27 @@ const WHOLE_ROW_JSON_FUNCTIONS: ReadonlySet<string> = new Set([
   "jsonb_agg",
 ]);
 
+/** As {@link WHOLE_ROW_JSON_FUNCTIONS}, for `t.*` as any of the arguments. */
+const JSON_BUILD_FUNCTIONS: ReadonlySet<string> = new Set([
+  "json_build_object",
+  "jsonb_build_object",
+  "json_build_array",
+  "jsonb_build_array",
+]);
 /**
  * Refuses `t.*` as a value where the answer can differ from PostgreSQL's. The evaluator holds
  * the row of an outer join's missing side as an object of NULLs, and PostgreSQL as NULL, so
  * `to_jsonb(u.*)` and `count(u.*)` over such a table were wrong. Kept: `SELECT t.*`, and
- * `count` and {@link WHOLE_ROW_JSON_FUNCTIONS} of a table that no outer join of the query can
- * leave out. Other uses (`t.* IS NULL`, `t.* = u.*`) follow rules for composite values that
+ * `count`, {@link WHOLE_ROW_JSON_FUNCTIONS} and {@link JSON_BUILD_FUNCTIONS} of a table that no
+ * outer join of the query can leave out. Other uses (`t.* IS NULL`, `t.* = u.*`) follow rules for composite values that
  * the evaluator does not have.
  *
  * Covers this SELECT only: each nested SELECT is validated on its own.
  */
 function refuseWholeRowExpressions(stmt: SelectStmt): void {
   const alwaysPresent = new Set<string>();
-  // `FROM t AS p(a, b)`: PostgreSQL's whole row keeps the table's own column names.
+  // `FROM t AS p(a, b)`: PostgreSQL's whole row keeps the table's own column names. (That of
+  // a derived table, `(SELECT ...) AS q(a, b)`, does take the names in the alias.)
   const renamed = new Set<string>();
   const collect = (node: Node | undefined, optional: boolean): void => {
     if (!node) return;
@@ -576,7 +584,7 @@ function refuseWholeRowExpressions(stmt: SelectStmt): void {
     const name = source?.alias?.aliasname ?? (source as RangeVar | undefined)?.relname;
     if (!name) return;
     alwaysPresent.add(name);
-    if (source?.alias?.colnames?.length) renamed.add(name);
+    if ("RangeVar" in node && source?.alias?.colnames?.length) renamed.add(name);
   };
   for (const item of stmt.fromClause ?? []) collect(item, false);
 
@@ -597,11 +605,18 @@ function refuseWholeRowExpressions(stmt: SelectStmt): void {
     if (starQualifier(node) !== undefined) {
       throw new LiveSqlValidationError(
         "a whole row (table.*) inside an expression is supported in live queries only as the argument of " +
-          "count, to_json, to_jsonb, json_agg or jsonb_agg, for a table that no outer join can leave out; " +
+          "count, to_json(b), json(b)_agg or json(b)_build_object/array, for a table that no outer join can leave out; " +
           "name the columns"
       );
     }
     const call = (node as { FuncCall?: FuncCall }).FuncCall;
+    if (call && JSON_BUILD_FUNCTIONS.has(extractQualifiedNameLast(call.funcname).toLowerCase())) {
+      for (const arg of call.args ?? []) {
+        const name = starQualifier(arg);
+        if (!name || !alwaysPresent.has(name) || renamed.has(name)) visit(arg);
+      }
+      return;
+    }
     const table = call?.args?.length === 1 ? starQualifier(call.args[0]) : undefined;
     const fnName = table ? extractQualifiedNameLast(call!.funcname).toLowerCase() : "";
     if (

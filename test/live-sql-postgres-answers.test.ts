@@ -354,6 +354,10 @@ describe("live SQL gives PostgreSQL's answer", () => {
     assert.deepEqual(await col("SELECT json_agg(u.* ORDER BY u.id DESC) AS j FROM u"), [[z, y, x]]);
     assert.deepEqual(await col("SELECT jsonb_agg(u.*) FILTER (WHERE id > 2) AS j FROM u"), [[z]]);
     assert.deepEqual(await col("SELECT json_agg(u.*) AS j FROM u WHERE id > 9"), [null]);
+    assert.deepEqual(await col("SELECT jsonb_build_object('id', id, 'row', u.*) AS j FROM u WHERE id = 3"), [
+      { id: 3, row: z },
+    ]);
+    assert.deepEqual(await col("SELECT json_agg(json_build_array(u.*)) AS j FROM u WHERE id = 3"), [[[z]]]);
     // The side of an outer join that is always there, on the left and on the right.
     assert.deepEqual(await col("SELECT to_jsonb(u.*) AS j FROM u LEFT JOIN t ON t.id = u.tid + 9"), [x, y, z]);
     assert.deepEqual(await col("SELECT to_jsonb(u.*) AS j FROM t RIGHT JOIN u ON t.id = u.tid + 9"), [x, y, z]);
@@ -361,6 +365,10 @@ describe("live SQL gives PostgreSQL's answer", () => {
     assert.deepEqual(
       await col("SELECT to_jsonb(q.*) AS j FROM (SELECT u.id FROM t LEFT JOIN u ON u.tid = t.id WHERE t.id = 2) q"),
       [{ id: null }]
+    );
+    assert.deepEqual(
+      await col("SELECT to_jsonb(q.*) AS j FROM (SELECT id, tid FROM u WHERE id = 3) q(a, b)"),
+      [{ a: 3, b: 4 }]
     );
     assert.deepEqual(
       await rows("SELECT t.id, (SELECT jsonb_agg(u.* ORDER BY u.id) FROM u WHERE u.tid = t.id) AS j FROM t WHERE t.id < 3"),
@@ -377,7 +385,7 @@ describe("live SQL gives PostgreSQL's answer", () => {
       "t LEFT JOIN (t t2 JOIN u ON u.tid = t2.id) ON t2.id = t.id",
       "t LEFT JOIN (SELECT id FROM u) u ON u.id = t.id",
     ]) {
-      for (const expr of ["to_json(u.*)", "to_jsonb(u.*)", "json_agg(u.*)", "jsonb_agg(u.*)", "count(u.*)"]) {
+      for (const expr of ["to_json(u.*)", "to_jsonb(u.*)", "json_agg(u.*)", "jsonb_agg(u.*)", "count(u.*)", "json_build_object('u', u.*)"]) {
         await refused(`SELECT ${expr} AS j FROM ${from}`, /whole row/);
       }
     }
