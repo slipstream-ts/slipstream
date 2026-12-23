@@ -2651,8 +2651,9 @@ export class LiveQueryManager {
       }
     };
     try {
-      if (this.store.transaction) this.store.transaction(save);
-      else save();
+      const saveAll = () => this.ivmStore.runInTransaction(save);
+      if (this.store.transaction) this.store.transaction(saveAll);
+      else saveAll();
       return true;
     } catch {
       return false; // Replication reports storage failures.
@@ -4612,6 +4613,9 @@ export class LiveQueryManager {
     }
 
     for (const entry of restoredEntries) {
+      // One object for the join and every query on it, as when they are new: the join must
+      // not be left with a copy that no query holds once the first of them is gone.
+      inst.adoptRelation(entry.tableKey, entry.relation);
       this.bindHandleToSharedJoin(inst.handle, entry);
     }
     return true;

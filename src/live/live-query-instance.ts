@@ -554,6 +554,12 @@ export class LiveQueryInstance {
     return this.saveFenceRelation(relation);
   }
 
+  /** Holds `relation` in place of this query's own copy of the same table's. */
+  public adoptRelation(tableKey: string, relation: RelationInfo): void {
+    const fence = this.tableFences.get(tableKey);
+    if (fence) this.tableFences.set(tableKey, { ...fence, relation });
+  }
+
   /** `relation` (one of this query's fences) was changed in place: save it wherever it is stored. */
   public saveRelation(relation: RelationInfo): void {
     this.saveFenceRelation(relation);

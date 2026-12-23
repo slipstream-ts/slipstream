@@ -708,7 +708,8 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
   it("keeps stored relations without column numbers, and records the numbers for the next start", async () => {
     let base = server!.url;
     const paths = [shape("readd"), shape("parts"), live(`SELECT id, extra FROM "${schema}".readd`),
-      live(`SELECT p.id, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`)];
+      live(`SELECT p.id, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`),
+      live(`SELECT p.id AS pid, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`)];
     const followers = await Promise.all(paths.map((p) => follow(base, p)));
     await server!.stop();
     // What a server from before the column numbers left behind.
@@ -732,6 +733,9 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     base = await start();
     await sleep(CHECK_MS * 5);
     for (const f of followers) assert.equal(await statusOf(base, f), 200, f.path);
+    // The two joins hold one object, the one of the rows they share.
+    const readd = server!.liveQueryManager.relationsInUse().filter((r) => r.table === "readd");
+    assert.equal(new Set(readd).size, readd.length - 1);
     // Joins the same table the same way, so it reads the rows stored for the first join.
     followers.push(await follow(base, live(`SELECT p.id, p.val, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`)));
     await server!.stop();
@@ -742,7 +746,7 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     for (const f of fences) assert.match(f.fences_json, /"attnum":/, f.handle);
     await q(`ALTER TABLE readd DROP COLUMN extra; ALTER TABLE readd ADD COLUMN extra text DEFAULT 'last'`);
     base = await start();
-    for (const f of [followers[0]!, followers[2]!, followers[3]!, followers[4]!]) assert.equal(await statusOf(base, f), 409, f.path);
+    for (const f of [followers[0]!, followers[2]!, followers[3]!, followers[4]!, followers[5]!]) assert.equal(await statusOf(base, f), 409, f.path);
     assert.equal(await statusOf(base, followers[1]!), 200);
   });
 
