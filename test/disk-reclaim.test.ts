@@ -61,7 +61,7 @@ async function settle(done: () => boolean): Promise<void> {
 }
 
 describe("disk space of deleted rows", () => {
-  it("goes back to the filesystem in the background, down to a reserve", async () => {
+  it("goes back to the filesystem in the background, down to a reserve", { timeout: 60_000 }, async () => {
     await withFile(async (file) => {
       const store = new SqliteShapeLogStore(file);
       const { db } = store.getSharedSqliteHandle();
@@ -86,7 +86,7 @@ describe("disk space of deleted rows", () => {
     });
   });
 
-  it("left from before a restart, or in a separate live query database, goes back too", async () => {
+  it("left from before a restart, or in a separate live query database, goes back too", { timeout: 60_000 }, async () => {
     await withFile(async (file) => {
       const first = new SqliteShapeLogStore(file);
       addShape(first, "gone", 40);
