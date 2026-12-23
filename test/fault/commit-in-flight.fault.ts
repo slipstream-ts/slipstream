@@ -20,7 +20,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
-import { startElectricServer, type RunningElectricServer } from "../../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../../src/http/server.ts";
 import { PostgresWireClient } from "../../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "../live-pg.ts";
 import { dropSlotAndPublication, failIfProcessLingers, pgConnect, sleep, waitUntil } from "./harness.ts";
@@ -141,7 +141,7 @@ describe("fault: a commit waits for a synchronous standby while clients are crea
   const pub = `cif_pub_${tag}`;
   const standby = `ghost_${tag}`;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   let clusterChanged = false;
   let definitions = 0;
 
@@ -250,7 +250,7 @@ describe("fault: a commit waits for a synchronous standby while clients are crea
     await admin.query(`CREATE TABLE ${t} (id int PRIMARY KEY, body text, grp int)`);
     await admin.query(`INSERT INTO ${p} VALUES (1, true), (2, false), (3, false)`);
     await admin.query(`INSERT INTO ${t} SELECT g, 'seed ' || g, 1 + g % 3 FROM generate_series(1, 30) g`);
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

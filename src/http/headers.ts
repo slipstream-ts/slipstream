@@ -10,6 +10,7 @@ export const CHUNK_LAST_OFFSET_HEADER = "electric-offset";
 export const SHAPE_SCHEMA_HEADER = "electric-schema";
 export const CHUNK_UP_TO_DATE_HEADER = "electric-up-to-date";
 export const LIVE_CACHE_BUSTER_HEADER = "electric-cursor";
+export const JSON_BATCH_HEADER = "slipstream-json-batches";
 export const SNAPSHOT_HEADER = "electric-snapshot";
 export const ELECTRIC_HAS_DATA_HEADER = "electric-has-data";
 
@@ -20,13 +21,37 @@ export const EXPOSED_ELECTRIC_HEADERS = [
   CHUNK_UP_TO_DATE_HEADER,
   LIVE_CACHE_BUSTER_HEADER,
   SNAPSHOT_HEADER,
+  JSON_BATCH_HEADER,
   ELECTRIC_HAS_DATA_HEADER,
   "retry-after",
 ].join(", ");
 
+/**
+ * Sent on every response. Bodies are JSON and some repeat caller input (table and column
+ * names in errors, live-query values); `nosniff` tells browsers never to reinterpret such
+ * a body as HTML or script, as a second layer behind the JSON content type.
+ */
+export const CONTENT_TYPE_OPTIONS_HEADER = "x-content-type-options";
+export const CONTENT_TYPE_OPTIONS_VALUE = "nosniff";
+
+/**
+ * Adds `X-Content-Type-Options: nosniff` to a web `Response` that lacks it. Responses
+ * with immutable headers (one returned by `fetch()` from a hook) are passed through
+ * unchanged; the Node server sets the header on its own side for those.
+ */
+export function withContentTypeOptions(response: Response): Response {
+  try {
+    if (!response.headers.has(CONTENT_TYPE_OPTIONS_HEADER)) {
+      response.headers.set(CONTENT_TYPE_OPTIONS_HEADER, CONTENT_TYPE_OPTIONS_VALUE);
+    }
+  } catch {
+    // Immutable headers.
+  }
+  return response;
+}
+
 export const BASE_CORS_HEADERS: Readonly<Record<string, string>> = Object.freeze(
   {
-    "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
     "access-control-allow-headers":
       "Content-Type, Authorization, If-None-Match",
@@ -34,37 +59,49 @@ export const BASE_CORS_HEADERS: Readonly<Record<string, string>> = Object.freeze
   }
 );
 
-export function parseCorsOrigins(
-  input?: string | readonly string[]
-): string[] | undefined {
-  if (!input) return undefined;
-  const list = (typeof input === "string" ? input.split(",") : input)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (list.length === 0 || list.includes("*")) return undefined;
-  return list;
+export interface CorsConfig {
+  /** Exact browser origins. Only an explicit ["*"] permits all origins. */
+  origins?: readonly string[];
+  credentials?: boolean;
+}
+
+export function normalizeCors(cors?: CorsConfig): CorsConfig | undefined {
+  if (cors === undefined) return undefined;
+  if (!cors || typeof cors !== "object" || Array.isArray(cors) ||
+      Object.keys(cors).some(k => k !== "origins" && k !== "credentials")) {
+    throw new Error("Expected cors: { origins, credentials }");
+  }
+  const { origins = [], credentials = false } = cors;
+  if (!Array.isArray(origins) || typeof credentials !== "boolean") {
+    throw new Error("cors.origins must be an array and cors.credentials must be a boolean");
+  }
+  for (const origin of origins) {
+    if (origin === "*") {
+      if (credentials || origins.length !== 1) {
+        throw new Error("cors.origins wildcard requires one entry and no credentials");
+      }
+    } else if (typeof origin !== "string" || !/^https?:\/\//.test(origin) || URL.parse(origin)?.origin !== origin) {
+      throw new Error("cors.origins entries must be exact HTTP(S) origins without a path or trailing slash");
+    }
+  }
+  return { origins: [...origins], credentials };
 }
 
 export function baseCorsHeaders(
   requestOrigin?: string | null,
-  allowedOrigins?: readonly string[]
+  cors?: CorsConfig
 ): Record<string, string> {
-  if (!allowedOrigins || allowedOrigins.length === 0) {
-    return { ...BASE_CORS_HEADERS };
+  const headers = { ...BASE_CORS_HEADERS };
+  if (cors?.origins?.[0] === "*") {
+    headers["access-control-allow-origin"] = "*";
+  } else if (cors?.origins?.length) {
+    headers.vary = "Origin";
+    if (requestOrigin && cors.origins.includes(requestOrigin)) {
+      headers["access-control-allow-origin"] = requestOrigin;
+      if (cors.credentials) headers["access-control-allow-credentials"] = "true";
+    }
   }
-
-  const base: Record<string, string> = {
-    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-    "access-control-allow-headers":
-      "Content-Type, Authorization, If-None-Match",
-    "access-control-expose-headers": EXPOSED_ELECTRIC_HEADERS,
-    vary: "Origin",
-  };
-  if (requestOrigin && allowedOrigins.includes(requestOrigin)) {
-    base["access-control-allow-origin"] = requestOrigin;
-    base["access-control-allow-credentials"] = "true";
-  }
-  return base;
+  return headers;
 }
 
 /**

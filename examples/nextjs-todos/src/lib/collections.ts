@@ -1,7 +1,4 @@
-import {
-  electricCollectionOptions,
-  isChangeMessage,
-} from "@tanstack/electric-db-collection";
+import { electricCollectionOptions } from "@tanstack/electric-db-collection";
 import { createCollection } from "@tanstack/react-db";
 import {
   createTodoAction,
@@ -18,7 +15,7 @@ export interface SyncStatusSnapshot {
 }
 
 export function createTodosCollection(options: {
-  shapeUrl: string;
+  slipstreamUrl: string;
   onSyncActivity?: (patch: Partial<SyncStatusSnapshot>) => void;
 }) {
   return createCollection(
@@ -26,10 +23,14 @@ export function createTodosCollection(options: {
       id: "todos",
       getKey: (item) => item.id,
       shapeOptions: {
-        url: options.shapeUrl,
-        params: { table: "todos" },
+        url: new URL("/v1/query", options.slipstreamUrl).href,
+        params: {
+          sql: "SELECT id, title, completed, priority, tag, created_at FROM todos",
+        },
         liveSse: true,
         parser: {
+          // Live SQL sends JSON booleans. The collection defaults to Postgres text.
+          bool: (value: boolean | string) => value === true || value === "true" || value === "t",
           timestamptz: (date: string) => new Date(date),
           timestamp: (date: string) => new Date(date),
         },
@@ -91,4 +92,3 @@ export function createTodosCollection(options: {
 }
 
 export type TodosCollection = ReturnType<typeof createTodosCollection>;
-export { isChangeMessage };

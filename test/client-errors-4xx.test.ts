@@ -17,11 +17,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { after, before, describe, it } from "node:test";
 import {
-  defineAuth,
+  defineConfig,
   PostgresWireClient,
-  startElectricServer,
+  startServer,
   type RelationInfo,
-  type RunningElectricServer,
+  type RunningSlipstreamServer,
   type SnapshotProvider,
 } from "../src/index.ts";
 import { parseTableIdentifier, ShapeValidationError } from "../src/engine/key.ts";
@@ -90,7 +90,7 @@ function rawRequest(
 }
 
 function postQuery(
-  server: RunningElectricServer,
+  server: RunningSlipstreamServer,
   sql: string,
   headers: Record<string, string> = {}
 ): Promise<Response> {
@@ -175,12 +175,26 @@ describe("client mistakes are rejected before they reach Postgres", () => {
     );
     // Many independent scopes that each define and read their own `t`. Linking every `t`
     // to every definition made this quadratic (about 6 s for 10,000 scopes); resolving
-    // each reference to its own scope keeps it linear (well under a second).
-    const wide = `select 1 as s where ${Array.from({ length: 10_000 }, (_, i) => `exists (with t as (select ${i} as x) select x from t)`).join(" and ")}`;
-    const started = performance.now();
-    assert.doesNotThrow(() => parseLiveSelectSync(wide));
-    const ms = performance.now() - started;
-    assert.ok(ms < 2_000, `10,000 sibling CTE scopes took ${ms.toFixed(0)} ms`);
+    // each reference to its own scope keeps it linear. The statement-size limits (#70)
+    // refuse 10,000 scopes before they are parsed, so compare 1,500 with 3,000 instead:
+    // doubling the scopes should about double the time, not quadruple it.
+    const wide = (n: number) =>
+      `select 1 as s where ${Array.from({ length: n }, (_, i) => `exists (with t as (select ${i} as x) select x from t)`).join(" and ")}`;
+    const fastest = (sql: string) => {
+      let best = Infinity;
+      for (let run = 0; run < 3; run++) {
+        const started = performance.now();
+        assert.doesNotThrow(() => parseLiveSelectSync(sql));
+        best = Math.min(best, performance.now() - started);
+      }
+      return best;
+    };
+    const small = fastest(wide(1_500));
+    const large = fastest(wide(3_000));
+    assert.ok(
+      large < small * 3 + 20,
+      `3,000 sibling CTE scopes took ${large.toFixed(0)} ms, 1,500 took ${small.toFixed(0)} ms`
+    );
   });
 });
 
@@ -211,21 +225,21 @@ describe("HTTP answers client mistakes with a 4xx", () => {
     }),
   };
 
-  let withSecret: RunningElectricServer;
-  let withPolicy: RunningElectricServer;
+  let withSecret: RunningSlipstreamServer;
+  let withPolicy: RunningSlipstreamServer;
 
   before(async () => {
-    withSecret = await startElectricServer({
+    withSecret = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
       secret: "s3cret",
     });
-    withPolicy = await startElectricServer({
+    withPolicy = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: (request: Request) =>
           request.headers.get("x-user") ? { org: 1 } : null,
         tables: {
@@ -290,7 +304,7 @@ describe("live Postgres: malformed shape requests get 400, not 503", { skip: !pg
   const slotName = `c4xx_slot_${tag}`;
   const pubName = `c4xx_pub_${tag}`;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
 
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -299,14 +313,14 @@ describe("live Postgres: malformed shape requests get 400, not 503", { skip: !pg
       `CREATE TABLE "${table}" (id int PRIMARY KEY, owner int NOT NULL);
        INSERT INTO "${table}" VALUES (1, 1), (2, 2)`
     );
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
       slotName,
       publicationName: pubName,
       // A policy that adds its own parameter: a client's unused parameter used to shift it.
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: (request: Request) => {
           const user = request.headers.get("x-user");
           return user && /^[0-9]+$/.test(user) ? { owner: Number(user) } : null;

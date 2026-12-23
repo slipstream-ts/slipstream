@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Shape, ShapeStream } from "../src/client/shape-stream.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import {
   isChangeMessage,
   isEventMessage,
@@ -56,7 +56,7 @@ const part2026Rel: RelationInfo = {
 
 describe("Partitioned Tables & Multi-Level Subquery Shapes", () => {
   it("routes child partition DML to parent root shapes and cascades TRUNCATE bidirectionally without disturbing sibling partitions", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot(def) {
@@ -206,7 +206,7 @@ describe("Partitioned Tables & Multi-Level Subquery Shapes", () => {
       },
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       livePollTimeoutMs: 200,
       snapshotProvider: {

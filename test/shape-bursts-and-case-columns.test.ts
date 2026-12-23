@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createElectricHttpHandler } from "../src/http/handler.ts";
+import { createSlipstreamHttpHandler } from "../src/http/handler.ts";
 import { createLiveQueryHttpHandler } from "../src/live/http-handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
@@ -95,7 +95,7 @@ describe("a burst of new shapes (#163)", () => {
       snapshotProvider: gate.provider,
       maxConcurrentSnapshots: 3,
     });
-    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager: manager });
     try {
       // 12 tables, and a second client for each of the first 4 (shares the creation).
       const requests = [...tables.keys(), "t0", "t1", "t2", "t3"].map((t) =>
@@ -127,7 +127,7 @@ describe("a burst of new shapes (#163)", () => {
       maxQueuedSnapshots: 1,
       snapshotQueueWaitMs: 100,
     });
-    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager: manager });
     try {
       const first = handler(new Request(shapeUrl("t0")));
       await until(() => gate.waitingSnapshots() === 1, "the first snapshot");
@@ -187,7 +187,7 @@ describe("a burst of new shapes (#163)", () => {
       maxConcurrentSnapshots: 1,
       maxQueuedSnapshots: 2,
     });
-    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager: manager });
     try {
       const a = handler(new Request(shapeUrl("a")));
       await until(() => gate.waitingSnapshots() === 1, "the first snapshot");
@@ -214,7 +214,7 @@ describe("a burst of new shapes (#163)", () => {
       snapshotProvider: gate.provider,
       maxConcurrentSnapshots: 1,
     });
-    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager: manager });
     const first = handler(new Request(shapeUrl("t0")));
     await until(() => gate.waitingSnapshots() === 1, "the first snapshot");
     const queued = handler(new Request(shapeUrl("t1")));
@@ -261,7 +261,7 @@ describe("columns whose names differ only by case (#165)", () => {
 
   it("a shape filter on id and \"Id\" selects what Postgres selects, and follows changes", async () => {
     const manager = new LiveQueryManager({ store: new SqliteShapeLogStore(":memory:"), snapshotProvider: provider });
-    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager: manager });
     try {
       // Postgres: id = 'lower' picks row 1, "Id" > 2 picks row 3.
       const res = await handler(new Request(shapeUrl("t_case", `id = 'lower' OR "Id" > 2`)));
@@ -312,7 +312,7 @@ describe("columns whose names differ only by case (#165)", () => {
 
   it("a shape filter on only one of the two names", async () => {
     const manager = new LiveQueryManager({ store: new SqliteShapeLogStore(":memory:"), snapshotProvider: provider });
-    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    const handler = createSlipstreamHttpHandler({ liveQueryManager: manager });
     try {
       const byLower = await handler(new Request(shapeUrl("t_case", `id = 'other'`)));
       assert.equal(byLower.status, 200);

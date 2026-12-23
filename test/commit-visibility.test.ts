@@ -10,7 +10,8 @@
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
+import { StartupSettingError } from "../src/settings.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import {
   CommitNotVisibleError,
@@ -206,7 +207,7 @@ describe("the engine reports replicated commits to the snapshot provider", () =>
 
   it("a commit that stays invisible is answered 503 with retry-after, and the retry succeeds", async () => {
     let calls = 0;
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot() {
@@ -227,6 +228,23 @@ describe("the engine reports replicated commits to the snapshot provider", () =>
     } finally {
       await server.stop();
     }
+  });
+
+  it("a wait limit that is not a number from 0 up fails the start", async () => {
+    const start = (commitVisibilityWaitMs: number) =>
+      startServer({
+        listenHttp: false,
+        commitVisibilityWaitMs,
+        snapshotProvider: {
+          async queryTableSnapshot() {
+            return { relation: itemsRel, lsn: 100n, rows: [] };
+          },
+        },
+      });
+    await assert.rejects(start(-1), StartupSettingError);
+    await assert.rejects(start(Number.NaN), StartupSettingError);
+    const server = await start(0);
+    await server.stop();
   });
 });
 

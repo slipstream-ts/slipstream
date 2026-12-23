@@ -462,6 +462,10 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     });
   }
 
+  getRestoreHorizon() {
+    return this.fallback.getRestoreHorizon();
+  }
+
   async getRelationInfo(
     schema: string,
     table: string

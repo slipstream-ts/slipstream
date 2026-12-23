@@ -11,7 +11,7 @@ interface TodoItem {
 }
 
 type ClientId = "a" | "b";
-type SyncPhase = "idle" | "to_api" | "to_pg" | "to_electric" | "to_peer";
+type SyncPhase = "idle" | "to_api" | "to_pg" | "to_slipstream" | "to_peer";
 
 const INITIAL_TODOS: TodoItem[] = [
   { id: "1", title: "Buy coffee beans", done: true },
@@ -83,7 +83,7 @@ export function HeroSyncStage() {
 
       // 3. Postgres -> Slipstream
       schedule(() => {
-        setPhase("to_electric");
+        setPhase("to_slipstream");
       }, 1300);
 
       // 4. Slipstream -> other client (blue sync arrow flows down)
@@ -194,7 +194,7 @@ export function HeroSyncStage() {
   }, [runAutoInteraction]);
 
   const pulseBoost =
-    phase === "to_peer" ? 0.55 : phase === "to_electric" ? 0.4 : 0;
+    phase === "to_peer" ? 0.55 : phase === "to_slipstream" ? 0.4 : 0;
 
   const renderInnerArrow = (active: boolean, color: string) => (
     <div className="flex h-6 items-center justify-center">
@@ -220,8 +220,8 @@ export function HeroSyncStage() {
   const renderUnifiedServerBox = () => {
     const backendActive = phase === "to_api";
     const pgActive = phase === "to_pg";
-    const electricActive = phase === "to_electric";
-    const serverBoxActive = backendActive || pgActive || electricActive;
+    const slipstreamActive = phase === "to_slipstream";
+    const serverBoxActive = backendActive || pgActive || slipstreamActive;
 
     return (
       <div
@@ -308,13 +308,13 @@ export function HeroSyncStage() {
           </div>
         </div>
 
-        {renderInnerArrow(phase === "to_electric", "#5ea0ff")}
+        {renderInnerArrow(phase === "to_slipstream", "#5ea0ff")}
 
         {/* 3. Slipstream */}
         <div className="flex items-center justify-center gap-2.5">
           <div
             className={`relative h-7 w-7 shrink-0 overflow-hidden rounded-full border transition-colors ${
-              electricActive ? "border-[#5ea0ff]" : "border-white/20"
+              slipstreamActive ? "border-[#5ea0ff]" : "border-white/20"
             }`}
           >
             <DitherCanvas
@@ -332,7 +332,7 @@ export function HeroSyncStage() {
 
           <div
             className={`truncate text-xs font-medium transition-colors ${
-              electricActive ? "text-[#7fb2ff]" : "text-white"
+              slipstreamActive ? "text-[#7fb2ff]" : "text-white"
             }`}
           >
             Slipstream
@@ -551,7 +551,7 @@ export function HeroSyncStage() {
               </a>
 
               <a
-                href="https://electric-ts-demo.vercel.app"
+                href="https://slipstream-ts-demo.vercel.app"
                 target="_blank"
                 rel="noreferrer"
                 className="flex h-12 items-center gap-2 border border-l-0 border-white/25 bg-white/[0.03] px-5 font-mono text-xs tracking-[0.1em] text-[#c4f86b] transition-colors hover:bg-white/[0.09]"

@@ -4,7 +4,7 @@
  *   npm run load                                   # 60s: 200 shapes, 400 clients, 100 tx/s
  *   npm run load -- --duration 1800 --check        # 30-minute soak, fail on leaks / errors
  *   npm run load -- --shapes 2000 --clients 1000 --rate 300 --rows-per-tx 5 --transport sse
- *   npm run load -- --target-url http://10.0.0.2:3000 --slot electric_ts_slot_default
+ *   npm run load -- --target-url http://10.0.0.2:3000 --slot slipstream_slot_default
  *   npm run load -- --out bench-results/load.json  # JSON report (comparable across runs)
  *
  * Uses an open-loop multi-connection Postgres writer pool (eliminates Coordinated Omission),
@@ -35,7 +35,7 @@ import {
   type SloThresholds,
   type TransportMode,
 } from "./eval-lib.ts";
-import { REPO_ROOT, envFingerprint, percentile, type EnvFingerprint } from "./lib.ts";
+import { REPO_ROOT, envFingerprint, type EnvFingerprint } from "./lib.ts";
 import { closePg, pgQuery, pgUrl, pgVersion, spawnServer, type BenchServer } from "./pg-support.ts";
 
 export interface LoadOptions {
@@ -157,7 +157,7 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
   const pgv = await pgVersion();
   if (!pgv) throw new Error("load test needs Postgres (DATABASE_URL / npm run test:setup)");
 
-  const syncLat = new LatencyTracker();
+  const syncLat = new LatencyTracker(undefined, 5000);
   const e2eLat = new LatencyTracker();
   const followers: BenchFollower[] = [];
   const timeline: LoadTimelinePoint[] = [];
@@ -354,7 +354,7 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
           };
           timeline.push(pt);
           if (timeline.length % 10 === 0) {
-            const recentP99 = percentile(syncLat.recent(5000), 99);
+            const recentP99 = syncLat.recentPercentile(99);
             const walStr = Number.isFinite(pt.walLagMb) ? ` walLag=${pt.walLagMb.toFixed(1)}MB` : "";
             const rssStr = Number.isFinite(pt.rssMb) ? ` rss=${pt.rssMb.toFixed(0)}MB` : "";
             log(
