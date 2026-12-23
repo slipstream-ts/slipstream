@@ -2640,6 +2640,97 @@ const FRAMEOPTION_EXCLUDE_TIES = 0x20000;
  * Evaluates a PostgreSQL window function (`fc` with `WindowDef`) across an ordered
  * partition of tuples `orderedTuples`, returning one computed value per row index `0..N-1`.
  */
+interface RunningAggregate {
+  add(val: unknown): void;
+  result(): unknown;
+}
+
+/**
+ * An aggregate that takes one value at a time, for window frames that only grow. After each
+ * `add`, `result` is what {@link evaluateAggregateCall} returns for the values so far: both
+ * take the values in the same order with the same arithmetic, so float sums are equal to the
+ * last bit too. Null for an aggregate that has no such form here.
+ */
+function createRunningAggregate(fnName: string): RunningAggregate | null {
+  let count = 0;
+  switch (fnName) {
+    case "count":
+      return {
+        add: (val) => {
+          if (val !== null && val !== undefined) count++;
+        },
+        result: () => count,
+      };
+    case "sum": {
+      let bigSum = 0n;
+      let useFloat = false;
+      let floatSum = 0;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          count++;
+          if (!useFloat && typeof val === "bigint") {
+            bigSum += val;
+          } else if (!useFloat && typeof val === "number" && Number.isSafeInteger(val)) {
+            bigSum += BigInt(val);
+          } else {
+            if (!useFloat) {
+              useFloat = true;
+              floatSum = Number(bigSum);
+            }
+            floatSum += Number(val);
+          }
+        },
+        result: () => {
+          if (count === 0) return null;
+          if (useFloat) return floatSum;
+          const asNum = Number(bigSum);
+          return Number.isSafeInteger(asNum) ? asNum : bigSum;
+        },
+      };
+    }
+    case "avg": {
+      let total = 0;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          count++;
+          total += Number(val);
+        },
+        result: () => (count === 0 ? null : total / count),
+      };
+    }
+    case "min":
+    case "max": {
+      const sign = fnName === "min" ? -1 : 1;
+      let best: unknown = null;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          if (best === null || sqlCompareNonNull(val, best) * sign > 0) best = val;
+        },
+        result: () => best,
+      };
+    }
+    case "bool_and":
+    case "every":
+    case "bool_or": {
+      const decisive = fnName === "bool_or";
+      let decided = false;
+      return {
+        add: (val) => {
+          if (val === null || val === undefined) return;
+          count++;
+          if (coerceToBool(val) === decisive) decided = true;
+        },
+        result: () => (count === 0 ? null : decided ? decisive : !decisive),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
 export function evaluateWindowCallForPartition(
   fc: FuncCall,
   winDef: WindowDef,
@@ -2747,6 +2838,41 @@ export function evaluateWindowCallForPartition(
   const hasOrder = orderNodes.length > 0;
 
   const out = new Array<unknown>(n);
+
+  // A frame that starts at the first row only ever grows, so one pass over the partition
+  // gives every row its value. Taking each row's frame by itself is quadratic.
+  const excludes =
+    FRAMEOPTION_EXCLUDE_CURRENT_ROW | FRAMEOPTION_EXCLUDE_GROUP | FRAMEOPTION_EXCLUDE_TIES;
+  const endsAtCurrentRow = isNonDefault
+    ? !(frameOpts & FRAMEOPTION_BETWEEN) || (frameOpts & FRAMEOPTION_END_CURRENT_ROW) !== 0
+    : hasOrder;
+  const running =
+    (!isNonDefault || (frameOpts & FRAMEOPTION_START_UNBOUNDED_PRECEDING) !== 0) &&
+    (frameOpts & excludes) === 0 &&
+    (endsAtCurrentRow || !isNonDefault || (frameOpts & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) !== 0) &&
+    !fc.agg_distinct &&
+    !fc.agg_order?.length
+      ? createRunningAggregate(fnName)
+      : null;
+  if (running) {
+    let next = 0;
+    for (let i = 0; i < n; i++) {
+      const end = !endsAtCurrentRow ? n - 1 : isRowsMode ? i : peerEnd[i]!;
+      if (next > end) {
+        // A peer of the previous row has the same frame.
+        out[i] = out[i - 1];
+        continue;
+      }
+      for (; next <= end; next++) {
+        const tuple = orderedTuples[next]!;
+        if (fc.agg_filter && !evalSqlPredicate(fc.agg_filter, tuple, ctx)) continue;
+        running.add(fc.agg_star ? true : args[0] ? evalSqlExpr(args[0], tuple, ctx) : null);
+      }
+      out[i] = running.result();
+    }
+    return out;
+  }
+
   for (let i = 0; i < n; i++) {
     let fStart = 0;
     let fEnd = n - 1;
