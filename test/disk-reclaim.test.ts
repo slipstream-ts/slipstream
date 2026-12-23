@@ -155,4 +155,33 @@ describe("disk space of deleted rows", () => {
       db.close();
     });
   });
+
+  it("of the WAL goes back after a large transaction, in both databases", async () => {
+    await withFile(async (file) => {
+      const store = new SqliteShapeLogStore(file);
+      const ivm = new SqliteIvmStateStore(`${file}-ivm`);
+      try {
+        const write = (rows: number) =>
+          ivm.runInTransaction(() => {
+            for (let i = 0; i < rows; i++) {
+              ivm.putPkBaseRow("q", "public.items", String(i), { id: i, text: "x".repeat(1000) });
+            }
+          });
+        addShape(store, "large", 40);
+        write(40_000);
+        assert.ok(fs.statSync(`${file}-wal`).size > 40 * MB);
+        assert.ok(fs.statSync(`${file}-ivm-wal`).size > 40 * MB);
+        // The next commits after the checkpoint start the WAL again, and cut it.
+        for (let i = 0; i < 3; i++) {
+          store.setLastAppliedLsn(BigInt(100 + i));
+          write(1);
+        }
+        assert.ok(fs.statSync(`${file}-wal`).size <= 16 * MB);
+        assert.ok(fs.statSync(`${file}-ivm-wal`).size <= 16 * MB);
+      } finally {
+        ivm.close();
+        store.close();
+      }
+    });
+  });
 });
