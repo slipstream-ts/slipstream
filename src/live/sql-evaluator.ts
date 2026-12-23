@@ -2543,12 +2543,17 @@ export function evaluateWindowCallForPartition(
       return Array.from({ length: n }, (_, i) => (peerEnd[i]! + 1) / n);
     case "ntile": {
       const bucketsRaw = evalSqlExpr(args[0], orderedTuples[0]!, ctx);
-      const buckets = Math.max(1, Number(bucketsRaw ?? 1));
+      if (bucketsRaw === null || bucketsRaw === undefined) return new Array<null>(n).fill(null);
+      const buckets = Number(bucketsRaw);
+      if (!(buckets > 0)) {
+        throw new LiveSqlValidationError("argument of ntile must be greater than zero");
+      }
       const base = Math.floor(n / buckets);
       const rem = n % buckets;
       const out = new Array<number>(n);
       let idx = 0;
-      for (let b = 1; b <= buckets; b++) {
+      // Buckets after the last row are empty: a client may ask for any number of them.
+      for (let b = 1; idx < n; b++) {
         const count = base + (b <= rem ? 1 : 0);
         for (let c = 0; c < count && idx < n; c++) {
           out[idx++] = b;
