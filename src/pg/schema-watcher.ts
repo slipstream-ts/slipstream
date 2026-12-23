@@ -38,6 +38,8 @@
  * A relation whose column numbers are unknown (stored before they were recorded, or read
  * from a replication message, which leaves them out) takes the catalog's at its first check
  * and is not reported: a column replaced before that check goes unnoticed.
+ * That includes a shape made while running on the relation of a replication message, for a
+ * column replaced between its snapshot and the next check.
  *
  * Not detected, because the catalog looks the same afterwards: `ALTER COLUMN ... TYPE` to
  * the same type with a `USING` expression, or reordering the same primary-key columns.

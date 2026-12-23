@@ -2659,12 +2659,6 @@ export class LiveQueryManager {
     const stale = new Set(relations);
     if (stale.size === 0) return;
     this.pendingRelations.clear();
-    // Forget the old form, or replacements would be built on it and dropped again on every
-    // check until the next write to the table describes it anew.
-    for (const { oid, schema, table } of stale) {
-      this.knownRelations.delete(oid);
-      this.knownRelationsByName.delete(`${schema}.${table}`);
-    }
     for (const inst of [...this.byHandle.values()]) {
       if (inst.isInvalidated()) continue;
       const rel = inst.getTableRelations().find((r) => stale.has(r));
@@ -2673,6 +2667,22 @@ export class LiveQueryManager {
         inst,
         new Error(`Schema changed on referenced table "${rel.schema}.${rel.table}"`)
       );
+    }
+    // Forget the old form, or replacements would be built on it and dropped again on every
+    // check until the next write to the table describes it anew. A query that stays holds
+    // the current form: keep that one, which a replay after a crash needs as the table's
+    // form from before it (`ReplayRelationGuard`).
+    const current = new Map(this.relationsInUse().map((r) => [r.oid, r]));
+    for (const { oid, schema, table } of stale) {
+      const name = `${schema}.${table}`;
+      // The name may belong to another table by now.
+      if (this.knownRelationsByName.get(name)?.oid === oid) this.knownRelationsByName.delete(name);
+      this.knownRelations.delete(oid);
+      const keep = current.get(oid);
+      if (keep) {
+        this.knownRelations.set(oid, keep);
+        this.knownRelationsByName.set(`${keep.schema}.${keep.table}`, keep);
+      }
     }
   }
 
