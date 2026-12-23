@@ -19,19 +19,19 @@ import {
   type RunningLocalSyncStack,
 } from "../scripts/sync-stack.ts";
 
-describe("Next.js Todos: Prisma + Server Actions + TanStack DB + electric-ts", () => {
+describe("Next.js Todos: Prisma + Server Actions + TanStack DB + slipstream-ts", () => {
   let stack: RunningLocalSyncStack;
   let collection: TodosCollection;
 
   before(async () => {
     stack = await startLocalSyncStack({
-      electricPort: 0,
+      slipstreamPort: 0,
       inMemory: true,
       forceEmbeddedPg: true,
     });
 
     collection = createTodosCollection({
-      shapeUrl: `${stack.electricUrl}/v1/shape`,
+      slipstreamUrl: stack.slipstreamUrl,
     });
     await collection.preload();
   });
@@ -147,18 +147,18 @@ describe("Next.js Todos: Prisma + Server Actions + TanStack DB + electric-ts", (
 describe("On-disk embedded LSN persistence across restarts", () => {
   it("continues syncing mutations after restarting against persisted SQLite files", async () => {
     const tmpDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "electric-nextjs-todos-restart-")
+      path.join(os.tmpdir(), "slipstream-nextjs-todos-restart-")
     );
     try {
       const stack1 = await startLocalSyncStack({
-        electricPort: 0,
+        slipstreamPort: 0,
         inMemory: false,
         forceEmbeddedPg: true,
         dataDir: tmpDir,
       });
 
       const col1 = createTodosCollection({
-        shapeUrl: `${stack1.electricUrl}/v1/shape`,
+        slipstreamUrl: stack1.slipstreamUrl,
       });
       await col1.preload();
       assert.equal(col1.size, INITIAL_SEED_TODOS.length);
@@ -168,14 +168,14 @@ describe("On-disk embedded LSN persistence across restarts", () => {
 
       // Restart against the same on-disk todos-pg.sqlite + shapes.sqlite
       const stack2 = await startLocalSyncStack({
-        electricPort: 0,
+        slipstreamPort: 0,
         inMemory: false,
         forceEmbeddedPg: true,
         dataDir: tmpDir,
       });
 
       const col2 = createTodosCollection({
-        shapeUrl: `${stack2.electricUrl}/v1/shape`,
+        slipstreamUrl: stack2.slipstreamUrl,
       });
       await col2.preload();
 

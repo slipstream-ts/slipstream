@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { getLiveClientCounts } from "../src/http/sync-protocol.ts";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   CHUNK_UP_TO_DATE_HEADER,
@@ -8,8 +9,8 @@ import {
   SHAPE_SCHEMA_HEADER,
 } from "../src/http/headers.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import {
   isChangeMessage,
@@ -31,12 +32,12 @@ const todosRel: RelationInfo = {
 };
 
 describe("Electric v1 HTTP Protocol Conformance (/v1/shape)", () => {
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   const doFetch = (input: string | URL | Request, init?: RequestInit) =>
     server.handler(new Request(input, init));
 
   before(async () => {
-    server = await startElectricServer({
+    server = await startServer({
       listenHttp: false,
       secret: "test_secret_123",
       livePollTimeoutMs: 150,
@@ -70,8 +71,10 @@ describe("Electric v1 HTTP Protocol Conformance (/v1/shape)", () => {
 
     const preflight = await doFetch(`${server.url}/v1/shape`, {
       method: "OPTIONS",
+      headers: { origin: "https://app.example.com", "access-control-request-method": "GET" },
     });
     assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), null);
     assert.ok(
       preflight.headers
         .get("access-control-expose-headers")
@@ -280,4 +283,50 @@ describe("Electric v1 HTTP Protocol Conformance (/v1/shape)", () => {
     const conflictBody = (await conflictRes.json()) as ShapeLogMessage[];
     assert.deepEqual(conflictBody, [{ headers: { control: "must-refetch" } }]);
   });
+});
+
+it("negotiates gzip independently for clients waking on the same live page", async () => {
+  const server = await startServer({
+    hostname: "127.0.0.1",
+    port: 0,
+    snapshotProvider: {
+      async queryTableSnapshot() {
+        return { relation: todosRel, lsn: 1n, rows: [] };
+      },
+    },
+  });
+  try {
+    const url = new URL("/v1/shape?table=todos&offset=now", server.url);
+    const initial = await fetch(url);
+    await initial.text();
+    url.searchParams.set("handle", initial.headers.get(SHAPE_HANDLE_HEADER)!);
+    url.searchParams.set("offset", initial.headers.get(CHUNK_LAST_OFFSET_HEADER)!);
+    url.searchParams.set("live", "true");
+    const encodings = ["gzip", "identity", "gzip"];
+    const before = getLiveClientCounts().longPoll;
+    const responses = encodings.map(encoding =>
+      fetch(url, { headers: { "accept-encoding": encoding } })
+    );
+    const deadline = Date.now() + 5000;
+    while (getLiveClientCounts().longPoll < before + responses.length) {
+      assert.ok(Date.now() < deadline, "clients did not enter long poll");
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const title = "é".repeat(1500);
+    server.shapeManager.applyTransaction({
+      xid: 2, lsn: 2n, commitTimestampUs: 5000n,
+      changes: [{ kind: "insert", relation: todosRel, newRow: { id: "1", title, done: "false" } }],
+    });
+    const bodies = await Promise.all(responses.map(async (pending, i) => {
+      const response = await pending;
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-encoding"), encodings[i] === "gzip" ? "gzip" : null);
+      assert.match(response.headers.get("vary") ?? "", /accept-encoding/i);
+      return response.text();
+    }));
+    assert.equal(new Set(bodies).size, 1);
+    assert.equal(JSON.parse(bodies[0]!)[0].value.title, title);
+  } finally {
+    await server.stop();
+  }
 });

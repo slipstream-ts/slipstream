@@ -1,6 +1,6 @@
 /**
  * Head-to-head Parity Shootout (`bench/parity.ts`):
- * Runs the exact same open-loop load or cliff workload against `electric-ts` and
+ * Runs the exact same open-loop load or cliff workload against `slipstream-ts` and
  * upstream Elixir Electric (`electricsql/electric:latest`) under identical 512MB / 1 vCPU
  * limits (see `bench/docker-compose.parity.yml`), printing a side-by-side ratio scorecard.
  *
@@ -53,7 +53,7 @@ async function main(): Promise<void> {
       axis: { type: "string", default: "write" },
       steps: { type: "string" },
       "ts-url": { type: "string", default: "http://127.0.0.1:3001" },
-      "ts-slot": { type: "string", default: "electric_ts_slot_parity" },
+      "ts-slot": { type: "string", default: "slipstream_slot_parity" },
       "elixir-url": { type: "string", default: "http://127.0.0.1:3002" },
       "elixir-slot": { type: "string", default: "electric_slot_parity" },
       "bun-url": { type: "string" },
@@ -80,15 +80,15 @@ async function main(): Promise<void> {
   const whereMode = a["where-mode"] === "range" ? "range" : "eq";
   const headers = parseHeaderList(a.header);
   const allTargets: TargetSpec[] = [
-    { name: "electric-ts", url: a["ts-url"], slot: a["ts-slot"] },
+    { name: "slipstream-ts", url: a["ts-url"], slot: a["ts-slot"] },
     { name: "elixir-electric", url: a["elixir-url"], slot: a["elixir-slot"] },
   ];
   if (a["bun-url"]) {
-    allTargets.splice(1, 0, { name: "electric-ts (bun)", url: a["bun-url"], slot: a["bun-slot"] });
+    allTargets.splice(1, 0, { name: "slipstream-ts (bun)", url: a["bun-url"], slot: a["bun-slot"] });
   }
   const targets =
     a.only === "ts"
-      ? allTargets.filter((t) => t.name === "electric-ts")
+      ? allTargets.filter((t) => t.name === "slipstream-ts")
       : a.only === "elixir"
         ? allTargets.filter((t) => t.name === "elixir-electric")
         : allTargets;
@@ -141,7 +141,7 @@ async function main(): Promise<void> {
         });
       }
 
-      const tsR = reports["electric-ts"];
+      const tsR = reports["slipstream-ts"];
       const elR = reports["elixir-electric"];
       const unit = (tsR ?? elR)!.unit;
       console.log(
@@ -197,16 +197,16 @@ async function main(): Promise<void> {
       });
     }
 
-    const ts = reports["electric-ts"]?.results;
+    const ts = reports["slipstream-ts"]?.results;
     const el = reports["elixir-electric"]?.results;
     const f = (n: number, d = 1) => (Number.isFinite(n) ? n.toFixed(d) : "n/a");
     if (ts && el) {
       console.log(
         [
-          `## Head-to-Head Parity Scorecard: \`electric-ts\` vs. Elixir Electric`,
+          `## Head-to-Head Parity Scorecard: \`slipstream-ts\` vs. Elixir Electric`,
           `Workload: ${a.shapes} shapes · ${a.clients} clients (${transport}, where=${whereMode}) · ${a.rate} tx/s × ${a["rows-per-tx"]} rows · ${a.duration}s`,
           "",
-          `| metric | electric-ts | elixir-electric | ratio (ts / elixir) |`,
+          `| metric | slipstream-ts | elixir-electric | ratio (ts / elixir) |`,
           `| --- | ---: | ---: | ---: |`,
           `| initial sync (ms, ↓) | ${f(ts.initialSyncMs, 0)} | ${f(el.initialSyncMs, 0)} | ${fmtRatio(ts.initialSyncMs, el.initialSyncMs, "lower")} |`,
           `| achieved tx/s (↑) | ${f(ts.achievedTxPerSec, 1)} | ${f(el.achievedTxPerSec, 1)} | ${fmtRatio(ts.achievedTxPerSec, el.achievedTxPerSec, "higher")} |`,

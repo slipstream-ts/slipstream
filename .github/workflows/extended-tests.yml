@@ -34,7 +34,7 @@ permissions:
   contents: read
 
 env:
-  ELECTRIC_TEST_REQUIRE_PG: "1"
+  SLIPSTREAM_TEST_REQUIRE_PG: "1"
   NIGHTLY: ${{ github.event_name != 'pull_request' }}
 
 jobs:

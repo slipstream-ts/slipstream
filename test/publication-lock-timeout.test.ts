@@ -16,8 +16,8 @@ import {
   type PublishedRelation,
 } from "../src/pg/publication-manager.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -303,7 +303,7 @@ describe("HTTP: a held table is a 503 with Retry-After (#103)", { skip: !pgAvail
   const publicationName = `locktimeout_httppub_${tag}`;
   let admin: PostgresWireClient;
   let other: PostgresWireClient;
-  let electric: RunningElectricServer;
+  let electric: RunningSlipstreamServer;
 
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -311,7 +311,7 @@ describe("HTTP: a held table is a 503 with Retry-After (#103)", { skip: !pgAvail
     other = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
     await other.connect();
     await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, val text); INSERT INTO "${table}" VALUES (1, 'a')`);
-    electric = await startElectricServer({
+    electric = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

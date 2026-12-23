@@ -61,7 +61,7 @@ on:
 
 jobs:
   parity:
-    name: 512MB Parity Shootout (electric-ts vs Elixir Electric)
+    name: 512MB Parity Shootout (slipstream-ts vs Elixir Electric)
     runs-on: ${{ inputs.runner || 'jog' }}
     timeout-minutes: 45
 
@@ -77,7 +77,7 @@ jobs:
       - name: Install devDependencies
         run: npm install
 
-      - name: Start 512MB / 1 vCPU parity stack (Postgres 17 + electric-ts + Elixir Electric)
+      - name: Start 512MB / 1 vCPU parity stack (Postgres 17 + slipstream-ts + Elixir Electric)
         run: |
           docker compose -f bench/docker-compose.parity.yml up -d --build
           for port in 3001 3002; do
