@@ -71,8 +71,10 @@ describe("Electric v1 HTTP Protocol Conformance (/v1/shape)", () => {
 
     const preflight = await doFetch(`${server.url}/v1/shape`, {
       method: "OPTIONS",
+      headers: { origin: "https://app.example.com", "access-control-request-method": "GET" },
     });
     assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), null);
     assert.ok(
       preflight.headers
         .get("access-control-expose-headers")

@@ -272,9 +272,8 @@ describe("live query limits (#90)", () => {
       hostname: "127.0.0.1",
       snapshotProvider,
       secret: "s3cret",
-      maxPersistedQueriesPerPrincipal: 2,
-      maxPersistedQueries: 10,
       auth: defineConfig({
+        limits: { queriesPerIdentity: 2, maxQueries: 10 },
         shape: () => false,
         query: ({ request, hasValidSecret }) => {
           if (hasValidSecret) return true;

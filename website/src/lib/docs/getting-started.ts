@@ -1,3 +1,4 @@
+import { CONFIGURATION_PAGE } from "./configuration";
 import type { DocGroup } from "./types";
 
 export const GETTING_STARTED_GROUP: DocGroup = {
@@ -31,6 +32,10 @@ export const GETTING_STARTED_GROUP: DocGroup = {
           id: "next-steps",
           level: 2,
           text: "Next steps",
+        },
+        {
+          type: "paragraph",
+          text: "Before deploying, check [Configuration](/docs/configuration) to decide which browser origins can connect and whether to enable the dashboard.",
         },
         {
           type: "roadmap",
@@ -169,6 +174,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO slipstream_sync;`,
         },
       ],
     },
+    CONFIGURATION_PAGE,
     {
       slug: "deployment",
       groupId: "getting-started",
@@ -215,7 +221,7 @@ npx slipstream-ts`,
         },
         {
           type: "paragraph",
-          text: "The built-in deploy script inspects your `DATABASE_URL` (for Neon, Supabase, RDS, etc.) to detect your database region and recommends the closest provider region:",
+          text: "Include [slipstream.config.ts](/docs/configuration) in the deployed working directory if you use it. Set secrets in your hosting provider. The built-in deploy script inspects your `DATABASE_URL` (for Neon, Supabase, RDS, etc.) to detect your database region and recommends the closest provider region:",
         },
         {
           type: "code",

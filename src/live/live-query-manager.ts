@@ -1415,7 +1415,9 @@ export class LiveQueryManager {
    */
   public async ensureRehydrated(): Promise<void> {
     if (!this.rehydratedPromise) {
-      this.rehydratedPromise = this.rehydratePersistedQueries().catch((err) => {
+      this.rehydratedPromise = this.rehydratePersistedQueries().then(
+        () => this.sweepOrphanedIvmState()
+      ).catch((err) => {
         this.rehydratedPromise = null;
         throw err;
       });
@@ -1525,6 +1527,15 @@ export class LiveQueryManager {
   public getGlobalLastSeenLsn(): bigint {
     const storeLsn = this.store.getLastAppliedLsn();
     return storeLsn > this.globalLastSeenLsn ? storeLsn : this.globalLastSeenLsn;
+  }
+
+  /**
+   * The position up to which every commit is in the stored logs. `getGlobalLastSeenLsn`
+   * can be ahead of it: a new shape's snapshot raises that one to the snapshot's LSN
+   * while commits before it are still to be applied to the other shapes.
+   */
+  public getAppliedLsn(): bigint {
+    return this.store.getLastAppliedLsn();
   }
 
   public getByHandle(handle: string): LiveQueryInstance | undefined {
@@ -5169,6 +5180,38 @@ export class LiveQueryManager {
     const primary = await lookup(def.schema, def.table);
     if (!primary) return [];
     return findShapeSubqueryProblems(filter.ast, primary, def.schema, lookup);
+  }
+
+  /**
+   * Deletes operator rows that no query owns. A query's rows are committed batch by batch
+   * while its snapshot loads, before its shape is stored, so a crash in between leaves rows
+   * that nothing refers to, and each crash more of them.
+   *
+   * Runs once, at the end of rehydration: the stored queries and their shared joins are
+   * registered by then, and new queries wait for rehydration, so none is loading yet.
+   */
+  private async sweepOrphanedIvmState(): Promise<void> {
+    if (this.closed || this.ivmStore.isClosed() || !this.ivmStore.isPersistentDisk()) return;
+    const stored = new Set(this.store.listHandles());
+    for (const handle of this.ivmStore.listStoredHandles()) {
+      if (
+        stored.has(handle) ||
+        this.byHandle.has(handle) ||
+        this.activeSharedJoins.has(handle) ||
+        this.inflightSharedJoinInits.has(handle)
+      ) {
+        continue;
+      }
+      try {
+        this.ivmStore.deleteQueryAll(handle);
+      } catch (err) {
+        // No room to delete. The rows do no harm but take space: the next start tries again.
+        if (isStorageWriteError(err)) return;
+        throw err;
+      }
+      await yieldToEventLoop();
+      if (this.closed || this.ivmStore.isClosed()) return;
+    }
   }
 
   private async rehydratePersistedQueries(): Promise<void> {

@@ -208,7 +208,7 @@ describe("node:http direct dispatch (PR #10 review)", () => {
     for (const host of ["a b", "example.com:99999", "exa mple.com"]) {
       const res = await sendRaw(port, get("/v1/shape?table=todos&offset=-1", host));
       assert.equal(res.status, 400, `Host: ${host} -> ${res.statusLine}`);
-      assert.equal(res.headers["access-control-allow-origin"]?.[0], "*");
+      assert.equal(res.headers["access-control-allow-origin"]?.[0], undefined);
     }
 
     // A Host value carrying a path and `?` must not turn `/x&table=...` into a

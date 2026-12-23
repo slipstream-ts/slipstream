@@ -671,7 +671,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
             ":authority": "example.com:99999",
           });
           assert.equal(badPortAuth.status, 400);
-          assert.equal(badPortAuth.headers["access-control-allow-origin"], "*");
+          assert.equal(badPortAuth.headers["access-control-allow-origin"], undefined);
           assertNoForbiddenH2Headers(badPortAuth.headers, `${mode} 400 bad port`);
 
           const mismatchedHost = await h2Request(session, {
@@ -683,7 +683,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
           assert.equal(mismatchedHost.status, 400);
           assert.equal(
             mismatchedHost.headers["access-control-allow-origin"],
-            "*"
+            undefined
           );
           assertNoForbiddenH2Headers(
             mismatchedHost.headers,
@@ -712,7 +712,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
             assert.equal(smuggledRes.status, 400);
             assert.equal(
               smuggledRes.headers["access-control-allow-origin"],
-              "*"
+              undefined
             );
             assertNoForbiddenH2Headers(
               smuggledRes.headers,
