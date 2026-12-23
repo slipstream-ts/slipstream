@@ -23,6 +23,7 @@ import {
 } from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
 import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
+import { AGGREGATE_FUNCTION_NAMES, type ScalarFunctionName } from "./function-names.ts";
 import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
   decodeAConst,
@@ -1853,7 +1854,8 @@ function evalScalarFuncCall(
   tuple: TupleValues,
   ctx: EvalContext
 ): unknown {
-  const fnName = extractQualifiedNameLast(fc.funcname).toLowerCase();
+  // `assertSupportedFunction` let only these names through when the statement was parsed.
+  const fnName = extractQualifiedNameLast(fc.funcname) as ScalarFunctionName;
   const rawArgs = fc.args ?? [];
 
   if (fnName === "coalesce") {
@@ -2159,8 +2161,9 @@ function evalScalarFuncCall(
     }
 
     default:
+      // Does not compile when a name in `function-names.ts` has no case above.
       throw new LiveSqlValidationError(
-        `Unsupported scalar SQL function "${fnName}()"`
+        `Unsupported scalar SQL function "${fnName satisfies never}()"`
       );
   }
 }
@@ -2184,38 +2187,6 @@ function totalLength(parts: readonly string[]): number {
 // ============================================================================
 // PostgreSQL Aggregate & Window Function Evaluators
 // ============================================================================
-
-export const AGGREGATE_FUNCTION_NAMES = new Set([
-  "count",
-  "sum",
-  "avg",
-  "min",
-  "max",
-  "bool_and",
-  "every",
-  "bool_or",
-  "array_agg",
-  "string_agg",
-  "json_agg",
-  "jsonb_agg",
-  "bit_and",
-  "bit_or",
-  "bit_xor",
-]);
-
-export const WINDOW_ONLY_FUNCTION_NAMES = new Set([
-  "row_number",
-  "rank",
-  "dense_rank",
-  "percent_rank",
-  "cume_dist",
-  "ntile",
-  "lag",
-  "lead",
-  "first_value",
-  "last_value",
-  "nth_value",
-]);
 
 export function isAggregateFuncCall(fc: FuncCall): boolean {
   if (fc.over) return false;
