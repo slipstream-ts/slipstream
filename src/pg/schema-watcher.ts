@@ -130,9 +130,10 @@ export interface SchemaWatcherOptions {
   onPartitionsAccepted?: (relation: RelationInfo, added: PartitionRef[]) => void;
   /**
    * These relations had columns without a number and now hold the catalog's, so that what
-   * was built on them can save it (and a restart can tell a replaced column).
+   * was built on them can save it (and a restart can tell a replaced column). Called again
+   * on the next check when it returns false.
    */
-  onColumnsNumbered?: (relations: RelationInfo[]) => void;
+  onColumnsNumbered?: (relations: RelationInfo[]) => boolean | void;
   /**
    * Runs after the tables are compared, in the same check and under the same deadline:
    * verifies (and repairs) the publication the tables are replicated through.
@@ -309,6 +310,8 @@ export class SchemaWatcher {
    * Partitions found empty when they joined a partitioned table after its relation was
    * read: nothing was missed, so they are not reported again once they get rows.
    */
+  /** Relations whose column numbers are not saved yet. */
+  private readonly unsaved = new Set<RelationInfo>();
   private readonly acceptedPartitions = new WeakMap<RelationInfo, Map<number, PartitionRef>>();
 
   constructor(options: SchemaWatcherOptions) {
@@ -412,7 +415,6 @@ export class SchemaWatcher {
     const stillInUse = new Set(this.options.relationsInUse());
     const stale: StaleRelation[] = [];
     const grown: AddedPartitions[] = [];
-    const numbered: RelationInfo[] = [];
     const sharedColumns = new Map<RelationInfo["columns"], RelationInfo["columns"]>();
     const seen = new Set<RelationInfo>();
     for (const rel of relations) {
@@ -426,11 +428,14 @@ export class SchemaWatcher {
         stale.push(problem);
         continue;
       }
-      if (numberColumns(rel, catalog.get(rel.oid)!, sharedColumns)) numbered.push(rel);
+      if (numberColumns(rel, catalog.get(rel.oid)!, sharedColumns)) this.unsaved.add(rel);
       const added = addedPartitions(rel, catalog.get(rel.oid), accepted);
       if (added.length > 0) grown.push({ relation: rel, added });
     }
-    if (numbered.length > 0) this.options.onColumnsNumbered?.(numbered);
+    for (const rel of this.unsaved) if (!stillInUse.has(rel)) this.unsaved.delete(rel);
+    if (this.unsaved.size > 0 && this.options.onColumnsNumbered?.([...this.unsaved]) !== false) {
+      this.unsaved.clear();
+    }
     if (grown.length > 0) {
       const late = await this.sortAddedPartitions(grown, catalog, bounded);
       // The sizes were read after the in-use check: look again, for the same reason.
@@ -680,7 +685,7 @@ export interface LiveQuerySchemaTarget {
   invalidateQueriesBuiltOn?(relations: Iterable<RelationInfo>): void;
   adoptEmptyPartitions?(relation: RelationInfo, added: PartitionRef[]): void;
   /** Saves relations changed in place (`onColumnsNumbered`). */
-  saveRelations?(relations: Iterable<RelationInfo>): void;
+  saveRelations?(relations: Iterable<RelationInfo>): boolean;
 }
 
 export interface RunningSchemaWatcher {

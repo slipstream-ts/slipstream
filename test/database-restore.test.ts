@@ -176,8 +176,9 @@ describe("the database's history changes under the server", { skip: BIN ? false 
       CREATE TABLE ${other} (id serial PRIMARY KEY, pad text);
       INSERT INTO ${table} SELECT g, g FROM generate_series(1, 20) g`);
     const sqlitePath = path.join(ROOT, `${name}.sqlite`);
-    const start = () =>
+    const start = (schemaCheckIntervalMs?: number) =>
       startServer({
+        schemaCheckIntervalMs,
         port: 0,
         hostname: "127.0.0.1",
         databaseUrl: primary.url,
@@ -417,7 +418,8 @@ describe("the database's history changes under the server", { skip: BIN ? false 
 
   it("tells a column dropped and added back from its old self when a crash replays an older commit", { timeout: 30_000 }, async () => {
     const s = await setup("crash_readd");
-    let server = await s.start();
+    // No periodic check before the crash: it would drop the first shape early.
+    let server = await s.start(600_000);
     try {
       await waitHealthy(server);
       const first = await readAll(server, s.table);

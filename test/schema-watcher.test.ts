@@ -113,13 +113,19 @@ describe("compareWithCatalog", () => {
     const catalog = cat(base);
     catalog.columns.forEach((c, i) => (c.attnum = i + 1));
     const saved: RelationInfo[] = [];
+    let failures = 1;
     const watcher = new SchemaWatcher({
       readCatalog: async () => new Map([[4242, catalog]]),
       relationsInUse: () => [first, second],
       onStale: () => assert.fail("nothing is stale"),
-      onColumnsNumbered: (relations) => saved.push(...relations),
+      onColumnsNumbered: (relations) => {
+        if (failures-- > 0) return false;
+        saved.push(...relations);
+      },
       intervalMs: 0,
     });
+    await watcher.check();
+    assert.deepEqual(saved, [], "the disk was full");
     await watcher.check();
     assert.deepEqual(saved, [first, second]);
     assert.deepEqual(first.columns.map((c) => c.attnum), [1, 2, 3]);
@@ -726,10 +732,17 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     base = await start();
     await sleep(CHECK_MS * 5);
     for (const f of followers) assert.equal(await statusOf(base, f), 200, f.path);
+    // Joins the same table the same way, so it reads the rows stored for the first join.
+    followers.push(await follow(base, live(`SELECT p.id, p.val, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`)));
     await server!.stop();
+    const saved = new DatabaseSync(path.join(dir, "ivm.sqlite"));
+    const fences = saved.prepare("SELECT handle, fences_json FROM ivm_query_state").all() as Array<{ handle: string; fences_json: string }>;
+    saved.close();
+    assert.ok(fences.some((f) => f.handle.startsWith("__sjoin__")));
+    for (const f of fences) assert.match(f.fences_json, /"attnum":/, f.handle);
     await q(`ALTER TABLE readd DROP COLUMN extra; ALTER TABLE readd ADD COLUMN extra text DEFAULT 'last'`);
     base = await start();
-    for (const f of [followers[0]!, followers[2]!, followers[3]!]) assert.equal(await statusOf(base, f), 409, f.path);
+    for (const f of [followers[0]!, followers[2]!, followers[3]!, followers[4]!]) assert.equal(await statusOf(base, f), 409, f.path);
     assert.equal(await statusOf(base, followers[1]!), 200);
   });
 

@@ -2629,9 +2629,10 @@ export class LiveQueryManager {
   /**
    * `relations` (objects the live queries' fences hold) were changed in place by
    * `SchemaWatcher`: save them with every query built on them, for the next start to
-   * compare. One that is not saved is only treated as unknown again.
+   * compare. Shared joins too: a later query on one takes its relation from there. Returns
+   * false on a storage failure, for the watcher to try again.
    */
-  public saveRelations(relations: Iterable<RelationInfo>): void {
+  public saveRelations(relations: Iterable<RelationInfo>): boolean {
     const changed = new Set(relations);
     const save = () => {
       for (const inst of this.byHandle.values()) {
@@ -2640,12 +2641,21 @@ export class LiveQueryManager {
           if (changed.has(rel)) inst.saveRelation(rel);
         }
       }
+      for (const { relation, sharedHandle } of this.activeSharedJoins.values()) {
+        const saved = changed.has(relation) && this.ivmStore.getQueryState(sharedHandle);
+        if (!saved) continue;
+        this.ivmStore.saveQueryState({
+          ...saved,
+          fences: saved.fences.map((f) => ({ ...f, relation })),
+        });
+      }
     };
     try {
       if (this.store.transaction) this.store.transaction(save);
       else save();
+      return true;
     } catch {
-      // Storage failure: replication reports it, and the next start reads the numbers again.
+      return false; // Replication reports storage failures.
     }
   }
 
@@ -4580,7 +4590,10 @@ export class LiveQueryManager {
       const entry: SharedRightJoinEntry = {
         sharedHandle: desc.sharedHandle,
         tableKey: tKey,
-        relation: f.relation,
+        // The query's own object, as when both are new: `SchemaWatcher` compares and
+        // numbers the relations queries hold, and must reach this one with them.
+        relation:
+          inst.getTableRelations().find((r) => `${r.schema}.${r.table}` === tKey) ?? f.relation,
         snapshotLsn: f.snapshotLsn,
         pgSnapshot: f.pgSnapshot,
         lastAppliedLsn:
