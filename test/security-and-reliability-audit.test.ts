@@ -272,6 +272,48 @@ describe("Security Audit — Unified Single-Engine /v1/shape & /v1/query", () =>
     }
   });
 
+  it("does not accept a DELETE without the secret or onDelete when only authorizeRequest is set", async () => {
+    const { snapshotProvider } = createTestFixture();
+    const cases = [
+      { options: {}, query: "", expected: 403 },
+      { options: { secret: "s3cret" }, query: "", expected: 401 },
+      { options: { secret: "s3cret" }, query: "&secret=s3cret", expected: 202 },
+      { options: { auth: { onDelete: () => false } }, query: "", expected: 403 },
+      { options: { auth: { onDelete: () => true } }, query: "", expected: 202 },
+    ];
+    for (const { options, query, expected } of cases) {
+      const methods: string[] = [];
+      const server = await startServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        snapshotProvider,
+        ...options,
+        authorizeRequest: (req) => {
+          methods.push(req.method);
+          return null;
+        },
+      });
+      try {
+        const secret = "secret" in options ? "&secret=s3cret" : "";
+        const shapeUrl = `${server.url}/v1/shape?table=items${secret}`;
+        for (const by of ["table", "handle"]) {
+          const label = `${JSON.stringify(options)}${query} by ${by}`;
+          const read = await fetch(`${shapeUrl}&offset=-1`);
+          assert.equal(read.status, 200, label);
+          const handle = read.headers.get("electric-handle")!;
+          const target = by === "table" ? "table=items" : `handle=${encodeURIComponent(handle)}`;
+          const deleted = await fetch(`${server.url}/v1/shape?${target}${query}`, { method: "DELETE" });
+          assert.equal(deleted.status, expected, label);
+          const after = await fetch(`${shapeUrl}&offset=-1`);
+          assert.equal(after.headers.get("electric-handle") === handle, expected !== 202, label);
+        }
+        assert.ok(methods.length > 0 && !methods.includes("DELETE"), "a read hook does not judge deletes");
+      } finally {
+        await server.stop();
+      }
+    }
+  });
+
   it("prevents cross-tenant handle hijacking and invalidated-handle replacement leaks", async () => {
     const { state, snapshotProvider } = createTestFixture();
     const server = await startServer({
