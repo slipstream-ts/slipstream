@@ -1260,9 +1260,6 @@ export class PostgresWireClient {
   }
 }
 
-/** How long a snapshot waits for another session's lock on the table before it gives up. */
-const SNAPSHOT_LOCK_TIMEOUT_MS = 10_000;
-
 function quoteIdent(ident: string): string {
   return `"${ident.replace(/"/g, '""')}"`;
 }
@@ -1509,6 +1506,8 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   private pool: pg.Pool | null = null;
   private poolReadyPromise: Promise<pg.Pool> | null = null;
   private readonly configuredClients = new WeakSet<pg.PoolClient>();
+  /** How long a snapshot waits for another session's lock on the table before it gives up. */
+  private readonly snapshotLockTimeoutMs: number = 10_000;
   private closed = false;
 
   constructor(
@@ -1920,7 +1919,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     // Without a limit a request on a table that is already published waits for as long as another
     // session keeps it locked, and holds a connection. 55P03 is answered 503 with Retry-After.
-    const begin = `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '${SNAPSHOT_LOCK_TIMEOUT_MS}ms'`;
+    const begin = `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '${this.snapshotLockTimeoutMs}ms'`;
     const name = `${quoteIdent(schema)}.${quoteIdent(table)}`;
     // Not in one query string with LOCK: when that failed, the pool would not see that a
     // transaction is open and hand the connection out again without rolling it back.
