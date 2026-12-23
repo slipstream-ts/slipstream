@@ -559,6 +559,24 @@ export class LiveQueryInstance {
    * reads `relation`.
    */
   public saveAdoptedPartitions(relation: RelationInfo): boolean {
+    return this.saveFenceRelation(relation);
+  }
+
+  /** Holds `relation` in place of this query's own copy of the same table's. */
+  public adoptRelation(tableKey: string, relation: RelationInfo): void {
+    const fence = this.tableFences.get(tableKey);
+    if (fence) this.tableFences.set(tableKey, { ...fence, relation });
+  }
+
+  /** `relation` (one of this query's fences) was changed in place: save it wherever it is stored. */
+  public saveRelation(relation: RelationInfo): void {
+    this.saveFenceRelation(relation);
+    if (this.shapeConfig && this.getPrimaryRelation() === relation) {
+      this.store.setShapeRelation?.(this.handle, relation);
+    }
+  }
+
+  private saveFenceRelation(relation: RelationInfo): boolean {
     const keys = new Set<string>();
     for (const fence of this.tableFences.values()) {
       if (fence.relation === relation) keys.add(fence.tableKey);

@@ -2026,6 +2026,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     const colSql = `
       SELECT
         a.attname AS name,
+        a.attnum AS attnum,
         a.atttypid AS type_oid,
         a.atttypmod AS type_mod,
         a.attnotnull AS not_null,
@@ -2102,6 +2103,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         dimensions: dims,
         isBuiltinType,
         ...(dims === 0 && r.typtype === "e" ? { isEnum: true } : {}),
+        ...(r.attnum ? { attnum: Number(r.attnum) } : {}),
       };
       const collation = r.coll_json
         ? collationFromCatalog(r.coll_json, defaultCollation)

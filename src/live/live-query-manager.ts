@@ -2642,6 +2642,40 @@ export class LiveQueryManager {
   }
 
   /**
+   * `relations` (objects the live queries' fences hold) were changed in place by
+   * `SchemaWatcher`: save them with every query built on them, for the next start to
+   * compare. Shared joins too: a later query on one takes its relation from there. Returns
+   * false on a storage failure, for the watcher to try again.
+   */
+  public saveRelations(relations: Iterable<RelationInfo>): boolean {
+    const changed = new Set(relations);
+    const save = () => {
+      for (const inst of this.byHandle.values()) {
+        if (inst.isInvalidated()) continue;
+        for (const rel of new Set(inst.getTableRelations())) {
+          if (changed.has(rel)) inst.saveRelation(rel);
+        }
+      }
+      for (const { relation, sharedHandle } of this.activeSharedJoins.values()) {
+        const saved = changed.has(relation) && this.ivmStore.getQueryState(sharedHandle);
+        if (!saved) continue;
+        this.ivmStore.saveQueryState({
+          ...saved,
+          fences: saved.fences.map((f) => ({ ...f, relation })),
+        });
+      }
+    };
+    try {
+      const saveAll = () => this.ivmStore.runInTransaction(save);
+      if (this.store.transaction) this.store.transaction(saveAll);
+      else saveAll();
+      return true;
+    } catch {
+      return false; // Replication reports storage failures.
+    }
+  }
+
+  /**
    * Invalidates the live queries built on one of `relations` (the objects `relationsInUse`
    * gave out, compared by identity) because the table no longer looks like that
    * (`SchemaWatcher`). Queries on the same table built after the change hold another
@@ -2659,6 +2693,22 @@ export class LiveQueryManager {
         inst,
         new Error(`Schema changed on referenced table "${rel.schema}.${rel.table}"`)
       );
+    }
+    // Forget the old form, or replacements would be built on it and dropped again on every
+    // check until the next write to the table describes it anew. A query that stays holds
+    // the current form: keep that one, which a replay after a crash needs as the table's
+    // form from before it (`ReplayRelationGuard`).
+    const current = new Map(this.relationsInUse().map((r) => [r.oid, r]));
+    for (const { oid, schema, table } of stale) {
+      const name = `${schema}.${table}`;
+      // The name may belong to another table by now.
+      if (this.knownRelationsByName.get(name)?.oid === oid) this.knownRelationsByName.delete(name);
+      this.knownRelations.delete(oid);
+      const keep = current.get(oid);
+      if (keep) {
+        this.knownRelations.set(oid, keep);
+        this.knownRelationsByName.set(`${keep.schema}.${keep.table}`, keep);
+      }
     }
   }
 
@@ -4559,7 +4609,10 @@ export class LiveQueryManager {
       const entry: SharedRightJoinEntry = {
         sharedHandle: desc.sharedHandle,
         tableKey: tKey,
-        relation: f.relation,
+        // The query's own object, as when both are new: `SchemaWatcher` compares and
+        // numbers the relations queries hold, and must reach this one with them.
+        relation:
+          inst.getTableRelations().find((r) => `${r.schema}.${r.table}` === tKey) ?? f.relation,
         snapshotLsn: f.snapshotLsn,
         pgSnapshot: f.pgSnapshot,
         lastAppliedLsn:
@@ -4578,6 +4631,9 @@ export class LiveQueryManager {
     }
 
     for (const entry of restoredEntries) {
+      // One object for the join and every query on it, as when they are new: the join must
+      // not be left with a copy that no query holds once the first of them is gone.
+      inst.adoptRelation(entry.tableKey, entry.relation);
       this.bindHandleToSharedJoin(inst.handle, entry);
     }
     return true;
