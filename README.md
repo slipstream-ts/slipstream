@@ -340,7 +340,7 @@ Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables 
 | `SLIPSTREAM_LIVE_MAX_QUERIES` | automatic | Memory and disk pressure govern new subscriptions. Set a positive value for an additional count cap. See [live query limits](docs/deploy-tuning.md#live-query-limits) |
 | `SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `SLIPSTREAM_SECRET` or `SLIPSTREAM_INSECURE` callers |
 | `SLIPSTREAM_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
-| `SLIPSTREAM_LIVE_MAX_EVAL_MS` | `500` | Time budget in milliseconds for one synchronous evaluation step. The evaluator checks periodically and returns 400 when over budget (`0` disables) |
+| `SLIPSTREAM_LIVE_MAX_EVAL_MS` | `500` | CPU time in milliseconds that one synchronous evaluation step may use. The evaluator checks periodically and returns 400 when over budget (`0` disables). Time spent waiting for a CPU on a busy machine does not count |
 | `SLIPSTREAM_LIVE_MAX_VALUE_BYTES` | `1048576` | Estimated size limit for one value built by a live SQL expression (`repeat`, `lpad`, `\|\|`, `string_agg`, ...) |
 | `SLIPSTREAM_LIVE_MAX_BUILT_BYTES` | `67108864` | Total estimated size of values built during one live SQL evaluation step |
 | `SLIPSTREAM_LIVE_MAX_SQL_BYTES` | `262144` | Maximum SQL statement length in UTF-8 bytes |
