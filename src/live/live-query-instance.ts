@@ -2649,11 +2649,12 @@ export class LiveQueryInstance {
         }
 
         const sameKey = newEvaluated?.key === oldKey;
-        // With one row on the key, an update in place just replaces it.
-        const identify = hasPk && seenInTx && coercedOldRow !== undefined &&
-          (!sameKey || !!txOverlay.get(oldKey!)!.others?.length ||
-            (prevEffective !== undefined &&
-              !this.matchesStatelessRow(change.oldRow!, coercedOldRow, fence, plan)));
+        // With one row on the key, an update in place just replaces it. A row that did not
+        // match is never the one held, also when this is the first change on its key: a
+        // filtered-out row can have arrived here without a trace.
+        const identify = hasPk && prevEffective !== undefined && coercedOldRow !== undefined &&
+          ((seenInTx && (!sameKey || !!txOverlay.get(oldKey!)!.others?.length)) ||
+            !this.matchesStatelessRow(change.oldRow!, coercedOldRow, fence, plan));
         if (oldKey && prevEffective !== undefined) {
           let left = true;
           if (identify) left = departRow(oldKey, change.oldRow!, coercedOldRow!);

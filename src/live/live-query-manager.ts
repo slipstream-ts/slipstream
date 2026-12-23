@@ -4744,9 +4744,22 @@ export class LiveQueryManager {
         const rawOld = change.oldRow ?? change.keyRow;
         let resolvedOld: RowData | null = null;
         let oldPassedGate = false;
+        // As in `LiveQueryInstance`: a complete old row says which row is meant, where the
+        // stored one can be another that holds the key for the moment.
+        let needsToast = false;
+        for (const col of change.unchangedToastColumns) {
+          if (
+            !change.oldRow ||
+            getOwn(change.oldRow, col) === undefined ||
+            getOwn(change.newRow, col) === undefined
+          ) {
+            needsToast = true;
+            break;
+          }
+        }
 
         if (rawOld) {
-          if (change.oldRow && change.unchangedToastColumns.size === 0) {
+          if (change.oldRow && !needsToast) {
             resolvedOld = getCoercedOldRow(change, entry.relation, cCache)!;
             oldPassedGate = !entry.rowGate || entry.rowGate(resolvedOld);
           } else {
@@ -4758,7 +4771,7 @@ export class LiveQueryManager {
         }
 
         let coercedNew: RowData;
-        if (change.unchangedToastColumns.size > 0 && resolvedOld) {
+        if (needsToast && resolvedOld) {
           const mergedRawNew: RowData = { ...change.newRow };
           for (const toastCol of change.unchangedToastColumns) {
             if (getOwn(mergedRawNew, toastCol) === undefined) {

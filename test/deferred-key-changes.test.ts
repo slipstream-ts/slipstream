@@ -96,7 +96,7 @@ const FILTERS: Array<{ where?: string; keep: (r: Row) => boolean }> = [
 ];
 
 /** Applies the transactions to shapes with every filter and replica mode, checking each. */
-async function check(start: Row[], transactions: Array<(t: Table) => void>): Promise<void> {
+async function check(start: Row[], transactions: Array<(t: Table) => void>, toast = false): Promise<void> {
   const table = new Table(start);
   const provider: SnapshotProvider = {
     async queryTableSnapshot(def) {
@@ -123,6 +123,12 @@ async function check(start: Row[], transactions: Array<(t: Table) => void>): Pro
       table.changes = [];
       run(table);
       assert.ok(table.hasUniqueKeys(), "the transaction would not commit");
+      // As if `g` were too wide to be sent again when it did not change.
+      if (toast) {
+        for (const c of table.changes) {
+          if (c.kind === "update" && c.oldRow!.g === c.newRow.g) c.unchangedToastColumns = new Set(["g"]);
+        }
+      }
       const tx: CommittedTransaction = {
         xid: Number(lsn), lsn: lsn++, commitTimestampUs: lsn, changes: table.changes,
       };
@@ -180,6 +186,26 @@ describe("overlapping primary key changes in one transaction", () => {
       },
     ]));
 
+  it("does not mistake a filtered-out row that arrives first for the row already there", async () => {
+    const hidden = (r: Row) => r.g === "b";
+    for (const toast of [false, true]) {
+      const start = [row(1, "a", 1), row(5, "b", 5)];
+      const moves: Array<(t: Table) => void> = [
+        // Arrives on key 1 unseen, then leaves it as a matching row.
+        (t) => { t.insert(row(1, "b", 2)); t.update((r) => hidden(r) && r.v === "2", () => ({ id: "3", g: "a" })); },
+        // Arrives unseen, starts to match, and stays when the first row leaves.
+        (t) => {
+          t.insert(row(1, "b", 9));
+          t.update((r) => r.v === "9", () => ({ g: "a" }));
+          t.delete((r) => r.id === "1" && r.v === "1");
+        },
+        // Arrives and leaves without ever matching.
+        (t) => { t.update((r) => r.v === "5", () => ({ id: "1" })); t.update((r) => r.v === "5", () => ({ id: "6" })); },
+      ];
+      await check(start, moves, toast);
+    }
+  });
+
   it("matches the table after random transactions", async () => {
     let seed = 20261222;
     const random = (n: number) => {
@@ -192,13 +218,16 @@ describe("overlapping primary key changes in one transaction", () => {
       const transactions: Array<(t: Table) => void> = [];
       while (transactions.length < 8) {
         const steps = Array.from({ length: 1 + random(5) }, () => {
-          const [kind, a, b, v, g] = [random(7), 1 + random(6), 1 + random(6), random(5), "ab"[random(2)]!];
+          const [kind, a, b, v, g] = [random(9), 1 + random(6), 1 + random(6), random(5), "ab"[random(2)]!];
           return (t: Table) => {
             if (kind === 0) t.update(all, plus(a > 3 ? 1 : -1));
             else if (kind === 1) t.update((r) => Number(r.id) <= a, plus(1));
             else if (kind === 2) t.update((r) => r.id === String(a) || r.id === String(b), (r) => ({ id: r.id === String(a) ? String(b) : String(a) }));
             else if (kind === 3) t.update(id(a), () => ({ v: String(v), g }));
             else if (kind === 4) t.delete(id(a));
+            // One of the rows on a key, whichever came first.
+            else if (kind === 5) { const one = t.rows[a % t.rows.length]; t.update((r) => r === one, () => ({ id: String(b), g, v: String(v) })); }
+            else if (kind === 6) { const one = t.rows[a % t.rows.length]; t.delete((r) => r === one); }
             else t.insert(row(a, g, v));
           };
         });
@@ -207,7 +236,7 @@ describe("overlapping primary key changes in one transaction", () => {
         if (model.hasUniqueKeys()) transactions.push((t) => steps.forEach((step) => step(t)));
         else model.rows = before;
       }
-      await check(start, transactions);
+      await check(start, transactions, round % 2 === 1);
     }
   });
 });
@@ -216,6 +245,8 @@ describe("overlapping primary key changes in queries that keep state", () => {
   const other: RelationInfo = { ...rel, oid: 9702, table: "other" };
   const queries: Record<string, string> = {
     join: "SELECT items.id AS id, items.v AS v, other.v AS ov FROM items JOIN other ON items.id = other.id",
+    // The right side of a join is stored once for all queries that join it alike.
+    "join, on the right": "SELECT items.id AS id, items.v AS v, other.v AS ov FROM other JOIN items ON items.id = other.id",
     aggregate: "SELECT g, COUNT(*) AS c, SUM(v) AS s, MAX(id) AS m FROM items GROUP BY g",
     "order by limit": "SELECT id, v FROM items ORDER BY id LIMIT 3",
     distinct: "SELECT DISTINCT g FROM items",
