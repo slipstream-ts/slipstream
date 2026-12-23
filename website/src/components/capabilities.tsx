@@ -7,7 +7,7 @@ const CAPABILITIES = [
   {
     code: "02",
     title: "Built-In Auth & Row Policies",
-    body: "Verify Clerk, JWT, or Better Auth tokens inside electric.auth.ts with fail-closed per-table row filters and allowed columns. No extra API proxy required.",
+    body: "Verify Clerk, JWT, or Better Auth tokens inside slipstream.config.ts with fail-closed per-table row filters and allowed columns. No extra API proxy required.",
   },
   {
     code: "03",
@@ -27,7 +27,7 @@ const CAPABILITIES = [
   {
     code: "06",
     title: "Single-Process Isolation",
-    body: "Runs as one tiny Node 24+ or Bun process with zero external npm dependencies. Per-shape fault boundaries keep replication up even if one shape resets.",
+    body: "Slipstream runs in a single Node.js 24+ or Bun process. If one shape resets, replication continues for the others.",
   },
 ] as const;
 

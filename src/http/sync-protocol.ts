@@ -29,6 +29,8 @@ import {
 import type { ControlMessage, ShapeLogMessage, PostgresSnapshotWire } from "../types.ts";
 import {
   baseCorsHeaders,
+  type CorsConfig,
+  JSON_BATCH_HEADER,
   buildShapeResponseHeadersRecord,
   computeNextLiveCursor,
   SHAPE_HANDLE_HEADER,
@@ -67,34 +69,84 @@ export function rawJsonArrayExceedsChars(
   return false;
 }
 
+// A single JSON document. Only the whitespace between complete groups
+// changes. Never split a row or rely on HTTP chunk boundaries.
+function* jsonBatches(
+  first: string,
+  next: () => string,
+  prefix: string,
+  suffix: string
+): Generator<string, void, undefined> {
+  yield prefix + "\n" + first;
+  first = "";
+  for (let batch = next(); batch; batch = next()) yield "\n," + batch;
+  yield "\n" + suffix;
+}
+
 export function* yieldRawJsonArraySlices(
   rawItems: readonly string[],
   trailingJson: string | null,
   targetSliceChars = STREAMING_JSON_SLICE_TARGET_CHARS
 ): Generator<string, void, undefined> {
   const len = rawItems.length;
-  if (len === 0) {
-    yield trailingJson ? `[${trailingJson}]` : "[]";
+  if (!len) {
+    yield trailingJson ? `[\n${trailingJson}\n]` : "[]";
     return;
   }
   let offset = 0;
-  while (offset < len) {
-    let sliceChars = rawItems[offset]!.length;
-    let end = offset + 1;
-    while (end < len && sliceChars < targetSliceChars) {
-      sliceChars += 1 + rawItems[end]!.length;
-      end++;
+  const next = () => {
+    if (offset === len) return "";
+    const start = offset++;
+    let size = rawItems[start]!.length;
+    while (offset < len && size < targetSliceChars) size += 1 + rawItems[offset++]!.length;
+    const text = start + 1 === offset ? rawItems[start]! : rawItems.slice(start, offset).join(",");
+    return offset === len && trailingJson ? text + "," + trailingJson : text;
+  };
+  yield* jsonBatches(next(), next, "[", "]");
+}
+
+// Both shape subsets and direct SQL snapshots have metadata followed by a
+// row array. Keep a single batch on the normal buffered compression path.
+export function snapshotPlan(
+  headers: Record<string, string>,
+  fields: Record<string, unknown>,
+  key: "rows" | "data",
+  rows: unknown[]
+): SyncResponsePlan {
+  const prefix = JSON.stringify(fields).slice(0, -1) + ',"' + key + '":[';
+  let index = 0;
+  function next() {
+    let text = "";
+    while (index < rows.length && text.length < STREAMING_JSON_SLICE_TARGET_CHARS) {
+      text += (text ? "," : "") + JSON.stringify(rows[index++]);
     }
-    const prefix = offset === 0 ? "[" : ",";
-    const isLast = end >= len;
-    const suffix = isLast ? (trailingJson ? `,${trailingJson}]` : "]") : "";
-    const body =
-      end === offset + 1
-        ? rawItems[offset]!
-        : rawItems.slice(offset, end).join(",");
-    yield prefix + body + suffix;
-    offset = end;
+    return text;
   }
+  const first = next();
+  if (index === rows.length && first.length < STREAMING_JSON_SLICE_TARGET_CHARS) {
+    return { status: 200, headers, body: { kind: "text", text: prefix + first + "]}" } };
+  }
+  // Direct SQL rows stream as ordinary JSON. Only sync clients decode lines-v1.
+  if (key === "data") headers[JSON_BATCH_HEADER] = "lines-v1";
+  return {
+    status: 200,
+    headers,
+    body: { kind: "json-slices", slices: jsonBatches(first, next, prefix, "]}") },
+  };
+}
+
+// Select framing once for both Web and native HTTP. Keep small raw pages
+// eligible for sharing across followers and their gzip cache.
+export function prepareJsonBody(
+  body: Extract<SyncResponseBody, { kind: "json-slices" | "raw-json-array" }>,
+  headers: Record<string, string>
+) {
+  if (body.kind === "raw-json-array") {
+    if (!rawJsonArrayExceedsChars(body.rawItems, body.trailingJson)) return body;
+    headers[JSON_BATCH_HEADER] = "lines-v1";
+    body = { kind: "json-slices", slices: yieldRawJsonArraySlices(body.rawItems, body.trailingJson) };
+  }
+  return body;
 }
 
 type SendEvents = (
@@ -105,6 +157,7 @@ type SendEvents = (
 export type SyncResponseBody =
   | { kind: "empty" }
   | { kind: "text"; text: string }
+  | { kind: "json-slices"; slices: Generator<string, void, undefined> }
   | { kind: "raw-json-array"; rawItems: string[]; trailingJson: string | null }
   | { kind: "sse"; signal: AbortSignal; send: SendEvents }
   | { kind: "web-response"; response: Response };
@@ -147,35 +200,28 @@ export function constantTimeSecretEqual(a: string | null, b: string): boolean {
   return timingSafeEqual(da, db);
 }
 
-export function checkSecretAuth(
+/** Header-only credentials cannot authorize a shared cache entry keyed by URL (#73). */
+export function secretAuthSource(
   url: URL,
   authHeader: string | null,
   secret?: string
-): boolean {
-  if (!secret) return false;
-  const qSecret = url.searchParams.get("secret");
-  const bearer = authHeader?.startsWith("Bearer ")
-    ? authHeader.slice(7).trim()
-    : null;
-  return (
-    constantTimeSecretEqual(qSecret, secret) ||
-    constantTimeSecretEqual(bearer, secret)
-  );
+): "url" | "header" | null {
+  if (!secret) return null;
+  if (constantTimeSecretEqual(url.searchParams.get("secret"), secret)) return "url";
+  if (authHeader?.startsWith("Bearer ") && constantTimeSecretEqual(authHeader.slice(7).trim(), secret)) {
+    return "header";
+  }
+  return null;
 }
 
 export function applyCorsToResponse(
   response: Response,
   requestOrigin: string | null,
-  allowedCorsOrigins: readonly string[] | undefined,
+  policy: CorsConfig | undefined,
   varyAuth = false
 ): Response {
   const headers = new Headers();
-  const cors = allowedCorsOrigins
-    ? baseCorsHeaders(requestOrigin, allowedCorsOrigins)
-    : !response.headers.has("access-control-allow-origin")
-      ? baseCorsHeaders()
-      : null;
-
+  const cors = baseCorsHeaders(requestOrigin, policy);
   response.headers.forEach((value, key) => {
     if (key.toLowerCase() === "set-cookie") return;
     headers.set(key, value);
@@ -183,18 +229,12 @@ export function applyCorsToResponse(
   for (const cookie of response.headers.getSetCookie()) {
     headers.append("set-cookie", cookie);
   }
-  if (cors) {
-    if (allowedCorsOrigins) {
-      headers.delete("access-control-allow-origin");
-      headers.delete("access-control-allow-credentials");
-    }
-    for (const [k, v] of Object.entries(cors)) {
-      if (k === "vary") {
-        appendHeaderToken(headers, "vary", v);
-      } else {
-        headers.set(k, v);
-      }
-    }
+  // Apply the server policy even when a hook supplied its own CORS headers.
+  headers.delete("access-control-allow-origin");
+  headers.delete("access-control-allow-credentials");
+  for (const [key, value] of Object.entries(cors)) {
+    if (key === "vary") appendHeaderToken(headers, key, value);
+    else headers.set(key, value);
   }
   if (varyAuth) {
     appendHeaderToken(headers, "vary", "Authorization");
@@ -209,7 +249,7 @@ export function applyCorsToResponse(
 export function applyCorsToPlan(
   plan: SyncResponsePlan,
   requestOrigin: string | null,
-  allowedCorsOrigins: readonly string[] | undefined
+  policy: CorsConfig | undefined
 ): SyncResponsePlan {
   if (plan.body.kind === "web-response") {
     return {
@@ -220,20 +260,20 @@ export function applyCorsToPlan(
         response: applyCorsToResponse(
           plan.body.response,
           requestOrigin,
-          allowedCorsOrigins
+          policy
         ),
       },
     };
   }
-  if (!allowedCorsOrigins) return plan;
-  const cors = baseCorsHeaders(requestOrigin, allowedCorsOrigins);
   delete plan.headers["access-control-allow-origin"];
   delete plan.headers["access-control-allow-credentials"];
+  if (!policy?.origins?.length) return plan;
+  const cors = baseCorsHeaders(requestOrigin, policy);
   for (const [k, v] of Object.entries(cors)) {
     if (k === "vary") {
       plan.headers["vary"] = mergeHeaderToken(plan.headers["vary"], v);
     } else {
-      plan.headers[k] = v;
+      plan.headers[k] ??= v;
     }
   }
   return plan;
@@ -370,13 +410,36 @@ export function isValueTooLargeError(err: unknown): boolean {
 export const VALUE_TOO_LARGE_MESSAGE =
   "holds a value or a row too large for this server to read (the text form of one row has to stay under about 512 MB)";
 
+/** The SQLSTATE of a Postgres error, also after crossing the snapshot worker as a plain `Error`. */
+function sqlStateOf(err: Error): string | undefined {
+  return err instanceof PostgresQueryError
+    ? err.code
+    : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
+}
+
+/**
+ * SQLSTATE classes that mean the statement, or a value it reads, cannot be answered as
+ * written, so sending it again fails the same way (#313):
+ * `22` data exception (a value Postgres cannot read for the type: an empty uuid, a date that
+ * does not exist, an enum label that is not declared, an invalid regular expression 2201B,
+ * a cast of a row's text that holds something else), `21` cardinality (a scalar subquery
+ * that returns two rows), `42` syntax error or access rule violation, `54` program limit
+ * exceeded, `0A` feature not supported. They are the request's or the data's fault, never
+ * the server's: answered with 400, which clients take as final, as `/v1/shape` does.
+ */
+const REQUEST_FAULT_SQLSTATE = /^(?:0A|21|22|42|54)[0-9A-Z]{3}$/;
+
+/** The SQLSTATE when `err` is a Postgres error that the request or its data caused, else undefined. */
+export function requestFaultSqlState(err: unknown): string | undefined {
+  if (!(err instanceof Error)) return undefined;
+  const sqlState = sqlStateOf(err);
+  return sqlState && REQUEST_FAULT_SQLSTATE.test(sqlState) ? sqlState : undefined;
+}
+
 export function isTransientDatabaseError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err instanceof PostgresConnectionError) return true;
-  const sqlState =
-    err instanceof PostgresQueryError
-      ? err.code
-      : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
+  const sqlState = sqlStateOf(err);
   // The wire wrapper can mistake the five-letter socket errno EPIPE for a SQLSTATE.
   if (sqlState) return sqlState === "EPIPE" || TRANSIENT_SQLSTATE.test(sqlState);
   if (CONNECTION_ERROR_MESSAGE.test(err.message)) return true;
@@ -541,9 +604,9 @@ export function syncPlanToWebResponse(plan: SyncResponsePlan): Response {
     }, { highWaterMark: 4 });
     return new Response(stream, { status: plan.status, headers: plan.headers });
   }
-  const { rawItems, trailingJson } = body;
-  if (rawJsonArrayExceedsChars(rawItems, trailingJson)) {
-    const slices = yieldRawJsonArraySlices(rawItems, trailingJson);
+  const jsonBody = prepareJsonBody(body, plan.headers);
+  if (jsonBody.kind === "json-slices") {
+    const { slices } = jsonBody;
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
         const slice = slices.next();
@@ -556,6 +619,7 @@ export function syncPlanToWebResponse(plan: SyncResponsePlan): Response {
     });
     return new Response(stream, { status: plan.status, headers: plan.headers });
   }
+  const { rawItems, trailingJson } = jsonBody;
   let json: string;
   if (rawItems.length === 0) {
     json = trailingJson ? `[${trailingJson}]` : "[]";
@@ -751,6 +815,40 @@ export async function serveLiveLongPollPlan(opts: {
   };
 }
 
+// Adjacent followers usually read the same SQLite page. Match the actual
+// immutable strings, since a handle and offset alone can survive compaction.
+// One weak entry across streams, with no references to a request or socket.
+let previousHandle: string | undefined;
+let previousCursor: string | undefined;
+let lastSseFrame: WeakRef<{
+  items: string[];
+  offset: string | undefined;
+  lsn: string | undefined;
+  frame: string;
+}> | undefined;
+
+function sseFrame(handle: string, cursor: string, items: string[], offset?: string, lsn?: string): string {
+  // Only start caching on the second read of a page. Single readers and
+  // independent streams should pay neither a WeakRef nor an array copy.
+  const shared = previousHandle === handle && previousCursor === cursor;
+  previousHandle = handle.length <= 256 ? handle : undefined;
+  previousCursor = cursor.length <= 64 ? cursor : undefined;
+  const prev = shared ? lastSseFrame?.deref() : undefined;
+  if (prev && prev.offset === offset && prev.lsn === lsn &&
+      prev.items.length === items.length && items.every((item, i) => item === prev.items[i])) {
+    return prev.frame;
+  }
+  let frame = items.length ? `data: ${items.join("\n\ndata: ")}\n\n` : "";
+  if (lsn !== undefined) {
+    const msg = { headers: { control: "up-to-date", global_last_seen_lsn: lsn }, offset };
+    frame += `data: ${JSON.stringify(msg)}\n\n`;
+  }
+  if (shared && frame.length <= 65536) {
+    lastSseFrame = new WeakRef({ items: items.slice(), offset, lsn, frame });
+  }
+  return frame;
+}
+
 export function serveLiveSsePlan(opts: {
   source: SyncStreamSource;
   signal: AbortSignal;
@@ -762,7 +860,6 @@ export function serveLiveSsePlan(opts: {
   isDraining: () => boolean;
   sendCacheHeaders: boolean;
   includeOffsetInUpToDate?: boolean;
-  bumpOpOffsetLsn?: boolean;
   contentType?: string;
   accelBufferingNo?: boolean;
 }): SyncResponsePlan {
@@ -777,14 +874,12 @@ export function serveLiveSsePlan(opts: {
     isDraining,
     sendCacheHeaders,
     includeOffsetInUpToDate = true,
-    bumpOpOffsetLsn = true,
     contentType = "text/event-stream",
     accelBufferingNo = false,
   } = opts;
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
     const rawGlobalStr = source.getGlobalLastSeenLsnString();
-    if (!bumpOpOffsetLsn) return rawGlobalStr;
     const parsed = parseConcreteOffset(offsetStr);
     const rawGlobal = BigInt(rawGlobalStr);
     if (!parsed) return rawGlobal.toString(10);
@@ -803,17 +898,6 @@ export function serveLiveSsePlan(opts: {
     const readStep = Math.max(1, Math.min(limit, 256));
     let cursorOffset = afterOffset;
     const mustRefetch = () => write('data: {"headers":{"control":"must-refetch"}}\n\n');
-    const upToDateFrame = () => {
-      const msg: ShapeLogMessage = {
-        headers: {
-          control: "up-to-date",
-          global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
-        },
-        ...(includeOffsetInUpToDate ? { offset: cursorOffset as ShapeLogOffset } : {}),
-      };
-      return `data: ${JSON.stringify(msg)}\n\n`;
-    };
-
     // The transport waits for socket drain or Web consumer demand before
     // acknowledging a frame. Never fetch another chunk while a write stalls.
     const flushPending = async (final: boolean): Promise<boolean> => {
@@ -829,12 +913,14 @@ export function serveLiveSsePlan(opts: {
           return false;
         }
         const items = batch.rawJsonItems;
-        if (!items.length) return final ? write(upToDateFrame()) : true;
-        cursorOffset = batch.nextOffset;
-        const data = `data: ${items.join("\n\ndata: ")}\n\n`;
-        // Keep separate SSE events and send the final marker with the last page.
-        if (!batch.hasMore) return write(data + upToDateFrame());
-        if (!(await write(data))) return false;
+        if (!items.length && !final) return true;
+        const from = cursorOffset;
+        if (items.length) cursorOffset = batch.nextOffset;
+        if (!items.length || !batch.hasMore) {
+          return write(sseFrame(source.handle, from, items, includeOffsetInUpToDate ? cursorOffset : undefined,
+            computeSseUpToDateLsn(cursorOffset)));
+        }
+        if (!(await write(sseFrame(source.handle, from, items)))) return false;
         if (connection.aborted) return false;
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
@@ -999,7 +1085,6 @@ export async function serveSyncStreamPlan(opts: {
   includeEtagOnLongPoll?: boolean;
   exposeEtagInCors?: boolean;
   includeOffsetInSseUpToDate?: boolean;
-  bumpSseOpOffsetLsn?: boolean;
   sseContentType?: string;
   sseAccelBufferingNo?: boolean;
 }): Promise<SyncResponsePlan | null> {
@@ -1025,7 +1110,6 @@ export async function serveSyncStreamPlan(opts: {
       isDraining: opts.isDraining,
       sendCacheHeaders: opts.sendCacheHeaders,
       includeOffsetInUpToDate: opts.includeOffsetInSseUpToDate,
-      bumpOpOffsetLsn: opts.bumpSseOpOffsetLsn,
       contentType: opts.sseContentType,
       accelBufferingNo: opts.sseAccelBufferingNo,
     });

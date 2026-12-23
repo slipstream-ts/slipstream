@@ -26,7 +26,7 @@ const wave = positive(values.wave);
 const cap = positive(values.cap);
 const interval = positive(values.interval);
 assert(wave < cap, "Leave room for the persistent follower");
-delete process.env.ELECTRIC_PORT; // Let spawnServer select its private port.
+delete process.env.SLIPSTREAM_PORT; // Let spawnServer select its private port.
 const dir = mkdtempSync(path.join(tmpdir(), "ets-churn-"));
 const table = "churn_" + process.pid + "_" + Date.now().toString(36);
 const opts = {
@@ -34,9 +34,9 @@ const opts = {
   publicationName: table, keepStateOnStop: true,
 };
 const env = {
-  ELECTRIC_LIVE_MAX_QUERIES: String(cap),
-  ELECTRIC_LIVE_QUERY_GRACE_MS: process.env.ELECTRIC_LIVE_QUERY_GRACE_MS ?? "5000",
-  ELECTRIC_DRAIN_TIMEOUT_MS: "1000",
+  SLIPSTREAM_LIVE_MAX_QUERIES: String(cap),
+  SLIPSTREAM_LIVE_QUERY_GRACE_MS: process.env.SLIPSTREAM_LIVE_QUERY_GRACE_MS ?? "5000",
+  SLIPSTREAM_DRAIN_TIMEOUT_MS: "1000",
 
 };
 let server: BenchServer | undefined;

@@ -1,7 +1,7 @@
-# Fly.io Always-On Single-Replica Configuration for electric-ts
+# Fly.io Always-On Single-Replica Configuration for slipstream-ts
 # Deploy with: npm run deploy -- fly   (or: fly launch --copy-config && fly deploy)
 
-app = "electric-ts"
+app = "slipstream-ts"
 primary_region = "iad"
 kill_signal = "SIGTERM"
 kill_timeout = "25s"
@@ -12,11 +12,11 @@ kill_timeout = "25s"
 [env]
   HOST = "0.0.0.0"
   PORT = "3000"
-  ELECTRIC_STORAGE_DIR = "/data"
+  SLIPSTREAM_STORAGE_DIR = "/data"
 
 # Persistent NVMe volume for SQLite shape logs (/data/shapes.sqlite)
 [[mounts]]
-  source = "electric_data"
+  source = "slipstream_data"
   destination = "/data"
   initial_size = "3gb"
 
@@ -35,7 +35,7 @@ kill_timeout = "25s"
     method = "GET"
     path = "/v1/health"
 
-# Sizing: electric-ts uses ~105 MB idle RSS (~200-350 MB under heavy snapshot load)
+# Sizing: slipstream-ts uses ~105 MB idle RSS (~200-350 MB under heavy snapshot load)
 [[vm]]
   size = "shared-cpu-1x"
   memory = "512mb"

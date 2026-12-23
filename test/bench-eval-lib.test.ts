@@ -10,7 +10,7 @@ import {
 import { capacitySteps, evidenceFailures } from "../bench/capacity.ts";
 import type { LoadReport } from "../bench/load.ts";
 import { runCdnCollapseEval } from "../bench/edge-evals.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
 
 const itemsRel: RelationInfo = {
@@ -42,6 +42,15 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
     assert.equal(res.completed, res.scheduled);
     assert.equal(res.errors, 0);
     assert.ok(res.taskLatency.max >= 100, `expected max latency >= 100ms, got ${res.taskLatency.max}`);
+  });
+
+  it("keeps progress latency separate from the full-run reservoir", () => {
+    const lt = new LatencyTracker(2, 3);
+    for (const ms of [1000, 900, 800, 700, 1, 2, 3]) lt.record(ms);
+    assert.equal(lt.recentPercentile(99), 3);
+    assert.equal(lt.recentPercentile(50), 2);
+    assert.equal(lt.summarize().max, 1000);
+    assert.equal(lt.summarize().samples, 7);
   });
 
   it("computes exact latency percentiles, linear slopes, and SLO saturation failures", () => {
@@ -128,7 +137,7 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
   });
 
   it("BenchFollower syncs live mutations across h1 long-poll and sse and forwards electric-cursor", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       livePollTimeoutMs: 400,
@@ -200,7 +209,7 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
   });
 
   it("runCdnCollapseEval achieves >85% cache collapse on clean shared shapes and detects Authorization header bypass", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       cacheMaxAge: 60,

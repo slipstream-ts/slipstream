@@ -1,7 +1,7 @@
 /**
  * Fault injection: Postgres connections drop while WAL is flowing.
  *
- * electric-ts connects to Postgres through a chaos proxy. While a writer commits random
+ * slipstream-ts connects to Postgres through a chaos proxy. While a writer commits random
  * transactions, we repeatedly (a) reset every proxied TCP connection, (b) refuse new
  * connections for a while (Postgres "down"), and (c) terminate the walsender from the Postgres
  * side. Afterwards every live shape follower must converge to exactly what Postgres holds, with
@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../../src/http/server.ts";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "../live-pg.ts";
 import {
@@ -37,7 +37,7 @@ describe("fault: Postgres connection drops during replication", { skip: !pgOk },
   const pub = `fault_pub_${tag}`;
   let admin: PostgresWireClient;
   let proxy: ChaosProxy;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
 
   before(async () => {
     admin = await pgConnect(LIVE_PG_URL);
@@ -47,7 +47,7 @@ describe("fault: Postgres connection drops during replication", { skip: !pgOk },
     );
     proxy = ChaosProxy.forUrl(LIVE_PG_URL);
     await proxy.start();
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: proxy.wrapUrl(LIVE_PG_URL),

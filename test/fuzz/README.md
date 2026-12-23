@@ -30,7 +30,7 @@ are the date/time, interval, uuid, enum and bytea ones (constants written as `'2
 The differential suite prepares each clause the way shape creation does: type checks first
 (`typeProblems`, a 400), then `resolveWhereConstants`, which asks Postgres for the canonical
 text of every constant compared with a date/time, interval, uuid, enum, bytea or jsonb value. A
-clause Postgres runs but electric-ts refuses is a failure unless its reason is listed in
+clause Postgres runs but slipstream-ts refuses is a failure unless its reason is listed in
 `KNOWN_UNSUPPORTED` (today: `@>`, `<@`, `&&` on `interval[]`). The offline suites can't ask
 Postgres, so they skip clauses with a constant only Postgres can read.
 

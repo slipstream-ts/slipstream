@@ -1,5 +1,6 @@
 /** Keep stateless and incremental queries on the same row keys and wire values. */
 import { JSON_NULL } from "../pg/oids.ts";
+import { setOwn } from "../own-keys.ts";
 import { canonicalValueKey, SqlRowTuple, SqlTimestamp, type TupleValues } from "./sql-evaluator.ts";
 
 /** Deterministic 64-bit FNV-1a hex for stable live row keys. */
@@ -51,7 +52,7 @@ export function normalizeOutputValue(
     for (const [k, v] of Object.entries(rec)) {
       const norm = normalizeOutputValue(v, false, false);
       if (norm !== v) mutated = true;
-      out[k] = norm;
+      setOwn(out, k, norm);
     }
     return mutated ? out : val;
   }

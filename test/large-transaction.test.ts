@@ -15,9 +15,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
-  startElectricServer,
-  type ElectricServerConfig,
-  type RunningElectricServer,
+  startServer,
+  type SlipstreamServerConfig,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -99,7 +99,7 @@ describe("one very large transaction, against Postgres", { skip: !pgAvailable },
   const tag = `${Date.now().toString(36)}${process.pid.toString(36)}`;
   let admin: PostgresWireClient;
   let dir: string;
-  const servers: RunningElectricServer[] = [];
+  const servers: RunningSlipstreamServer[] = [];
   const errorLines: string[] = [];
   const realConsoleError = console.error;
 
@@ -120,8 +120,8 @@ describe("one very large transaction, against Postgres", { skip: !pgAvailable },
     rmSync(dir, { recursive: true, force: true });
   });
 
-  async function start(name: string, extra: Partial<ElectricServerConfig>): Promise<RunningElectricServer> {
-    const server = await startElectricServer({
+  async function start(name: string, extra: Partial<SlipstreamServerConfig>): Promise<RunningSlipstreamServer> {
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
@@ -135,7 +135,7 @@ describe("one very large transaction, against Postgres", { skip: !pgAvailable },
     return server;
   }
 
-  async function stop(server: RunningElectricServer): Promise<void> {
+  async function stop(server: RunningSlipstreamServer): Promise<void> {
     await server.stop();
     servers.splice(servers.indexOf(server), 1);
   }
