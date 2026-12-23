@@ -2121,12 +2121,17 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
     // As the `^` operator: double precision unless a numeric meets a numeric or an integer.
     const base = arg(0);
     const exponent = arg(1);
+    // Two quoted values are read as double precision.
+    if (base === "unknown" && exponent === "unknown") return "float8";
     return base !== undefined && exponent !== undefined ? staticArithmeticType("^", base, exponent) : undefined;
   }
   if (FLOAT_RESULT_FUNCTIONS.has(name)) {
     // sqrt(numeric), ln(numeric) ... stay numeric, and log(b, x) exists for numeric only.
     if (name === "log" && args.length === 2) return "numeric";
-    return args.every((_, i) => arg(i) !== undefined && arg(i) !== "numeric") ? "float8" : undefined;
+    const only = arg(0);
+    if (args.length !== 1 || only === undefined) return undefined;
+    if (only === "numeric") return "numeric";
+    return only === "unknown" || isNumberStaticType(only) ? "float8" : undefined;
   }
   const first = arg(0);
   switch (name) {
@@ -2163,6 +2168,16 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
       if (!first || !second || !fits(first) || !fits(second)) return undefined;
       return staticArithmeticType("%", first, second);
     }
+    case "date_trunc": {
+      // date_trunc(field, value): a timestamp stays one, and a date is converted to a
+      // timestamp with time zone first. (Of an interval it is refused when evaluated.)
+      const value = args.length === 2 ? arg(1) : undefined;
+      if (value === "timestamp") return "timestamp";
+      return value === "timestamptz" || value === "date" ? "timestamptz" : undefined;
+    }
+    case "age":
+      // An interval, which added to a timestamp gives a timestamp.
+      return args.length === 2 ? "other" : undefined;
     case "sum":
       if (first === "int2" || first === "int4") return "int8";
       if (first === "int8" || first === "numeric") return "numeric";
@@ -2573,6 +2588,8 @@ function staticArrayElementType(node: Node, layout: RowLayout): StaticType | und
       if (common === "unknown") common = type;
       else if (isNumberStaticType(type) && isNumberStaticType(common)) {
         if (NUMBER_TYPE_RANK[type]! > NUMBER_TYPE_RANK[common]!) common = type;
+      } else if (isTemporalStaticType(type) && isTemporalStaticType(common)) {
+        if (TEMPORAL_TYPE_RANK[type]! > TEMPORAL_TYPE_RANK[common]!) common = type;
       } else return undefined;
     }
     return common;
@@ -2789,25 +2806,42 @@ function concatArrayOperands(
   }
   // The numbers of a jsonb value are not SQL numbers of one type.
   if (lJson || rJson) return out;
+  // Numbers widen among numbers, and a date beside a timestamp becomes one.
   let common: StaticType = "unknown";
   const take = (t: StaticType): boolean => {
-    if (!isNumberStaticType(t)) return false;
-    if (common === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[common]!) common = t;
+    const rank = isNumberStaticType(t) ? NUMBER_TYPE_RANK : isTemporalStaticType(t) ? TEMPORAL_TYPE_RANK : undefined;
+    if (rank === undefined) return false;
+    if (common === "unknown") common = t;
+    else if (rank[common] === undefined) return false;
+    else if (rank[t]! > rank[common]!) common = t;
     return true;
   };
+  const sideNames: string[] = [];
   for (const [val, node] of [[l, lNode], [r, rNode]] as Array<[unknown, Node | undefined]>) {
     const declared = !node
       ? undefined
       : Array.isArray(val) ? staticArrayElementType(node, layout) : staticTypeOf(node, layout);
     if (declared !== undefined && declared !== "unknown") {
-      if (!take(declared)) return out;
+      const name = PG_ELEMENT_TYPE_NAMES[declared];
+      if (name !== undefined) sideNames.push(Array.isArray(val) ? `${name}[]` : name);
+      if (!take(declared)) {
+        // A number beside a date or a timestamp: Postgres has no such `||`.
+        if (sideNames.length === 2) {
+          throw new LiveSqlValidationError(`operator does not exist: ${sideNames[0]} || ${sideNames[1]}`);
+        }
+        return out;
+      }
       continue;
     }
     for (const el of Array.isArray(val) ? val.flat(Infinity) : [val]) {
       if (el === null || el === undefined) continue;
+      if (el instanceof SqlTimestamp) {
+        if (!take(el.kind)) return out;
+        continue;
+      }
       // A plain number with a fraction is a number of a JSON document or a parameter.
       if (!isSqlNumber(el) || (typeof el === "number" && !Number.isInteger(el))) return out;
-      take(runtimeStaticType(el));
+      if (!take(runtimeStaticType(el))) return out;
     }
   }
   if (common === "unknown") return out;
@@ -3411,7 +3445,9 @@ function evalAExpr(
       return nullNode && isSqlArrayExpr(nullNode, ctx.layout) ? [lNull ? r : l] : null;
     }
     const kind = nullNode ? nullConcatOperandKind(nullNode, ctx.layout) : undefined;
-    if (kind === "array") return lNull ? r : l;
+    // A NULL array adds no element, and its type still counts: `ARRAY[1] || NULL::numeric[]`
+    // is a numeric array.
+    if (kind === "array") return concatArrayOperands(lNull ? [] : l, rNull ? [] : r, expr.lexpr, expr.rexpr, ctx.layout);
     if (kind === "element") {
       chargeConcatenation(l, r);
       return concatArrayOperands(lNull ? null : l, rNull ? null : r, expr.lexpr, expr.rexpr, ctx.layout);
@@ -3767,8 +3803,20 @@ function intervalOrBoolTypeOf(node: Node | undefined, layout: RowLayout, depth =
     // The sum or the difference of two intervals, and a negated one.
     if (op === "+" || op === "-") {
       const r = intervalOrBoolTypeOf(expr.rexpr, layout, depth + 1);
-      if (r !== "interval") return undefined;
-      return !expr.lexpr || intervalOrBoolTypeOf(expr.lexpr, layout, depth + 1) === "interval" ? "interval" : undefined;
+      if (r === "interval") {
+        return !expr.lexpr || intervalOrBoolTypeOf(expr.lexpr, layout, depth + 1) === "interval" ? "interval" : undefined;
+      }
+      // The difference of two timestamps, or of a timestamp and a date (two dates: a number of days).
+      if (op !== "-" || !expr.lexpr || !expr.rexpr) return undefined;
+      const lt = staticTypeOf(expr.lexpr, layout);
+      const rt = staticTypeOf(expr.rexpr, layout);
+      return isTemporalStaticType(lt) && isTemporalStaticType(rt) && !(lt === "date" && rt === "date") ? "interval" : undefined;
+    }
+    // An interval times or divided by a number.
+    if ((op === "*" || op === "/") && expr.lexpr && expr.rexpr) {
+      const isNumber = (n: Node) => isNumberStaticType(staticTypeOf(n, layout));
+      if (intervalOrBoolTypeOf(expr.lexpr, layout, depth + 1) === "interval") return isNumber(expr.rexpr) ? "interval" : undefined;
+      if (op === "*" && isNumber(expr.lexpr)) return intervalOrBoolTypeOf(expr.rexpr, layout, depth + 1);
     }
     return undefined;
   }
@@ -3780,6 +3828,7 @@ function intervalOrBoolTypeOf(node: Node | undefined, layout: RowLayout, depth =
     const name = extractQualifiedNameLast(node.FuncCall.funcname ?? []).toLowerCase();
     const args = node.FuncCall.args ?? [];
     if (name === "bool_and" || name === "bool_or" || name === "every") return "bool";
+    if (name === "age") return "interval";
     if (name === "sum" || name === "avg") {
       return intervalOrBoolTypeOf(args[0], layout, depth + 1) === "interval" ? "interval" : undefined;
     }
@@ -4453,6 +4502,11 @@ function evalScalarFuncCall(
     return sqlCompareTriBool("=", a, b) === true ? null : nullifResult(a, b, rawArgs[0], rawArgs[1], ctx.layout);
   }
 
+  if (fnName === "date_trunc" && rawArgs.length === 2 && staticTypeOf(rawArgs[1]!, ctx.layout) === "unknown") {
+    // A quoted value or a NULL could be a timestamp, a timestamptz or an interval.
+    const fieldType = staticTypeOf(rawArgs[0]!, ctx.layout) === "unknown" ? "unknown" : "text";
+    throw new LiveSqlValidationError(`function date_trunc(${fieldType}, unknown) is not unique`);
+  }
   const args = rawArgs.map((a) => evalSqlExpr(a, tuple, ctx));
   if (UNTYPED_ARGUMENT_MATH_FUNCTIONS.has(fnName)) resolveUntypedMathArguments(fnName, rawArgs, args);
 

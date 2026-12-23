@@ -789,6 +789,11 @@ const PRINTED_VALUE_CASES: string[] = [
   "SELECT max(tm) + interval '1 hour' AS v, min(tm) - interval '1 hour' AS w, sum(length(by)) AS n, count(*) FILTER (WHERE bt = X'A') AS c FROM k",
   "SELECT tm + interval '30 minutes' AS x, count(*) AS n FROM k GROUP BY tm + interval '30 minutes'",
   "SELECT id, lag(tm) OVER (ORDER BY id) + interval '1 hour' AS v FROM k",
+  "SELECT id, (ia || NULL::numeric[])[1] / 2 AS v, (NULL::numeric[] || ia)::text AS w, (ia || na)[1] / 2 AS x, (na || ia)::text AS y FROM k",
+  "SELECT id, (ia || NULL::float8[] || ia)[2] / 2 AS v, (na || NULL::int[])::text AS w, (greatest(ia, na))[1] / 2 AS x FROM k",
+  "SELECT q.id, (q.v)[1] / 2 AS v, q.v::text AS w FROM (SELECT id, ARRAY[i] || NULL::numeric[] AS v FROM t) q",
+  "SELECT q.id, q.v::text AS v, q.v - date '2024-01-01' AS w FROM (SELECT id, coalesce(d, date_trunc('day', ts)) AS v FROM t) q",
+  "SELECT q.id, q.v::text AS v, (q.v)[1] - date '2024-01-01' AS w FROM (SELECT id, ARRAY[d] || ARRAY[ts] AS v FROM t) q",
   // A quoted default beside a time, uuid or bytea value is a value of that type, and so is a
   // quoted value beside such a default; GREATEST and LEAST read it before they compare.
   "SELECT id, lag(time '16:05', 1, '16:05') OVER (ORDER BY id) = time '16:05' AS v FROM k",
@@ -1164,11 +1169,32 @@ const ANSWERED: string[] = [
     // mod of a quoted value and a typed one is the typed one's mod.
     "mod('7', 2.0)", "coalesce(2147483647, mod('1', 1.0)) + 1", "mod(i, '2')", "mod(big, '3')", "mod(a, '2')", "coalesce(i, mod('7', 2.0)) / 2",
     "coalesce(32767::smallint, mod('1', 2::smallint)) + 1", "CASE WHEN i IS NULL THEN mod('9', 2.0) ELSE i END / 2",
+    // sqrt, ln, log and exp of a numeric are numeric, and power of two quoted values is float8:
+    // the type counts where the branch is not taken.
+    "coalesce(i, sqrt(a)) / 2", "coalesce(i, ln(a)) / 2", "coalesce(i, exp(a)) / 2", "coalesce(i, log(a)) / 2", "coalesce(i, log10(a)) / 2",
+    "coalesce(2147483647, ln(p)) + 1", "coalesce(2147483647, sqrt(2.5)) + 1", "CASE WHEN i IS NOT NULL THEN i ELSE sqrt(a) END / 2",
+    "coalesce(2147483647, power('3', '2')) + 1", "coalesce(i, pow('3', '2')) / 2", "coalesce(j, sqrt(f)) / 2", "coalesce(j, exp('1')) / 2",
     // A quoted branch beside an interval or a boolean one is a value of that type.
     "(coalesce(iv, '24 hours'))::text", "(greatest(iv, '3 hours'))::text", "(least(iv, '3 hours'))::text", "(CASE WHEN id = 1 THEN '36 hours' ELSE iv END)::text",
     "(coalesce(flag, 'yes'))::text", "(greatest(flag, 'no'))::text", "(coalesce(NOT flag, 'no'))::text", "(CASE WHEN id = 1 THEN 'no' ELSE flag END)::text",
     "(coalesce(n IS NULL, 'no'))::text", "(coalesce(n > 3, 'f'))::text", "coalesce(iv, '24 hours') = interval '1 day'", "(coalesce(- iv, '36 hours'))::text",
     "(coalesce(nullif(flag, true), 'yes'))::text", "NOT coalesce(flag, 'no')", "(coalesce(s, 'yes'))", "(greatest(s, 'yes'))",
+    // A NULL array beside an array adds no element and still decides the element type.
+    "(ARRAY[i] || NULL::numeric[])[1] / 2", "(NULL::numeric[] || ARRAY[i])[1] / 2", "(ARRAY[2147483647] || NULL::numeric[])[1] + 1",
+    "(ARRAY[i, j] || NULL::float8[])[1] / 2", "(ARRAY[i] || NULL::bigint[])[1] + 2147483647", "(ARRAY[n] || NULL::numeric[])::text",
+    "(ARRAY[r] || NULL::float8[])::text", "(ARRAY[i] || NULL::numeric[] || ARRAY[j])[2] / 2", "(ARRAY[i] || NULL)[1] / 2",
+    "(ARRAY[d] || NULL::timestamp[])::text", "(ARRAY[d] || NULL::timestamp[])[1] - d", "(NULL::timestamptz[] || ARRAY[d])::text",
+    // A date beside a timestamp in an array is a timestamp, as a number beside a wider one is.
+    "(ARRAY[d] || ARRAY[ts])::text", "(ARRAY[d] || ts)::text", "(ts || ARRAY[d])::text", "(ARRAY[d] || ARRAY[ts])[1] - d",
+    "(ARRAY[[d]] || ARRAY[ts])::text", "(ARRAY[d] || tz)::text", "(ARRAY[d, ts])::text",
+    // date_trunc gives a timestamp (with time zone for a date), also where a branch is not taken.
+    "coalesce(d, date_trunc('day', ts)) - date '2023-12-31'", "(coalesce(d, date_trunc('month', tz)))::text",
+    "(CASE WHEN flag THEN d ELSE date_trunc('month', ts) END)::text", "(greatest(d, date_trunc('month', ts)))::text",
+    "(coalesce(d, date_trunc('year', d)))::text", "(ARRAY[d, date_trunc('day', ts)])::text",
+    "(lag(d, 1, date_trunc('day', ts)) OVER (ORDER BY id))::text", "(coalesce(d, age(ts, ts) + ts))::text", "(nullif(date_trunc('day', ts), d))::text",
+    // The difference of two timestamps, age() and an interval times a number are intervals.
+    "(coalesce(ts - d, '36 hours'))::text", "(greatest(ts - d, '36 hours'))::text", "(coalesce(iv * 2, '36 hours'))::text",
+    "(least(iv / 2, '36 hours'))::text", "(greatest(age(ts, d), '36 hours'))::text", "(coalesce(2 * iv, '36 hours'))::text",
     // Arrays of one element type are compared; COALESCE and GREATEST convert, comparison does not.
     "ARRAY[i] = ARRAY[j]", "ARRAY[i]::numeric[] = ARRAY[a]", "ARRAY[i, 2] = ARRAY[j, n]", "ARRAY[a] = ARRAY[p]", "ARRAY[f] = ARRAY[g]",
     "ARRAY[i] IN (SELECT ARRAY[j] FROM t t2)", "ARRAY[a] IN (ARRAY[p], ARRAY[0.1])", "ARRAY[d] = ARRAY[d]", "ARRAY[i] @> ARRAY[j]",
@@ -1463,6 +1489,12 @@ const REFUSED: Array<[string, RegExp]> = [
   ["SELECT id, lag(u, 1, 'junk') OVER (ORDER BY id) AS v FROM k", /invalid input syntax for type uuid/],
   ["SELECT id, greatest(tm, 'junk') AS v FROM k", /invalid input syntax for type time/],
   [value("mod('7', '2')"), /is not unique/],
+  [value("date_trunc('day', NULL)"), /function date_trunc\(unknown, unknown\) is not unique/],
+  [value("date_trunc('day', '2024-01-02 10:00')"), /function date_trunc\(unknown, unknown\) is not unique/],
+  // There is no || for a number beside a date or a timestamp.
+  [value("(ARRAY[i] || ARRAY[ts])::text"), /operator does not exist: integer\[\] \|\| timestamp without time zone\[\]/],
+  [value("(ARRAY[d] || i)::text"), /operator does not exist: date\[\] \|\| integer/],
+  [value("(ARRAY[d] || NULL::int[])::text"), /operator does not exist: date\[\] \|\| integer\[\]/],
   [value("-'1'"), /operator is not unique: - unknown/],
   [value("i - -'1'"), /operator is not unique: - unknown/],
   [value("- NULL"), /operator is not unique: - unknown/],
