@@ -104,10 +104,11 @@ describe("live SQL: ARRAY(SELECT ... ORDER BY ...) keeps its order", { skip: !pg
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
     await admin.connect();
+    // `c` is COLLATE "C": live queries order text by code point in every database (#108).
     await admin.query(`
       CREATE SCHEMA "${schema}";
       CREATE TABLE "${schema}".p (id int PRIMARY KEY, name text);
-      CREATE TABLE "${schema}".s (id int PRIMARY KEY, pid int, i int, c text, r float8, at timestamptz, u uuid);
+      CREATE TABLE "${schema}".s (id int PRIMARY KEY, pid int, i int, c text COLLATE "C", r float8, at timestamptz, u uuid);
       CREATE TABLE "${schema}".m (sid int, tag text, PRIMARY KEY (sid, tag));
       INSERT INTO "${schema}".p VALUES (1, 'a'), (2, 'b'), (3, 'none');
       INSERT INTO "${schema}".s VALUES
