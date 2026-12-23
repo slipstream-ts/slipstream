@@ -145,4 +145,11 @@ describe("live SQL gives PostgreSQL's answer", () => {
     // jsonb null does equal jsonb null.
     assert.deepEqual(await ids("jb @> '[null]'::jsonb"), [1, 5]);
   });
+
+  it("FETCH FIRST ... WITH TIES is refused, not answered as a plain LIMIT", async () => {
+    await refused("SELECT id FROM t ORDER BY i FETCH FIRST 1 ROWS WITH TIES", /WITH TIES/);
+    await refused("SELECT id FROM (SELECT id FROM t ORDER BY i FETCH FIRST 1 ROWS WITH TIES) q", /WITH TIES/);
+    await refused("(SELECT id FROM t) UNION (SELECT id FROM u) ORDER BY id FETCH FIRST 1 ROWS WITH TIES", /WITH TIES/);
+    assert.deepEqual(await rows("SELECT id FROM t ORDER BY id FETCH FIRST 1 ROWS ONLY"), [[1]]);
+  });
 });
