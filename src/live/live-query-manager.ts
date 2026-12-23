@@ -356,7 +356,7 @@ interface LiveTableRouter {
   readonly equalityIndex: Map<string, Map<string, Set<LiveQueryInstance>>>;
   /** Every query referencing this table (for `TRUNCATE` and `ALTER TABLE`). */
   readonly all: Set<LiveQueryInstance>;
-  /** Hibernated queries on this table not yet marked dirty (O(1) check on WAL changes). */
+  /** Hibernated queries with operator state on this table, not yet marked dirty. */
   readonly cleanHibernated: Set<LiveQueryInstance>;
 }
 
@@ -2814,6 +2814,9 @@ export class LiveQueryManager {
   }
 
   private addToCleanHibernated(inst: LiveQueryInstance): void {
+    // A stateless query stays in its router while it sleeps, so only a commit routed to it
+    // marks it dirty. Marking it for any write to the table would cost it a new snapshot.
+    if (inst.getExecutionMode() === "stateless") return;
     if (!inst.isHibernated() || inst.isDirtyWhileHibernated()) return;
     for (const qt of inst.baseTables) {
       const router = this.tableRouters.get(`${qt.schema}.${qt.table}`);
