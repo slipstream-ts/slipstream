@@ -1460,26 +1460,23 @@ function evalAExpr(
     const val = evalSqlExpr(expr.lexpr, tuple, ctx);
     const items =
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
-    let lo = evalSqlExpr(items[0], tuple, ctx);
-    let hi = evalSqlExpr(items[1], tuple, ctx);
+    const lo = evalSqlExpr(items[0], tuple, ctx);
+    const hi = evalSqlExpr(items[1], tuple, ctx);
     const isSym =
       kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
-    if (
-      isSym &&
-      lo !== null &&
-      lo !== undefined &&
-      hi !== null &&
-      hi !== undefined &&
-      sqlCompareNonNull(lo, hi) > 0
-    ) {
-      [lo, hi] = [hi, lo];
+    const within = (low: unknown, high: unknown): boolean | null => {
+      const ge = sqlCompareTriBool(">=", val, low);
+      const le = sqlCompareTriBool("<=", val, high);
+      if (ge === false || le === false) return false;
+      return ge === null || le === null ? null : true;
+    };
+    let between = within(lo, hi);
+    if (isSym && between !== true) {
+      // SYMMETRIC is `within(lo, hi) OR within(hi, lo)`. With a NULL bound the order of
+      // the bounds is unknown, so one false side does not make the whole false.
+      const swapped = within(hi, lo);
+      between = swapped === true ? true : between === null || swapped === null ? null : false;
     }
-    const ge = sqlCompareTriBool(">=", val, lo);
-    const le = sqlCompareTriBool("<=", val, hi);
-    let between: boolean | null;
-    if (ge === false || le === false) between = false;
-    else if (ge === null || le === null) between = null;
-    else between = true;
 
     const negated =
       kind === "AEXPR_NOT_BETWEEN" || kind === "AEXPR_NOT_BETWEEN_SYM";
