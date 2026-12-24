@@ -110,7 +110,7 @@ export function TopNav() {
           </a>
 
           <a
-            href="https://github.com/WattsBros/slipstream-ts"
+            href="https://github.com/slipstream-ts/slipstream"
             target="_blank"
             rel="noreferrer"
             className="flex items-center gap-1 border-l border-white bg-white px-2.5 font-mono text-[10px] font-semibold whitespace-nowrap tracking-[0.08em] text-[#040507] transition-colors hover:border-[#1f69eb] hover:bg-[#1f69eb] hover:text-white sm:gap-1.5 sm:px-5 sm:text-[11px] sm:tracking-[0.1em]"

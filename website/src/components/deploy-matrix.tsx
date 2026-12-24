@@ -58,7 +58,7 @@ export function DeployMatrix() {
                 Live Demo ↗
               </a>
               <a
-                href="https://github.com/WattsBros/slipstream-ts"
+                href="https://github.com/slipstream-ts/slipstream"
                 target="_blank"
                 rel="noreferrer"
                 className="block hover:underline"
