@@ -44,8 +44,9 @@ live queries on that table are dropped, so clients get `409 must-refetch` and th
 Changes written between the switch and the next check still reach clients. With the check
 disabled (`0`) the switch goes unnoticed.
 
-Scope rows per client with `slipstream.config.ts` policies (see the README), not with row-level
-security on the sync role.
+Scope rows per client with `slipstream.config.ts` policies (see
+[Integrated Auth](https://slipstream-ts.com/docs/integrated-auth)), not with row-level security on the
+sync role.
 
 ### Why set `max_slot_wal_keep_size`
 

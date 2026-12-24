@@ -59,7 +59,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
           type: "callout",
           variant: "tip",
           title: "Roll out breaking changes in stages",
-          text: "To rename a column, add the new column first, keep both columns in sync, and migrate readers and writers before dropping the old one. A refetch cannot repair a query that still names a removed column. If a migration rewrites values without changing the watched schema, plan an explicit refresh of affected subscriptions.",
+          text: "To rename a column, add the new column first, keep both columns in sync, and migrate readers and writers before dropping the old one. A refetch cannot repair a query that still names a removed column. If a migration rewrites values without changing the watched schema, plan an explicit refresh of affected subscriptions. Examples are replacing the last column with an identical definition, reordering the same primary-key columns, and `ALTER COLUMN ... TYPE ... USING` that keeps the type.",
         },
         {
           type: "heading",
@@ -212,6 +212,30 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         {
           type: "paragraph",
           text: "Initial Postgres snapshot queries stream in bounded batches (2,000 rows by default) with cooperative yielding and worker threads (`WorkerSnapshotProvider`) so heavy first-time loads never stall live WAL updates or SSE heartbeats. Slipstream also compacts older duplicate row operations in `shapes.sqlite` to make space for new changes. See [Memory & Disk Pressure](/docs/memory-disk-pressure).",
+        },
+        {
+          type: "heading",
+          id: "large-responses",
+          level: 2,
+          text: "Lower peak memory for large responses",
+        },
+        {
+          type: "paragraph",
+          text: "`ShapeStream` and `LiveQueryStream` parse large HTTP pages in batches as they arrive, and subscribers still receive complete pages. In a [synthetic benchmark](https://github.com/slipstream-ts/slipstream/blob/main/bench/subset-memory.ts) of 715 messages with 339 MiB of text, peak memory for a subset snapshot fell 65% on the server and 59% on the bundled client.",
+        },
+        {
+          type: "table",
+          headers: ["Median peak RSS", "Before", "With batching"],
+          rows: [
+            ["Shape subset, server (339 MiB)", "1,704 MiB", "599 MiB"],
+            ["Shape subset, client (339 MiB)", "1,534 MiB", "630 MiB"],
+            ["Shape sync, client (32 MiB)", "299 MiB", "253 MiB"],
+            ["Live SQL sync, client (32 MiB)", "300 MiB", "253 MiB"],
+          ],
+        },
+        {
+          type: "paragraph",
+          text: "Five runs per version on Node 24.22.3, macOS ARM64, over uncompressed HTTP with rows already in memory. The requested rows must still fit in memory, and a single row can exceed the batch target. Callers of `/v1/query?format=rows` that use `response.json()` still buffer the whole document.",
         },
       ],
     },

@@ -186,6 +186,7 @@ export function Todos() {
             "**`GROUP BY` & aggregates**: O(1) algebraic `COUNT`, `SUM`, `AVG` and O(log U) B-tree `MIN` / `MAX`.",
             "**`WHERE`, `EXISTS`, `IN`**: pushed down to base-table scans with automatic RLS injection from `slipstream.config.ts`.",
             "**`ORDER BY` & `LIMIT`**: maintained incrementally as rows enter or leave the top-N window. Ordered rows carry `headers.sort_key` or `headers.op_position` depending on the client and authorization mode, and `slipstream-ts` keeps `rows` in order with it (see the [HTTP API](/docs/http-api#live-query-endpoint)).",
+            "**Regular expressions**: regex operators and `regexp_replace` use a non-backtracking matcher. Capture references in replacement text work. Backreferences and lookaround in patterns return HTTP `400`.",
           ],
         },
         {
