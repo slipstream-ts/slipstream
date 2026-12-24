@@ -1307,6 +1307,11 @@ export async function startServer(
     listenerServer = h1Server;
   }
 
+  let acceptedConnections = 0;
+  listenerServer.on("connection", () => {
+    acceptedConnections++;
+  });
+
   if (initialConnectPromise) {
     await Promise.race([
       initialConnectPromise,
@@ -1422,7 +1427,19 @@ export async function startServer(
         //    keep-alive socket that has reached the kernel but not this process. Closing then
         //    makes the kernel answer with a TCP RST, so the client gets ECONNRESET instead of
         //    `503 Retry-After: 1` + `Connection: close` (or a clean ECONNREFUSED).
-        await afterPendingIo();
+        //
+        //    Node accepts at most one connection per poll (libuv 1.49+), so when many clients
+        //    reconnect at once, keep polling until a pass accepts none. The limit keeps a
+        //    steady stream of new connections from holding up the shutdown.
+        const acceptDeadline = Math.min(drainDeadline, Date.now() + 1_000);
+        let acceptedBefore: number;
+        do {
+          acceptedBefore = acceptedConnections;
+          await afterPendingIo();
+        } while (
+          acceptedConnections !== acceptedBefore &&
+          Date.now() < acceptDeadline
+        );
         const closed = listenerServer.listening
           ? new Promise<void>((resolve) => listenerServer.close(() => resolve()))
           : Promise.resolve();
