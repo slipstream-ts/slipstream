@@ -22,6 +22,12 @@ export function getLiveClientCounts(): { longPoll: number; sse: number } {
 }
 import type { ReadRawChunkResult } from "../storage/interface.ts";
 import {
+  SEND_SLICE_BYTES,
+  approxValueBytes,
+  splitFramed,
+  type SendGuard,
+} from "./send-guard.ts";
+import {
   POSTGRES_CONNECTION_ERROR_PREFIX,
   PostgresConnectionError,
   PostgresQueryError,
@@ -105,6 +111,57 @@ export function* yieldRawJsonArraySlices(
   yield* jsonBatches(next(), next, "[", "]");
 }
 
+/**
+ * The bytes of `yieldRawJsonArraySlices`, in pieces of at most about `maxBytes` for
+ * writing one at a time, with the same lines. Rows are joined up to that size; a
+ * larger row is cut by itself and never joined to its line first, which would copy it
+ * for every response that is sending it while the row itself is shared.
+ */
+export function* jsonLinePieces(
+  rawItems: readonly string[],
+  trailingJson: string | null,
+  maxBytes: number = SEND_SLICE_BYTES,
+  targetSliceChars = STREAMING_JSON_SLICE_TARGET_CHARS
+): Generator<string, void, undefined> {
+  const len = rawItems.length;
+  if (!len) {
+    yield trailingJson ? `[\n${trailingJson}\n]` : "[]";
+    return;
+  }
+  const close = (trailingJson ? "," + trailingJson : "") + "\n]";
+  let from = 0;
+  // Characters in the line being written, counted as `yieldRawJsonArraySlices` does.
+  let lineChars = 0;
+  while (from < len) {
+    let before = "[\n";
+    if (from > 0) {
+      const newLine = lineChars >= targetSliceChars;
+      before = newLine ? "\n," : ",";
+      lineChars = newLine ? 0 : lineChars + 1;
+    }
+    const first = rawItems[from]!;
+    let to = from + 1;
+    let chars = first.length;
+    lineChars += first.length;
+    while (
+      to < len &&
+      lineChars < targetSliceChars &&
+      chars + 1 + rawItems[to]!.length <= maxBytes
+    ) {
+      const added = 1 + rawItems[to++]!.length;
+      chars += added;
+      lineChars += added;
+    }
+    yield* splitFramed(
+      before,
+      to === from + 1 ? first : rawItems.slice(from, to).join(","),
+      to < len ? "" : close,
+      maxBytes
+    );
+    from = to;
+  }
+}
+
 // Both shape subsets and direct SQL snapshots have metadata followed by a
 // row array. Keep a single batch on the normal buffered compression path.
 export function snapshotPlan(
@@ -131,7 +188,13 @@ export function snapshotPlan(
   return {
     status: 200,
     headers,
-    body: { kind: "json-slices", slices: jsonBatches(first, next, prefix, "]}") },
+    body: {
+      kind: "json-slices",
+      slices: jsonBatches(first, next, prefix, "]}"),
+      // The rows wait in memory until the last of them is sent. Every row is
+      // measured: the size of the first ones says nothing about the rest.
+      approxBytes: approxValueBytes(rows),
+    },
   };
 }
 
@@ -157,7 +220,12 @@ type SendEvents = (
 export type SyncResponseBody =
   | { kind: "empty" }
   | { kind: "text"; text: string }
-  | { kind: "json-slices"; slices: Generator<string, void, undefined> }
+  | {
+      kind: "json-slices";
+      slices: Generator<string, void, undefined>;
+      /** About how much memory the response holds until it is sent, when known. */
+      approxBytes?: number;
+    }
   | { kind: "raw-json-array"; rawItems: string[]; trailingJson: string | null }
   | { kind: "sse"; signal: AbortSignal; send: SendEvents }
   | { kind: "web-response"; response: Response };
@@ -843,6 +911,24 @@ let lastSseFrame: WeakRef<{
   frame: string;
 }> | undefined;
 
+function upToDateEvent(offset: string | undefined, lsn: string): string {
+  const msg = { headers: { control: "up-to-date", global_last_seen_lsn: lsn }, offset };
+  return `data: ${JSON.stringify(msg)}\n\n`;
+}
+
+/** True when the rows of a page, framed as SSE events, fit one write of about a slice. */
+function fitsOneWrite(items: readonly string[]): boolean {
+  let chars = 0;
+  for (let i = 0; i < items.length; i++) {
+    chars += items[i]!.length + 8;
+    if (chars > SEND_SLICE_BYTES) return false;
+  }
+  if (chars * 3 <= SEND_SLICE_BYTES) return true;
+  let bytes = 0;
+  for (let i = 0; i < items.length; i++) bytes += Buffer.byteLength(items[i]!, "utf8") + 8;
+  return bytes <= SEND_SLICE_BYTES;
+}
+
 function sseFrame(handle: string, cursor: string, items: string[], offset?: string, lsn?: string): string {
   // Only start caching on the second read of a page. Single readers and
   // independent streams should pay neither a WeakRef nor an array copy.
@@ -855,10 +941,7 @@ function sseFrame(handle: string, cursor: string, items: string[], offset?: stri
     return prev.frame;
   }
   let frame = items.length ? `data: ${items.join("\n\ndata: ")}\n\n` : "";
-  if (lsn !== undefined) {
-    const msg = { headers: { control: "up-to-date", global_last_seen_lsn: lsn }, offset };
-    frame += `data: ${JSON.stringify(msg)}\n\n`;
-  }
+  if (lsn !== undefined) frame += upToDateEvent(offset, lsn);
   if (shared && frame.length <= 65536) {
     lastSseFrame = new WeakRef({ items: items.slice(), offset, lsn, frame });
   }
@@ -873,6 +956,7 @@ export function serveLiveSsePlan(opts: {
   cursor?: string | null;
   heartbeatIntervalMs: number;
   sseTimeoutMs: number;
+  sendGuard?: SendGuard;
   isDraining: () => boolean;
   sendCacheHeaders: boolean;
   includeOffsetInUpToDate?: boolean;
@@ -887,6 +971,7 @@ export function serveLiveSsePlan(opts: {
     cursor,
     heartbeatIntervalMs,
     sseTimeoutMs,
+    sendGuard,
     isDraining,
     sendCacheHeaders,
     includeOffsetInUpToDate = true,
@@ -915,6 +1000,32 @@ export function serveLiveSsePlan(opts: {
     const readStep = Math.max(1, Math.min(limit, 256));
     let cursorOffset = afterOffset;
     const mustRefetch = () => write('data: {"headers":{"control":"must-refetch"}}\n\n');
+    // Writes the rows of a page too large for one write as SSE events, and `tail`
+    // with the last of them. A write is at most about one slice
+    // (`SEND_SLICE_BYTES`): rows are grouped up to that size, and a larger row is
+    // cut without copying it. The transport acknowledges a write only once the
+    // reader took it, so a stalled reader holds one slice besides the page (which
+    // readers at the same offset share), and a slow one shows progress to the send
+    // timeout.
+    const writeRows = async (items: readonly string[], tail: string): Promise<boolean> => {
+      let from = 0;
+      while (from < items.length) {
+        const first = items[from]!;
+        let to = from + 1;
+        let chars = first.length;
+        while (to < items.length && chars + items[to]!.length <= SEND_SLICE_BYTES) {
+          chars += items[to++]!.length;
+        }
+        const events = to === from + 1 ? first : items.slice(from, to).join("\n\ndata: ");
+        const end = to < items.length ? "\n\n" : "\n\n" + tail;
+        for (const piece of splitFramed("data: ", events, end)) {
+          if (!(await write(piece))) return false;
+        }
+        from = to;
+      }
+      return true;
+    };
+
     // The transport waits for socket drain or Web consumer demand before
     // acknowledging a frame. Never fetch another chunk while a write stalls.
     const flushPending = async (final: boolean): Promise<boolean> => {
@@ -933,11 +1044,31 @@ export function serveLiveSsePlan(opts: {
         if (!items.length && !final) return true;
         const from = cursorOffset;
         if (items.length) cursorOffset = batch.nextOffset;
-        if (!items.length || !batch.hasMore) {
-          return write(sseFrame(source.handle, from, items, includeOffsetInUpToDate ? cursorOffset : undefined,
-            computeSseUpToDateLsn(cursorOffset)));
+        const last = !items.length || !batch.hasMore;
+        // The marker is built in the same turn as the read it belongs to: after a
+        // stalled write a newer LSN would let the client skip transactions applied
+        // in between.
+        const offset = last && includeOffsetInUpToDate ? cursorOffset : undefined;
+        const lsn = last ? computeSseUpToDateLsn(cursorOffset) : undefined;
+        if (fitsOneWrite(items)) {
+          // One frame, shared with the followers that read the same page.
+          const ok = await write(sseFrame(source.handle, from, items, offset, lsn));
+          if (last || !ok) return ok;
+        } else {
+          // A large page, and this stream's buffers for it, are counted against the
+          // response budget until the reader has taken all of it. Without room for
+          // it the stream ends here and the client reconnects from the offset it has.
+          const lease = sendGuard ? sendGuard.admitStreamed(items) : null;
+          if (sendGuard && !lease) return false;
+          try {
+            // Keep separate SSE events and send the final marker with the last rows.
+            const tail = lsn === undefined ? "" : upToDateEvent(offset, lsn);
+            if (!(await writeRows(items, tail))) return false;
+          } finally {
+            lease?.release();
+          }
+          if (last) return true;
         }
-        if (!(await write(sseFrame(source.handle, from, items)))) return false;
         if (connection.aborted) return false;
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
@@ -1095,6 +1226,7 @@ export async function serveSyncStreamPlan(opts: {
   livePollTimeoutMs: number;
   sseHeartbeatIntervalMs: number;
   sseTimeoutMs: number;
+  sendGuard?: SendGuard;
   isDraining: () => boolean;
   sendCacheHeaders: boolean;
   cacheMaxAge: number;
@@ -1124,6 +1256,7 @@ export async function serveSyncStreamPlan(opts: {
       cursor: opts.cursor,
       heartbeatIntervalMs: opts.sseHeartbeatIntervalMs,
       sseTimeoutMs: opts.sseTimeoutMs,
+      sendGuard: opts.sendGuard,
       isDraining: opts.isDraining,
       sendCacheHeaders: opts.sendCacheHeaders,
       includeOffsetInUpToDate: opts.includeOffsetInSseUpToDate,

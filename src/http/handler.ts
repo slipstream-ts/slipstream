@@ -53,6 +53,7 @@ import {
   type ShapeBackend,
   type ShapeHandleView,
 } from "../live/shape-adapter.ts";
+import type { SendGuard } from "./send-guard.ts";
 import {
   isValidShapeOffset,
   parseConcreteOffset,
@@ -109,6 +110,12 @@ export interface SlipstreamHttpHandlerOptions {
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
   sseTimeoutMs?: number;
+  /**
+   * Budget for response data held for clients that have not taken it yet. The
+   * built-in server passes its own; an event stream uses it to hold a large chunk
+   * only while there is room, and ends early (the client reconnects) when not.
+   */
+  sendGuard?: SendGuard;
   cacheMaxAge?: number;
   cacheStaleAge?: number;
   allowShapeDeletion?: boolean;
@@ -839,6 +846,7 @@ export function createSlipstreamCoreHandler(
       livePollTimeoutMs,
       sseHeartbeatIntervalMs,
       sseTimeoutMs,
+      sendGuard: options.sendGuard,
       isDraining,
       sendCacheHeaders,
       cacheMaxAge,

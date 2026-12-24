@@ -54,6 +54,8 @@ import {
   type TableSnapshot,
   type WalChange,
 } from "../types.ts";
+import { RawChunkCache } from "../engine/raw-chunk-cache.ts";
+import { ReadRefusedError, readGateFor } from "../engine/read-gate.ts";
 import type { WaitResult } from "../engine/waiters.ts";
 import {
   chargeEvalSteps,
@@ -428,6 +430,7 @@ const EMPTY_TABLE_DELTAS: ReadonlyMap<string, Array<[RowData, number]>> =
 export const SORT_KEY_SUFFIX = ":sort-keys-v1";
 
 export class LiveQueryInstance {
+  private readonly rawChunkCache = new RawChunkCache();
   private positions?: Map<string, number>;
 
   private get positionalOrder(): boolean {
@@ -914,6 +917,7 @@ export class LiveQueryInstance {
    * recent deltas so active polling clients continue without `409` resets.
    */
   public compact(options?: CompactionOptions): CompactionStats {
+    this.rawChunkCache.clear();
     const prevTotal = this.store.getEntryCount(this.handle);
     const keepTailCount = options?.keepTailCount ?? this.autoCompactKeepTail;
     let stats = this.store.compact(this.handle, {
@@ -947,6 +951,7 @@ export class LiveQueryInstance {
     prevTotal: number,
     baseStats: CompactionStats
   ): CompactionStats {
+    this.rawChunkCache.clear();
     const meta = this.store.getShapeMeta(this.handle);
     if (!meta || meta.minValidOffset === "-1") {
       return baseStats;
@@ -1170,6 +1175,8 @@ export class LiveQueryInstance {
   public discardRolledBackApply(point: LiveQueryRollbackPoint): void {
     this.positions = point.positions;
     this.globalLastSeenLsn = point.globalLastSeenLsn;
+    // A chunk read while the transaction was open may hold entries that are gone now.
+    this.rawChunkCache.clear();
     // The log entries are gone: a waiter at the last stored offset must wait again, not
     // be told of changes that it can never read.
     this.latestOffset = point.latestOffset;
@@ -1402,6 +1409,7 @@ export class LiveQueryInstance {
         }
 
         if (entries.length > 0) {
+          this.rawChunkCache.clear();
           this.store.appendBatch(
             this.handle,
             entries,
@@ -1507,6 +1515,7 @@ export class LiveQueryInstance {
             : "0_0";
         this.snapshotEndOffset = initialLatestOffset;
         this.latestOffset = initialLatestOffset;
+        this.rawChunkCache.clear();
         this.store.appendBatch(
           this.handle,
           finalEntries,
@@ -1527,6 +1536,7 @@ export class LiveQueryInstance {
           offset: snapEndOffset,
         };
         const snapEndJson = JSON.stringify(snapEndControl);
+        this.rawChunkCache.clear();
         this.store.appendBatch(
           this.handle,
           [
@@ -1636,6 +1646,7 @@ export class LiveQueryInstance {
         opIdx++;
 
         if (entries.length >= STREAM_FLUSH_BATCH_SIZE) {
+          this.rawChunkCache.clear();
           this.store.appendBatch(
             this.handle,
             entries,
@@ -1677,6 +1688,7 @@ export class LiveQueryInstance {
           opIdx > 0 || entries.length > 0 ? snapEndOffset : "0_0";
         this.snapshotEndOffset = initialLatestOffset;
         this.latestOffset = initialLatestOffset;
+        this.rawChunkCache.clear();
         this.store.appendBatch(
           this.handle,
           entries,
@@ -1708,6 +1720,7 @@ export class LiveQueryInstance {
           byteSize: Buffer.byteLength(snapEndJson, "utf8"),
         });
 
+        this.rawChunkCache.clear();
         this.store.appendBatch(
           this.handle,
           entries,
@@ -2772,6 +2785,7 @@ export class LiveQueryInstance {
     if (this.invalidated) return;
     this.invalidated = true;
     this.replacementHandle = replacementHandle ?? null;
+    this.rawChunkCache.clear();
     this.circuit = null;
     this.positions = undefined;
     this.statelessPlan = null;
@@ -2811,19 +2825,29 @@ export class LiveQueryInstance {
     if (afterOffset === this.latestOffset) {
       return { rawJsonItems: [], hasMore: false, nextOffset: this.latestOffset, hitChunkBoundary: false };
     }
-    const chunk = this.store.readChunkRaw(this.handle, afterOffset, limit);
-    // Old SQL logs stored only database_lsn. Repair the control on its way
-    // out without rewriting history or claiming any transaction was visible.
-    if (chunk && !this.shapeConfig && chunk.nextOffset === this.snapshotEndOffset) {
-      // A snapshot forces a chunk boundary immediately after the control.
-      const last = chunk.rawJsonItems.at(-1);
-      const control = last && JSON.parse(last);
-      if (control?.headers?.control === "snapshot-end" && control.headers.xmin === undefined) {
-        Object.assign(control.headers, { xmin: "0", xmax: "0", xip_list: [] });
-        return { ...chunk, rawJsonItems: chunk.rawJsonItems.with(-1, JSON.stringify(control)) };
+    return this.rawChunkCache.read(afterOffset, limit, () => {
+      if (
+        this.rawChunkCache.sawLargeRead &&
+        (afterOffset === "-1" ||
+          compareOffsets(afterOffset, this.latestOffset) < 0) &&
+        readGateFor(this.store)?.refusingLargeReads
+      ) {
+        throw new ReadRefusedError();
       }
-    }
-    return chunk;
+      const chunk = this.store.readChunkRaw(this.handle, afterOffset, limit);
+      // Old SQL logs stored only database_lsn. Repair the control on its way
+      // out without rewriting history or claiming any transaction was visible.
+      if (chunk && !this.shapeConfig && chunk.nextOffset === this.snapshotEndOffset) {
+        // A snapshot forces a chunk boundary immediately after the control.
+        const last = chunk.rawJsonItems.at(-1);
+        const control = last && JSON.parse(last);
+        if (control?.headers?.control === "snapshot-end" && control.headers.xmin === undefined) {
+          Object.assign(control.headers, { xmin: "0", xmax: "0", xip_list: [] });
+          return { ...chunk, rawJsonItems: chunk.rawJsonItems.with(-1, JSON.stringify(control)) };
+        }
+      }
+      return chunk;
+    });
   }
 
   public readAfter(
@@ -3449,6 +3473,7 @@ export class LiveQueryInstance {
       for (const mutation of silent) mutations.push(mutation);
     }
     this.latestOffset = lastOffset;
+    this.rawChunkCache.clear();
     this.store.appendBatch(this.handle, entries, mutations, this.latestOffset);
 
     if (

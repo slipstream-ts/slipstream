@@ -137,8 +137,9 @@ it("reuses adjacent identical frames but rechecks rows, offset mode and LSN", as
   rows[1] = '{"key":"changed"}';
   assert.match(await deliver("124", false), /"key":"changed"/);
   rows[1] = JSON.stringify({ text: "x".repeat(65537) });
-  await deliver("124");
+  // Too large for one write: sent in pieces, never as one assembled or cached frame.
+  assert.equal(await deliver("124"), 'data: {"key":"first"}\n\n');
   const large = assemblies;
-  await deliver("124");
-  assert.equal(assemblies, large + 1);
+  assert.equal(await deliver("124"), 'data: {"key":"first"}\n\n');
+  assert.equal(assemblies, large);
 });

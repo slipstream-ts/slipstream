@@ -327,6 +327,8 @@ Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables 
 | `SLIPSTREAM_TLS_CERT` | *(unset)* | Explicit path to TLS certificate PEM file (enables HTTPS + HTTP/2) |
 | `SLIPSTREAM_TLS_KEY` | *(unset)* | Explicit path to TLS private key PEM file |
 | `SLIPSTREAM_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
+| `SLIPSTREAM_RESPONSE_BUFFER_MB` | 1/8 of memory, 32–256 | Most response data held in memory for clients that have not read it yet. Beyond it, large responses get `503` with `Retry-After` (`0` = no limit) |
+| `SLIPSTREAM_SEND_TIMEOUT_MS` | `60000` | Close a connection whose client has read nothing of a waiting response for this long (`0` = never) |
 | `SLIPSTREAM_SHUTDOWN_TIMEOUT_MS` | `20000` | Grace period before forced exit. Zero keeps the default. Positive values below 1000 use 1000 ms. |
 | `SLIPSTREAM_REPLICATION_STREAM_ID` | `default` | Suffix for derived replication names. Use lowercase letters, digits and underscores. Both default prefixes fit up to 40 bytes. |
 | `SLIPSTREAM_REPLICATION_SLOT` | `slipstream_slot_default` | PostgreSQL logical replication slot name, up to 63 lowercase letters, digits or underscores |

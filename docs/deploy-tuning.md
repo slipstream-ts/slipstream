@@ -154,6 +154,23 @@ To take this off the request path, set `REPLICA IDENTITY FULL` yourself in a mig
 shape then only needs a lock that conflicts with open writes, not with readers. If you also add the
 table to the publication yourself, the first shape takes no table lock at all.
 
+## Slow and stalled clients
+
+A response that a client has not read yet has to wait in the server. One chunk of a large shape is
+about 10 MB, so without a limit a few dozen connections that ask for one and then stop reading
+would use up a small machine. Two settings bound this:
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `SLIPSTREAM_RESPONSE_BUFFER_MB` | one eighth of the machine's (or container's) memory, at least 32, at most 256 | Budget for response data held in memory for clients that have not taken it yet. A chunk that several clients are receiving is held once and counted once. When a large response does not fit, the client gets `503` with `Retry-After: 2` and retries; small responses and clients that are already up to date are not affected, and the first large response is always served. `0` removes the limit. |
+| `SLIPSTREAM_SEND_TIMEOUT_MS` | `60000` | A connection whose client accepted no data for this long, while a response was waiting for it, is closed and its memory freed. Slow clients that keep reading are not affected (the floor is about 1 kB/s), and neither are idle live requests. `0` turns it off. |
+
+The server logs one warning line when it starts answering `503` for this reason and one when it
+closes stalled connections, at most every 10 s each, with counts. If you see the first one under
+normal load, raise the budget or put a CDN in front (shape responses are cacheable). From code, the
+same settings are `responseBufferBytes` and `sendTimeoutMs`, and `server.sendGuard.stats()` returns
+the current numbers.
+
 ## Small machines (256–512 MB)
 
 Measured with `scripts/mem-profile.ts` (200k-row table, one full-table shape plus 2,000 filtered

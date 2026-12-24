@@ -16,7 +16,7 @@ import {
   CONTENT_TYPE_OPTIONS_HEADER,
   CONTENT_TYPE_OPTIONS_VALUE,
 } from "./headers.ts";
-import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken, prepareJsonBody } from "./sync-protocol.ts";
+import { MAX_REQUEST_BODY_BYTES, jsonLinePieces, mergeHeaderToken, prepareJsonBody } from "./sync-protocol.ts";
 import {
   checkDatabaseHistory,
   HistoryDivergedError,
@@ -72,6 +72,14 @@ import {
   type NormalizedSlipstreamAuth,
 } from "./auth.ts";
 import {
+  SEND_SLICE_BYTES,
+  STREAM_OVERHEAD_BYTES,
+  SendGuard,
+  splitForSending,
+  type BufferLease,
+} from "./send-guard.ts";
+import { ReadRefusedError, setReadGate } from "../engine/read-gate.ts";
+import {
   createLiveQueryCoreHandler,
   type SlipstreamLiveQueryAuthFn,
   type LiveQueryHttpHandlerOptions,
@@ -114,6 +122,20 @@ export interface SlipstreamServerConfig extends ServerSettings {
   headersTimeoutMs?: number;
   /** Maximum time in ms allowed to receive a complete request body (default: `300_000`). */
   requestTimeoutMs?: number;
+  /**
+   * How long a client may accept nothing of a response that is waiting for it before
+   * its connection is closed (default: `60_000`, env `SLIPSTREAM_SEND_TIMEOUT_MS`; `0`
+   * turns it off). A client on a slow network is fine as long as it keeps reading:
+   * about 1 kB/s is enough.
+   */
+  sendTimeoutMs?: number;
+  /**
+   * Most bytes of response data held in memory for clients that have not taken them
+   * yet (default: one eighth of the available memory, between 32 MiB and 256 MiB;
+   * env `SLIPSTREAM_RESPONSE_BUFFER_MB`; `0` turns the limit off). Beyond it, large
+   * responses are answered with `503` and `Retry-After` until others have been sent.
+   */
+  responseBufferBytes?: number;
   databaseUrl?: string;
   pgStreamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   slotName?: string;
@@ -213,6 +235,8 @@ export interface RunningSlipstreamServer {
   readonly liveQueryManager: LiveQueryManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
+  /** Budget and send timeout for responses that clients are slow to take. */
+  readonly sendGuard: SendGuard;
   /**
    * Graceful shutdown: report `draining` on health checks, answer new requests with 503,
    * send GOAWAY on HTTP/2 sessions, answer pending long-polls and end SSE streams at each
@@ -255,6 +279,17 @@ export async function startServer(
     readEnvNumber("SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS") ??
     (config.pgStreamFactory ? 0 : 5_000);
   const workerPoolSize = config.snapshotWorkerPoolSize ?? readEnvNumber("SLIPSTREAM_SNAPSHOT_WORKERS");
+  const responseBufferMb = readEnvNumber("SLIPSTREAM_RESPONSE_BUFFER_MB");
+  const responseBufferBytes =
+    config.responseBufferBytes !== undefined
+      ? checkNumber("responseBufferBytes", config.responseBufferBytes)
+      : responseBufferMb !== undefined
+        ? responseBufferMb * 1024 * 1024
+        : undefined;
+  const sendTimeoutMs =
+    config.sendTimeoutMs !== undefined
+      ? checkNumber("sendTimeoutMs", config.sendTimeoutMs)
+      : readEnvNumber("SLIPSTREAM_SEND_TIMEOUT_MS");
 
   const resolvedAuth: NormalizedSlipstreamAuth | undefined = config.auth
     ? normalizeSlipstreamAuth(config.auth)
@@ -399,6 +434,13 @@ export async function startServer(
   const { events } = liveQueryManager;
   liveQueryManagerForRemovals = liveQueryManager;
   const shapeManager = createLiveQueryShapeBackend(liveQueryManager);
+
+  const sendGuard = new SendGuard({
+    maxBufferedBytes: responseBufferBytes,
+    sendTimeoutMs,
+  });
+  // Shapes ask the guard before they read a chunk that may be large.
+  setReadGate(store, sendGuard);
 
   // Re-register rehydrated shapes & live queries before replication starts, so the
   // publication keeps all their tables in a single coordinated update (and persisted
@@ -610,6 +652,7 @@ export async function startServer(
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
     sseTimeoutMs: config.sseTimeoutMs,
+    sendGuard,
     cacheMaxAge,
     cacheStaleAge,
     allowShapeDeletion: config.allowShapeDeletion,
@@ -633,6 +676,7 @@ export async function startServer(
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
     sseTimeoutMs: config.sseTimeoutMs,
+    sendGuard,
     cacheMaxAge,
     cacheStaleAge,
     allowQueryDeletion: config.allowShapeDeletion,
@@ -681,6 +725,22 @@ export async function startServer(
         return await liveQueryHandler(request);
       }
       return await shapeHandler(request);
+    } catch (err) {
+      if (!(err instanceof ReadRefusedError)) throw err;
+      return new Response(
+        '{"message":"Server is busy sending large responses, retry shortly"}',
+        {
+          status: 503,
+          headers: {
+            ...(cors
+              ? baseCorsHeaders(request.headers.get("origin"), cors)
+              : BASE_CORS_HEADERS),
+            "retry-after": "2",
+            "cache-control": "no-store",
+            "content-type": "application/json; charset=utf-8",
+          },
+        }
+      );
     } finally {
       inFlightHandlerCalls--;
       if (inFlightHandlerCalls === 0) {
@@ -717,6 +777,7 @@ export async function startServer(
       liveQueryManager,
       publicationManager,
       store,
+      sendGuard,
       async stop() {
         if (stopPromise) return stopPromise;
         stopPromise = (async () => {
@@ -744,6 +805,7 @@ export async function startServer(
           dashboard?.close();
           liveQueryManager.close();
           store.close?.();
+          sendGuard.close();
         })();
         return stopPromise;
       },
@@ -833,6 +895,29 @@ export async function startServer(
     };
     res.on("close", markDone);
     res.on("finish", markDone);
+
+    const sendContext: SendContext = {
+      guard: sendGuard,
+      refuse: () => {
+        if (res.headersSent) {
+          abortResponseStream(res, new Error("Response buffer is full"));
+          return;
+        }
+        // Headers already set belong to the response that is not being sent.
+        for (const name of res.getHeaderNames()) res.removeHeader(name);
+        // Like the 503 sent while starting or draining: the Electric client retries it.
+        const body =
+          '{"message":"Server is busy sending large responses, retry shortly"}';
+        res.writeHead(503, {
+          ...corsHeadersFor(req),
+          "retry-after": "2",
+          "cache-control": "no-store",
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(body.length),
+        });
+        res.end(body);
+      },
+    };
 
     let hasSnapshotSlot = false;
     let cleanupAbortListeners: (() => void) | null = null;
@@ -1088,7 +1173,8 @@ export async function startServer(
             isH2,
             plan.body.response,
             getSignal,
-            gzipAsync
+            gzipAsync,
+            sendContext
           );
           return;
         }
@@ -1104,12 +1190,16 @@ export async function startServer(
             plan.status,
             plan.headers,
             { raw: Buffer.from(plan.body.text) },
-            compressPage
+            compressPage,
+            sendContext
           );
           return;
         }
         case "json-slices":
         case "raw-json-array": {
+          // The rows of a page of the log: every response that sends that page
+          // holds the same array.
+          const shared = plan.body.kind === "raw-json-array" ? plan.body : null;
           const body = prepareJsonBody(plan.body, plan.headers);
           if (body.kind === "raw-json-array") {
             const { rawItems, trailingJson } = body;
@@ -1117,6 +1207,14 @@ export async function startServer(
               hasSnapshotSlot = await initialPages.acquire(getSignal());
               if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
             }
+            // The slot limits how many initial pages are encoded and compressed at
+            // once. It goes back as soon as this one is ready to be written: a
+            // client that is slow to take its page must not keep others waiting.
+            const releaseSlot = () => {
+              if (!hasSnapshotSlot) return;
+              hasSnapshotSlot = false;
+              initialPages.release();
+            };
             const share = parsedUrl.searchParams.get("live") === "true" && rawItems.length <= 256;
             await sendBufferedText(
               req,
@@ -1124,21 +1222,45 @@ export async function startServer(
               plan.status,
               plan.headers,
               encodePage(rawItems, trailingJson, share),
-              compressPage
+              compressPage,
+              sendContext,
+              releaseSlot
             );
             return;
           }
 
-          const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
-          const useGzip =
-            plan.status === 200 && acceptsGzipEncoding(acceptEnc);
-          await streamJsonSlices(
-            res,
-            plan.status,
-            plan.headers,
-            body.slices,
-            useGzip
+          // The response is held until the client has taken it. The rows of a shape
+          // page are shared by every connection that is sent that page, so they
+          // count once; rows read for this request alone count in full.
+          const lease = sendGuard.admit(
+            STREAM_OVERHEAD_BYTES + (shared ? 0 : body.approxBytes ?? 0),
+            shared?.rawItems
           );
+          if (!lease) {
+            sendContext.refuse();
+            return;
+          }
+          try {
+            const acceptEnc =
+              headerToSingleString(req.headers["accept-encoding"]) ?? "";
+            const useGzip =
+              plan.status === 200 && acceptsGzipEncoding(acceptEnc);
+            await streamJsonSlices(
+              res,
+              plan.status,
+              plan.headers,
+              // The same bytes either way. The rows of a page are cut without
+              // building each line first, which would copy a large row for every
+              // response that sends it.
+              shared
+                ? jsonLinePieces(shared.rawItems, shared.trailingJson)
+                : boundedPieces(body.slices),
+              useGzip,
+              sendGuard
+            );
+          } finally {
+            lease.release();
+          }
           return;
         }
         case "sse": {
@@ -1151,12 +1273,21 @@ export async function startServer(
           flushHeadersCompat(res);
           const { send, signal } = plan.body;
           plan = null;
+          // Each frame is at most about one slice, and the next one is only built
+          // once the socket took this one: a stalled client holds little, and the
+          // send timeout sees every frame a slow client takes.
+          watchSend(res, sendGuard);
           await send((frame) => writeBackpressured(res, frame), signal);
           if (!res.writableEnded && !isResponseDestroyed(res)) res.end();
           return;
         }
       }
     } catch (err) {
+      if (err instanceof ReadRefusedError) {
+        sendContext.refuse();
+        return;
+      }
+
       if (err instanceof PayloadTooLargeError) {
         if (!res.headersSent) {
           const payload = '{"error":"Payload too large"}';
@@ -1237,6 +1368,13 @@ export async function startServer(
       }
       if (res.writableEnded || isResponseDestroyed(res)) {
         markDone();
+      }
+      // A response the socket did not take at once is waiting for its client: give
+      // up on it if the client never reads. (Streamed responses are watched earlier.)
+      if (res.writableEnded && !isResponseDestroyed(res)) {
+        sendGuard.watchIfPending(res, () =>
+          abortResponseStream(res, new Error("Send timeout"))
+        );
       }
     }
   };
@@ -1345,6 +1483,7 @@ export async function startServer(
     liveQueryManager,
     publicationManager,
     store,
+    sendGuard,
     async stop() {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
@@ -1468,6 +1607,7 @@ export async function startServer(
         dashboard?.close();
         liveQueryManager.close();
         store.close?.();
+        sendGuard.close();
       })();
       return stopPromise;
     },
@@ -1505,9 +1645,12 @@ interface CompatServerResponse {
   shouldKeepAlive?: boolean;
   readonly headersSent: boolean;
   readonly writableEnded: boolean;
+  readonly writableLength?: number;
   readonly destroyed?: boolean;
   readonly stream?: http2.ServerHttp2Stream;
   setHeader(name: string, value: number | string | readonly string[]): unknown;
+  getHeaderNames(): string[];
+  removeHeader(name: string): void;
   writeHead(
     statusCode: number,
     headers?: http.OutgoingHttpHeaders
@@ -1520,6 +1663,13 @@ interface CompatServerResponse {
   on(event: "close" | "drain" | "finish" | "error", listener: (...args: unknown[]) => void): unknown;
   once(event: "close" | "finish" | "error", listener: (...args: unknown[]) => void): unknown;
   off(event: "close" | "drain" | "finish" | "error", listener: (...args: unknown[]) => void): unknown;
+}
+
+/** What the functions that send a response body need to stay inside the memory budget. */
+interface SendContext {
+  guard: SendGuard;
+  /** Answers `503` with `Retry-After` in place of a response the budget has no room for. */
+  refuse(): void;
 }
 
 /**
@@ -2081,7 +2231,8 @@ async function sendCustomWebResponse(
   gzipAsyncFn: (
     buf: zlib.InputType,
     options?: zlib.ZlibOptions
-  ) => Promise<Buffer>
+  ) => Promise<Buffer>,
+  send: SendContext
 ): Promise<void> {
   res.statusCode = webRes.status;
   // `Headers.forEach` yields each `Set-Cookie` separately and `setHeader` replaces,
@@ -2104,28 +2255,33 @@ async function sendCustomWebResponse(
   if (contentType.includes("text/event-stream")) {
     const sig = getSignal();
     flushHeadersCompat(res);
+    watchSend(res, send.guard);
     await pumpSseStream(res, webRes.body, sig);
     return;
   }
   const rawBuf = Buffer.from(await webRes.arrayBuffer());
   if (isResponseDestroyed(res) || res.writableEnded) return;
+  let compress: (() => Promise<Buffer>) | null = null;
   if (webRes.status === 200 && contentType.includes("application/json")) {
     res.setHeader(
       "vary",
       mergeHeaderToken(webRes.headers.get("vary"), "Accept-Encoding")
     );
     const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
-    if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
-      const compressed = await gzipAsyncFn(rawBuf, { level: 4 });
-      if (isResponseDestroyed(res) || res.writableEnded) return;
-      res.setHeader("content-encoding", "gzip");
-      res.setHeader("content-length", String(compressed.byteLength));
-      res.end(compressed);
-      return;
+    if (rawBuf.byteLength >= MIN_GZIP_BYTES && acceptsGzipEncoding(acceptEnc)) {
+      compress = () => gzipAsyncFn(rawBuf, { level: 4 });
     }
   }
-  res.setHeader("content-length", String(rawBuf.byteLength));
-  res.end(rawBuf);
+  await sendWholeBody(
+    res,
+    rawBuf,
+    compress,
+    (byteLength, gzipped) => {
+      if (gzipped) res.setHeader("content-encoding", "gzip");
+      res.setHeader("content-length", String(byteLength));
+    },
+    send
+  );
 }
 
 // A pending gzip owns native buffers even while waiting for a worker. Bound
@@ -2175,27 +2331,99 @@ async function sendBufferedText(
   status: number,
   headers: Record<string, string>,
   page: BufferedPage,
-  compress: (raw: Buffer) => Promise<Buffer>
+  compress: (raw: Buffer) => Promise<Buffer>,
+  send: SendContext,
+  /** Called once the body is ready, right before its first byte is written. */
+  onReady?: () => void
 ): Promise<void> {
   const rawBuf = page.raw;
   const contentType = headers["content-type"] ?? "";
-  if (status === 200 && contentType.includes("application/json")) {
-    addVaryAcceptEncoding(headers);
-    const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
-    if (rawBuf.byteLength >= MIN_GZIP_BYTES && acceptsGzipEncoding(acceptEnc)) {
-      const compressed = await gzipPage(page, compress);
-      if (isResponseDestroyed(res) || res.writableEnded) return;
-      headers["content-encoding"] = "gzip";
-      headers["content-length"] = String(compressed.byteLength);
+  const isJson = status === 200 && contentType.includes("application/json");
+  const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
+  await sendWholeBody(
+    res,
+    rawBuf,
+    isJson && rawBuf.byteLength >= MIN_GZIP_BYTES && acceptsGzipEncoding(acceptEnc)
+      ? () => gzipPage(page, compress)
+      : null,
+    (byteLength, gzipped) => {
+      onReady?.();
+      if (isJson) addVaryAcceptEncoding(headers);
+      if (gzipped) headers["content-encoding"] = "gzip";
+      headers["content-length"] = String(byteLength);
       res.writeHead(status, headers);
-      res.end(compressed);
+    },
+    send
+  );
+}
+
+/**
+ * Sends a body that is complete in memory, or what `compress` makes of it when that
+ * is given. `begin` is called once with the final length, right before the first byte, to
+ * set the status and headers.
+ *
+ * A body of up to `SEND_SLICE_BYTES` goes out in one write, as the socket buffer
+ * usually takes it at once. A larger one needs room in the memory budget (or the
+ * request is answered with 503) and is written slice by slice, each waiting for the
+ * socket to take the one before, so that the send timeout can tell a slow client
+ * from one that stopped reading.
+ */
+async function sendWholeBody(
+  res: CompatServerResponse,
+  rawBuf: Buffer,
+  compress: (() => Promise<Buffer>) | null,
+  begin: (byteLength: number, gzipped: boolean) => void,
+  send: SendContext
+): Promise<void> {
+  let lease: BufferLease | null = null;
+  if (rawBuf.byteLength > SEND_SLICE_BYTES) {
+    // Before compressing: until then the uncompressed copy waits for the thread pool.
+    lease = send.guard.admit(rawBuf.byteLength);
+    if (!lease) {
+      send.refuse();
       return;
     }
   }
-  if (isResponseDestroyed(res) || res.writableEnded) return;
-  headers["content-length"] = String(rawBuf.byteLength);
-  res.writeHead(status, headers);
-  res.end(rawBuf);
+  try {
+    const body = compress ? await compress() : rawBuf;
+    if (isResponseDestroyed(res) || res.writableEnded) return;
+    begin(body.byteLength, compress !== null);
+    if (body.byteLength <= SEND_SLICE_BYTES) {
+      res.end(body);
+      return;
+    }
+    watchSend(res, send.guard);
+    for (let at = 0; at < body.byteLength; at += SEND_SLICE_BYTES) {
+      const ok = await writeBackpressured(
+        res,
+        body.subarray(at, at + SEND_SLICE_BYTES)
+      );
+      if (!ok) return;
+    }
+    await endAndWaitUntilSent(res);
+  } finally {
+    lease?.release();
+  }
+}
+
+/** Aborts `res` when its client accepts nothing for the send timeout. */
+function watchSend(res: CompatServerResponse, guard: SendGuard): void {
+  guard.watch(res, () => abortResponseStream(res, new Error("Send timeout")));
+}
+
+/** Ends `res` and waits until the socket has taken everything or the connection is gone. */
+function endAndWaitUntilSent(res: CompatServerResponse): Promise<void> {
+  if (res.writableEnded || isResponseDestroyed(res)) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onDone = () => {
+      res.off("finish", onDone);
+      res.off("close", onDone);
+      resolve();
+    };
+    res.once("finish", onDone);
+    res.once("close", onDone);
+    res.end();
+  });
 }
 
 type BackpressuredWritable =
@@ -2235,23 +2463,32 @@ async function writeBackpressured(
   });
 }
 
+/** `slices`, each cut into pieces of at most about one slice for writing. */
+function* boundedPieces(slices: Iterable<string>): Generator<string, void, undefined> {
+  for (const slice of slices) yield* splitForSending(slice);
+}
+
 async function streamJsonSlices(
   res: CompatServerResponse,
   status: number,
   headers: Record<string, string>,
-  slices: Iterable<string>,
-  useGzip: boolean
+  pieces: Iterable<string>,
+  useGzip: boolean,
+  guard: SendGuard
 ): Promise<void> {
   addVaryAcceptEncoding(headers);
   if (useGzip) {
     headers["content-encoding"] = "gzip";
   }
   res.writeHead(status, headers);
+  watchSend(res, guard);
 
   if (useGzip) {
+    // Output chunks of one slice: each one the socket takes counts as progress for
+    // the send timeout, and the compressor's buffer stays small per connection.
     const gzip = zlib.createGzip({
       level: 4,
-      chunkSize: 256 * 1024,
+      chunkSize: SEND_SLICE_BYTES,
     });
     gzip.on("error", (err) => {
       abortResponseStream(
@@ -2267,12 +2504,13 @@ async function streamJsonSlices(
 
     let completed = true;
     try {
-      for (const sliceStr of slices) {
+      // Small pieces: the compressor holds its input until the output is taken.
+      for (const piece of pieces) {
         if (isResponseDestroyed(res) || gzip.destroyed) {
           completed = false;
           break;
         }
-        const ok = await writeBackpressured(gzip, sliceStr);
+        const ok = await writeBackpressured(gzip, piece);
         if (!ok) {
           completed = false;
           break;
@@ -2301,17 +2539,18 @@ async function streamJsonSlices(
     return;
   }
 
-  for (const sliceStr of slices) {
+  // Each write is at most about one slice, also for a row many times that size, so
+  // a client that reads a huge row slowly still shows progress to the send timeout.
+  for (const piece of pieces) {
     if (isResponseDestroyed(res)) return;
-    const ok = await writeBackpressured(res, sliceStr);
+    const ok = await writeBackpressured(res, piece);
     if (!ok) {
       abortResponseStream(res, new Error("Response stream aborted"));
       return;
     }
   }
-  if (!res.writableEnded && !isResponseDestroyed(res)) {
-    res.end();
-  }
+  // Until the socket has taken the last slice the caller keeps the rows reserved.
+  await endAndWaitUntilSent(res);
 }
 
 function acceptsGzipEncoding(acceptEncoding: string): boolean {

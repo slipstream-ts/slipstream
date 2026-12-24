@@ -128,6 +128,16 @@ export const REFERENCE_GROUP: DocGroup = {
               "Enable native HTTP/2 (`h2` + `h2c`). Set `false` for HTTP/1.1-only.",
             ],
             [
+              "`SLIPSTREAM_RESPONSE_BUFFER_MB`",
+              "1/8 of memory, 32–256",
+              "Most response data held in memory for clients that have not read it yet. Beyond it, large responses get `503` with `Retry-After` (`0` = no limit).",
+            ],
+            [
+              "`SLIPSTREAM_SEND_TIMEOUT_MS`",
+              "`60000`",
+              "Close a connection whose client has read nothing of a waiting response for this long (`0` = never).",
+            ],
+            [
               "`SLIPSTREAM_REPLICATION_STREAM_ID`",
               "`default`",
               "Suffix used to derive default slot and publication names.",

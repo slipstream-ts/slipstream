@@ -10,6 +10,7 @@
  */
 
 import { createHash } from "node:crypto";
+import type { SendGuard } from "../http/send-guard.ts";
 import {
   applyCorsToPlan,
   initialChangesOnlyPlan,
@@ -155,6 +156,7 @@ export interface LiveQueryHttpHandlerOptions {
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
   sseTimeoutMs?: number;
+  sendGuard?: SendGuard;
   cacheMaxAge?: number;
   cacheStaleAge?: number;
   allowQueryDeletion?: boolean;
@@ -1351,6 +1353,7 @@ export function createLiveQueryCoreHandler(
       livePollTimeoutMs,
       sseHeartbeatIntervalMs,
       sseTimeoutMs,
+      sendGuard: options.sendGuard,
       isDraining: () => liveQueryManager.isDraining,
       sendCacheHeaders: effectiveSendCache,
       cacheMaxAge,
