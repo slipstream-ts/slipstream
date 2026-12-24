@@ -27,6 +27,8 @@ jobs:
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
 
       - name: Install devDependencies
         run: npm install
@@ -63,6 +65,9 @@ jobs:
         run: |
           npm run build:package
           node scripts/check-package.mjs
+
+      - name: Lint
+        run: npm run lint
 
       - name: Typecheck
         run: npm run typecheck

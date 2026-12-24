@@ -1,0 +1,4 @@
+# `bun lint` runs its default rules: likely bugs are errors and fail CI, style and unused
+# code are warnings and do not.
+[lint]
+ignorePatterns = ["src/http/dashboard-assets.generated.ts"]
