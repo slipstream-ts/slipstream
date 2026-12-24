@@ -12,7 +12,7 @@ concurrency:
 jobs:
   test:
     name: Typecheck & Test (Node 24 + Bun + Postgres 17)
-    runs-on: jog
+    runs-on: ubuntu-24.04
     env:
       SLIPSTREAM_TEST_REQUIRE_PG: "1"
 
