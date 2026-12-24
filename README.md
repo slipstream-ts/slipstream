@@ -317,13 +317,13 @@ Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables 
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
+| `DATABASE_URL` | *(required)* | Direct PostgreSQL URL. TLS follows libpq: `sslmode=require` (encrypt only), `verify-ca`, `verify-full`, plus `sslrootcert=/path/ca.pem` for a provider CA bundle (RDS, Supabase), `sslrootcert=system` for the OS trust store (implies `verify-full`, like libpq) and `sslcert`/`sslkey` for client certificates. `PGSSLMODE`/`PGSSLROOTCERT` work as fallbacks. Without `sslmode` the default is plaintext, but TLS settings switch it on: `sslrootcert=/path` alone means `verify-ca`, and `sslcert`/`sslkey` or a protocol version alone mean `prefer`. `ssl_min_protocol_version`, `ssl_max_protocol_version`, `require_auth` (`password`, `md5`, `scram-sha-256`, `none`, or `!method`) and `channel_binding` (`require` allows only SCRAM-SHA-256-PLUS over TLS, as in Neon's URLs) are enforced. An unknown or empty `sslmode`, or an option the client can't honour (`gssencmode=require`, `sslcrl`, `sslnegotiation=direct`), stops startup with an error instead of being ignored. The role needs the `REPLICATION` attribute. Check a new database with `node scripts/cloud-smoke.ts` (see the script header) |
 | `SLIPSTREAM_CONFIG` | `slipstream.config.ts` | Optional path to in-process server configuration file |
 | `SLIPSTREAM_SECRET` | *(required without a sync policy)* | Auth secret (`?secret=` or `Authorization: Bearer`). Responses authorised only by the `Authorization` header are sent `Cache-Control: private`, so a CDN keyed on the URL never replays them to callers without the secret; put the secret in the URL (`?secret=`, added by a trusted proxy) to keep CDN caching |
 | `SLIPSTREAM_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `SLIPSTREAM_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP/HTTPS listen port |
-| `SLIPSTREAM_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
+| `SLIPSTREAM_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs. Accepts true/false, 1/0, yes/no, on/off; any other value stops startup |
 | `SLIPSTREAM_TLS_CERT` | *(unset)* | Explicit path to TLS certificate PEM file (enables HTTPS + HTTP/2) |
 | `SLIPSTREAM_TLS_KEY` | *(unset)* | Explicit path to TLS private key PEM file |
 | `SLIPSTREAM_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |

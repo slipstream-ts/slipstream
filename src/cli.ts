@@ -69,6 +69,18 @@ function readCliFlagValue(argv: readonly string[], flag: string): string | undef
   return undefined;
 }
 
+/**
+ * Strict boolean env parsing for security switches. A typo such as SLIPSTREAM_HTTPS=ture
+ * used to read as "off" and start a plain-HTTP listener, so unknown values stop startup.
+ */
+export function parseBooleanEnv(name: string, raw: string | undefined): boolean {
+  if (raw === undefined) return false;
+  const value = raw.trim().toLowerCase();
+  if (["true", "1", "yes", "on"].includes(value)) return true;
+  if (["", "false", "0", "no", "off"].includes(value)) return false;
+  throw new Error(`Invalid ${name} value "${raw}"; use true or false`);
+}
+
 export function resolveTlsConfig(options: {
   argv?: readonly string[];
   env?: NodeJS.ProcessEnv;
@@ -104,9 +116,7 @@ export function resolveTlsConfig(options: {
   }
 
   const httpsRequested =
-    argv.includes("--https") ||
-    env.SLIPSTREAM_HTTPS === "true" ||
-    env.SLIPSTREAM_HTTPS === "1";
+    argv.includes("--https") || parseBooleanEnv("SLIPSTREAM_HTTPS", env.SLIPSTREAM_HTTPS);
 
   if (!httpsRequested) {
     return undefined;

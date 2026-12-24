@@ -7,6 +7,7 @@
  * CopyBoth (`'W'`) logical replication loop for `START_REPLICATION` (`pgoutput`).
  */
 
+import { readFileSync } from "node:fs";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
 import pg from "pg";
@@ -99,6 +100,24 @@ export interface PgConnectionConfig {
   database: string;
   replication?: boolean;
   sslMode?: PgSslMode;
+  /** libpq `sslrootcert`: CA file for verify-ca / verify-full (or "system"). */
+  sslRootCert?: string;
+  /** libpq `sslcert` / `sslkey`: client certificate and key files. */
+  sslCert?: string;
+  sslKey?: string;
+  /** libpq `sslpassword`: passphrase for an encrypted `sslkey`. */
+  sslPassword?: string;
+  /** libpq `ssl_min_protocol_version` / `ssl_max_protocol_version` (TLSv1 ... TLSv1.3). */
+  sslMinProtocolVersion?: tls.SecureVersion;
+  sslMaxProtocolVersion?: tls.SecureVersion;
+  /** libpq `require_auth`: authentication methods the server may ask for. */
+  requireAuth?: { methods: Set<string>; negated: boolean };
+  /**
+   * libpq `channel_binding`. "require" refuses any login that is not SCRAM-SHA-256-PLUS
+   * over TLS; "prefer" uses channel binding when the server offers it. Unset leaves
+   * pg's default (no channel binding).
+   */
+  channelBinding?: "disable" | "prefer" | "require";
   tlsOptions?: tls.ConnectionOptions;
   streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
 }
@@ -111,26 +130,92 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
   const database = decodeURIComponent(url.pathname.replace(/^\//, "")) || "postgres";
   const user = decodeURIComponent(url.username || "postgres");
   const password = url.password ? decodeURIComponent(url.password) : undefined;
-  const host = url.hostname || "127.0.0.1";
+  // WHATWG URL keeps the brackets on IPv6 literals ("[::1]"); net and tls want them bare.
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1") || "127.0.0.1";
   const port = url.port ? Number(url.port) : 5432;
   const replicationParam = url.searchParams.get("replication");
 
-  const rawSslMode = url.searchParams.get("sslmode")?.toLowerCase();
-  const rawSsl = url.searchParams.get("ssl")?.toLowerCase();
-  let sslMode: PgSslMode = "disable";
-  if (
-    rawSslMode === "disable" ||
-    rawSslMode === "allow" ||
-    rawSslMode === "prefer" ||
-    rawSslMode === "require" ||
-    rawSslMode === "no-verify" ||
-    rawSslMode === "verify-ca" ||
-    rawSslMode === "verify-full"
-  ) {
-    sslMode = rawSslMode;
-  } else if (rawSsl === "true" || rawSsl === "1" || rawSsl === "require") {
-    sslMode = "require";
+  // URL parameters win; libpq's PGSSL* environment variables are the fallback.
+  const param = (name: string, envName: string): string | undefined =>
+    url.searchParams.get(name) ?? (process.env[envName] || undefined);
+  // Explicit URL settings (sslmode, then ssl=true|false) win over PGSSLMODE, so the
+  // environment can never downgrade a URL that asks for TLS.
+  const urlSslMode = url.searchParams.get("sslmode")?.toLowerCase();
+  if (urlSslMode === "") {
+    // "?sslmode=" reads as unset otherwise, and that is plaintext.
+    throw new Error(`Empty sslmode in DATABASE_URL; use one of ${[...SSL_MODES].join(", ")}`);
   }
+  const rawSsl = url.searchParams.get("ssl")?.toLowerCase();
+  const envSslMode = process.env.PGSSLMODE?.toLowerCase();
+  const checkSslMode = (raw: string): PgSslMode => {
+    // A typo here used to fall through to "disable" and connect in plaintext. libpq
+    // refuses unknown values, and so do we.
+    if (!SSL_MODES.has(raw)) {
+      throw new Error(
+        `Invalid sslmode "${raw}" in DATABASE_URL (or PGSSLMODE); use one of ${[...SSL_MODES].join(", ")}`
+      );
+    }
+    return raw as PgSslMode;
+  };
+  let sslMode: PgSslMode = "disable";
+  if (urlSslMode) {
+    sslMode = checkSslMode(urlSslMode);
+  } else if (rawSsl) {
+    if (rawSsl === "true" || rawSsl === "1" || rawSsl === "require") {
+      sslMode = "require";
+    } else if (rawSsl !== "false" && rawSsl !== "0" && rawSsl !== "disable") {
+      throw new Error(`Invalid ssl value "${rawSsl}" in DATABASE_URL; use true or false, or sslmode=...`);
+    }
+  } else if (envSslMode) {
+    sslMode = checkSslMode(envSslMode);
+  }
+  const sslRootCert = param("sslrootcert", "PGSSLROOTCERT");
+  const sslCert = param("sslcert", "PGSSLCERT");
+  const sslKey = param("sslkey", "PGSSLKEY");
+  const sslMinProtocolVersion = tlsVersionParam(
+    param("ssl_min_protocol_version", "PGSSLMINPROTOCOLVERSION"),
+    "ssl_min_protocol_version"
+  );
+  const sslMaxProtocolVersion = tlsVersionParam(
+    param("ssl_max_protocol_version", "PGSSLMAXPROTOCOLVERSION"),
+    "ssl_max_protocol_version"
+  );
+  const sslModeImplicit = !urlSslMode && !rawSsl && !envSslMode;
+  if (
+    sslModeImplicit &&
+    (sslRootCert || sslCert || sslKey || sslMinProtocolVersion || sslMaxProtocolVersion)
+  ) {
+    // Our default is plaintext, unlike libpq's "prefer". A URL that names TLS settings
+    // but no sslmode wants TLS, so behave like libpq would instead of ignoring them.
+    sslMode = "prefer";
+  }
+  if (sslRootCert === "system") {
+    // libpq: the system trust store implies verify-full, and a weaker explicit mode is
+    // refused, since any public CA could otherwise vouch for an impostor.
+    if (sslModeImplicit) {
+      sslMode = "verify-full";
+    } else if (sslMode !== "verify-full") {
+      throw new Error(
+        `sslmode "${sslMode}" may not be used with sslrootcert=system; use sslmode=verify-full or remove sslmode`
+      );
+    }
+  }
+  // libpq: with a root CA file, sslmode=require (and the default, prefer) also verifies
+  // the server's chain. We also refuse plaintext then: a CA file means TLS is expected.
+  if (
+    (sslMode === "require" || (sslModeImplicit && sslMode === "prefer")) &&
+    sslRootCert &&
+    sslRootCert !== "system"
+  ) {
+    sslMode = "verify-ca";
+  }
+  const channelBinding = channelBindingParam(param("channel_binding", "PGCHANNELBINDING"));
+  if (channelBinding === "require" && sslMode === "disable") {
+    throw new Error(
+      "channel_binding=require needs TLS; add sslmode=require (or stronger) to DATABASE_URL"
+    );
+  }
+  rejectUnsupportedSecurityOptions(param);
 
   return {
     host,
@@ -140,7 +225,193 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
     database,
     replication: replicationParam === "database" || replicationParam === "true",
     sslMode,
+    sslRootCert,
+    sslCert,
+    sslKey,
+    sslPassword: url.searchParams.get("sslpassword") ?? undefined,
+    sslMinProtocolVersion,
+    sslMaxProtocolVersion,
+    requireAuth: requireAuthParam(param("require_auth", "PGREQUIREAUTH")),
+    channelBinding,
   };
+}
+
+const SSL_MODES = new Set([
+  "disable",
+  "allow",
+  "prefer",
+  "require",
+  "no-verify",
+  "verify-ca",
+  "verify-full",
+]);
+
+function tlsVersionParam(
+  raw: string | undefined,
+  name: string
+): tls.SecureVersion | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const versions = ["TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
+  const match = versions.find((v) => v.toLowerCase() === raw.toLowerCase());
+  if (!match) {
+    throw new Error(`Invalid ${name} "${raw}" in DATABASE_URL; use one of ${versions.join(", ")}`);
+  }
+  return match as tls.SecureVersion;
+}
+
+function channelBindingParam(raw: string | undefined): PgConnectionConfig["channelBinding"] {
+  if (raw === undefined || raw === "") return undefined;
+  const value = raw.toLowerCase();
+  if (value !== "disable" && value !== "prefer" && value !== "require") {
+    throw new Error(`Invalid channel_binding "${raw}" in DATABASE_URL; use disable, prefer or require`);
+  }
+  return value;
+}
+
+/** pg client options for `channel_binding`: SCRAM-SHA-256-PLUS when the server offers it. */
+function channelBindingClientOptions(config: PgConnectionConfig): { enableChannelBinding?: boolean } {
+  return config.channelBinding === "prefer" || config.channelBinding === "require"
+    ? { enableChannelBinding: true }
+    : {};
+}
+
+const AUTH_METHODS = new Set(["password", "md5", "scram-sha-256", "none"]);
+
+function requireAuthParam(
+  raw: string | undefined
+): PgConnectionConfig["requireAuth"] {
+  if (raw === undefined || raw === "") return undefined;
+  const items = raw.split(",").map((m) => m.trim().toLowerCase());
+  const negated = items[0]!.startsWith("!");
+  const methods = new Set<string>();
+  for (const item of items) {
+    if (item.startsWith("!") !== negated) {
+      throw new Error(`require_auth "${raw}" mixes negated and non-negated methods`);
+    }
+    const method = negated ? item.slice(1) : item;
+    if (!AUTH_METHODS.has(method)) {
+      throw new Error(
+        `Unsupported require_auth method "${method}" in DATABASE_URL; supported: ${[...AUTH_METHODS].join(", ")}`
+      );
+    }
+    methods.add(method);
+  }
+  return { methods, negated };
+}
+
+/**
+ * libpq options that ask for more protection than this client provides. Starting
+ * anyway would silently drop that protection, so refuse with a clear message.
+ */
+function rejectUnsupportedSecurityOptions(
+  param: (name: string, envName: string) => string | undefined
+): void {
+  const refuse = (name: string, value: string, why: string): never => {
+    throw new Error(`DATABASE_URL option ${name}=${value} is not supported (${why}); remove it or use a supported setting`);
+  };
+  const gss = param("gssencmode", "PGGSSENCMODE")?.toLowerCase();
+  if (gss === "require") refuse("gssencmode", gss, "GSSAPI encryption is not implemented");
+  const crl = param("sslcrl", "PGSSLCRL") ?? param("sslcrldir", "PGSSLCRLDIR");
+  if (crl) refuse("sslcrl", crl, "certificate revocation lists are not checked");
+  const negotiation = param("sslnegotiation", "PGSSLNEGOTIATION")?.toLowerCase();
+  if (negotiation && negotiation !== "postgres") {
+    refuse("sslnegotiation", negotiation, "only the standard SSLRequest negotiation is used");
+  }
+}
+
+/** libpq `require_auth` check for the method the server asked for ("none" = no request). */
+function requireAuthError(config: PgConnectionConfig, method: string): Error | null {
+  const rule = config.requireAuth;
+  if (!rule) return null;
+  const allowed = rule.negated ? !rule.methods.has(method) : rule.methods.has(method);
+  return allowed
+    ? null
+    : new Error(
+        `Postgres server asked for authentication method "${method}", which require_auth does not allow`
+      );
+}
+
+const requireAuthRefusals = new WeakMap<pg.Client, Error>();
+
+/** Connects a client guarded by guardRequireAuth, failing if require_auth refused the server. */
+async function connectGuarded(
+  client: pg.Client,
+  connect: () => Promise<unknown> = () => client.connect()
+): Promise<void> {
+  try {
+    await connect();
+  } catch (err) {
+    throw requireAuthRefusals.get(client) ?? err;
+  }
+  const refusal = requireAuthRefusals.get(client);
+  if (refusal) {
+    (client as unknown as PgClientInternals).connection?.stream?.destroy();
+    throw refusal;
+  }
+}
+
+/** Whether `guardRequireAuth` has anything to enforce for this config. */
+function needsAuthGuard(config: PgConnectionConfig): boolean {
+  return Boolean(config.requireAuth) || config.channelBinding === "require";
+}
+
+/** libpq `channel_binding=require`: only SCRAM-SHA-256-PLUS over TLS may log in. */
+function channelBindingError(
+  config: PgConnectionConfig,
+  method: string,
+  mechanisms: readonly string[] | undefined,
+  stream: PgTransportStream
+): Error | null {
+  if (config.channelBinding !== "require") return null;
+  if (method !== "scram-sha-256") {
+    return new Error(
+      `channel_binding=require, but the Postgres server asked for authentication method "${method}", which has no channel binding`
+    );
+  }
+  if (!(stream instanceof tls.TLSSocket)) {
+    return new Error("channel_binding=require, but the connection to Postgres is not using TLS");
+  }
+  if (!mechanisms?.includes("SCRAM-SHA-256-PLUS")) {
+    return new Error(
+      "channel_binding=require, but the Postgres server does not offer SCRAM-SHA-256-PLUS (channel binding)"
+    );
+  }
+  return null;
+}
+
+/**
+ * Enforces `require_auth` and `channel_binding=require` on a pg client before it
+ * connects. pg attaches its own auth handlers inside connect(), so these run first; on
+ * a refused method the socket is destroyed with the error (pg then rejects connect()
+ * with it) before any password is sent.
+ */
+function guardRequireAuth(client: pg.Client, config: PgConnectionConfig): void {
+  if (!needsAuthGuard(config)) return;
+  const con = (client as unknown as {
+    connection: NodeJS.EventEmitter & { stream: PgTransportStream };
+  }).connection;
+  let asked: string | null = null;
+  const check = (method: string, mechanisms?: readonly string[]) => {
+    const err =
+      requireAuthError(config, method) ??
+      channelBindingError(config, method, mechanisms, con.stream);
+    if (!err) return;
+    // Remember it too: when AuthenticationOk and ReadyForQuery arrive in one packet,
+    // pg finishes connect() before the destroyed socket reports the error.
+    requireAuthRefusals.set(client, err);
+    con.stream.destroy(err);
+  };
+  const on = (event: string, method: string) =>
+    con.on(event, (msg?: { mechanisms?: string[] }) => {
+      asked = method;
+      check(method, msg?.mechanisms);
+    });
+  on("authenticationCleartextPassword", "password");
+  on("authenticationMD5Password", "md5");
+  on("authenticationSASL", "scram-sha-256");
+  con.on("authenticationOk", () => {
+    if (asked === null) check("none");
+  });
 }
 
 export interface PgFieldDesc {
@@ -259,13 +530,64 @@ function toPgQueryResult(res: pg.QueryResult<unknown[]>): PgQueryResult {
   };
 }
 
-function buildPgSslOption(config: PgConnectionConfig): boolean | tls.ConnectionOptions {
+export function buildPgSslOption(config: PgConnectionConfig): boolean | tls.ConnectionOptions {
   const mode = config.sslMode ?? "disable";
   if (mode === "disable") return false;
   const rejectUnauthorized =
     config.tlsOptions?.rejectUnauthorized ??
     (mode === "verify-ca" || mode === "verify-full");
+  const options: tls.ConnectionOptions = {};
+  if (config.sslRootCert === "system") {
+    // libpq trusts the OS store here, which differs from Node's bundled roots (a
+    // corporate or provider CA installed on the host is only in the OS store).
+    const system = (tls as { getCACertificates?: (type: string) => string[] })
+      .getCACertificates?.("system");
+    if (system && system.length === 0) {
+      // Falling back to the bundled roots here would trust a different set of CAs
+      // than the operator asked for, without saying so.
+      throw new Error("sslrootcert=system, but the operating system's certificate store is empty");
+    }
+    if (system) options.ca = system;
+  }
+  try {
+    if (config.sslRootCert && config.sslRootCert !== "system") {
+      options.ca = readFileSync(config.sslRootCert);
+    }
+    if (config.sslCert) options.cert = readFileSync(config.sslCert);
+    if (config.sslKey) options.key = readFileSync(config.sslKey);
+    if (config.sslPassword !== undefined) options.passphrase = config.sslPassword;
+  } catch (err) {
+    throw new Error(`Cannot read Postgres TLS file: ${(err as Error).message}`);
+  }
+  if ((config.sslRootCert && config.sslRootCert !== "system") || options.cert || options.key) {
+    // Fail before any socket opens on a malformed PEM: otherwise the error surfaces
+    // inside the TLS upgrade, after the TCP connection to Postgres exists.
+    // Check the options the connection will really use: explicit tlsOptions win, and
+    // an encrypted key needs its passphrase.
+    const effective = { ...options, ...config.tlsOptions };
+    try {
+      tls.createSecureContext({
+        ca: effective.ca,
+        cert: effective.cert,
+        key: effective.key,
+        passphrase: effective.passphrase,
+      });
+    } catch (err) {
+      throw new Error(`Invalid Postgres TLS credentials: ${(err as Error).message}`);
+    }
+  }
+  if (config.sslMinProtocolVersion) options.minVersion = config.sslMinProtocolVersion;
+  if (config.sslMaxProtocolVersion) options.maxVersion = config.sslMaxProtocolVersion;
+  // verify-ca checks the chain only, like libpq. verify-full checks the configured host
+  // (an IP literal included) or an explicit tlsOptions.servername, also on paths that
+  // call tls.connect with a bare socket and no host.
+  options.checkServerIdentity =
+    mode === "verify-ca"
+      ? () => undefined
+      : (_host: string, cert: tls.PeerCertificate) =>
+          tls.checkServerIdentity(config.tlsOptions?.servername ?? config.host, cert);
   return {
+    ...options,
     ...config.tlsOptions,
     rejectUnauthorized,
   };
@@ -692,11 +1014,13 @@ export class PostgresWireClient {
         database: this.config.database,
         ssl,
         types: RAW_TEXT_TYPES,
+        ...channelBindingClientOptions(this.config),
         ...(stream ? { stream: () => stream as unknown as Duplex } : {}),
         ...(this.config.replication ? { replication: "database" } : {}),
       };
 
       const client = new pg.Client(clientConfig);
+      guardRequireAuth(client, this.config);
       this.pendingConnectClient = client;
       // Prevent unhandled EventEmitter errors on async server disconnects
       client.on("error", () => {});
@@ -709,7 +1033,7 @@ export class PostgresWireClient {
       });
 
       try {
-        await client.connect();
+        await connectGuarded(client);
       } finally {
         if (this.pendingConnectClient === client) this.pendingConnectClient = null;
         if (this.pendingConnectStream === stream) this.pendingConnectStream = null;
@@ -1536,13 +1860,38 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
   private createPool(forcePlain: boolean): pg.Pool {
     const cfg = parsePostgresUrl(this.databaseUrl);
+    const GuardedClient = class extends pg.Client {
+      constructor(config?: string | pg.ClientConfig) {
+        super(config);
+        if (!needsAuthGuard(cfg)) return;
+        // A refusal destroys the socket with an error; when pg had already finished
+        // connecting (AuthenticationOk and ReadyForQuery in one packet), that error is
+        // emitted on the client before pg-pool listens, and an unheard 'error' event
+        // would end the process. connectGuarded reports the refusal instead.
+        this.on("error", () => {});
+        guardRequireAuth(this, cfg);
+        // pg-pool connects with a callback; route it through connectGuarded so a
+        // refused server never gets handed out.
+        const plainConnect = pg.Client.prototype.connect.bind(this) as () => Promise<unknown>;
+        (this as unknown as { connect: (cb?: (err?: Error) => void) => unknown }).connect = (
+          callback
+        ) => {
+          const done = connectGuarded(this, plainConnect);
+          if (!callback) return done;
+          done.then(() => callback(undefined), (err: Error) => callback(err));
+          return undefined;
+        };
+      }
+    };
     const pool = new pg.Pool({
+      Client: GuardedClient,
       host: cfg.host,
       port: cfg.port,
       user: cfg.user,
       password: cfg.password ?? "",
       database: cfg.database,
       ssl: forcePlain ? false : buildPgSslOption(cfg),
+      ...channelBindingClientOptions(cfg),
       max: this.maxConnections,
       allowExitOnIdle: true,
       types: RAW_TEXT_TYPES,
