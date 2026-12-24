@@ -78,6 +78,11 @@ import {
 } from "../live/http-handler.ts";
 import { LiveQueryManager } from "../live/live-query-manager.ts";
 import {
+  WalIntake,
+  defaultTxMemoryBytes,
+  processHeapLimitBytes,
+} from "../engine/wal-intake.ts";
+import {
   createLiveQueryShapeBackend,
   type LiveQueryShapeFacade,
 } from "../live/shape-adapter.ts";
@@ -156,6 +161,14 @@ export interface SlipstreamServerConfig extends ServerSettings {
   snapshotWorkerPoolSize?: number;
   /** Rows per snapshot cursor fetch. Defaults to SLIPSTREAM_SNAPSHOT_BATCH_SIZE or 2000. */
   snapshotBatchSize?: number;
+  /**
+   * Memory for the changes of one transaction that shapes and queries read, in MiB
+   * (default `SLIPSTREAM_MAX_TX_MEMORY_MB`, else an eighth of the heap V8 allows for
+   * long-lived data, between 8 and 512). Changes nothing reads are never held. A transaction that needs more is
+   * not applied to the shapes and queries that read it: they are dropped
+   * (`409 must-refetch`) and loaded again from Postgres. See `WalIntake` (#98).
+   */
+  maxTxMemoryMb?: number;
   onShapeError?: (handle: string, error: Error) => void;
   onQueryError?: (handle: string, error: Error) => void;
   secret?: string;
@@ -398,6 +411,54 @@ export async function startServer(
   });
   const { events } = liveQueryManager;
   liveQueryManagerForRemovals = liveQueryManager;
+
+  const maxTxMemoryMb = config.maxTxMemoryMb ?? readEnvNumber("SLIPSTREAM_MAX_TX_MEMORY_MB");
+  if (maxTxMemoryMb !== undefined && !(maxTxMemoryMb > 0)) {
+    throw new StartupSettingError(
+      "maxTxMemoryMb (SLIPSTREAM_MAX_TX_MEMORY_MB) must be a number greater than 0"
+    );
+  }
+  const walIntake = new WalIntake({
+    consumer: liveQueryManager,
+    maxMemoryBytes:
+      maxTxMemoryMb !== undefined
+        ? maxTxMemoryMb * 1024 * 1024
+        : defaultTxMemoryBytes(processHeapLimitBytes()),
+    onLargeTransaction: (stats) => {
+      if (stats.unreadable > 0) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "a value too large to read arrived: the change was skipped, and the shapes and queries on its table were dropped and will be loaded again",
+            xid: stats.xid,
+            changesSkipped: stats.unreadable,
+            values: stats.unreadableValues,
+            queriesDropped: stats.queriesDropped,
+          })
+        );
+        if (!stats.overflowed && stats.received < 100_000) return;
+      }
+      console.error(
+        JSON.stringify({
+          level: stats.overflowed ? "warn" : "info",
+          msg: stats.overflowed
+            ? "transaction too large to keep in memory: the shapes and queries that read it were dropped and will be loaded again (raise SLIPSTREAM_MAX_TX_MEMORY_MB to keep larger transactions)"
+            : "large transaction applied",
+          xid: stats.xid,
+          changes: stats.received,
+          unread: stats.unwanted,
+          applied: stats.applied,
+          keptMb: Math.round((stats.keptBytes / (1024 * 1024)) * 10) / 10,
+          ...(stats.overflowed
+            ? {
+                notApplied: stats.wantedButLost,
+                queriesDropped: stats.queriesDropped,
+              }
+            : {}),
+        })
+      );
+    },
+  });
   const shapeManager = createLiveQueryShapeBackend(liveQueryManager);
 
   // Re-register rehydrated shapes & live queries before replication starts, so the
@@ -559,6 +620,7 @@ export async function startServer(
       createSlotIfMissing,
       store,
       liveQueryManager,
+      walIntake,
       signal: abortController.signal,
       control: replicationControl,
       onPublicationMissing: verifyPublication
@@ -2350,6 +2412,8 @@ async function runReplicationWithReconnect(opts: {
   createSlotIfMissing: boolean;
   store: ShapeLogStore;
   liveQueryManager: LiveQueryManager;
+  /** Takes each transaction's changes as they arrive. Default: one with default limits. */
+  walIntake?: WalIntake;
   signal: AbortSignal;
   onConnected: (storageFailing: boolean) => void;
   onDisconnected: () => void;
@@ -2369,8 +2433,13 @@ async function runReplicationWithReconnect(opts: {
   // the next connect drops everything and starts from a fresh slot.
   let divergedReason: string | null = null;
   let storageFailing = false;
+  const walIntake =
+    opts.walIntake ?? new WalIntake({ consumer: opts.liveQueryManager });
 
   while (!opts.signal.aborted) {
+    // Whatever was kept of a transaction whose commit the last stream never
+    // delivered is dropped: Postgres sends the whole transaction again.
+    walIntake.discard();
     const client = PostgresWireClient.fromUrl(
       opts.databaseUrl,
       true,
@@ -2428,9 +2497,20 @@ async function runReplicationWithReconnect(opts: {
           }
           await opts.liveQueryManager.handleObservedRelation(rel);
         },
+        // Each change is routed as it is decoded: one nothing reads is never held, and
+        // a transaction is applied from what was kept, in one piece, at its commit (#98).
+        onBegin: (xid) => walIntake.begin(xid),
         onTransaction: async (tx) => {
-          if (verifier && verifier.onCommit(tx) === "skip") return;
-          opts.liveQueryManager.applyTransaction(tx);
+          if (verifier && verifier.onCommit(tx) === "skip") {
+            walIntake.discard();
+            return;
+          }
+          try {
+            walIntake.commit(tx);
+          } catch (err) {
+            walIntake.discard();
+            throw err;
+          }
           if (storageFailing) {
             storageFailing = false;
             backoffMs = 200;

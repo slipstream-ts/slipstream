@@ -23,6 +23,7 @@ import { BacklogPacer, TurnBudget } from "../event-loop.ts";
 import { hasOwn, setOwn } from "../own-keys.ts";
 import {
   decodePgOutputMessage,
+  PgOutputValueTooLargeError,
   type PgOutputMessage,
   type TupleColumnValue,
 } from "./pgoutput.ts";
@@ -52,7 +53,51 @@ export interface SchemaChangeEvent {
   current: RelationInfo;
 }
 
+/**
+ * Receives the changes of one transaction as they are decoded, in place of the
+ * assembler keeping them all until the commit. With a sink the assembler holds
+ * nothing of a transaction but its header, so its memory does not grow with the
+ * transaction (issue #98).
+ */
+export interface TransactionChangeSink {
+  /**
+   * False when nothing wants changes to this relation: the assembler then drops
+   * the frame before decoding its row. Must not change its answer for a relation
+   * within one transaction in a way that loses a wanted change (answering `true`
+   * more often is always safe).
+   */
+  wantsRelation?(relation: RelationInfo): boolean;
+  /** One decoded change, with the size of its frame on the wire. */
+  push(change: WalChange, wireBytes: number): void;
+  /**
+   * The largest column value, in bytes of its text form, that is decoded for this
+   * transaction. Default: whatever the runtime can hold as a string.
+   */
+  maxValueBytes?: number;
+  /**
+   * A change to this relation arrived that cannot be decoded, because one of its
+   * values is larger than `maxValueBytes` or than the runtime can hold. Nothing
+   * of the change is known but its table. Without this method such a change ends
+   * the stream with an error (#308).
+   */
+  unreadable?(relation: RelationInfo, value: UnreadableValue): void;
+}
+
+/** Which value made a change unreadable. */
+export interface UnreadableValue {
+  /** Name of the column, when the relation has one at that position. */
+  column: string | null;
+  /** Size of the value's text form on the wire. */
+  bytes: number;
+}
+
 export interface AssemblerCallbacks {
+  /**
+   * Called when a transaction starts. Returning a sink makes the assembler hand
+   * each change to it as it arrives; `CommittedTransaction.changes` is then empty
+   * and the receiver of `onTransaction` gets the changes from its sink.
+   */
+  onBegin?: (xid: number) => TransactionChangeSink | null | undefined | void;
   onTransaction?: (tx: CommittedTransaction) => void | Promise<void>;
   onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
   onRelation?: (relation: RelationInfo) => void | Promise<void>;
@@ -80,6 +125,10 @@ interface InFlightTx {
   finalLsn: bigint;
   commitTimestampUs: bigint;
   changes: WalChange[];
+  /** Takes the changes in place of `changes` when the receiver asked for them. */
+  sink: TransactionChangeSink | null;
+  /** Change frames seen so far (kept, handed to the sink, or skipped). */
+  seen: number;
 }
 
 export class PgOutputTransactionAssembler {
@@ -154,7 +203,34 @@ export class PgOutputTransactionAssembler {
   ): CommittedTransaction | null | Promise<CommittedTransaction | null> {
     // Starts timing a run of frames (or notes that one is still going).
     this.turns.due();
-    const msg = decodePgOutputMessage(payload);
+    const open = this.currentTx;
+    if (open !== null && open.sink?.wantsRelation && payload.length >= 5) {
+      // Insert ('I'), Update ('U') and Delete ('D') frames carry the relation OID
+      // in bytes 1-4. A frame for a relation nothing reads is dropped here, before
+      // its row is decoded.
+      const tag = payload[0];
+      if (tag === 0x49 || tag === 0x55 || tag === 0x44) {
+        const oid =
+          ((payload[1]! << 24) |
+            (payload[2]! << 16) |
+            (payload[3]! << 8) |
+            payload[4]!) >>>
+          0;
+        const rel = this.relations.get(oid);
+        if (rel !== undefined && !open.sink.wantsRelation(rel)) {
+          return this.afterChangeFrame(open);
+        }
+      }
+    }
+    let msg: PgOutputMessage;
+    try {
+      msg = decodePgOutputMessage(payload, open?.sink?.maxValueBytes);
+    } catch (err) {
+      if (err instanceof PgOutputValueTooLargeError) {
+        return this.unreadableChangeFrame(payload, err);
+      }
+      throw err;
+    }
     if (
       msg.tag === "insert" ||
       msg.tag === "update" ||
@@ -166,23 +242,76 @@ export class PgOutputTransactionAssembler {
       msg.tag === "message" ||
       msg.tag === "unsupported"
     ) {
-      this.applySyncMessage(msg);
+      this.applySyncMessage(msg, payload.length);
       const tx = this.currentTx;
       if (
         tx !== null &&
-        (tx.changes.length & MID_TX_YIELD_CHECK_MASK) === 0 &&
-        tx.changes.length > 0 &&
-        this.turns.due()
+        (msg.tag === "insert" ||
+          msg.tag === "update" ||
+          msg.tag === "delete" ||
+          msg.tag === "truncate")
       ) {
-        return this.turns.yield().then(() => null);
+        return this.afterChangeFrame(tx);
       }
       return null;
     }
     return this.pushMessage(msg);
   }
 
+  /**
+   * A change frame with a value that cannot be decoded. The stream must get past
+   * it: Postgres would send the same frame again after every reconnect. The sink
+   * is told which table it was, so that whatever reads the table can be given up;
+   * with no sink to tell, the error stands.
+   */
+  private unreadableChangeFrame(
+    payload: Uint8Array,
+    err: PgOutputValueTooLargeError
+  ): null | Promise<null> {
+    const tx = this.ensureTx();
+    const oid =
+      ((payload[1]! << 24) |
+        (payload[2]! << 16) |
+        (payload[3]! << 8) |
+        payload[4]!) >>>
+      0;
+    const rel = this.requireRelation(oid);
+    const column = rel.columns[err.columnIndex]?.name ?? null;
+    if (!tx.sink?.unreadable) {
+      throw new Error(
+        `A value of ${err.bytes} bytes in "${rel.schema}"."${rel.table}"${
+          column === null ? "" : ` (column "${column}")`
+        } is larger than this server can read`
+      );
+    }
+    tx.sink.unreadable(rel, { column, bytes: err.bytes });
+    return this.afterChangeFrame(tx);
+  }
+
+  /**
+   * Counts one change frame of the open transaction and, every 1,024 of them,
+   * gives the event loop a turn when the budget is used up. Counts frames, not
+   * kept changes: with a sink nothing is kept, and skipped frames cost time too.
+   */
+  private afterChangeFrame(tx: InFlightTx): null | Promise<null> {
+    tx.seen++;
+    if ((tx.seen & MID_TX_YIELD_CHECK_MASK) === 0 && this.turns.due()) {
+      return this.turns.yield().then(() => null);
+    }
+    return null;
+  }
+
+  private keepChange(tx: InFlightTx, change: WalChange, wireBytes: number): void {
+    if (tx.sink !== null) {
+      tx.sink.push(change, wireBytes);
+    } else {
+      tx.changes.push(change);
+    }
+  }
+
   private applySyncMessage(
-    msg: Exclude<PgOutputMessage, { tag: "relation" } | { tag: "commit" }>
+    msg: Exclude<PgOutputMessage, { tag: "relation" } | { tag: "commit" }>,
+    wireBytes = 0
   ): void {
     switch (msg.tag) {
       case "type": {
@@ -199,6 +328,8 @@ export class PgOutputTransactionAssembler {
           finalLsn: msg.finalLsn,
           commitTimestampUs: msg.commitTimestampUs,
           changes: [],
+          sink: this.callbacks.onBegin?.(msg.xid) ?? null,
+          seen: 0,
         };
         return;
       }
@@ -209,11 +340,15 @@ export class PgOutputTransactionAssembler {
       case "insert": {
         const tx = this.ensureTx();
         const rel = this.requireRelation(msg.relationOid);
-        tx.changes.push({
-          kind: "insert",
-          relation: rel,
-          newRow: decodeTupleRowOnly(rel, msg.newTuple),
-        });
+        this.keepChange(
+          tx,
+          {
+            kind: "insert",
+            relation: rel,
+            newRow: decodeTupleRowOnly(rel, msg.newTuple),
+          },
+          wireBytes
+        );
         return;
       }
       case "update": {
@@ -241,14 +376,18 @@ export class PgOutputTransactionAssembler {
           }
         }
 
-        tx.changes.push({
-          kind: "update",
-          relation: rel,
-          oldRow,
-          keyRow,
-          newRow,
-          unchangedToastColumns: unchangedColumns,
-        });
+        this.keepChange(
+          tx,
+          {
+            kind: "update",
+            relation: rel,
+            oldRow,
+            keyRow,
+            newRow,
+            unchangedToastColumns: unchangedColumns,
+          },
+          wireBytes
+        );
         return;
       }
       case "delete": {
@@ -263,12 +402,11 @@ export class PgOutputTransactionAssembler {
           keyRow = decodeTupleRowOnly(rel, msg.oldTuple, true);
         }
 
-        tx.changes.push({
-          kind: "delete",
-          relation: rel,
-          oldRow,
-          keyRow,
-        });
+        this.keepChange(
+          tx,
+          { kind: "delete", relation: rel, oldRow, keyRow },
+          wireBytes
+        );
         return;
       }
       case "truncate": {
@@ -276,12 +414,16 @@ export class PgOutputTransactionAssembler {
         const relations = msg.relationOids.map((oid) =>
           this.requireRelation(oid)
         );
-        tx.changes.push({
-          kind: "truncate",
-          relations,
-          cascade: msg.cascade,
-          restartIdentity: msg.restartIdentity,
-        });
+        this.keepChange(
+          tx,
+          {
+            kind: "truncate",
+            relations,
+            cascade: msg.cascade,
+            restartIdentity: msg.restartIdentity,
+          },
+          wireBytes
+        );
         return;
       }
     }
@@ -414,6 +556,8 @@ export class PgOutputTransactionAssembler {
         finalLsn: 0n,
         commitTimestampUs: 0n,
         changes: [],
+        sink: this.callbacks.onBegin?.(0) ?? null,
+        seen: 0,
       };
     }
     return this.currentTx;

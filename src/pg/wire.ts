@@ -27,7 +27,11 @@ import type {
   SubsetSnapshotResult,
   TableSnapshot,
 } from "../types.ts";
-import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
+import {
+  PgOutputTransactionAssembler,
+  type SchemaChangeEvent,
+  type TransactionChangeSink,
+} from "./ingestor.ts";
 import { normalizeWireValue, resolvePgTypeOid } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
 import { qualifySubqueryTables } from "../where/parser.ts";
@@ -929,6 +933,12 @@ export class PostgresWireClient {
     signal?: AbortSignal;
     seedRelations?: RelationInfo[];
     onAssemblerReady?: (assembler: PgOutputTransactionAssembler) => void;
+    /**
+     * Called when a transaction starts. A returned sink receives the transaction's
+     * changes as they are decoded, and `onTransaction` then gets an empty `changes`
+     * (see `TransactionChangeSink`).
+     */
+    onBegin?: (xid: number) => TransactionChangeSink | null | undefined | void;
     onTransaction: (tx: CommittedTransaction) => void | Promise<void>;
     onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
     onRelation?: (relation: RelationInfo) => void | Promise<void>;
@@ -1015,6 +1025,7 @@ export class PostgresWireClient {
     }
 
     const assembler = new PgOutputTransactionAssembler({
+      onBegin: options.onBegin,
       onTransaction: options.onTransaction,
       onSchemaChange: options.onSchemaChange,
       onRelation: options.onRelation,

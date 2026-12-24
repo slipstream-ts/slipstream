@@ -11,6 +11,7 @@ import {
   secretAuthSource,
   DEFAULT_STREAMING_JSON_CHAR_THRESHOLD,
   isTransientDatabaseError,
+  isValueTooLargeError,
   jsonErrorPlan,
   jsonPlan,
   snapshotPlan,
@@ -30,6 +31,7 @@ import {
   type SyncResponseBody,
   type SyncResponsePlan,
   type SyncStreamSource,
+  VALUE_TOO_LARGE_MESSAGE,
 } from "./sync-protocol.ts";
 export {
   DEFAULT_STREAMING_JSON_CHAR_THRESHOLD,
@@ -737,6 +739,16 @@ export function createSlipstreamCoreHandler(
           }
           if (isTransientDatabaseError(err)) {
             return transientDatabaseErrorPlan(sendCacheHeaders);
+          }
+          // The table has a row this server cannot hold (#308). A retry cannot
+          // help while the row is there, so the client is told once, in words
+          // that name the cause.
+          if (isValueTooLargeError(err)) {
+            return jsonErrorPlan(
+              `Table "${parsedReq.definition.schema}"."${parsedReq.definition.table}" ${VALUE_TOO_LARGE_MESSAGE}`,
+              400,
+              sendCacheHeaders
+            );
           }
           return jsonErrorPlan(rowSecurityRefusalMessage(err) ?? message, 400, sendCacheHeaders);
         }

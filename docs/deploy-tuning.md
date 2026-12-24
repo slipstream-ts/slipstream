@@ -204,6 +204,58 @@ DATABASE_URL=postgres://... SQLITE_PATH=/tmp/memprof/shapes.sqlite \
 It creates and drops a `memprof_items` table and its own replication slot
 (`slipstream_memprof_slot`), so point it at a scratch database.
 
+## Large transactions (backfills, migrations, bulk deletes)
+
+Postgres sends a transaction to the server only after it has committed, all of it at once, and
+sends it again after a restart until the server confirms it. What the server does with it:
+
+1. **Rows nothing reads are let go as they arrive.** A row counts as read when a shape or a live
+   query would do something with it: the same routing that applies a commit decides. A bulk write
+   to a table nobody syncs is not even decoded. A bulk write outside every shape's filter (shapes
+   with an equality filter such as `tenant_id = 7`) is decoded, checked and dropped, at about 3 ms
+   of CPU per 1,000 rows. Neither keeps anything, so memory does not grow with the transaction.
+2. **Rows that are read are kept in memory up to `SLIPSTREAM_MAX_TX_MEMORY_MB`** and applied at the
+   commit as one transaction, as before.
+3. **Past that budget nothing more is kept.** At the commit, every shape and live query that reads
+   a row of the transaction is dropped: its clients get `409 must-refetch` and load it again from
+   Postgres, where the transaction already is. Shapes on other tables, and shapes whose equality
+   filter matched none of the rows, carry on untouched. A shape or query asked for on one of those
+   tables while the transaction is still arriving gets `503` with `Retry-After: 1` until the commit.
+
+In every case the process keeps running and the replication position moves past the transaction,
+so Postgres does not send it again. Clients see a commit whole or not at all.
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `SLIPSTREAM_MAX_TX_MEMORY_MB` | an eighth of the heap V8 allows for long-lived data, between `8` and `512` (`32` with `--max-old-space-size=256`) | Estimated memory for the changes kept of one transaction: about 470 bytes for a 4-column row of 190 bytes on the wire. Applying them needs roughly four times as much for a moment, which the default leaves room for. Raise it if bulk writes drop shapes and the machine has the memory; a value above a quarter of the heap can end the process on a transaction that just fits. |
+
+The server logs one line for a transaction of 100,000 changes or more
+(`"large transaction applied"`, with how many changes were unread and applied), and a warning when
+one went over the budget:
+`{"level":"warn","msg":"transaction too large to keep in memory: the shapes and queries that read it were dropped and will be loaded again (raise SLIPSTREAM_MAX_TX_MEMORY_MB to keep larger transactions)","changes":1500000,"queriesDropped":1,...}`.
+
+Applying a large transaction that is read is still one synchronous step: about 20 ms per 1,000
+rows during which other requests wait.
+
+### One very large value
+
+A single value can be too large to read: its text form is longer than `SLIPSTREAM_MAX_TX_MEMORY_MB`
+(it could never be kept), or longer than the longest string the runtime can hold (about 512 MB,
+which a `bytea` of 257 MB already is, because it arrives as hex). The server does not decode such a
+value. It steps over the change, and at the commit drops **every** shape and live query on that
+table (`409 must-refetch`), whatever their filter or columns, because it cannot tell which of them
+the row belongs to. The rest of the transaction is applied as usual, shapes on other tables carry
+on, and the replication position moves on. The log has one error line for the transaction:
+`{"level":"error","msg":"a value too large to read arrived: the change was skipped, and the shapes and queries on its table were dropped and will be loaded again","values":[{"table":"public.files","column":"body","bytes":514000002}],"queriesDropped":3,...}`.
+
+What follows depends on the size. A value under the runtime's string limit is loaded again with its
+shape from Postgres. A row whose text form is over that limit cannot be loaded at all: every shape
+and live query on its table answers `400` naming the limit until the row is deleted or made
+smaller, also one that leaves the column out (`columns=id,name`), because the first load reads whole
+rows. Every later change that carries the value again (an `UPDATE` of that column, or any `UPDATE`
+or `DELETE` of the row under `REPLICA IDENTITY FULL`) drops the table's shapes once more.
+Values of that size belong in object storage, with a reference in the row.
+
 ## Live query limits
 
 Each distinct `/v1/shape` or `/v1/query` subscription (table/filter/columns or SQL plus parameters,

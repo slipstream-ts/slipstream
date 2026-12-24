@@ -601,6 +601,14 @@ export class LiveQueryInstance {
     return this.dirtyWhileHibernated;
   }
 
+  /**
+   * Marks a hibernated query as changed without showing it the changes, for a
+   * transaction too large to keep (#98): it is rebuilt from Postgres when it wakes.
+   */
+  public markDirtyWhileHibernated(): void {
+    if (this.hibernated) this.dirtyWhileHibernated = true;
+  }
+
   public getExecutionMode(): "stateless" | "dbsp" {
     return this.executionMode;
   }

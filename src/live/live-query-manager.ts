@@ -373,6 +373,34 @@ interface SharedRightJoinEntry {
   readonly refHandles: Set<string>;
 }
 
+/**
+ * What is known about the transaction that is arriving through the WAL intake
+ * (#98): which of its changes were kept, which were let go, and who wanted them.
+ * Table keys are the tables changes are routed to, so a change to a partition
+ * counts for the partition and for its partitioned parent.
+ */
+interface LiveTxIntakeState {
+  /** More was wanted than fits in memory: nothing but TRUNCATEs is kept any more. */
+  overflowed: boolean;
+  /** Tables with a kept change. */
+  wantedTables: Set<string>;
+  /** Tables with a change that was let go, wanted or not. */
+  droppedTables: Set<string>;
+  /** Tables whose change was let go while no parent table was known for them. */
+  droppedWithoutRoot: Set<string>;
+  /** Tables with a change that could not be decoded (#308): nobody could be asked about it. */
+  unreadableTables: Set<string>;
+  /** Tables where something took every change (snapshot in flight, shared join, unpartitioned or hibernated query). */
+  tableWideTables: Set<string>;
+  /** Partitioned queries whose partition a change fell into. */
+  partitionedQueries: Set<LiveQueryInstance>;
+  /**
+   * Queries registered while the transaction was arriving. Changes that came
+   * before were not routed to them, so what they wanted of it is not known.
+   */
+  newcomers: Set<LiveQueryInstance>;
+}
+
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => {
     if (typeof setImmediate === "function") {
@@ -1175,6 +1203,11 @@ export class LiveQueryManager {
   private assembler: PgOutputTransactionAssembler | null = null;
   private globalLastSeenLsn = 0n;
   private resetEpoch = 0;
+  /**
+   * Set while a transaction is being received through the WAL intake (#98).
+   * See `beginTransactionIntake`.
+   */
+  private intake: LiveTxIntakeState | null = null;
   private draining = false;
   private rehydratedPromise: Promise<void> | null = null;
   private idleSweepPending = false;
@@ -1323,6 +1356,36 @@ export class LiveQueryManager {
   }
 
   private registerInFlightWalBuffer(buf: BoundedSnapshotWalBuffer): void {
+    // The WAL intake lets a change go as soon as nothing wants it, before its
+    // commit arrives. A snapshot that starts to listen on a table in the middle of
+    // a transaction which has already let changes on that table go would be handed
+    // the rest of the transaction without its beginning, and could not tell. Its
+    // own snapshot usually contains that transaction (Postgres sends a transaction
+    // after it committed), but not always (#126), so the buffer is failed now: the
+    // request answers 503 and the client's retry starts after that transaction.
+    const intake = this.intake;
+    if (intake && intake.droppedTables.size > 0) {
+      for (const tKey of buf.getRelevantTables()) {
+        let missed = intake.droppedTables.has(tKey);
+        if (!missed) {
+          const parts = this.partitions.getPartitionsForRoot(tKey);
+          if (parts) {
+            for (const part of parts) {
+              if (intake.droppedTables.has(part)) {
+                missed = true;
+                break;
+              }
+            }
+          }
+        }
+        if (missed) {
+          buf.triggerOverflow(
+            `A large transaction on "${tKey}" is being received; retry once it has been applied`
+          );
+          return;
+        }
+      }
+    }
     this.inFlightWalBuffers.set(buf.bufId, buf);
     for (const tKey of buf.getRelevantTables()) {
       let bucket = this.inFlightWalBuffersByTable.get(tKey);
@@ -2468,6 +2531,292 @@ export class LiveQueryManager {
 
     for (const buf of matchingWalBuffers) {
       buf.push(tx, coercedCache);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // WAL intake: deciding, while a transaction is still arriving, which of its
+  // changes any query will need, so that the rest is never held (#98).
+  // ---------------------------------------------------------------------------
+
+  /** A transaction starts to arrive. Forgets the previous one if it never committed. */
+  public beginTransactionIntake(): void {
+    this.intake = {
+      overflowed: false,
+      wantedTables: new Set(),
+      droppedTables: new Set(),
+      droppedWithoutRoot: new Set(),
+      unreadableTables: new Set(),
+      tableWideTables: new Set(),
+      partitionedQueries: new Set(),
+      newcomers: new Set(),
+    };
+  }
+
+  /** The stream ended before the transaction's commit: Postgres sends it again. */
+  public abandonTransactionIntake(): void {
+    this.intake = null;
+  }
+
+  /**
+   * False when no query, shared join or snapshot in flight reads this table (or,
+   * for a partition, its partitioned parent): its changes need not even be decoded.
+   */
+  public wantsRelation(rel: { schema: string; table: string }): boolean {
+    const tKey = `${rel.schema}.${rel.table}`;
+    if (this.isTableRead(tKey)) return true;
+    const rootKey = this.partitions.getRootForPartition(tKey);
+    if (rootKey !== undefined && this.isTableRead(rootKey)) return true;
+    this.noteDropped(tKey, rootKey);
+    return false;
+  }
+
+  private isTableRead(tKey: string): boolean {
+    return (
+      this.tableRouters.has(tKey) ||
+      this.sharedJoinsByTable.has(tKey) ||
+      this.inFlightWalBuffersByTable.has(tKey)
+    );
+  }
+
+  private noteDropped(tKey: string, rootKey: string | undefined): void {
+    const intake = this.intake;
+    if (!intake) return;
+    intake.droppedTables.add(tKey);
+    if (rootKey !== undefined) intake.droppedTables.add(rootKey);
+    else intake.droppedWithoutRoot.add(tKey);
+  }
+
+  /**
+   * False only when `applyTransaction` would route this change to nothing. Mirrors
+   * its passes: a change to a partition also counts for the partitioned parent;
+   * snapshots in flight and shared joins take every change on their table; so do
+   * queries that are not partitioned on it and hibernated queries not yet marked
+   * dirty; partitioned queries take what the equality index gives them
+   * (`collectPartitionedCandidates`).
+   *
+   * While a transaction is being received this also notes who wanted its changes,
+   * for `commitTransactionIntake`.
+   */
+  public wantsChange(change: WalChange): boolean {
+    if (change.kind === "truncate") {
+      return true;
+    }
+    const intake = this.intake;
+    const rel = change.relation;
+    const tKey = `${rel.schema}.${rel.table}`;
+    let wanted = this.isChangeRoutedOn(tKey, change, intake);
+    const rootKey = this.partitions.getRootForPartition(tKey);
+    if (rootKey !== undefined) {
+      const expanded = this.partitions.expandDmlChange(change);
+      for (let i = 1; i < expanded.length; i++) {
+        if (this.isChangeRoutedOn(rootKey, expanded[i]!, intake)) wanted = true;
+      }
+    }
+    if (intake) {
+      if (wanted && !intake.overflowed) {
+        intake.wantedTables.add(tKey);
+        if (rootKey !== undefined) intake.wantedTables.add(rootKey);
+      } else {
+        // Once nothing is kept any more, a wanted change is let go like any other.
+        this.noteDropped(tKey, rootKey);
+      }
+    }
+    return wanted;
+  }
+
+  private isChangeRoutedOn(
+    tKey: string,
+    change: Exclude<WalChange, { kind: "truncate" }>,
+    intake: LiveTxIntakeState | null
+  ): boolean {
+    let tableWide =
+      this.inFlightWalBuffersByTable.has(tKey) ||
+      this.sharedJoinsByTable.has(tKey);
+    let partitioned = false;
+    const router = this.tableRouters.get(tKey);
+    if (router) {
+      if (router.unpartitioned.size > 0 || router.cleanHibernated.size > 0) {
+        tableWide = true;
+      }
+      // With something table-wide the answer is known, but who else wanted the
+      // change still matters if the transaction turns out too large to keep.
+      if (router.equalityIndex.size > 0 && (intake !== null || !tableWide)) {
+        this.collectPartitionedCandidates(router, change, (inst) => {
+          partitioned = true;
+          intake?.partitionedQueries.add(inst);
+        });
+      }
+    }
+    if (tableWide) intake?.tableWideTables.add(tKey);
+    return tableWide || partitioned;
+  }
+
+  /**
+   * The intake stops keeping this transaction's changes (more were wanted than fit
+   * in memory). From here on a snapshot that starts to listen on one of the tables
+   * involved fails like one on a table whose changes were let go, and the commit
+   * gives up everything that wanted a change (`commitTransactionIntake`).
+   */
+  public noteIntakeOverflow(): void {
+    const intake = this.intake;
+    if (!intake || intake.overflowed) return;
+    intake.overflowed = true;
+    for (const tKey of intake.wantedTables) intake.droppedTables.add(tKey);
+  }
+
+  /**
+   * A change to this table arrived with a value too large to decode (#308), so
+   * it could not be routed and is gone. Everything that reads the table, or the
+   * partitioned parent it belongs to, is given up at the commit, whatever its
+   * filter: the row may have been one of theirs. Until then a snapshot that
+   * starts to listen on the table is refused like on any table with a change
+   * that was let go.
+   */
+  public noteUnreadableChange(rel: { schema: string; table: string }): void {
+    const intake = this.intake;
+    if (!intake) return;
+    const tKey = `${rel.schema}.${rel.table}`;
+    const rootKey = this.partitions.getRootForPartition(tKey);
+    intake.unreadableTables.add(tKey);
+    if (rootKey !== undefined) intake.unreadableTables.add(rootKey);
+    this.noteDropped(tKey, rootKey);
+  }
+
+  /**
+   * Applies the transaction that arrived through the intake. `tx.changes` holds
+   * the changes that were kept, in WAL order.
+   *
+   * When more was wanted than fits in memory (`noteIntakeOverflow`), only the
+   * TRUNCATEs were kept. A query is maintained from the complete change set of
+   * each transaction, so one that wanted a change of this transaction cannot go
+   * on: it is dropped (`409 must-refetch`; the client's new copy comes from
+   * Postgres and contains the transaction), a hibernated one is marked to be
+   * rebuilt when it wakes, and snapshots in flight on those tables fail with 503
+   * and are retried. Queries that wanted none of it stay as they are, and the
+   * process never holds more than the budget. Returns how many queries were
+   * dropped.
+   */
+  public commitTransactionIntake(tx: CommittedTransaction): number {
+    const intake = this.intake;
+    let dropped = 0;
+    try {
+      if (intake) {
+        // A partition whose parent became known only after one of its changes was
+        // let go: the parent's readers were not asked about that change.
+        const lateRoots = new Set<string>();
+        for (const tKey of intake.droppedWithoutRoot) {
+          const rootKey = this.partitions.getRootForPartition(tKey);
+          if (rootKey !== undefined && this.isTableRead(rootKey)) {
+            lateRoots.add(rootKey);
+          }
+        }
+        // Tables with a change nobody could be asked about.
+        const wholeTables = new Set<string>(lateRoots);
+        for (const tKey of intake.unreadableTables) wholeTables.add(tKey);
+        if (intake.overflowed || wholeTables.size > 0) {
+          // Before the commit is applied and outside its store transaction: each
+          // query is deleted for good on its own, so a commit that then fails to
+          // store (and is sent again) cannot bring one back with rows it missed.
+          dropped = this.giveUpTransactionReaders(tx, intake, wholeTables);
+        }
+      }
+      this.applyTransaction(tx);
+    } finally {
+      // Only now: until the commit is stored, a snapshot that starts to listen on
+      // a table with changes that were let go must still be refused.
+      this.intake = null;
+    }
+    return dropped;
+  }
+
+  private giveUpTransactionReaders(
+    tx: CommittedTransaction,
+    intake: LiveTxIntakeState,
+    wholeTables: ReadonlySet<string>
+  ): number {
+    let dropped = 0;
+    const reason = new Error(
+      intake.overflowed
+        ? `Transaction ${tx.xid} changed more rows that this query reads than fit in memory (SLIPSTREAM_MAX_TX_MEMORY_MB)`
+        : `Transaction ${tx.xid} changed a row of a table this query reads that could not be read`
+    );
+    const giveUp = (inst: LiveQueryInstance) => {
+      if (inst.isInvalidated() || this.byHandle.get(inst.handle) !== inst) return;
+      if (inst.isHibernated()) {
+        // Nothing of it is in memory: its rows are read again when it wakes.
+        inst.markDirtyWhileHibernated();
+        this.removeFromCleanHibernated(inst);
+        return;
+      }
+      this.isolateQueryError(inst, reason);
+      dropped++;
+    };
+    const tables = new Set<string>(wholeTables);
+    if (intake.overflowed) {
+      for (const tKey of intake.tableWideTables) tables.add(tKey);
+    }
+    for (const tKey of tables) {
+      for (const buf of [...(this.inFlightWalBuffersByTable.get(tKey) ?? [])]) {
+        buf.triggerOverflow(
+          `A transaction on "${tKey}" was too large to keep for a snapshot in flight; retry`
+        );
+      }
+      for (const entry of [...(this.sharedJoinsByTable.get(tKey) ?? [])]) {
+        this.dropSharedJoinEntry(entry, giveUp);
+      }
+      const router = this.tableRouters.get(tKey);
+      if (!router) continue;
+      for (const inst of [...router.all]) {
+        // A query partitioned on this table depends only on its own partition,
+        // provided it saw every change of the transaction go by.
+        if (
+          !wholeTables.has(tKey) &&
+          !inst.isHibernated() &&
+          this.instanceTableEqBinding.get(inst.handle)?.has(tKey) &&
+          !intake.partitionedQueries.has(inst) &&
+          !intake.newcomers.has(inst)
+        ) {
+          continue;
+        }
+        giveUp(inst);
+      }
+    }
+    if (intake.overflowed) {
+      for (const inst of intake.partitionedQueries) giveUp(inst);
+    }
+    return dropped;
+  }
+
+  /**
+   * Removes a shared right-hand join table whose rows can no longer be trusted,
+   * together with the queries that read it. Queries still loading against it fail
+   * and are created again.
+   */
+  private dropSharedJoinEntry(
+    entry: SharedRightJoinEntry,
+    giveUp: (inst: LiveQueryInstance) => void
+  ): void {
+    for (const qh of [...entry.refHandles]) {
+      const inFlight = this.inFlightPhase2ByHandle.get(qh);
+      if (inFlight && inFlight.error === null) {
+        inFlight.error = new LiveQuerySnapshotSupersededError();
+      }
+      const inst = this.byHandle.get(qh);
+      if (inst) giveUp(inst);
+      this.instanceSharedHandles.get(qh)?.delete(entry.sharedHandle);
+    }
+    entry.refHandles.clear();
+    if (this.activeSharedJoins.get(entry.sharedHandle) === entry) {
+      this.activeSharedJoins.delete(entry.sharedHandle);
+      this.ivmStore.clearSharedIndex(entry.sharedHandle);
+    }
+    const byTable = this.sharedJoinsByTable.get(entry.tableKey);
+    if (byTable) {
+      byTable.delete(entry);
+      if (byTable.size === 0) {
+        this.sharedJoinsByTable.delete(entry.tableKey);
+      }
     }
   }
 
@@ -4965,6 +5314,7 @@ export class LiveQueryManager {
 
   private registerInstance(inst: LiveQueryInstance): void {
     this.byHandle.set(inst.handle, inst);
+    this.intake?.newcomers.add(inst);
     this.byQueryKey.set(inst.queryKey, inst);
     this.attachSharedJoinsForInstance(inst);
 

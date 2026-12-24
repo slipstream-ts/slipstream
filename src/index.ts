@@ -22,6 +22,7 @@ export * from "./engine/log-chunker.ts";
 export * from "./engine/partitions.ts";
 export * from "./engine/waiters.ts";
 export * from "./engine/shape-manager.ts";
+export * from "./engine/wal-intake.ts";
 export * from "./http/headers.ts";
 export * from "./http/auth.ts";
 export * from "./http/handler.ts";

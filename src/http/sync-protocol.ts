@@ -426,6 +426,25 @@ const CONNECTION_ERROR_MESSAGE = new RegExp(
 const TRANSIENT_CONNECTION_MESSAGE =
   /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|Snapshot worker pool closed|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
 
+/**
+ * A value or a row that does not fit into one string of the runtime: a `bytea`
+ * of 257 MB (its text form is hex), about 512 MB of text, or a row whose values
+ * come to that together (#308). Node names the limit ("Cannot create a string
+ * longer than 0x1fffffe8 characters"), V8 says "Invalid string length", and the
+ * snapshot worker passes either on as a plain message.
+ */
+export function isValueTooLargeError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    (err as { code?: unknown }).code === "ERR_STRING_TOO_LONG" ||
+    /Cannot create a string longer than|Invalid string length/.test(err.message)
+  );
+}
+
+/** What a client is told in place of the runtime's wording. */
+export const VALUE_TOO_LARGE_MESSAGE =
+  "holds a value or a row too large for this server to read (the text form of one row has to stay under about 512 MB)";
+
 /** The SQLSTATE of a Postgres error, also after crossing the snapshot worker as a plain `Error`. */
 function sqlStateOf(err: Error): string | undefined {
   return err instanceof PostgresQueryError

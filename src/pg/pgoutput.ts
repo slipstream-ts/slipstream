@@ -205,7 +205,40 @@ const UNCHANGED_TUPLE_COL: TupleColumnValue = Object.freeze({
   kind: "unchanged",
 });
 
-function readTupleData(reader: BinaryReader): TupleColumnValue[] {
+/**
+ * A column value in a change that cannot be turned into a string: longer than
+ * the caller's limit, or longer than the longest string the runtime can hold
+ * (a `bytea` of 257 MB, whose text form is hex, or about 512 MB of text; Postgres
+ * accepts values up to 1 GB). Thrown instead of the runtime's own error so that
+ * the receiver can step over this one change (#308).
+ */
+export class PgOutputValueTooLargeError extends Error {
+  /** Position of the column in the relation. */
+  readonly columnIndex: number;
+  /** Size of the value's text form on the wire. */
+  readonly bytes: number;
+
+  constructor(columnIndex: number, bytes: number) {
+    super(
+      `A column value of ${bytes} bytes is larger than this server can read`
+    );
+    this.name = "PgOutputValueTooLargeError";
+    this.columnIndex = columnIndex;
+    this.bytes = bytes;
+  }
+}
+
+/**
+ * From this size on a failed decode is taken to mean "too long for a string".
+ * Decoding valid bytes fails for no other reason, and below it no runtime's
+ * limit is in reach.
+ */
+const LARGE_VALUE_BYTES = 64 * 1024 * 1024;
+
+function readTupleData(
+  reader: BinaryReader,
+  maxValueBytes: number
+): TupleColumnValue[] {
   const numCols = reader.readInt16();
   if (numCols < 0 || numCols > reader.remaining) {
     throw new RangeError(
@@ -224,12 +257,28 @@ function readTupleData(reader: BinaryReader): TupleColumnValue[] {
         break;
       case 0x74: { // 't'
         const len = reader.readInt32();
+        if (len > maxValueBytes && len <= reader.remaining) {
+          throw new PgOutputValueTooLargeError(i, len);
+        }
         const bytes = reader.readBytes(len);
-        cols[i] = { kind: "text", value: textDecoder.decode(bytes) };
+        if (len < LARGE_VALUE_BYTES) {
+          cols[i] = { kind: "text", value: textDecoder.decode(bytes) };
+        } else {
+          let value: string;
+          try {
+            value = textDecoder.decode(bytes);
+          } catch {
+            throw new PgOutputValueTooLargeError(i, len);
+          }
+          cols[i] = { kind: "text", value };
+        }
         break;
       }
       case 0x62: { // 'b'
         const len = reader.readInt32();
+        if (len > maxValueBytes && len <= reader.remaining) {
+          throw new PgOutputValueTooLargeError(i, len);
+        }
         const bytes = new Uint8Array(reader.readBytes(len));
         cols[i] = { kind: "binary", bytes };
         break;
@@ -245,8 +294,14 @@ function readTupleData(reader: BinaryReader): TupleColumnValue[] {
 
 /**
  * Decodes a single `pgoutput` logical replication message payload.
+ *
+ * A column value of more than `maxValueBytes`, or one the runtime cannot hold as
+ * a string, throws `PgOutputValueTooLargeError` before any of it is copied.
  */
-export function decodePgOutputMessage(payload: Uint8Array): PgOutputMessage {
+export function decodePgOutputMessage(
+  payload: Uint8Array,
+  maxValueBytes = Number.POSITIVE_INFINITY
+): PgOutputMessage {
   const reader = new BinaryReader(payload);
   const msgType = reader.readChar();
 
@@ -320,7 +375,7 @@ export function decodePgOutputMessage(payload: Uint8Array): PgOutputMessage {
       if (marker !== "N") {
         throw new Error(`Expected 'N' tuple marker in Insert message, got '${marker}'`);
       }
-      const newTuple = readTupleData(reader);
+      const newTuple = readTupleData(reader, maxValueBytes);
       return { tag: "insert", relationOid, newTuple };
     }
 
@@ -332,13 +387,13 @@ export function decodePgOutputMessage(payload: Uint8Array): PgOutputMessage {
       let marker = reader.readChar();
       if (marker === "K" || marker === "O") {
         oldTupleType = marker;
-        oldTuple = readTupleData(reader);
+        oldTuple = readTupleData(reader, maxValueBytes);
         marker = reader.readChar();
       }
       if (marker !== "N") {
         throw new Error(`Expected 'N' tuple marker in Update message, got '${marker}'`);
       }
-      const newTuple = readTupleData(reader);
+      const newTuple = readTupleData(reader, maxValueBytes);
       return {
         tag: "update",
         relationOid,
@@ -356,7 +411,7 @@ export function decodePgOutputMessage(payload: Uint8Array): PgOutputMessage {
           `Expected 'K' or 'O' tuple marker in Delete message, got '${marker}'`
         );
       }
-      const oldTuple = readTupleData(reader);
+      const oldTuple = readTupleData(reader, maxValueBytes);
       return {
         tag: "delete",
         relationOid,

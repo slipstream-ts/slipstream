@@ -336,6 +336,7 @@ Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables 
 | `SLIPSTREAM_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Together they run up to 4 snapshot queries at once, each on its own Postgres connection (one per worker with more than 4 workers). Idle workers stop after 30 s |
 | `SLIPSTREAM_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `SLIPSTREAM_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
+| `SLIPSTREAM_MAX_TX_MEMORY_MB` | an eighth of the heap, `8`–`512` | Memory for the changes kept of one transaction. Rows nothing reads are never kept; past this budget the shapes and queries that read the transaction are dropped (`409`) instead of the server running out of memory. See [large transactions](docs/deploy-tuning.md#large-transactions-backfills-migrations-bulk-deletes) |
 | `SLIPSTREAM_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
 | `SLIPSTREAM_LIVE_IDLE_MS` | off | Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot. |
 | `SLIPSTREAM_LIVE_EXPIRE_MS` | off | Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap. |
