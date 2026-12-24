@@ -28,6 +28,20 @@ import type {
   TableSnapshot,
 } from "../types.ts";
 import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
+import {
+  DEFAULT_PG_CONNECT_TIMEOUT_MS,
+  DEFAULT_PG_RESPONSE_TIMEOUT_MS,
+  DEFAULT_REPLICATION_IDLE_TIMEOUT_MS,
+  PG_TCP_KEEPALIVE_DELAY_MS,
+  PgTimeoutError,
+  type ReplicationIdlePolicy,
+  SilenceWatchdog,
+  formatSeconds,
+  isNoAnswerError,
+  pgTimeoutFromEnv,
+  sharedProbe,
+  withDeadline,
+} from "./liveness.ts";
 import { normalizeWireValue, resolvePgTypeOid } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
 import { qualifySubqueryTables } from "../where/parser.ts";
@@ -101,6 +115,17 @@ export interface PgConnectionConfig {
   sslMode?: PgSslMode;
   tlsOptions?: tls.ConnectionOptions;
   streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
+  /**
+   * Deadline for TCP connect, TLS handshake and authentication together. Default
+   * `SLIPSTREAM_PG_CONNECT_TIMEOUT_MS` or 10 s; `0` waits for ever.
+   */
+  connectTimeoutMs?: number;
+  /**
+   * How long a query may get no bytes back before a fresh connection is tried to see
+   * whether Postgres still answers (see `liveness.ts`). Default
+   * `SLIPSTREAM_PG_RESPONSE_TIMEOUT_MS` or 10 s; `0` never checks.
+   */
+  responseTimeoutMs?: number;
 }
 
 export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
@@ -313,6 +338,32 @@ export class PostgresConnectionError extends Error {
   }
 }
 
+/** What `pg` reports when a client's `connectionTimeoutMillis` passes. */
+const PG_CONNECT_TIMEOUT_MESSAGE = "timeout expired";
+
+/**
+ * `pg.Client` with a deadline on opening the connection, for pools. The pool's own
+ * `connectionTimeoutMillis` would also fail a caller that only waits for a free
+ * connection behind slow queries, which says nothing about Postgres.
+ */
+function clientWithConnectDeadline(timeoutMs: number): typeof pg.Client {
+  return class extends pg.Client {
+    constructor(config?: string | pg.ClientConfig) {
+      if (typeof config !== "object" || config === null) {
+        super(config);
+        return;
+      }
+      // Not a spread: the pool hides the password in a non-enumerable property.
+      const own: pg.ClientConfig = Object.create(
+        Object.getPrototypeOf(config),
+        Object.getOwnPropertyDescriptors(config)
+      );
+      own.connectionTimeoutMillis = timeoutMs;
+      super(own);
+    }
+  };
+}
+
 /**
  * Minimal PG v3 backend frame queue used ONLY after entering CopyBoth (`START_REPLICATION`)
  * mode, because `pg-protocol` does not parse `CopyBothResponse` (`0x57` / `'W'`).
@@ -340,6 +391,8 @@ class CopyBothFrameQueue {
   }> = [];
   private waiterHead = 0;
   private closedError: Error | null = null;
+  /** Grows with every read from the server. The replication watchdog compares it over time. */
+  dataEvents = 0;
 
   // Charge for frame objects too, so tiny messages also apply backpressure.
   // Finish the current socket chunk before pausing. An incomplete frame
@@ -348,9 +401,18 @@ class CopyBothFrameQueue {
   private paused = false;
   private readonly socket: PgTransportStream;
 
+  /**
+   * True while this queue has stopped reading because frames wait to be applied.
+   * Nothing arrives then whatever the server does, so it is not silence.
+   */
+  get readsPaused(): boolean {
+    return this.paused;
+  }
+
   constructor(socket: PgTransportStream) {
     this.socket = socket;
     socket.on("data", (chunk: Buffer | Uint8Array) => {
+      this.dataEvents++;
       const view =
         chunk instanceof Uint8Array
           ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
@@ -583,6 +645,22 @@ interface PgClientInternals {
   ssl?: boolean | tls.ConnectionOptions;
 }
 
+/**
+ * What the response watchdog knows about one physical connection. It is kept per `pg`
+ * client and not per `PostgresWireClient`, because a pooled connection gets a new
+ * wrapper for every checkout while the watchdog has to live as long as the socket.
+ */
+interface ConnectionLiveness {
+  /** Grows with every read from the server. */
+  dataEvents: number;
+  /** Requests on this connection whose response has not fully arrived. */
+  pending: number;
+  countData: () => void;
+  watchdog: SilenceWatchdog | null;
+}
+
+const connectionLiveness = new WeakMap<object, ConnectionLiveness>();
+
 export class PostgresWireClient {
   private readonly config: PgConnectionConfig;
   private pgClient: pg.ClientBase | null = null;
@@ -591,6 +669,8 @@ export class PostgresWireClient {
   private closedBeforeConnect = false;
   private pendingConnectClient: pg.Client | null = null;
   private pendingConnectStream: PgTransportStream | null = null;
+  private connectStage = "connecting";
+  private liveness: ConnectionLiveness | null = null;
   public serverParameters: Record<string, string> = {};
   public backendProcessId = 0;
   public backendSecretKey = 0;
@@ -600,16 +680,26 @@ export class PostgresWireClient {
     this.config = config;
   }
 
-  /** Internal helper for wrapping a checked-out `pg.PoolClient`. */
-  static fromPoolClient(poolClient: pg.PoolClient): PostgresWireClient {
-    const wrapper = new PostgresWireClient({
-      host: "",
-      port: 0,
-      user: "",
-      database: "",
-    });
+  /**
+   * Internal helper for wrapping a checked-out `pg.PoolClient`. With `config` (where the
+   * pool connects to), queries on the connection are watched for a Postgres that has
+   * stopped answering, as on a connection made by `connect()`.
+   */
+  static fromPoolClient(
+    poolClient: pg.PoolClient,
+    config?: PgConnectionConfig
+  ): PostgresWireClient {
+    const wrapper = new PostgresWireClient(
+      config ?? {
+        host: "",
+        port: 0,
+        user: "",
+        database: "",
+      }
+    );
     wrapper.pgClient = poolClient;
     wrapper.ownedClient = false;
+    if (config) wrapper.watchResponses(poolClient);
     return wrapper;
   }
 
@@ -653,9 +743,23 @@ export class PostgresWireClient {
     return (this.pgClient as unknown as PgClientInternals | null)?.connection?.stream ?? null;
   }
 
+  /**
+   * Opens the connection and authenticates. Gives up with a `PgTimeoutError` (inside a
+   * `PostgresConnectionError`) when Postgres has not finished the handshake within the
+   * connect deadline: a server that accepts the TCP connection and then says nothing
+   * would otherwise hold the caller for ever.
+   */
   async connect(): Promise<void> {
+    const timeoutMs = connectTimeoutFor(this.config);
+    this.connectStage = "connecting";
     try {
-      await this.connectAndStart();
+      await withDeadline(this.connectAndStart(), timeoutMs, () => {
+        const err = new PgTimeoutError(
+          `Postgres at ${this.config.host}:${this.config.port} did not answer within ${formatSeconds(timeoutMs)} while ${this.connectStage}`
+        );
+        this.abandonConnect(err);
+        return err;
+      });
     } catch (err) {
       const wrapped = wrapPgError(err);
       // A Postgres error during startup (bad password, missing database, too many
@@ -664,6 +768,96 @@ export class PostgresWireClient {
         throw wrapped;
       }
       throw new PostgresConnectionError(wrapped);
+    }
+    if (this.pgClient) this.watchResponses(this.pgClient);
+  }
+
+  /** Makes a connection attempt that is still in progress fail, and its result unused. */
+  private abandonConnect(err?: Error): void {
+    this.closedBeforeConnect = true;
+    if (this.pendingConnectClient) {
+      const pending = this.pendingConnectClient;
+      this.pendingConnectClient = null;
+      const sock = (pending as unknown as PgClientInternals).connection?.stream;
+      if (sock && !sock.destroyed) sock.destroy(err);
+    }
+    if (this.pendingConnectStream) {
+      const sock = this.pendingConnectStream;
+      this.pendingConnectStream = null;
+      if (!sock.destroyed) sock.destroy(err);
+    }
+  }
+
+  /**
+   * Watches the connection of `client` for a query whose response has stopped arriving.
+   * Silence alone is not a reason to give up (a lock wait is silent too), so after
+   * `responseTimeoutMs` a fresh connection is tried. If Postgres answers that one the
+   * query is only slow and keeps waiting; if nothing answers, this connection is closed
+   * and its pending queries fail with a `PgTimeoutError`.
+   */
+  private watchResponses(client: pg.ClientBase): void {
+    const known = connectionLiveness.get(client);
+    if (known) {
+      this.liveness = known;
+      return;
+    }
+    const stream = (client as unknown as PgClientInternals).connection?.stream;
+    if (!stream) return;
+    const state: ConnectionLiveness = {
+      dataEvents: 0,
+      pending: 0,
+      countData: () => {
+        state.dataEvents++;
+      },
+      watchdog: null,
+    };
+    stream.on("data", state.countData);
+    connectionLiveness.set(client, state);
+    this.liveness = state;
+
+    const timeoutMs =
+      this.config.responseTimeoutMs ??
+      pgTimeoutFromEnv(
+        "SLIPSTREAM_PG_RESPONSE_TIMEOUT_MS",
+        DEFAULT_PG_RESPONSE_TIMEOUT_MS
+      );
+    if (!(timeoutMs > 0)) return;
+    const config = this.config;
+    state.watchdog = new SilenceWatchdog({
+      timeoutMs,
+      activity: () => state.dataEvents,
+      expecting: () => state.pending > 0,
+      isClosed: () => stream.destroyed,
+      onTimeout: async (silentMs) => {
+        const seen = state.dataEvents;
+        if (await probePostgresAnswers(config)) return true;
+        // The probe usually ends on a timer, and timers run before socket reads in
+        // an event-loop turn: let pending reads on this connection be counted first.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (stream.destroyed || state.pending === 0) return true;
+        // This connection said something while the probe was out. Whatever is wrong
+        // with new connections, this query is being answered: keep waiting.
+        if (state.dataEvents !== seen) return true;
+        stream.destroy(
+          new PgTimeoutError(
+            `Postgres at ${config.host}:${config.port} stopped answering: no response for ${formatSeconds(Math.round(silentMs))} and a new connection got no answer either`
+          )
+        );
+        return false;
+      },
+    });
+    state.watchdog.start();
+  }
+
+  /** Runs `work` while the response watchdog knows that Postgres owes an answer. */
+  private async awaitingResponse<T>(work: () => Promise<T>): Promise<T> {
+    const liveness = this.liveness;
+    if (!liveness) return work();
+    liveness.pending++;
+    try {
+      return await work();
+    } finally {
+      liveness.pending--;
     }
   }
 
@@ -692,6 +886,8 @@ export class PostgresWireClient {
         database: this.config.database,
         ssl,
         types: RAW_TEXT_TYPES,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: PG_TCP_KEEPALIVE_DELAY_MS,
         ...(stream ? { stream: () => stream as unknown as Duplex } : {}),
         ...(this.config.replication ? { replication: "database" } : {}),
       };
@@ -706,6 +902,13 @@ export class PostgresWireClient {
         if (m.parameterName && m.parameterValue !== undefined) {
           this.serverParameters[m.parameterName] = m.parameterValue;
         }
+      });
+      // Only for the message of the connect deadline.
+      internals.connection.on("connect", () => {
+        this.connectStage = ssl ? "negotiating TLS" : "authenticating";
+      });
+      internals.connection.on("sslconnect", () => {
+        this.connectStage = "authenticating";
       });
 
       try {
@@ -728,6 +931,12 @@ export class PostgresWireClient {
       // Probe SSLRequest on the provided stream so `'N'` falls back to plaintext
       // on the same socket without closing it (pg.Connection closes on `'N'`).
       const rawStream = await this.config.streamFactory();
+      if (this.closedBeforeConnect) {
+        if (!rawStream.destroyed) rawStream.destroy();
+        throw new Error("PostgresWireClient connection abandoned (closed during connect)");
+      }
+      this.pendingConnectStream = rawStream;
+      this.connectStage = "negotiating TLS";
       const sslReply = await new Promise<number>((resolve, reject) => {
         const onData = (chunk: Buffer | Uint8Array) => {
           cleanup();
@@ -819,8 +1028,11 @@ export class PostgresWireClient {
 
   async query(sql: string): Promise<PgQueryResult[]> {
     if (!this.pgClient) throw new Error("PostgresWireClient is not connected");
+    const client = this.pgClient;
     try {
-      const res = await this.pgClient.query<unknown[]>({ text: sql, rowMode: "array" });
+      const res = await this.awaitingResponse(() =>
+        client.query<unknown[]>({ text: sql, rowMode: "array" })
+      );
       return Array.isArray(res) ? res.map(toPgQueryResult) : [toPgQueryResult(res)];
     } catch (err) {
       throw wrapPgError(err);
@@ -832,13 +1044,12 @@ export class PostgresWireClient {
     if (params.length === 0) {
       return this.query(sql);
     }
+    const client = this.pgClient;
     try {
       const serialized = params.map(serializeParamForPg);
-      const res = await this.pgClient.query<unknown[]>({
-        text: sql,
-        values: serialized,
-        rowMode: "array",
-      });
+      const res = await this.awaitingResponse(() =>
+        client.query<unknown[]>({ text: sql, values: serialized, rowMode: "array" })
+      );
       return Array.isArray(res) ? res.map(toPgQueryResult) : [toPgQueryResult(res)];
     } catch (err) {
       throw wrapPgError(err);
@@ -872,7 +1083,7 @@ export class PostgresWireClient {
       while (true) {
         let rawRows: unknown[][];
         try {
-          rawRows = await cursor.read(effectiveBatch);
+          rawRows = await this.awaitingResponse(() => cursor.read(effectiveBatch));
         } catch (err) {
           throw wrapPgError(err);
         }
@@ -926,6 +1137,25 @@ export class PostgresWireClient {
     createSlotIfMissing?: boolean;
     statusIntervalMs?: number;
     stopTimeoutMs?: number;
+    /**
+     * Close the stream when Postgres has sent nothing for this long, although it was
+     * asked to reply. Default `SLIPSTREAM_REPLICATION_IDLE_TIMEOUT_MS` or 60 s (off for
+     * custom `streamFactory` transports, which need not implement the reply); `0`
+     * turns it off. The session's `wal_sender_timeout` is set to the same value, so
+     * Postgres gives up on this process after the same time if it falls silent.
+     */
+    idleTimeoutMs?: number;
+    /**
+     * Supplies the idle timeout instead of `idleTimeoutMs` and is told how each stream
+     * fared, so a caller that reconnects can lengthen the timeout when streams keep
+     * going quiet with nothing applied in between (see `ReplicationIdlePolicy`). The
+     * policy's base is what `wal_sender_timeout` is set to; its current timeout is
+     * read while the stream runs, so a lengthened timeout ends with the first commit
+     * this stream applies.
+     */
+    idlePolicy?: ReplicationIdlePolicy;
+    /** Called when the idle timeout fires, just before the stream is closed. */
+    onIdleTimeout?: (err: Error) => void;
     signal?: AbortSignal;
     seedRelations?: RelationInfo[];
     onAssemblerReady?: (assembler: PgOutputTransactionAssembler) => void;
@@ -977,6 +1207,22 @@ export class PostgresWireClient {
       }
     }
 
+    // The timeout this stream starts with is the policy's base, not its current,
+    // lengthened value: the session's `wal_sender_timeout` cannot be changed once the
+    // stream runs, and the watchdog below must be able to come back down to it.
+    let idleTimeoutMs =
+      options.idlePolicy?.baseMs ??
+      options.idleTimeoutMs ??
+      (this.config.streamFactory
+        ? 0
+        : pgTimeoutFromEnv(
+            "SLIPSTREAM_REPLICATION_IDLE_TIMEOUT_MS",
+            DEFAULT_REPLICATION_IDLE_TIMEOUT_MS
+          ));
+    if (idleTimeoutMs > 0) {
+      idleTimeoutMs = await this.alignWalSenderTimeout(idleTimeoutMs);
+    }
+
     // Take over the authenticated socket for CopyBoth (`'W'`/`'d'`/`'c'`), since
     // `pg-protocol` does not handle `CopyBothResponse` (0x57).
     const socket = this.getUnderlyingStream();
@@ -984,6 +1230,9 @@ export class PostgresWireClient {
       throw new Error("PostgreSQL socket is not open");
     }
     socket.removeAllListeners("data");
+    // The response watchdog keeps counting on this socket until the stream has started.
+    const liveness = this.liveness;
+    if (liveness) socket.on("data", liveness.countData);
     this.copyBothSocket = socket;
     const frames = new CopyBothFrameQueue(socket);
 
@@ -1001,17 +1250,24 @@ export class PostgresWireClient {
 
     const startLsnStr = formatLsn(options.startLsn ?? 0n);
     const startSql = `START_REPLICATION SLOT ${quotedSlot} LOGICAL ${startLsnStr} (proto_version '1', publication_names ${quotedPub})\0`;
-    await writeRaw(buildFrontendMessage("Q", textEncoder.encode(startSql)));
-
-    while (true) {
-      const frame = await frames.nextFrame();
-      if (frame.type === "W") break;
-      if (frame.type === "E") {
-        const errFields = parseErrorFields(frame.payload);
-        throw new Error(
-          `START_REPLICATION failed (${errFields.C ?? "UNKNOWN"}): ${errFields.M ?? "Unknown error"}`
-        );
+    // Until Postgres confirms the stream, this is a request waiting for its response.
+    await this.awaitingResponse(async () => {
+      await writeRaw(buildFrontendMessage("Q", textEncoder.encode(startSql)));
+      while (true) {
+        const frame = await frames.nextFrame();
+        if (frame.type === "W") break;
+        if (frame.type === "E") {
+          const errFields = parseErrorFields(frame.payload);
+          throw new Error(
+            `START_REPLICATION failed (${errFields.C ?? "UNKNOWN"}): ${errFields.M ?? "Unknown error"}`
+          );
+        }
       }
+    });
+    // From here on the connection is a stream; silence is judged by the watchdog below.
+    if (liveness) {
+      liveness.watchdog?.stop();
+      socket.off("data", liveness.countData);
     }
 
     const assembler = new PgOutputTransactionAssembler({
@@ -1090,7 +1346,14 @@ export class PostgresWireClient {
       return true;
     };
 
-    const intervalMs = options.statusIntervalMs ?? 10_000;
+    // With an idle timeout the walsender expects to hear from us within the same time
+    // (see `alignWalSenderTimeout`), also while a long transaction is being applied and
+    // the loop below is not reading its requests. So never report less often than a
+    // third of it.
+    const intervalMs = Math.min(
+      options.statusIntervalMs ?? 10_000,
+      idleTimeoutMs > 0 ? Math.max(1, Math.floor(idleTimeoutMs / 3)) : Infinity
+    );
     const statusTimer = setInterval(() => {
       void sendStandbyStatusUpdate(
         options.onIdlePosition !== undefined && !copyDoneSent
@@ -1099,6 +1362,52 @@ export class PostgresWireClient {
     if (typeof statusTimer === "object" && "unref" in statusTimer) {
       statusTimer.unref();
     }
+
+    // An idle walsender sends nothing, so silence alone says nothing. It does answer a
+    // status update that asks for a reply: at once when it is idle or between WAL
+    // records, and at its next look at the socket, at most half a `wal_sender_timeout`
+    // later, while it replays a large transaction (see `alignWalSenderTimeout`). So
+    // ask as soon as the stream goes quiet, which keeps a healthy stream's longest
+    // silence near half the timeout, and treat a stream that is still silent at the
+    // timeout as dead: close it, which ends the loop below with the timeout error, and
+    // the caller reconnects from the last applied LSN exactly as it does after a
+    // closed connection.
+    //
+    // After streams kept timing out with nothing applied, the policy allows a longer
+    // silence (see `ReplicationIdlePolicy`). It is read on every check, so the moment
+    // a commit is applied this stream is back to the ordinary timeout and a later
+    // outage is noticed as fast as on a fresh stream.
+    const streamWatchdog = new SilenceWatchdog({
+      timeoutMs: () =>
+        Math.max(idleTimeoutMs, options.idlePolicy?.timeoutMs ?? 0),
+      checkIntervalMs: Math.min(
+        5_000,
+        Math.max(20, Math.floor(idleTimeoutMs / 12))
+      ),
+      quietAfterMs: 0,
+      activity: () => frames.dataEvents,
+      // The clock stops while we are the ones not reading (see `readsPaused`) and
+      // starts afresh when reading resumes.
+      expecting: () => !frames.readsPaused,
+      isClosed: () => socket.destroyed,
+      onQuiet: () => {
+        void sendStandbyStatusUpdate(true).catch(() => {});
+      },
+      onTimeout: (silentMs) => {
+        const err = new PgTimeoutError(
+          `Replication stream timed out: Postgres sent nothing for ${formatSeconds(Math.round(silentMs))} and did not answer status requests`
+        );
+        try {
+          options.idlePolicy?.noteIdleTimeout(silentMs);
+          options.onIdleTimeout?.(err);
+        } finally {
+          socket.destroy(err);
+        }
+        return false;
+      },
+    });
+    options.idlePolicy?.noteStreamStart();
+    streamWatchdog.start();
 
     let copyDoneSent = false;
     let applying = false;
@@ -1179,6 +1488,7 @@ export class PostgresWireClient {
               if (lastAppliedLsn > lastReceivedLsn) {
                 lastReceivedLsn = lastAppliedLsn;
               }
+              options.idlePolicy?.noteCommitApplied();
               commitToConfirm = true;
             }
             if (options.signal?.aborted && !copyDoneSent) {
@@ -1217,25 +1527,48 @@ export class PostgresWireClient {
         }
       }
     } finally {
+      streamWatchdog.stop();
       clearInterval(statusTimer);
       if (forceCloseTimer) clearTimeout(forceCloseTimer);
       options.signal?.removeEventListener("abort", onAbort);
     }
   }
 
+  /**
+   * Makes the walsender on this connection keep the same clock as our idle timeout,
+   * and returns the timeout to use.
+   *
+   * A walsender reads our status updates between WAL records. While it replays one
+   * large transaction whose changes are all filtered out (a table outside the
+   * publication) it reads nothing and sends nothing until half its
+   * `wal_sender_timeout` has passed since it last heard from us. That silence is
+   * healthy, so our timeout must be longer than it. Setting `wal_sender_timeout` to
+   * our timeout for this session bounds it at about two thirds of our timeout (half,
+   * plus the time until we ask), whatever the server's default is. Where the setting
+   * cannot be changed, the server's value is the floor.
+   */
+  private async alignWalSenderTimeout(idleTimeoutMs: number): Promise<number> {
+    try {
+      await this.query(`SET wal_sender_timeout = ${Math.round(idleTimeoutMs)}`);
+      return idleTimeoutMs;
+    } catch {
+      // Not settable for this role or server version: read it instead.
+    }
+    try {
+      const shown = (await this.query("SHOW wal_sender_timeout"))[0]?.rows[0]
+        ?.wal_sender_timeout;
+      const serverMs = parsePgDurationMs(shown ?? "");
+      // 0 turns the server's timeout off; it then reads replies all the time.
+      return serverMs > idleTimeoutMs ? serverMs : idleTimeoutMs;
+    } catch {
+      return idleTimeoutMs;
+    }
+  }
+
   async close(): Promise<void> {
-    this.closedBeforeConnect = true;
-    if (this.pendingConnectClient) {
-      const pending = this.pendingConnectClient;
-      this.pendingConnectClient = null;
-      const sock = (pending as unknown as PgClientInternals).connection?.stream;
-      if (sock && !sock.destroyed) sock.destroy();
-    }
-    if (this.pendingConnectStream) {
-      const sock = this.pendingConnectStream;
-      this.pendingConnectStream = null;
-      if (!sock.destroyed) sock.destroy();
-    }
+    this.abandonConnect();
+    // A pooled connection lives on in its pool, and its watchdog with it.
+    if (this.ownedClient) this.liveness?.watchdog?.stop();
     if (this.copyBothSocket) {
       const sock = this.copyBothSocket;
       this.copyBothSocket = null;
@@ -1272,6 +1605,53 @@ export class PostgresWireClient {
       // Ignore errors during teardown
     }
   }
+}
+
+/** Parses a duration as `SHOW` prints it (`1min`, `60s`, `500ms`, `0`). Unknown text is 0. */
+export function parsePgDurationMs(text: string): number {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(us|ms|s|min|h|d)?\s*$/.exec(text);
+  if (!m) return 0;
+  const unitMs: Record<string, number> = {
+    us: 0.001,
+    ms: 1,
+    s: 1000,
+    min: 60_000,
+    h: 3_600_000,
+    d: 86_400_000,
+  };
+  return Number(m[1]) * unitMs[m[2] ?? "ms"]!;
+}
+
+function connectTimeoutFor(config: PgConnectionConfig): number {
+  return (
+    config.connectTimeoutMs ??
+    pgTimeoutFromEnv("SLIPSTREAM_PG_CONNECT_TIMEOUT_MS", DEFAULT_PG_CONNECT_TIMEOUT_MS)
+  );
+}
+
+/**
+ * Whether Postgres answers a brand-new connection right now. Used to tell a slow
+ * query from a dead database, so only "nobody answered" counts as no: an error that
+ * Postgres sent (too many connections, shutting down) is an answer.
+ */
+function probePostgresAnswers(config: PgConnectionConfig): Promise<boolean> {
+  const key = `${config.host}:${config.port}/${config.database}/${config.user}`;
+  return sharedProbe(key, async () => {
+    const probe = new PostgresWireClient({
+      ...config,
+      replication: false,
+      responseTimeoutMs: 0,
+      connectTimeoutMs: connectTimeoutFor(config) || DEFAULT_PG_CONNECT_TIMEOUT_MS,
+    });
+    try {
+      await probe.connect();
+      return true;
+    } catch (err) {
+      return !isNoAnswerError(err);
+    } finally {
+      await probe.close().catch(() => {});
+    }
+  });
 }
 
 function quoteIdent(ident: string): string {
@@ -1520,6 +1900,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   private pool: pg.Pool | null = null;
   private poolReadyPromise: Promise<pg.Pool> | null = null;
   private readonly configuredClients = new WeakSet<pg.PoolClient>();
+  private connectionConfig: PgConnectionConfig | null = null;
   /** How long a snapshot waits for another session's lock on the table before it gives up. */
   private readonly snapshotLockTimeoutMs: number = 10_000;
   private closed = false;
@@ -1546,6 +1927,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       max: this.maxConnections,
       allowExitOnIdle: true,
       types: RAW_TEXT_TYPES,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: PG_TCP_KEEPALIVE_DELAY_MS,
+      Client: clientWithConnectDeadline(connectTimeoutFor(cfg)),
     });
     pool.on("error", () => {});
     return pool;
@@ -1603,7 +1987,13 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       const pool = await this.getOrCreatePool();
       return await pool.connect();
     } catch (err) {
-      const wrapped = wrapPgError(err);
+      let wrapped = wrapPgError(err);
+      if (wrapped.message === PG_CONNECT_TIMEOUT_MESSAGE) {
+        const cfg = parsePostgresUrl(this.databaseUrl);
+        wrapped = new PgTimeoutError(
+          `Postgres at ${cfg.host}:${cfg.port} did not answer within ${formatSeconds(connectTimeoutFor(cfg))} while connecting`
+        );
+      }
       if (wrapped instanceof PostgresQueryError || wrapped instanceof PostgresConnectionError) {
         throw wrapped;
       }
@@ -1635,7 +2025,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       releaseErr = err instanceof Error ? err : new Error(String(err));
     };
     poolClient.on("error", onClientError);
-    const wrapped = PostgresWireClient.fromPoolClient(poolClient);
+    const wrapped = PostgresWireClient.fromPoolClient(
+      poolClient,
+      (this.connectionConfig ??= parsePostgresUrl(this.databaseUrl))
+    );
     try {
       if (!this.configuredClients.has(poolClient)) {
         await wrapped.applyDisplaySettings();

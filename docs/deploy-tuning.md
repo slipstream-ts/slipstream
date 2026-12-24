@@ -105,6 +105,61 @@ while clients refetch, and fix whatever let the slot fall behind (a long outage,
 If you start the server from code with `createSlotIfMissing: false`, a missing slot is an error and
 slipstream-ts keeps retrying until you create it. The CLI always creates the slot.
 
+### When Postgres stops answering
+
+A database that closes its connections is noticed at once. One that goes quiet without
+closing them (a NAT gateway or load balancer that dropped an idle connection, a frozen
+host, a fail-over that left the old address unanswered) is noticed by three timeouts:
+
+| Setting | Default | What it does |
+| :--- | :--- | :--- |
+| `SLIPSTREAM_PG_CONNECT_TIMEOUT_MS` | `10000` | A new connection must finish TCP connect, TLS and authentication within this time. |
+| `SLIPSTREAM_PG_RESPONSE_TIMEOUT_MS` | `10000` | When a query has received nothing for this long, Slipstream tries a fresh connection. If Postgres answers it (even with an error such as "too many clients"), the query is only slow and keeps waiting, with a new check every 10 s. If nothing answers, the query's connection is closed. |
+| `SLIPSTREAM_REPLICATION_IDLE_TIMEOUT_MS` | `60000` | When the replication stream goes quiet, Slipstream asks the walsender to reply. If nothing at all arrives for this long, the stream is closed and reconnected. |
+
+While the database is silent:
+
+- `/v1/health` answers `503` once the replication stream has timed out, so at most about
+  65 s after the last byte from Postgres with the defaults, and `200` again when the stream is back.
+- Requests that need the database (a new shape, a new live query, a subset snapshot) are
+  answered with `503` and `retry-after: 1` within about 20 s, instead of waiting for ever.
+  Clients of existing shapes are still served from the stored log.
+- The log has `Postgres stopped answering on the replication connection, closing it`, then
+  `replication stream failed, reconnecting` for each attempt.
+- At startup, the process exits with an error after the connect deadline.
+
+Reconnecting resumes from the last transaction that was stored, the same way as after a
+closed connection: nothing is lost or delivered twice, and clients do not refetch.
+
+The replication connection sets its own `wal_sender_timeout` to
+`SLIPSTREAM_REPLICATION_IDLE_TIMEOUT_MS`, so both ends give up on each other after the same
+time, whatever the server default is. A walsender that replays one very large transaction
+on tables Slipstream does not publish can be silent for most of that timeout and still
+be healthy. If streams keep timing out with nothing applied in between, the timeout
+doubles for each further attempt (up to 16 times the setting) and returns to normal once
+a stream applies a transaction again. Raise the setting if you see that in the log
+(`nextIdleTimeoutMs` grows).
+
+Database sockets also use TCP keepalive (first probe after 30 s idle), which lets the
+kernel close a connection whose peer vanished while it was idle and keeps NAT mappings
+of idle pooled connections alive.
+
+### When Postgres refuses the replication connection
+
+Postgres can answer queries and still turn the replication connection away. Two causes
+are common:
+
+- `DATABASE_URL` points at a connection pooler (PgBouncer, or the pooled URL a hosted
+  Postgres hands out). Slipstream needs the direct connection URL of the database.
+- Every walsender is in use (`max_wal_senders`; replicas and other replication clients
+  count).
+
+Slipstream keeps running and keeps trying, with a pause that grows to 10 s. Meanwhile
+`/v1/health` answers 503 and clients are told to retry. The log has one `error` line
+with a `hint` that names the cause and the change, repeated every five minutes while it
+lasts, next to a `warn` line per attempt. Syncing starts by itself once the connection
+is accepted; no restart is needed.
+
 ### Restoring the database, failover, point-in-time recovery
 
 slipstream-ts also notices when the database no longer has the history it applied, whether it was

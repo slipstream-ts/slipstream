@@ -16,6 +16,12 @@ import {
   CONTENT_TYPE_OPTIONS_HEADER,
   CONTENT_TYPE_OPTIONS_VALUE,
 } from "./headers.ts";
+import {
+  DEFAULT_REPLICATION_IDLE_TIMEOUT_MS,
+  ReplicationIdlePolicy,
+  pgTimeoutFromEnv,
+} from "../pg/liveness.ts";
+import { ReplicationRefusalReporter } from "../pg/replication-refusal.ts";
 import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken, prepareJsonBody } from "./sync-protocol.ts";
 import {
   checkDatabaseHistory,
@@ -1313,9 +1319,13 @@ export async function startServer(
   });
 
   if (initialConnectPromise) {
+    // Keep this wait on a ref'd timer. The replication retry loop sleeps on unref'd
+    // timers, so if the first connect failed (wrong password, no REPLICATION attribute,
+    // database unreachable) nothing else held the event loop open: the process exited
+    // with code 0 before listening, which restart policies treat as a clean stop.
     await Promise.race([
       initialConnectPromise,
-      sleepWithAbort(initialConnectTimeoutMs, abortController.signal),
+      sleepWithAbort(initialConnectTimeoutMs, abortController.signal, true),
     ]);
   }
 
@@ -2369,6 +2379,19 @@ async function runReplicationWithReconnect(opts: {
   // the next connect drops everything and starts from a fresh slot.
   let divergedReason: string | null = null;
   let storageFailing = false;
+  // One policy for all reconnects, so it can tell streams that keep going quiet with
+  // nothing applied in between (a walsender busy with one huge transaction) from an outage.
+  const idlePolicy = opts.pgStreamFactory
+    ? undefined
+    : new ReplicationIdlePolicy(
+        pgTimeoutFromEnv(
+          "SLIPSTREAM_REPLICATION_IDLE_TIMEOUT_MS",
+          DEFAULT_REPLICATION_IDLE_TIMEOUT_MS
+        )
+      );
+  // A refusal that retrying may never fix (a pooler URL, no walsender to spare) gets
+  // an error line of its own that says what to change.
+  const refusals = new ReplicationRefusalReporter();
 
   while (!opts.signal.aborted) {
     const client = PostgresWireClient.fromUrl(
@@ -2401,6 +2424,21 @@ async function runReplicationWithReconnect(opts: {
         startLsn: plan.startLsn,
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
+        idlePolicy,
+        onIdleTimeout: (err) => {
+          // Report unhealthy now. The loop below only notices the closed stream once
+          // the transaction it is applying has finished, and that can be waiting on
+          // the same silent database.
+          opts.onDisconnected();
+          console.error(
+            JSON.stringify({
+              level: "error",
+              msg: "Postgres stopped answering on the replication connection, closing it",
+              error: err.message,
+              nextIdleTimeoutMs: idlePolicy?.timeoutMs,
+            })
+          );
+        },
         seedRelations: opts.liveQueryManager.getKnownRelations(),
         onAssemblerReady: (assembler) => {
           // The slot is ours now (START_REPLICATION succeeded), so the stored shapes
@@ -2463,6 +2501,7 @@ async function runReplicationWithReconnect(opts: {
       if (!opts.signal.aborted) opts.onDisconnected();
     } catch (err) {
       opts.onDisconnected();
+      if (!opts.signal.aborted) refusals.log(err);
       if (opts.signal.aborted) break;
       if (err instanceof HistoryDivergedError) {
         // Nothing of the other history was applied. Reconnect at once and start over.
@@ -2738,7 +2777,11 @@ function logSlotReset(reason: string, droppedShapes: number): void {
   );
 }
 
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+function sleepWithAbort(
+  ms: number,
+  signal: AbortSignal,
+  keepAlive = false
+): Promise<void> {
   if (signal.aborted || ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     const onAbort = () => {
@@ -2749,7 +2792,7 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    if (typeof timer === "object" && "unref" in timer) {
+    if (!keepAlive && typeof timer === "object" && "unref" in timer) {
       timer.unref();
     }
     signal.addEventListener("abort", onAbort, { once: true });

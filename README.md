@@ -334,6 +334,9 @@ Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables 
 | `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream, and row-level security that starts to apply to the server's role. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
 | `SLIPSTREAM_SNAPSHOT_BATCH_SIZE` | `2000` | Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips. |
 | `SLIPSTREAM_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Together they run up to 4 snapshot queries at once, each on its own Postgres connection (one per worker with more than 4 workers). Idle workers stop after 30 s |
+| `SLIPSTREAM_PG_CONNECT_TIMEOUT_MS` | `10000` | Deadline for opening a Postgres connection (TCP, TLS and authentication). `0` waits for ever |
+| `SLIPSTREAM_PG_RESPONSE_TIMEOUT_MS` | `10000` | How long a query may get no bytes back before a fresh connection is tried; the query is given up only if that gets no answer either. `0` never checks |
+| `SLIPSTREAM_REPLICATION_IDLE_TIMEOUT_MS` | `60000` | Close and reconnect the replication stream when Postgres has sent nothing for this long although asked to reply. `0` turns it off |
 | `SLIPSTREAM_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `SLIPSTREAM_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
 | `SLIPSTREAM_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
@@ -351,7 +354,7 @@ The evaluation limits use whole numbers. Set either value limit to `0` to disabl
 
 Live SQL regex operators and `regexp_replace` use a non-backtracking matcher. Patterns with backreferences or lookaround return HTTP 400. Capture references in replacement text are supported.
 
-Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
+Recommended Postgres settings (including `max_slot_wal_keep_size`), what happens when Postgres stops answering, and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
 
 ---
 

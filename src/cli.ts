@@ -3,6 +3,7 @@
  * CLI entry point for running `Slipstream` as a standalone Node.js 24+ sync service.
  */
 
+import { failOnEmptyEventLoop } from "./exit-guard.ts";
 import {
   accessSync,
   constants,
@@ -334,6 +335,7 @@ async function main(): Promise<void> {
 }
 
 const runMain = () => {
+  failOnEmptyEventLoop();
   // A log collector can disconnect while the server is running. Only the CLI
   // owns these streams. Embedded servers leave the application's handlers alone.
   const onLogError = (error: NodeJS.ErrnoException) => {
