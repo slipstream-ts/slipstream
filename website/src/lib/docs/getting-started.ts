@@ -118,6 +118,7 @@ export const GETTING_STARTED_GROUP: DocGroup = {
             "**`wal_level = logical`** — Required for `pgoutput` logical replication.",
             "**Direct (non-pooled) connection string** — Replication connections cannot go through transaction poolers like PgBouncer. Always use the direct Postgres host.",
             "**Role permissions** — The database user needs `REPLICATION` privilege, `SELECT` on synced tables, and permission to create/update the publication and set `REPLICA IDENTITY FULL` on subscribed tables.",
+            "**Row-level security** — Postgres does not apply it to logical replication, so Slipstream refuses a table whose policies apply to this role. Use a superuser, a role with `BYPASSRLS`, or the table owner without `FORCE ROW LEVEL SECURITY`, then limit rows per user with [table policies](/docs/integrated-auth#table-policies). See [the database role](https://github.com/slipstream-ts/slipstream/blob/main/docs/deploy-tuning.md#the-database-role).",
           ],
         },
         {
