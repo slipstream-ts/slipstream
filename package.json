@@ -36,7 +36,7 @@
   },
   "scripts": {
     "start": "node src/cli.ts",
-    "build:dashboard": "node scripts/build-dashboard.ts",
+    "build:dashboard": "bun scripts/build-dashboard.ts",
     "deploy": "node scripts/deploy.ts",
     "deploy:railway": "node scripts/deploy.ts railway",
     "deploy:fly": "node scripts/deploy.ts fly",
@@ -58,7 +58,8 @@
     "bench:hetzner": "node bench/hetzner-lab.ts",
     "load": "node bench/load.ts",
     "test:upstream": "node scripts/run-upstream-vitest.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "bun check --no-script",
+    "lint": "bun lint --no-script src test scripts bench",
     "build:package": "npm run build:dashboard && tsc -p tsconfig.package.json",
     "prepack": "npm run build:package"
   },
@@ -68,7 +69,6 @@
     "@types/pg-cursor": "^2.7.2",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "esbuild": "^0.28.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^5.8.0"

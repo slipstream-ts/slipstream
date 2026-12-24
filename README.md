@@ -361,7 +361,8 @@ Requires **Node.js 24+**. Most tests run without a database, but the live Postgr
 
 ```bash
 npm install
-npm run typecheck     # Strict tsc --noEmit
+npm run typecheck     # Type check with bun check (Bun 1.5+)
+npm run lint          # Lint with bun lint (Bun 1.5+)
 
 # One-time setup: creates the database in DATABASE_URL and the `unprivileged`
 # role the permission tests use, and checks wal_level. Safe to re-run.

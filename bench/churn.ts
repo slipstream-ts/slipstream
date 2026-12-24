@@ -130,7 +130,11 @@ try {
         await pgQuery(`SELECT pg_drop_replication_slot('${table}')`);
         break;
       }
-      if (attempt === 49) throw new Error("Slot still active " + table);
+      if (attempt === 49) {
+        // Report it without throwing: a throw here would replace the error that ended the run.
+        console.error("Slot still active " + table);
+        process.exitCode = 1;
+      }
       await sleep(100);
     }
     await pgQuery(`DROP PUBLICATION IF EXISTS ${table}; DROP TABLE IF EXISTS ${table}`);
