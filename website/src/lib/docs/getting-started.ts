@@ -293,7 +293,7 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railw
           type: "code",
           language: "bash",
           filename: "terminal",
-          code: `sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/slipstream-ts
+          code: `sudo git clone https://github.com/slipstream-ts/slipstream.git /opt/slipstream-ts
 sudo mkdir -p /var/lib/slipstream-ts
 sudo tee /etc/slipstream-ts.env >/dev/null <<EOF
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require"

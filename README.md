@@ -45,7 +45,7 @@ In a [synthetic benchmark](bench/subset-memory.ts) of 715 messages with 339 MiB 
 | Shape sync, client | 299 MiB | 253 MiB |
 | Live SQL sync, client | 300 MiB | 253 MiB |
 
-Five runs per version against [the previous implementation](https://github.com/WattsBros/slipstream-ts/commit/eaeedbf), Node 24.22.3 on macOS ARM64, separate processes, uncompressed HTTP. Run `node bench/subset-memory.ts 339 identity subset` or `node bench/subset-memory.ts 32 identity query`. The fixture starts with rows in memory and excludes Postgres, Electron rendering, and TanStack DB.
+Five runs per version against [the previous implementation](https://github.com/slipstream-ts/slipstream/commit/eaeedbf), Node 24.22.3 on macOS ARM64, separate processes, uncompressed HTTP. Run `node bench/subset-memory.ts 339 identity subset` or `node bench/subset-memory.ts 32 identity query`. The fixture starts with rows in memory and excludes Postgres, Electron rendering, and TanStack DB.
 
 The requested rows must still fit in memory. A single row can exceed the batch target. The direct `/v1/query?format=rows` endpoint streams large JSON responses after materializing the result. Callers using `response.json()` still buffer that whole document.
 
@@ -129,7 +129,7 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:fly
 
 ### 4. Linux VPS — Hetzner / DigitalOcean (~$4–$6/mo)
 ```bash
-sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/slipstream-ts
+sudo git clone https://github.com/slipstream-ts/slipstream.git /opt/slipstream-ts
 sudo mkdir -p /var/lib/slipstream-ts
 sudo tee /etc/slipstream-ts.env >/dev/null <<EOF
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require"

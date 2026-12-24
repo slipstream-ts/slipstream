@@ -433,7 +433,7 @@ async function main(): Promise<void> {
       location: { type: "string", default: "ash" },
       "sut-type": { type: "string" },
       "loadgen-type": { type: "string" },
-      repo: { type: "string", default: "https://github.com/WattsBros/slipstream-ts.git" },
+      repo: { type: "string", default: "https://github.com/slipstream-ts/slipstream.git" },
       branch: { type: "string", default: "HEAD" },
       "out-dir": { type: "string", default: "bench-results/hetzner" },
       "keep-sut": { type: "boolean", default: false },
