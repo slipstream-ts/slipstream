@@ -8,8 +8,8 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
     {
       slug: "zero-downtime",
       groupId: "design-philosophy",
-      title: "Zero-Downtime Deploys & Persistence",
-      shortTitle: "Zero-Downtime Deploys",
+      title: "Resumable Deploys & Persistence",
+      shortTitle: "Resumable Deploys",
       description:
         "How Slipstream preserves sync state across restarts, handles Postgres schema changes, and drains live connections during deploys.",
       blocks: [
