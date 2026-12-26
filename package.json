@@ -33,7 +33,7 @@
     }
   },
   "bin": {
-    "slipstream-ts": "./dist/cli.js"
+    "slipstream-ts": "dist/cli.js"
   },
   "engines": {
     "node": ">=24.0.0"
