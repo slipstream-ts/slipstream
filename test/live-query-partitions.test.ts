@@ -334,7 +334,7 @@ describe(`live queries on a partitioned table when ${reason}`, { skip: !pgAvaila
       CREATE PUBLICATION "${pubName}" FOR TABLE ${t("events")};
     `);
     if (!manualPublishing) {
-      await admin.query(`CREATE ROLE "${role}" LOGIN REPLICATION PASSWORD '${decodeURIComponent(serverUrl.password)}'`);
+      await admin.query(`CREATE ROLE "${role}" LOGIN REPLICATION PASSWORD '${decodeURIComponent(serverUrl.password).replaceAll("'", "''")}'`);
       await admin.query(`GRANT USAGE ON SCHEMA "${schema}" TO "${role}"; GRANT SELECT ON ALL TABLES IN SCHEMA "${schema}" TO "${role}"`);
     }
     manual = new PublicationManager({
@@ -398,6 +398,16 @@ describe(`live queries on a partitioned table when ${reason}`, { skip: !pgAvaila
       const served = await fetch(`${electric.url}/v1/query?${parent}`);
       assert.equal(served.status, 200);
       assert.equal(served.headers.get("electric-handle"), handle);
+      // Postgres would leave out the old rows of this partition, and counts would be wrong.
+      await admin.query(`CREATE TABLE ${t("events_asia")} PARTITION OF ${t("events")} FOR VALUES IN ('asia')`);
+      if (!manualPublishing) await admin.query(`GRANT SELECT ON ${t("events_asia")} TO "${role}"`);
+      const count = new URLSearchParams({ sql: `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`, offset: "-1" });
+      const incomplete = await fetch(`${electric.url}/v1/query?${count}`);
+      assert.equal(incomplete.status, 400);
+      assert.match(await incomplete.text(), /events_asia.*replica identity/);
+      await admin.query(`ALTER TABLE ${t("events_asia")} REPLICA IDENTITY FULL`);
+      const complete = await fetch(`${electric.url}/v1/query?${count}`);
+      assert.equal(complete.status, 200, await complete.text());
     } finally {
       stream.close();
     }

@@ -20,7 +20,7 @@ export interface PublishedRelation {
   table: string;
   /**
    * A partition registered for a query on its parent, whose publication covers it. Where
-   * this server may not change the publication, the partition is left as it is.
+   * this server may not change the publication, it need not be listed there itself.
    */
   viaParent?: boolean;
 }
@@ -816,38 +816,45 @@ export class PublicationManager {
           !canUpdate && this.handleRelations.get(handle)?.get(k)?.viaParent === true;
 
         if (!canUpdate) {
-          const fail = (k: string, rel: PublishedRelation, error: Error) => {
-            const handles = [...(this.relationRefs.get(k)?.handles ?? [])];
-            const direct = handles.filter((h) => !coveredByParent(h, k));
-            if (direct.length === handles.length) {
-              perRelationErrors.set(k, error);
-              failedRelations.push(rel);
-              this.evictFailedRelation(k, error);
-              return;
-            }
-            // The rest query its parent, which covers this partition: keep serving them.
-            for (const h of direct) {
-              perHandleErrors.set(h, error);
-              this.evictHandle(h);
-            }
+          const failAll = (k: string, rel: PublishedRelation, error: Error) => {
+            perRelationErrors.set(k, error);
+            failedRelations.push(rel);
+            this.evictFailedRelation(k, error);
           };
+          const notFull = (rel: PublishedRelation) =>
+            new DbConfigurationError(
+              "misconfigured_replica_identity",
+              `Database table ${formatSqlRelation(rel.schema, rel.table)} does not have its replica identity set to FULL`
+            );
           for (const [k, rel] of toAdd.entries()) {
             const tail = this.manualTablePublishing
               ? "the SLIPSTREAM_MANUAL_TABLE_PUBLISHING setting prevents Slipstream from adding it"
               : "Slipstream lacks privileges to add it";
-            fail(k, rel, new DbConfigurationError(
+            const missing = new DbConfigurationError(
               "relation_missing_from_publication",
               `Database table ${formatSqlRelation(rel.schema, rel.table)} is missing from the publication ${quoteIdent(
                 this.publicationName
               )} and ${tail}`
-            ));
+            );
+            const handles = [...(this.relationRefs.get(k)?.handles ?? [])];
+            const covered = handles.some((h) => coveredByParent(h, k));
+            if (!covered || this.committedRelKeys.has(k)) {
+              failAll(k, rel, missing);
+            } else if (toConfigureReplica.has(k)) {
+              // Without the old row of an update, the parent's queries would miscount.
+              failAll(k, rel, notFull(rel));
+            } else {
+              // Refuse only queries on the partition itself. One queued since this pass
+              // began is refused by the next.
+              for (const { handle } of activeWaiters) {
+                if (!handles.includes(handle) || coveredByParent(handle, k)) continue;
+                perHandleErrors.set(handle, missing);
+                this.evictHandle(handle);
+              }
+            }
           }
           for (const [k, rel] of toConfigureReplica.entries()) {
-            if (toAdd.has(k)) continue;
-            fail(k, rel, new DbConfigurationError(
-              "misconfigured_replica_identity",
-              `Database table ${formatSqlRelation(rel.schema, rel.table)} does not have its replica identity set to FULL`
-            ));
+            if (!toAdd.has(k)) failAll(k, rel, notFull(rel));
           }
         } else {
           // Sort all relation actions deterministically by oid/name to prevent lock-order deadlocks
