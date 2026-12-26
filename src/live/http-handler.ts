@@ -1497,12 +1497,7 @@ function mapQueryErrorToResponse(
   ) {
     return jsonResponse({ message: err.message }, err.statusCode, sendCacheHeaders);
   }
-  if (err instanceof CommitNotVisibleError) {
-    const res = jsonResponse({ message: err.message }, err.statusCode, false);
-    res.headers["retry-after"] = "1";
-    return res;
-  }
-  if (err instanceof LiveQueryQuotaExceededError) {
+  if (err instanceof CommitNotVisibleError || err instanceof LiveQueryQuotaExceededError) {
     const res = jsonResponse({ message: err.message }, err.statusCode, false);
     res.headers["retry-after"] = "1";
     return res;

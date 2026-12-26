@@ -309,6 +309,11 @@ export async function startServer(
     throw new Error("Server settings do not authorize sync requests. Configure a server secret or an auth policy.");
   }
 
+  const commitVisibilityWaitMs =
+    config.commitVisibilityWaitMs !== undefined
+      ? checkNumber("commitVisibilityWaitMs", config.commitVisibilityWaitMs)
+      : readEnvNumber("SLIPSTREAM_COMMIT_VISIBILITY_WAIT_MS");
+
   const store =
     config.store ??
     new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
@@ -322,11 +327,6 @@ export async function startServer(
     config.useSnapshotWorkerPool ??
     (Boolean(config.databaseUrl && !config.pgStreamFactory) &&
       workerPoolSize !== 0);
-
-  const commitVisibilityWaitMs =
-    config.commitVisibilityWaitMs !== undefined
-      ? checkNumber("commitVisibilityWaitMs", config.commitVisibilityWaitMs)
-      : readEnvNumber("SLIPSTREAM_COMMIT_VISIBILITY_WAIT_MS");
 
   const snapshotProvider: SnapshotProvider | null =
     config.snapshotProvider ??
@@ -2602,6 +2602,14 @@ export async function ensureSlotCanResume(
   divergedReason: string | null,
   forceReason: string | null = null
 ): Promise<ResumePlan> {
+  // Postgres waits for every open transaction before it creates a slot, so queries can see
+  // all commits before it. The database may also be another one by now, one that never
+  // reaches the transaction ids seen so far: waiting for those would refuse every query.
+  const freshSlot = async () => {
+    const lsn = await recreateReplicationSlot(client, opts.slotName);
+    opts.liveQueryManager.forgetReplicatedCommits();
+    return lsn;
+  };
   const storedLsn = opts.store.getLastAppliedLsn();
   const identity = await identifySystem(client);
   const rememberIdentity = () => {
@@ -2633,7 +2641,7 @@ export async function ensureSlotCanResume(
         `${forceReason}: replication slot "${opts.slotName}" must be created again, and slot creation is disabled`
       );
     }
-    return resetAt(await recreateReplicationSlot(client, opts.slotName), (dropped) =>
+    return resetAt(await freshSlot(), (dropped) =>
       logSlotReset(forceReason, dropped)
     );
   }
@@ -2641,7 +2649,7 @@ export async function ensureSlotCanResume(
   // that start after the reset are taken after the new slot exists; ones already in
   // flight are retaken.
   const resetFromFreshSlot = async (reason: string): Promise<ResumePlan> =>
-    resetAt(await recreateReplicationSlot(client, opts.slotName), (dropped) =>
+    resetAt(await freshSlot(), (dropped) =>
       logHistoryReset(reason, dropped)
     );
 
@@ -2700,7 +2708,7 @@ export async function ensureSlotCanResume(
   // A missing slot with no stored shapes is a normal first start. Create the slot
   // here so its starting point is recorded before any snapshot is persisted.
   if (check.kind === "missing" && !hasShapes && storedLsn === 0n) {
-    const start = await recreateReplicationSlot(client, opts.slotName);
+    const start = await freshSlot();
     opts.store.setLastAppliedLsn(start);
     rememberIdentity();
     return { startLsn: start, verifier: null, reset: null };
@@ -2720,7 +2728,7 @@ export async function ensureSlotCanResume(
   const consistentPoint =
     check.kind === "gap"
       ? check.confirmedFlushLsn
-      : await recreateReplicationSlot(client, opts.slotName);
+      : await freshSlot();
   return resetAt(consistentPoint, (dropped) =>
     logSlotReset(describeSlotCheck(check, opts.slotName), dropped)
   );

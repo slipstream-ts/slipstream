@@ -1560,6 +1560,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     this.commitVisibility.noteCommit(xid);
   }
 
+  forgetReplicatedCommits(): void {
+    this.commitVisibility.clear();
+  }
+
   private createPool(forcePlain: boolean): pg.Pool {
     const cfg = parsePostgresUrl(this.databaseUrl);
     const pool = new pg.Pool({

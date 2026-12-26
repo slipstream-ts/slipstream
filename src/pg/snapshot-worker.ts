@@ -421,6 +421,10 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     this.fallback.commitVisibility.noteCommit(xid);
   }
 
+  forgetReplicatedCommits(): void {
+    this.fallback.commitVisibility.clear();
+  }
+
   async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
     if (this.workerUnsupported || this.closed) {
       return this.fallback.queryTableSnapshot(def);

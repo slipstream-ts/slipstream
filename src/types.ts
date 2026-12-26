@@ -418,5 +418,7 @@ export interface SnapshotProvider {
    * this waits with each later snapshot until the snapshot shows the commit.
    */
   noteReplicatedCommit?(xid: number): void;
+  /** Called once replication starts over from a new slot: no earlier commit needs waiting for. */
+  forgetReplicatedCommits?(): void;
   close?(): Promise<void> | void;
 }

@@ -2002,6 +2002,11 @@ export class LiveQueryManager {
     return true;
   }
 
+  /** Replication starts over from a new slot (see `SnapshotProvider`). */
+  public forgetReplicatedCommits(): void {
+    this.snapshotProvider.forgetReplicatedCommits?.();
+  }
+
   /**
    * Applies an atomic committed WAL transaction across only the `LiveQueryInstance`s
    * matching `O(1)` equality partition buckets, `O(1)` reverse shared-join key subscribers,

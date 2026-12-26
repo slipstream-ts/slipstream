@@ -308,6 +308,58 @@ describe("snapshots wait for replicated commits (live Postgres)", { skip: !pgAva
     }
   });
 
+  it("a new slot ends the wait for commits the database no longer has", { timeout: 60_000 }, async () => {
+    // As after restoring a backup or losing the last commits in a failover: the server has
+    // seen a transaction id that this database will not reach for a long time.
+    const slotName = `${table}_slot`;
+    const server = await startServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      databaseUrl: LIVE_PG_URL,
+      slotName,
+      publicationName: `${table}_pub`,
+      commitVisibilityWaitMs: 100,
+      schemaCheckIntervalMs: 0,
+    });
+    const read = async (where: string) => {
+      const res = await fetch(`${server.url}/v1/shape?${new URLSearchParams({ table, offset: "-1", where })}`);
+      await res.arrayBuffer();
+      return res.status;
+    };
+    try {
+      assert.equal(await read("id > 0"), 200);
+      const [current] = await admin.query(`SELECT pg_snapshot_xmax(pg_current_snapshot())::text AS xid`);
+      server.liveQueryManager.applyTransaction({
+        xid: Number((BigInt(current!.rows[0]!.xid!) + 1_000_000n) & 0xffffffffn),
+        lsn: server.liveQueryManager.getGlobalLastSeenLsn(),
+        commitTimestampUs: 0n,
+        changes: [],
+      });
+      assert.equal(await read("id > 1"), 503);
+      await admin.query(
+        `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '${slotName}' AND active_pid IS NOT NULL`
+      );
+      for (;;) {
+        const dropped = await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).then(() => true, () => false);
+        if (dropped) break;
+        await new Promise((r) => setTimeout(r, 5));
+        await admin.query(
+          `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '${slotName}' AND active_pid IS NOT NULL`
+        );
+      }
+      let status = 0;
+      for (const until = Date.now() + 20_000; status !== 200 && Date.now() < until; ) {
+        await new Promise((r) => setTimeout(r, 100));
+        status = await read("id > 1");
+      }
+      assert.equal(status, 200, "new shapes were still refused after replication started over");
+    } finally {
+      await server.stop();
+      await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
+      await admin.query(`DROP PUBLICATION IF EXISTS "${table}_pub"`).catch(() => {});
+    }
+  });
+
   it("a snapshot that is taken again holds the table lock again", async () => {
     const provider = new PostgresSnapshotProvider(LIVE_PG_URL);
     // The lock is what keeps a TRUNCATE from emptying the table between snapshot and read.
