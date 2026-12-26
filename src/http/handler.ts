@@ -58,6 +58,7 @@ import {
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
+import { CommitNotVisibleError } from "../pg/commit-visibility.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import { rowSecurityRefusalMessage } from "../pg/row-security.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
@@ -1557,5 +1558,9 @@ function serviceUnavailablePlanFor(
     return storageUnavailablePlan(err, sendCacheHeaders, onStorageWriteError);
   }
   if (isTransientDatabaseError(err)) return transientDatabaseErrorPlan(sendCacheHeaders);
+  // A replicated commit is not visible to queries yet (#126): nothing is wrong with the request.
+  if (err instanceof CommitNotVisibleError) {
+    return retryableUnavailablePlan(err.message, sendCacheHeaders);
+  }
   return null;
 }

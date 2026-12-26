@@ -2005,6 +2005,11 @@ export class LiveQueryManager {
     return true;
   }
 
+  /** Replication starts over from a new slot (see `SnapshotProvider`). */
+  public forgetReplicatedCommits(): void {
+    this.snapshotProvider.forgetReplicatedCommits?.();
+  }
+
   /**
    * Applies an atomic committed WAL transaction across only the `LiveQueryInstance`s
    * matching `O(1)` equality partition buckets, `O(1)` reverse shared-join key subscribers,
@@ -2012,6 +2017,8 @@ export class LiveQueryManager {
    * and isolating per-query errors.
    */
   public applyTransaction(rawTx: CommittedTransaction): void {
+    // A snapshot taken from here on must show this commit (see `commit-visibility.ts`).
+    this.snapshotProvider.noteReplicatedCommit?.(rawTx.xid);
     // Expand child partition DML to subscribed parent partitioned tables so both
     // `/v1/shape` and `/v1/query` receive writes from partitioned tables seamlessly.
     let expandedChanges: WalChange[] | null = null;

@@ -412,5 +412,13 @@ export interface SnapshotProvider {
     where?: string,
     params?: unknown[]
   ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot: PgSnapshot; rows: RowData[] }>;
+  /**
+   * Called for every commit replication delivers, before anything applies it. A commit
+   * can arrive before Postgres makes it visible to queries; a provider that implements
+   * this waits with each later snapshot until the snapshot shows the commit.
+   */
+  noteReplicatedCommit?(xid: number): void;
+  /** Called once replication starts over from a new slot: no earlier commit needs waiting for. */
+  forgetReplicatedCommits?(): void;
   close?(): Promise<void> | void;
 }
