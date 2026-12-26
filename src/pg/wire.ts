@@ -606,7 +606,7 @@ export class PostgresWireClient {
     this.config = config;
   }
 
-  /** Internal helper for wrapping a checked-out `pg.PoolClient`. */
+  /** @internal Wraps a checked-out `pg.PoolClient`. Kept out of the published types, which must not need `@types/pg`. */
   static fromPoolClient(poolClient: pg.PoolClient): PostgresWireClient {
     const wrapper = new PostgresWireClient({
       host: "",

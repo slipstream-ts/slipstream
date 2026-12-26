@@ -44,6 +44,10 @@ export default defineConfig({
     },
     {
       type: "paragraph",
+      text: "If you typecheck the config file, install Node.js types that match your Node.js version, for example `npm install --save-dev @types/node@24`.",
+    },
+    {
+      type: "paragraph",
       text: "Keep one `defineConfig` call. Add the options below alongside any existing hooks. If you embed Slipstream, pass the file path as `configFile` or the object as `auth` to [startServer](/docs/programmatic-api).",
     },
     {
