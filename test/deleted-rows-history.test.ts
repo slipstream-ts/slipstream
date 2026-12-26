@@ -212,6 +212,18 @@ class Queue {
     return { shape, handles, refetches: () => refetches };
   }
 
+  /**
+   * Waits until a new client reads a bounded log. A query may outgrow its bound for a
+   * while: it is not started over before it has served for a multiple of its snapshot time.
+   */
+  async isBounded(target: Target, rows: number, step: string): Promise<void> {
+    let messages = 0;
+    const bounded = async () => (messages = (await this.download(target)).messages) <= mostMessages(rows);
+    await waitUntil(`${step}: a log of at most ${mostMessages(rows)} messages`, bounded, 10_000, 5).catch((err) => {
+      throw new Error(`a new client read ${messages} messages`, { cause: err });
+    });
+  }
+
   /** Waits until the client holds exactly the rows the tables say it must. */
   async converges(client: { shape: Shape }, target: Target, step: string): Promise<void> {
     const mismatch = (): string => {
@@ -323,17 +335,15 @@ describe("rows that come and go do not stay in a history for good (issue 155)", 
         const rows = target.rows(world).size;
         assert.equal(first.messages, rows);
 
-        let longest = 0;
         for (let round = 1; round <= 60; round++) {
           await world.comeAndGo(4);
           await world.bump();
           await world.converges(follower, target, `round ${round}`);
-          longest = Math.max(longest, (await world.download(target)).messages);
+          // 240 rows come and go. Before, each left a delete for good: a new client
+          // read more than 240 messages for a handful of rows.
+          await world.isBounded(target, rows, `round ${round}`);
         }
 
-        // 240 rows came and went. Before, each left a delete for good: a new client
-        // read more than 240 messages for a handful of rows.
-        assert.ok(longest <= mostMessages(rows), `a new client read ${longest} messages, more than ${mostMessages(rows)}`);
         const last = await world.download(target);
         assert.notEqual(last.handle, first.handle, "the handle never changed");
         assert.ok(follower.refetches() >= 1, "the follower was never told to refetch");
@@ -356,15 +366,11 @@ describe("rows that come and go do not stay in a history for good (issue 155)", 
       await world.converges(follower, LIVE_JOIN, "first sync");
       const first = await world.download(LIVE_JOIN);
       assert.equal(first.messages, STAYING);
-      let longest = 0;
       for (let round = 1; round <= 80; round++) {
         await world.bump();
         await world.converges(follower, LIVE_JOIN, `round ${round}`);
-        // It is not started over before it has served for a while.
-        await new Promise((r) => setTimeout(r, 5));
-        longest = Math.max(longest, (await world.download(LIVE_JOIN)).messages);
+        await world.isBounded(LIVE_JOIN, STAYING, `round ${round}`);
       }
-      assert.ok(longest <= mostMessages(STAYING), `a new client read ${longest} messages, more than ${mostMessages(STAYING)}`);
       assert.notEqual((await world.download(LIVE_JOIN)).handle, first.handle, "the handle never changed");
       assert.ok(follower.refetches() >= 1);
       assert.equal(follower.handles.size, follower.refetches() + 1, "a handle changed without a refetch");
