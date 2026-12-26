@@ -526,7 +526,6 @@ export function HeroSyncStage() {
 
   return (
     <section
-      id="sync-flow"
       className="prime-crosshair-grid relative w-full border-b border-white/15 text-white"
     >
       <div className="mx-auto grid max-w-[1440px] grid-cols-1 border-x border-white/10 lg:grid-cols-12">
@@ -544,11 +543,13 @@ export function HeroSyncStage() {
             </h1>
 
             <p className="mt-6 max-w-[440px] text-[16px] leading-[1.6] text-zinc-400 sm:text-[17px]">
-              TypeScript &amp; Node 24 re-implementation of{" "}
-              <span className="text-zinc-200">ElectricSQL v1</span>. Stream live
-              PostgreSQL tables to your React app—with built-in auth, row-level
-              security, and optimistic updates on one{" "}
-              <span className="font-medium text-white">$1.50/mo</span> process.
+              Stream live PostgreSQL tables to your React app—with built-in
+              auth, row-level security, and optimistic updates. TypeScript &amp;
+              Node 24 re-implementation of{" "}
+              <span className="whitespace-nowrap text-zinc-200">
+                ElectricSQL v1
+              </span>
+              .
             </p>
 
             {/* Two clean CTAs */}

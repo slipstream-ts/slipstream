@@ -6,7 +6,6 @@ import { useState } from "react";
 import { SlipstreamMark } from "./slipstream-mark";
 
 const NAV_ITEMS = [
-  { label: "HOW IT WORKS", href: "/#sync-flow" },
   { label: "1-2-3 SETUP", href: "/#setup" },
   { label: "CAPABILITIES", href: "/#capabilities" },
   { label: "DOCS", href: "/docs" },
