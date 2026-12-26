@@ -457,9 +457,12 @@ describe("rows that come and go do not stay in a history for good (issue 155)", 
       await world.converges(follower, ALL_JOBS, "while the disk is full");
       assert.equal((await world.download(ALL_JOBS)).handle, first.handle);
       store.deleteShape = deleteShape;
-      await world.bump();
+      const startedOver = async () => {
+        await world.bump();
+        return (await world.download(ALL_JOBS)).handle !== first.handle;
+      };
+      await waitUntil("the shape is started over", startedOver, 10_000, 10);
       await world.converges(follower, ALL_JOBS, "after");
-      assert.notEqual((await world.download(ALL_JOBS)).handle, first.handle, "never started over");
     } finally {
       await world.stop();
     }
@@ -513,7 +516,9 @@ describe("rows that come and go do not stay in a history for good (issue 155)", 
     try {
       const first = await world.download(ALL_JOBS);
       for (let round = 1; round <= 60; round++) await world.comeAndGo(4);
-      // No client asked again, so the shape is gone and so is everything stored for it.
+      // No client asked again, so the shape is gone and so is everything stored for it, once
+      // it has served for a while compared to its snapshot.
+      await waitUntil("the shape is started over", async () => world.held.queries === 0, 10_000, 10);
       assert.deepEqual(world.held, { queries: 0, storedLogs: 0 });
       assert.equal(store.getEntryCount(first.handle), 0);
       const last = await world.download(ALL_JOBS);
