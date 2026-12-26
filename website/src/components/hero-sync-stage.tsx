@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { DitherCanvas } from "./dither-canvas";
+import { SlipstreamMark } from "./slipstream-mark";
 
 interface TodoItem {
   id: string;
@@ -193,9 +193,6 @@ export function HeroSyncStage() {
     };
   }, [runAutoInteraction]);
 
-  const pulseBoost =
-    phase === "to_peer" ? 0.55 : phase === "to_slipstream" ? 0.4 : 0;
-
   const renderInnerArrow = (active: boolean, color: string) => (
     <div className="flex h-6 items-center justify-center">
       <svg viewBox="0 0 20 24" className="h-6 w-5" aria-hidden="true">
@@ -313,21 +310,11 @@ export function HeroSyncStage() {
         {/* 3. Slipstream */}
         <div className="flex items-center justify-center gap-2.5">
           <div
-            className={`relative h-7 w-7 shrink-0 overflow-hidden rounded-full border transition-colors ${
+            className={`flex h-7 w-7 shrink-0 items-center justify-center border bg-[#040507] transition-colors ${
               slipstreamActive ? "border-[#5ea0ff]" : "border-white/20"
             }`}
           >
-            <DitherCanvas
-              variant="orbital"
-              fgColor="#1f69eb"
-              bgColor="#040507"
-              pixelSize={2}
-              speed={1.15}
-              pulseBoost={pulseBoost}
-            />
-            <div className="absolute inset-0 flex items-center justify-center">
-              <span className="h-1.5 w-1.5 rounded-full bg-white" />
-            </div>
+            <SlipstreamMark className="h-6 w-6" />
           </div>
 
           <div

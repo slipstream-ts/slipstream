@@ -75,7 +75,7 @@ export const REFERENCE_GROUP: DocGroup = {
             [
               "`SLIPSTREAM_SECRET`",
               "*(required without a sync policy)*",
-              "Shared secret checked via `?secret=` or `Authorization: Bearer`. Also authorizes `DELETE /v1/shape`.",
+              "Shared secret checked via `?secret=` or `Authorization: Bearer`. Also authorizes `DELETE /v1/shape`. Responses authorized only by the header are sent `Cache-Control: private`. To keep CDN caching, have a trusted proxy add `?secret=` instead.",
             ],
             [
               "`SLIPSTREAM_INSECURE`",
@@ -148,6 +148,101 @@ export const REFERENCE_GROUP: DocGroup = {
               "Maximum ms to wait for graceful shutdown on `SIGTERM`/`SIGINT` before forcing exit.",
             ],
           ],
+        },
+        {
+          type: "heading",
+          id: "tuning-variables",
+          level: 2,
+          text: "Tuning and limits",
+        },
+        {
+          type: "paragraph",
+          text: "The defaults suit most servers. See the [tuning guide](https://github.com/slipstream-ts/slipstream/blob/main/docs/deploy-tuning.md) for 256–512 MB machines and recommended Postgres settings.",
+        },
+        {
+          type: "table",
+          headers: ["Variable", "Default", "Description"],
+          rows: [
+            [
+              "`SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS`",
+              "`5000`",
+              "How often to check subscribed tables, row-level security and the publication for changes, also at startup. Affected clients refetch. `0` disables the check. Uses one extra Postgres connection. See [schema changes](/docs/zero-downtime#schema-changes).",
+            ],
+            [
+              "`SLIPSTREAM_SNAPSHOT_BATCH_SIZE`",
+              "`2000`",
+              "Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips.",
+            ],
+            [
+              "`SLIPSTREAM_SNAPSHOT_WORKERS`",
+              "one per CPU, max 4",
+              "Snapshot worker threads (`0` = main thread). Together they run up to 4 snapshot queries at once, each on its own Postgres connection (one per worker with more than 4 workers). Idle workers stop after 30 s.",
+            ],
+            [
+              "`SLIPSTREAM_SQLITE_CACHE_MB`",
+              "`64`",
+              "SQLite page cache size.",
+            ],
+            [
+              "`SLIPSTREAM_SQLITE_MMAP_MB`",
+              "`256`",
+              "SQLite memory-mapped I/O window (`0` disables).",
+            ],
+            [
+              "`SLIPSTREAM_LIFTOFF_ONLY`",
+              "`true`",
+              "The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default.",
+            ],
+            [
+              "`SLIPSTREAM_LIVE_MAX_QUERIES`",
+              "automatic",
+              "Memory and disk pressure govern new subscriptions. Set a positive value for an additional count cap.",
+            ],
+            [
+              "`SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY`",
+              "`512`",
+              "Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `SLIPSTREAM_SECRET` or `SLIPSTREAM_INSECURE` callers.",
+            ],
+            [
+              "`SLIPSTREAM_LIVE_QUERY_GRACE_MS`",
+              "`60000`",
+              "A shape or live query a client asked for within this long is in use and is never deleted to make room.",
+            ],
+            [
+              "`SLIPSTREAM_LIVE_IDLE_MS`",
+              "off",
+              "Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot.",
+            ],
+            [
+              "`SLIPSTREAM_LIVE_EXPIRE_MS`",
+              "off",
+              "Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap.",
+            ],
+            [
+              "`SLIPSTREAM_LIVE_MAX_EVAL_MS`",
+              "`500`",
+              "Time budget in milliseconds for one synchronous evaluation step. The evaluator checks periodically and returns 400 when over budget (`0` disables).",
+            ],
+            [
+              "`SLIPSTREAM_LIVE_MAX_VALUE_BYTES`",
+              "`1048576`",
+              "Estimated size limit for one value built by a live SQL expression (`repeat`, `lpad`, `||`, `string_agg`, ...).",
+            ],
+            [
+              "`SLIPSTREAM_LIVE_MAX_BUILT_BYTES`",
+              "`67108864`",
+              "Total estimated size of values built during one live SQL evaluation step.",
+            ],
+            [
+              "`SLIPSTREAM_LIVE_MAX_SQL_BYTES`",
+              "`262144`",
+              "Maximum SQL statement length in UTF-8 bytes.",
+            ],
+          ],
+        },
+        {
+          type: "paragraph",
+          text: "The evaluation limits use whole numbers. Set either value limit to `0` to disable it. Value sizes are estimates based on JavaScript string lengths and collection contents. They do not cap process memory.",
         },
       ],
     },

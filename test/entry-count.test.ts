@@ -103,11 +103,11 @@ describe("log entry count after a restart", () => {
         first.getSharedSqliteHandle().db.exec(`UPDATE shapes SET log_count = ${wrong}`);
         const store = reopen();
         const { remainingEntries } = store.compact("h", { keepTailCount: 2 });
-        assert.equal(remainingEntries, 3, "one folded entry and the two newest");
+        assert.equal(remainingEntries, 4, "the insert, one merged update and the two newest");
         const { db } = store.getSharedSqliteHandle();
-        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shape_log").get()!.n, 3);
-        assert.equal(store.getShapeStats("h").logEntries, 3);
-        assert.equal(reopen().getEntryCount("h"), 3);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shape_log").get()!.n, 4);
+        assert.equal(store.getShapeStats("h").logEntries, 4);
+        assert.equal(reopen().getEntryCount("h"), 4);
       });
     });
   }

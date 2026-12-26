@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
+import { SlipstreamMark } from "./slipstream-mark";
 
 const NAV_ITEMS = [
   { label: "HOW IT WORKS", href: "/#sync-flow" },
@@ -30,21 +31,10 @@ export function TopNav() {
         <div className="flex min-w-0 items-stretch">
           <Link
             href="/"
-            className="flex w-11 shrink-0 items-center justify-center bg-[#1f69eb] text-white transition-colors hover:bg-[#1554c7] sm:w-14"
+            className="flex w-11 shrink-0 items-center justify-center bg-[#1f69eb] transition-colors hover:bg-[#1554c7] sm:w-14"
             aria-label="Slipstream home"
           >
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 20 20"
-              fill="none"
-              aria-hidden="true"
-            >
-              <path
-                d="M11.5 2L4 11H10L8.5 18L16 9H10L11.5 2Z"
-                fill="currentColor"
-              />
-            </svg>
+            <SlipstreamMark className="h-8 w-8" onBlue />
           </Link>
 
           <Link
@@ -95,7 +85,7 @@ export function TopNav() {
             className="hidden items-center gap-2 border-l border-white/15 px-4 font-mono text-[11px] whitespace-nowrap tracking-[0.08em] text-zinc-300 transition-colors hover:bg-white/[0.06] hover:text-white lg:flex cursor-pointer"
           >
             <span className="inline-block h-1.5 w-1.5 bg-[#c4f86b]" />
-            <span>{copied ? "COPIED CLI CMD" : "$ NPX SLIPSTREAM-TS@ALPHA"}</span>
+            <span>{copied ? "COPIED CLI CMD" : "$ NPX SLIPSTREAM-TS"}</span>
           </button>
 
           <a
@@ -110,7 +100,7 @@ export function TopNav() {
           </a>
 
           <a
-            href="https://github.com/WattsBros/slipstream-ts"
+            href="https://github.com/slipstream-ts/slipstream"
             target="_blank"
             rel="noreferrer"
             className="flex items-center gap-1 border-l border-white bg-white px-2.5 font-mono text-[10px] font-semibold whitespace-nowrap tracking-[0.08em] text-[#040507] transition-colors hover:border-[#1f69eb] hover:bg-[#1f69eb] hover:text-white sm:gap-1.5 sm:px-5 sm:text-[11px] sm:tracking-[0.1em]"
