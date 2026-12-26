@@ -40,6 +40,10 @@ export default defineConfig({
     },
     {
       type: "paragraph",
+      text: "`npx slipstream-ts` can load a config that only imports `slipstream-ts/server` from any folder. Install anything else that it imports, such as `jose` or an auth SDK, with `npm install` in that folder.",
+    },
+    {
+      type: "paragraph",
       text: "If you typecheck the config file, install Node.js types that match your Node.js version, for example `npm install --save-dev @types/node@24`.",
     },
     {
