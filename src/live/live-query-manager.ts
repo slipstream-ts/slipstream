@@ -1148,6 +1148,8 @@ export class LiveQueryManager {
     number,
     BoundedSnapshotWalBuffer
   >();
+  /** Queries to start over once they have served for long enough. */
+  private readonly startOverTimers = new WeakSet<LiveQueryInstance>();
   private readonly inFlightWalBuffersByTable = new Map<
     string,
     Set<BoundedSnapshotWalBuffer>
@@ -1718,6 +1720,22 @@ export class LiveQueryManager {
    */
   public startOverIfBehindPurge(inst: LiveQueryInstance, offset: string): void {
     if (inst.isOffsetBelowPurgedWatermark(offset)) this.startOver(inst);
+  }
+
+  private startOverIfOutgrown(inst: LiveQueryInstance): void {
+    try {
+      const waitMs = inst.msUntilStartOver();
+      if (waitMs === null || this.startOverTimers.has(inst)) return;
+      if (waitMs <= 0) return this.startOver(inst);
+      // The table may see no other write by then.
+      this.startOverTimers.add(inst);
+      setTimeout(() => {
+        this.startOverTimers.delete(inst);
+        if (!this.closed) this.startOverIfOutgrown(inst);
+      }, waitMs).unref();
+    } catch {
+      // The history could not be measured. The next commit tries again.
+    }
   }
 
   private startOver(inst: LiveQueryInstance): void {
@@ -2493,16 +2511,16 @@ export class LiveQueryManager {
       throw err;
     }
 
+    for (const buf of matchingWalBuffers) {
+      buf.push(tx, coercedCache);
+    }
+
     // The store kept this commit. A query whose history still outgrows its rows after an
     // automatic compaction is started over: its followers get `409 must-refetch` with a new
     // handle and read the rows again, instead of every later client reading each row that
     // ever left (#155). Done after the commit, so a rolled-back commit starts nothing over.
     for (const inst of affected) {
-      if (inst.hasOutgrownHistory()) this.startOver(inst);
-    }
-
-    for (const buf of matchingWalBuffers) {
-      buf.push(tx, coercedCache);
+      this.startOverIfOutgrown(inst);
     }
   }
 

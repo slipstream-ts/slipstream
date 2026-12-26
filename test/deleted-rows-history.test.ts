@@ -433,8 +433,8 @@ describe("rows that come and go do not stay in a history for good (issue 155)", 
       for (let round = 1; round <= 40; round++) await world.comeAndGo(10);
       assert.ok(performance.now() - start < 1500, "too slow to tell");
       assert.equal((await world.download(ALL_JOBS)).handle, first.handle, "started over right after its snapshot");
+      // Also when the table sees no further write.
       await new Promise((r) => setTimeout(r, 2500));
-      await world.comeAndGo(1);
       assert.notEqual((await world.download(ALL_JOBS)).handle, first.handle, "never started over");
     } finally {
       await world.stop();

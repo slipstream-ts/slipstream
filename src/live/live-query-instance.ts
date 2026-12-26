@@ -874,7 +874,8 @@ export class LiveQueryInstance {
   }
 
   /**
-   * True once an automatic compaction has left more history beyond three entries per
+   * How long until this query is to be started over, `null` when it is not. It is once an
+   * automatic compaction has left more history beyond three entries per
    * row than there are rows (and than `autoCompactThreshold`). Compaction folds the changes of
    * a row that is still there, but a row that left stays in the log as a delete for
    * good, so a small table that many rows pass through grows without bound (#155). The
@@ -885,13 +886,11 @@ export class LiveQueryInstance {
    * a busy query that reads a large table (a count, say) could outgrow its few rows
    * while the snapshot is still being taken, and would start over again and again.
    */
-  public hasOutgrownHistory(): boolean {
-    return (
-      this.historyOutgrown &&
-      performance.now() >= this.keepUntil &&
-      // Rows may have come back since the compaction that set the flag.
-      this.outgrowsRows(this.store.getEntryCount(this.handle))
-    );
+  public msUntilStartOver(): number | null {
+    // Rows may have come back since the compaction that set the flag.
+    if (!this.historyOutgrown || this.invalidated) return null;
+    if (!this.outgrowsRows(this.store.getEntryCount(this.handle))) return null;
+    return Math.max(0, Math.ceil(this.keepUntil - performance.now()));
   }
 
   /** Rows the store holds for this query, or `null` when the store keeps no count. */
