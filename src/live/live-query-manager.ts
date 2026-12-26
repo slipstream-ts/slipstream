@@ -1148,6 +1148,8 @@ export class LiveQueryManager {
     number,
     BoundedSnapshotWalBuffer
   >();
+  /** Queries to start over once they have served for long enough. */
+  private readonly startOverTimers = new WeakSet<LiveQueryInstance>();
   private readonly inFlightWalBuffersByTable = new Map<
     string,
     Map<BoundedSnapshotWalBuffer, RelationInfo | undefined>
@@ -1709,6 +1711,49 @@ export class LiveQueryManager {
       }
     }
     return totalRemoved;
+  }
+
+  /**
+   * A client asked for changes after an offset that a purge (`compact` with
+   * `purgeTombstones`) has passed. Answering `409` with the handle the client holds does not
+   * work: `@electric-sql/client` takes a 409 that names its own handle for a stale cached
+   * answer and gives up after a few tries, and a CDN can keep serving the old pages (#157).
+   * So the query is started over, and the 409 names the new handle. Followers that are past
+   * the purge are sent the same 409: they pay one refetch for the client that fell behind.
+   */
+  public startOverIfBehindPurge(inst: LiveQueryInstance, offset: string): void {
+    if (inst.isOffsetBelowPurgedWatermark(offset)) this.startOver(inst);
+  }
+
+  private startOverIfOutgrown(inst: LiveQueryInstance): void {
+    try {
+      const waitMs = inst.msUntilStartOver();
+      if (waitMs === null || this.startOverTimers.has(inst)) return;
+      if (waitMs <= 0) return this.startOver(inst);
+      // The table may see no other write by then.
+      this.startOverTimers.add(inst);
+      setTimeout(() => {
+        this.startOverTimers.delete(inst);
+        if (!this.closed) this.startOverIfOutgrown(inst);
+      }, waitMs).unref();
+    } catch {
+      // The history could not be measured. The next commit tries again.
+    }
+  }
+
+  private startOver(inst: LiveQueryInstance): void {
+    if (inst.isInvalidated() || this.byHandle.get(inst.handle) !== inst) return;
+    try {
+      this.store.deleteShape(inst.handle);
+    } catch {
+      // Still on disk: a restart would bring it back, so keep it and its changes going.
+      return;
+    }
+    try {
+      this.hardEvictInstance(inst);
+    } catch {
+      // Unregistered and invalidated already. The commit it happened in must go on.
+    }
   }
 
   /**
@@ -2478,6 +2523,14 @@ export class LiveQueryManager {
 
     for (const buf of matchingWalBuffers) {
       buf.push(tx, coercedCache);
+    }
+
+    // The store kept this commit. A query whose history still outgrows its rows after an
+    // automatic compaction is started over: its followers get `409 must-refetch` with a new
+    // handle and read the rows again, instead of every later client reading each row that
+    // ever left (#155). Done after the commit, so a rolled-back commit starts nothing over.
+    for (const inst of affected) {
+      this.startOverIfOutgrown(inst);
     }
   }
 

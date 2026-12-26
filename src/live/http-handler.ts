@@ -1281,7 +1281,7 @@ export function createLiveQueryCoreHandler(
       return mapQueryErrorToResponse(err, effectiveSendCache, options.onStorageWriteError);
     }
 
-    if (handleStale || instance.isOffsetBelowPurgedWatermark(rawOffset)) {
+    if (handleStale) {
       return attachExtraHeaders(
         mustRefetchPlan(instance.handle, effectiveSendCache),
         extraAuthHeaders,
@@ -1325,6 +1325,9 @@ export function createLiveQueryCoreHandler(
       holdForBacklog: () => liveQueryManager.holdForBacklog(),
       isOffsetBelowPurgedWatermark: (offset) =>
         instance.isOffsetBelowPurgedWatermark(offset),
+      startOverBehindPurge: (offset) => {
+        liveQueryManager.startOverIfBehindPurge(instance, offset);
+      },
       recreateOnInvalidation: async () => {
         const fresh = await liveQueryManager.getOrCreateQuery({
           sortKeys,

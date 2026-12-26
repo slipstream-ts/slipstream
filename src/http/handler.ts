@@ -206,6 +206,12 @@ export function createSlipstreamCoreHandler(
     waitForChanges(afterOffset: string, timeoutMs: number, signal?: AbortSignal) {
       return this.shape.waitForChanges(afterOffset, timeoutMs, signal);
     }
+    isOffsetBelowPurgedWatermark(offset: string) {
+      return this.shape.isOffsetBelowPurgedWatermark?.(offset) ?? false;
+    }
+    startOverBehindPurge(offset: string) {
+      this.shape.startOverIfBehindPurge?.(offset);
+    }
     async recreateOnInvalidation() {
       return (await shapeManager.getOrCreateShape(this.definition)).handle;
     }

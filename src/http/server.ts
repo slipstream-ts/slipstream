@@ -176,6 +176,11 @@ export interface SlipstreamServerConfig extends ServerSettings {
   defaultPageSize?: number;
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
+  /**
+   * Log entries at which a shape's or live query's history is compacted (default 5000,
+   * `0` = never). Also how much history beyond its rows a query may keep before it is
+   * started over under a new handle (#155). Env: `SLIPSTREAM_AUTO_COMPACT_THRESHOLD`.
+   */
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
   maxSnapshotWalBufferBytes?: number;
@@ -400,7 +405,8 @@ export async function startServer(
       (config.databaseUrl ? "persisted" : "resnapshot"),
     snapshotBatchSize,
     maxActiveQueries: config.maxActiveQueries,
-    autoCompactThreshold: config.autoCompactThreshold,
+    autoCompactThreshold:
+      config.autoCompactThreshold ?? envInteger("SLIPSTREAM_AUTO_COMPACT_THRESHOLD"),
     autoCompactKeepTail: config.autoCompactKeepTail,
     maxSnapshotWalBufferBytes: config.maxSnapshotWalBufferBytes,
     maxTotalSnapshotWalBufferBytes: config.maxTotalSnapshotWalBufferBytes,

@@ -373,6 +373,10 @@ export interface ShapeHandleView {
     signal?: AbortSignal
   ): Promise<WaitResult>;
   compact(options?: CompactionOptions): import("../storage/interface.ts").CompactionStats;
+  /** True when a purge (`compact` with `purgeTombstones`) has passed `offset`. */
+  isOffsetBelowPurgedWatermark?(offset: string): boolean;
+  /** Starts the shape over when `offset` is behind a purge (#157). */
+  startOverIfBehindPurge?(offset: string): void;
   projectExternalRow(row: RowData): RowData;
 }
 
@@ -484,6 +488,10 @@ export function createLiveQueryShapeBackend(
       waitForChanges: (afterOffset, timeoutMs, signal) =>
         inst.waitForChanges(afterOffset, timeoutMs, signal),
       compact: (options) => inst.compact(options),
+      isOffsetBelowPurgedWatermark: (offset) =>
+        inst.isOffsetBelowPurgedWatermark(offset),
+      startOverIfBehindPurge: (offset) =>
+        liveQueryManager.startOverIfBehindPurge(inst, offset),
       projectExternalRow: (row) =>
         projectWireRow(
           row,

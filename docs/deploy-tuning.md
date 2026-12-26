@@ -155,6 +155,42 @@ To take this off the request path, set `REPLICA IDENTITY FULL` yourself in a mig
 shape then only needs a lock that conflicts with open writes, not with readers. If you also add the
 table to the publication yourself, the first shape takes no table lock at all.
 
+## Shape and live query history
+
+Every shape and every live query (`/v1/query`) keeps a history of the changes to its rows. A
+client that follows it reads the new entries, a client that arrives new reads all of it, and
+it is what the storage directory holds. The server keeps it in proportion to the rows in two
+ways.
+
+- **It is compacted.** Once a history has gained `SLIPSTREAM_AUTO_COMPACT_THRESHOLD` entries
+  (default `5000`) and has grown by half or more since the last time, the entries of each row
+  are folded into at most a delete, an insert and one update. The newest entries (1,000 by default) are kept as written, so clients
+  keep their handle and their place.
+- **It is started over.** Compaction keeps the `delete` of every row that has left, because a
+  client that still holds the row needs it. On a table whose rows come and go (a job queue,
+  sessions, anything a retention job cleans), those deletes are soon most of the history. The
+  same goes for a live query whose rows have no key of their own (a join, for example), where
+  an update is recorded as a delete and an insert. Once a compacted history holds more entries
+  beyond three per row than the larger of `SLIPSTREAM_AUTO_COMPACT_THRESHOLD` and the number of rows
+  (not counting the newest entries kept as written), the server drops it. Clients that follow
+  it get `409 must-refetch` and read a fresh snapshot under a new handle, which the official
+  clients do on their own. A shape or live query nobody asks for again is simply gone.
+
+What this means:
+
+- A new client reads a few times the rows at most, or a few times the threshold for a small
+  table, however many rows have passed through.
+- A shape or live query on one table that is only updated, or only gains rows, is never
+  started over.
+- A client that follows one that is started over refetches now and then: about once per
+  `SLIPSTREAM_AUTO_COMPACT_THRESHOLD` rows that left, and never more rows than the deletes it
+  was sent since the last time.
+- Starting over needs Postgres for the new snapshot. While Postgres is away, clients of a
+  history that was just dropped wait (`503`, retried by the client) until it is back.
+
+`SLIPSTREAM_AUTO_COMPACT_THRESHOLD=0` turns both off: histories then grow with every write.
+A larger value means fewer refetches and more disk.
+
 ## Synchronous replication
 
 With `synchronous_standby_names` set (for example Patroni in synchronous mode), Postgres writes a

@@ -427,6 +427,9 @@ const EMPTY_TABLE_DELTAS: ReadonlyMap<string, Array<[RowData, number]>> =
 
 export const SORT_KEY_SUFFIX = ":sort-keys-v1";
 
+/** A query serves at least this many times as long as its snapshot took before it is started over. */
+const SERVE_PER_SNAPSHOT_TIME = 20;
+
 export class LiveQueryInstance {
   private positions?: Map<string, number>;
 
@@ -447,6 +450,11 @@ export class LiveQueryInstance {
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private nextAutoCompactAt = 0;
+  /** Set by an automatic compaction that could not bring the history back to the rows (#155). */
+  private historyOutgrown = false;
+  private readonly createdAt = performance.now();
+  /** Before this, starting over would cost Postgres more than the history costs clients. */
+  private keepUntil = 0;
   public readonly shapeConfig?: ShapeWireConfig;
 
   private readonly store: ShapeLogStore;
@@ -865,6 +873,42 @@ export class LiveQueryInstance {
     );
   }
 
+  /**
+   * How long until this query is to be started over, `null` when it is not. It is once an
+   * automatic compaction has left more history beyond three entries per
+   * row than there are rows (and than `autoCompactThreshold`). Compaction folds the changes of
+   * a row that is still there, but a row that left stays in the log as a delete for
+   * good, so a small table that many rows pass through grows without bound (#155). The
+   * manager starts such a query over under a new handle: followers get `409
+   * must-refetch` and read the rows again, which is by then less than the history.
+   *
+   * Not before the query has served for a while compared to how long its snapshot took:
+   * a busy query that reads a large table (a count, say) could outgrow its few rows
+   * while the snapshot is still being taken, and would start over again and again.
+   */
+  public msUntilStartOver(): number | null {
+    // Rows may have come back since the compaction that set the flag.
+    if (!this.historyOutgrown || this.invalidated) return null;
+    if (!this.outgrowsRows(this.store.getEntryCount(this.handle))) return null;
+    return Math.max(0, Math.ceil(this.keepUntil - performance.now()));
+  }
+
+  /** Rows the store holds for this query, or `null` when the store keeps no count. */
+  private storedRowCount(): number | null {
+    return this.store.getShapeStats?.(this.handle).rowCount ?? null;
+  }
+
+  private outgrowsRows(remainingEntries: number): boolean {
+    const rows = this.storedRowCount();
+    // Without a row count there is nothing to compare with: keep the handle.
+    if (rows === null) return false;
+    // Compaction can leave a row that is still there a delete, an insert and an update.
+    return (
+      remainingEntries - this.autoCompactKeepTail - 3 * rows >
+      Math.max(this.autoCompactThreshold, rows)
+    );
+  }
+
   public getActiveWaiterCount(): number {
     return this.waiters.size;
   }
@@ -1176,6 +1220,8 @@ export class LiveQueryInstance {
     this.snapshotEndOffset = point.snapshotEndOffset;
     this.minValidOffset = point.minValidOffset;
     this.nextAutoCompactAt = point.nextAutoCompactAt;
+    // The compaction that measured the history was rolled back with the rest.
+    this.historyOutgrown = false;
     if (this.circuit !== point.circuit) {
       // Rebuilt during the apply: no state from before to go back to.
       throw new Error("live query circuit changed in a rolled-back WAL apply");
@@ -1722,7 +1768,9 @@ export class LiveQueryInstance {
     }
 
     this.persistQueryMetaToIvmStore(maxSnapLsn);
-    this.refreshAutoCompactBaseline();
+    this.refreshAutoCompactBaseline(true);
+    const now = performance.now();
+    this.keepUntil = now + (now - this.createdAt) * SERVE_PER_SNAPSHOT_TIME;
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.initialized = true;
@@ -3055,10 +3103,19 @@ export class LiveQueryInstance {
     }
   }
 
-  private refreshAutoCompactBaseline(): void {
+  /**
+   * Sets when the next automatic compaction runs. A fresh snapshot counts its entries: one
+   * per row, nothing to fold. A restored or woken query counts its rows instead, so that a
+   * log holding far more than its rows (written before #155 was fixed, or while the query
+   * slept) is compacted, and measured, at its next write rather than after it doubled.
+   */
+  private refreshAutoCompactBaseline(freshSnapshot = false): void {
     if (this.autoCompactThreshold <= 0) return;
     const count = this.store.getEntryCount(this.handle);
-    this.nextAutoCompactAt = this.computeNextAutoCompactAt(count);
+    const rows = freshSnapshot ? null : this.storedRowCount();
+    this.nextAutoCompactAt = this.computeNextAutoCompactAt(
+      rows === null ? count : Math.min(count, rows)
+    );
   }
 
   private putOrAddBaseRow(
@@ -3455,7 +3512,8 @@ export class LiveQueryInstance {
       this.autoCompactThreshold > 0 &&
       this.store.getEntryCount(this.handle) >= this.nextAutoCompactAt
     ) {
-      this.compact({ keepTailCount: this.autoCompactKeepTail });
+      const stats = this.compact();
+      this.historyOutgrown = this.outgrowsRows(stats.remainingEntries);
     }
 
     this.waiters.notifyChanges(this.latestOffset);
