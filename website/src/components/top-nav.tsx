@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
+import { SlipstreamMark } from "./slipstream-mark";
 
 const NAV_ITEMS = [
   { label: "HOW IT WORKS", href: "/#sync-flow" },
@@ -30,21 +31,10 @@ export function TopNav() {
         <div className="flex min-w-0 items-stretch">
           <Link
             href="/"
-            className="flex w-11 shrink-0 items-center justify-center bg-[#1f69eb] text-white transition-colors hover:bg-[#1554c7] sm:w-14"
+            className="flex w-11 shrink-0 items-center justify-center bg-[#1f69eb] transition-colors hover:bg-[#1554c7] sm:w-14"
             aria-label="Slipstream home"
           >
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 20 20"
-              fill="none"
-              aria-hidden="true"
-            >
-              <path
-                d="M11.5 2L4 11H10L8.5 18L16 9H10L11.5 2Z"
-                fill="currentColor"
-              />
-            </svg>
+            <SlipstreamMark className="h-8 w-8" onBlue />
           </Link>
 
           <Link
