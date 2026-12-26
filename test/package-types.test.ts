@@ -14,7 +14,8 @@ const run = promisify(execFile);
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const TSC = path.join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
 
-describe("published type declarations", { concurrency: true }, () => {
+// The compiler gives the same result under Bun, whose 5 s hook limit it can exceed in CI.
+describe("published type declarations", { skip: "bun" in process.versions, concurrency: true }, () => {
   let root: string;
 
   before(async () => {
