@@ -34,14 +34,11 @@ export function DeployMatrix() {
           <div className="grid grid-cols-2 gap-6 font-mono text-xs">
             <div className="space-y-2.5">
               <div className="text-white/60">SECTIONS</div>
-              <Link href="/#sync-flow" className="block hover:underline">
-                How It Works
-              </Link>
               <Link href="/#setup" className="block hover:underline">
                 1-2-3 Setup
               </Link>
-              <Link href="/#capabilities" className="block hover:underline">
-                Capabilities
+              <Link href="/#how-it-works" className="block hover:underline">
+                How It Works
               </Link>
               <Link href="/docs" className="block hover:underline">
                 Docs

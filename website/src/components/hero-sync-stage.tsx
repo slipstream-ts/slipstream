@@ -11,7 +11,7 @@ interface TodoItem {
 }
 
 type ClientId = "a" | "b";
-type SyncPhase = "idle" | "to_api" | "to_pg" | "to_slipstream" | "to_peer";
+type SyncPhase = "idle" | "backend" | "postgres" | "slipstream" | "to_peer";
 
 const INITIAL_TODOS: TodoItem[] = [
   { id: "1", title: "Buy coffee beans", done: true },
@@ -28,6 +28,38 @@ const AUTO_TASKS = [
   "Update billing card",
 ];
 
+interface Traffic {
+  /** What the writing client sends to your backend. */
+  request: string;
+  /** What Slipstream streams to the other client (shortened). */
+  update: string;
+}
+
+function shorten(title: string): string {
+  return title.length > 16 ? `${title.slice(0, 15)}…` : title;
+}
+
+function toggleTraffic(id: string, done: boolean): Traffic {
+  return {
+    request: `PATCH /api/todos/${id}`,
+    update: `update {"done":${done}}`,
+  };
+}
+
+function addTraffic(title: string): Traffic {
+  return {
+    request: "POST /api/todos",
+    update: `insert {"title":${JSON.stringify(shorten(title))}}`,
+  };
+}
+
+function deleteTraffic(id: string): Traffic {
+  return {
+    request: `DELETE /api/todos/${id}`,
+    update: `delete {"id":${id}}`,
+  };
+}
+
 export function HeroSyncStage() {
   const [clientATodos, setClientATodos] = useState<TodoItem[]>(INITIAL_TODOS);
   const [clientBTodos, setClientBTodos] = useState<TodoItem[]>(INITIAL_TODOS);
@@ -36,6 +68,7 @@ export function HeroSyncStage() {
 
   const [phase, setPhase] = useState<SyncPhase>("idle");
   const [writer, setWriter] = useState<ClientId>("a");
+  const [traffic, setTraffic] = useState<Traffic | null>(null);
   const [clicking, setClicking] = useState<{
     client: ClientId;
     todoId?: string;
@@ -45,12 +78,18 @@ export function HeroSyncStage() {
   const nextIdRef = useRef(4);
   const autoTaskIdxRef = useRef(0);
   const todosRef = useRef<TodoItem[]>(INITIAL_TODOS);
+  const peerTodosRef = useRef<TodoItem[]>(INITIAL_TODOS);
   const timersRef = useRef<number[]>([]);
   const userInteractedRef = useRef(false);
+  const runRef = useRef(0);
 
   useEffect(() => {
     todosRef.current = clientATodos;
   }, [clientATodos]);
+
+  useEffect(() => {
+    peerTodosRef.current = clientBTodos;
+  }, [clientBTodos]);
 
   const schedule = (fn: () => void, ms: number) => {
     const id = window.setTimeout(fn, ms);
@@ -66,46 +105,44 @@ export function HeroSyncStage() {
   const syncMutation = useCallback(
     (
       source: ClientId,
+      nextTraffic: Traffic,
       apply: (list: TodoItem[], flash?: "local" | "remote") => TodoItem[]
     ) => {
+      // The arrows follow the newest write; older writes still reach the peer.
+      const run = ++runRef.current;
+      const showPhase = (next: SyncPhase) => {
+        if (runRef.current === run) setPhase(next);
+      };
+
       const setSource = source === "a" ? setClientATodos : setClientBTodos;
       const setPeer = source === "a" ? setClientBTodos : setClientATodos;
 
-      // 1. 0ms optimistic update on the writing client -> dot travels UP to Your Backend
+      // 1. The writer updates instantly while its request goes up.
       setSource((prev) => apply(prev, "local"));
       setWriter(source);
-      setPhase("to_api");
+      setTraffic(nextTraffic);
+      setPhase("backend");
 
-      // 2. Your Backend -> Postgres
-      schedule(() => {
-        setPhase("to_pg");
-      }, 650);
+      // 2. The change passes through Postgres to Slipstream.
+      schedule(() => showPhase("postgres"), 900);
+      schedule(() => showPhase("slipstream"), 1300);
 
-      // 3. Postgres -> Slipstream
-      schedule(() => {
-        setPhase("to_slipstream");
-      }, 1300);
-
-      // 4. Slipstream -> other client (blue sync arrow flows down)
-      schedule(() => {
-        setPhase("to_peer");
-      }, 1950);
-
-      // 5. Other client receives update with blue highlight
+      // 3. The update streams down to the other client.
+      schedule(() => showPhase("to_peer"), 1700);
       schedule(() => {
         setPeer((prev) => apply(prev, "remote"));
         setSource((prev) =>
           prev.map((t) => (t.flash ? { ...t, flash: undefined } : t))
         );
-      }, 2400);
+      }, 2100);
 
-      // 6. Settle cleanly
+      // 4. Settle.
       schedule(() => {
         setPeer((prev) =>
           prev.map((t) => (t.flash ? { ...t, flash: undefined } : t))
         );
-        setPhase("idle");
-      }, 3300);
+        showPhase("idle");
+      }, 3500);
     },
     []
   );
@@ -113,7 +150,9 @@ export function HeroSyncStage() {
   const handleToggle = useCallback(
     (source: ClientId, id: string, isAuto = false) => {
       if (!isAuto) userInteractedRef.current = true;
-      syncMutation(source, (list, flash) =>
+      const list = source === "a" ? todosRef.current : peerTodosRef.current;
+      const done = !list.find((t) => t.id === id)?.done;
+      syncMutation(source, toggleTraffic(id, done), (list, flash) =>
         list.map((t) => (t.id === id ? { ...t, done: !t.done, flash } : t))
       );
     },
@@ -131,14 +170,14 @@ export function HeroSyncStage() {
     if (source === "a") setDraftA("");
     else setDraftB("");
 
-    syncMutation(source, (list, flash) =>
+    syncMutation(source, addTraffic(title), (list, flash) =>
       [{ id, title, done: false, flash }, ...list].slice(0, 5)
     );
   };
 
   const handleDelete = (source: ClientId, id: string) => {
     userInteractedRef.current = true;
-    syncMutation(source, (list) => list.filter((t) => t.id !== id));
+    syncMutation(source, deleteTraffic(id), (list) => list.filter((t) => t.id !== id));
   };
 
   const runAutoInteraction = useCallback(() => {
@@ -157,13 +196,18 @@ export function HeroSyncStage() {
       schedule(() => {
         if (userInteractedRef.current) {
           setClicking(null);
+          // Drop the demo's own text, but keep anything the visitor typed.
+          const clearDemoDraft = (draft: string) =>
+            draft === title ? "" : draft;
+          if (source === "a") setDraftA(clearDemoDraft);
+          else setDraftB(clearDemoDraft);
           return;
         }
         setClicking(null);
         if (source === "a") setDraftA("");
         else setDraftB("");
         const id = String(nextIdRef.current++);
-        syncMutation(source, (list, flash) =>
+        syncMutation(source, addTraffic(title), (list, flash) =>
           [{ id, title, done: false, flash }, ...list].slice(0, 5)
         );
       }, 360);
@@ -193,138 +237,156 @@ export function HeroSyncStage() {
     };
   }, [runAutoInteraction]);
 
-  const renderInnerArrow = (active: boolean, color: string) => (
-    <div className="flex h-6 items-center justify-center">
-      <svg viewBox="0 0 20 24" className="h-6 w-5" aria-hidden="true">
-        <line
-          x1="10"
-          y1="1"
-          x2="10"
-          y2="18"
-          stroke={active ? color : "rgba(255,255,255,0.22)"}
-          strokeWidth={active ? "2" : "1.2"}
-          strokeDasharray="4 4"
-          className={active ? "animate-dash-flow" : undefined}
-        />
-        <polygon
-          points="10,23 6.5,17 13.5,17"
-          fill={active ? color : "rgba(255,255,255,0.38)"}
-        />
-      </svg>
+  const renderServerPart = (
+    step: SyncPhase,
+    icon: React.ReactNode,
+    label: string
+  ) => (
+    <div className="flex items-center gap-2.5">
+      <div
+        className={`flex h-7 w-7 shrink-0 items-center justify-center border transition-colors duration-200 ${
+          phase === step
+            ? "border-[#5ea0ff] bg-[#1f69eb]/30"
+            : "border-white/20 bg-[#040507]"
+        }`}
+      >
+        {icon}
+      </div>
+      <span
+        className={`text-xs font-medium whitespace-nowrap transition-colors duration-200 ${
+          phase === step ? "text-[#7fb2ff]" : "text-white"
+        }`}
+      >
+        {label}
+      </span>
     </div>
   );
 
-  const renderUnifiedServerBox = () => {
-    const backendActive = phase === "to_api";
-    const pgActive = phase === "to_pg";
-    const slipstreamActive = phase === "to_slipstream";
-    const serverBoxActive = backendActive || pgActive || slipstreamActive;
+  /** Lights up as the change arrives at the step it points to. */
+  const renderServerArrow = (step: SyncPhase) => (
+    <svg
+      viewBox="0 0 40 10"
+      className="h-2.5 w-10 shrink-0"
+      aria-hidden="true"
+    >
+      <line
+        x1="0"
+        y1="5"
+        x2="32"
+        y2="5"
+        stroke={phase === step ? "#5ea0ff" : "rgba(255,255,255,0.22)"}
+        strokeWidth={phase === step ? 2 : 1.2}
+        strokeDasharray="4 4"
+        className={phase === step ? "animate-dash-flow" : undefined}
+      />
+      <polygon
+        points="39,5 32,1 32,9"
+        fill={phase === step ? "#5ea0ff" : "rgba(255,255,255,0.38)"}
+      />
+    </svg>
+  );
+
+  const renderServerRow = () => (
+    <div className="flex h-16 items-center justify-between border border-white/25 bg-[#080c12]/95 px-4 md:px-8">
+      {renderServerPart(
+        "backend",
+        <svg
+          viewBox="0 0 12 12"
+          className="h-5 w-5"
+          shapeRendering="crispEdges"
+          aria-hidden="true"
+        >
+          {/* Pixel stacked server rack */}
+          <rect x="1" y="1" width="10" height="4" fill="#a1a1aa" />
+          <rect x="2" y="2" width="8" height="2" fill="#090d14" />
+          <rect x="3" y="2" width="1" height="2" fill="#5ea0ff" />
+          <rect x="6" y="3" width="3" height="1" fill="#71717a" />
+
+          <rect x="1" y="7" width="10" height="4" fill="#a1a1aa" />
+          <rect x="2" y="8" width="8" height="2" fill="#090d14" />
+          <rect x="3" y="8" width="1" height="2" fill="#5ea0ff" />
+          <rect x="6" y="9" width="3" height="1" fill="#71717a" />
+        </svg>,
+        "Your Backend"
+      )}
+      {renderServerArrow("postgres")}
+      {renderServerPart(
+        "postgres",
+        <svg
+          viewBox="0 0 12 12"
+          className="h-5 w-5"
+          shapeRendering="crispEdges"
+          aria-hidden="true"
+        >
+          {/* Pixel database cylinder */}
+          <rect x="3" y="1" width="6" height="1" fill="#5ea0ff" />
+          <rect x="2" y="2" width="1" height="1" fill="#5ea0ff" />
+          <rect x="3" y="2" width="6" height="1" fill="#1e3a5f" />
+          <rect x="9" y="2" width="1" height="1" fill="#5ea0ff" />
+          <rect x="2" y="3" width="8" height="1" fill="#5ea0ff" />
+          <rect x="2" y="4" width="1" height="1" fill="#5ea0ff" />
+          <rect x="3" y="4" width="6" height="1" fill="#0f233d" />
+          <rect x="9" y="4" width="1" height="1" fill="#5ea0ff" />
+          <rect x="2" y="5" width="8" height="1" fill="#5ea0ff" />
+          <rect x="2" y="6" width="1" height="1" fill="#5ea0ff" />
+          <rect x="3" y="6" width="6" height="1" fill="#0f233d" />
+          <rect x="9" y="6" width="1" height="1" fill="#5ea0ff" />
+          <rect x="2" y="7" width="8" height="1" fill="#5ea0ff" />
+          <rect x="2" y="8" width="1" height="1" fill="#5ea0ff" />
+          <rect x="3" y="8" width="6" height="1" fill="#0f233d" />
+          <rect x="9" y="8" width="1" height="1" fill="#5ea0ff" />
+          <rect x="2" y="9" width="8" height="1" fill="#5ea0ff" />
+          <rect x="3" y="10" width="6" height="1" fill="#5ea0ff" />
+        </svg>,
+        "Postgres"
+      )}
+      {renderServerArrow("slipstream")}
+      {renderServerPart(
+        "slipstream",
+        <SlipstreamMark className="h-6 w-6" />,
+        "Slipstream"
+      )}
+    </div>
+  );
+
+  /** One line per client: requests travel up it, updates travel down it. */
+  const renderWire = (id: ClientId) => {
+    const sending = phase === "backend" && writer === id;
+    const receiving = phase === "to_peer" && writer !== id;
+    const active = sending || receiving;
 
     return (
-      <div
-        className={`flex h-[186px] flex-col justify-between border bg-[#080c12]/95 px-4 py-3 transition-colors duration-200 ${
-          serverBoxActive ? "border-[#5ea0ff]" : "border-white/25"
-        }`}
-      >
-        {/* 1. Your Backend */}
-        <div className="flex items-center justify-center gap-2.5">
+      <div className="relative flex h-[72px] items-center justify-center">
+        <svg
+          viewBox="0 0 12 72"
+          className="absolute inset-y-0 left-1/2 h-full w-3 -translate-x-1/2"
+          aria-hidden="true"
+        >
+          <line
+            x1="6"
+            x2="6"
+            y1={sending ? 72 : 0}
+            y2={sending ? 0 : 72}
+            stroke={active ? "#5ea0ff" : "rgba(255,255,255,0.22)"}
+            strokeWidth={active ? 2 : 1.2}
+            strokeDasharray="4 4"
+            className={active ? "animate-dash-flow" : undefined}
+          />
+          {active ? (
+            <polygon
+              points={sending ? "6,0 1,8 11,8" : "6,72 1,64 11,64"}
+              fill="#5ea0ff"
+            />
+          ) : null}
+        </svg>
+        {active && traffic ? (
           <div
-            className={`flex h-7 w-7 shrink-0 items-center justify-center border bg-[#040507] transition-colors ${
-              backendActive ? "border-[#5ea0ff]" : "border-white/20"
-            }`}
+            aria-hidden="true"
+            className="relative border border-[#5ea0ff]/70 bg-[#0b1a33] px-2 py-1 font-mono text-[11px] leading-4 whitespace-nowrap text-[#b9d4ff]"
           >
-            <svg
-              viewBox="0 0 12 12"
-              className="h-5 w-5"
-              shapeRendering="crispEdges"
-              aria-hidden="true"
-            >
-              {/* Pixel stacked server rack */}
-              <rect x="1" y="1" width="10" height="4" fill={backendActive ? "#5ea0ff" : "#a1a1aa"} />
-              <rect x="2" y="2" width="8" height="2" fill="#090d14" />
-              <rect x="3" y="2" width="1" height="2" fill="#5ea0ff" />
-              <rect x="6" y="3" width="3" height="1" fill={backendActive ? "#5ea0ff" : "#71717a"} />
-
-              <rect x="1" y="7" width="10" height="4" fill={backendActive ? "#5ea0ff" : "#a1a1aa"} />
-              <rect x="2" y="8" width="8" height="2" fill="#090d14" />
-              <rect x="3" y="8" width="1" height="2" fill="#5ea0ff" />
-              <rect x="6" y="9" width="3" height="1" fill={backendActive ? "#5ea0ff" : "#71717a"} />
-            </svg>
+            {sending ? traffic.request : traffic.update}
           </div>
-          <div
-            className={`truncate text-xs font-medium transition-colors ${
-              backendActive ? "text-[#7fb2ff]" : "text-white"
-            }`}
-          >
-            Your Backend
-          </div>
-        </div>
-
-        {renderInnerArrow(phase === "to_pg", "#5ea0ff")}
-
-        {/* 2. Postgres */}
-        <div className="flex items-center justify-center gap-2.5">
-          <div
-            className={`flex h-7 w-7 shrink-0 items-center justify-center border bg-[#040507] transition-colors ${
-              pgActive ? "border-[#5ea0ff]" : "border-white/20"
-            }`}
-          >
-            <svg
-              viewBox="0 0 12 12"
-              className="h-5 w-5"
-              shapeRendering="crispEdges"
-              aria-hidden="true"
-            >
-              {/* Pixel database cylinder */}
-              <rect x="3" y="1" width="6" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="2" y="2" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="3" y="2" width="6" height="1" fill="#1e3a5f" />
-              <rect x="9" y="2" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="2" y="3" width="8" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="2" y="4" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="3" y="4" width="6" height="1" fill="#0f233d" />
-              <rect x="9" y="4" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="2" y="5" width="8" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="2" y="6" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="3" y="6" width="6" height="1" fill="#0f233d" />
-              <rect x="9" y="6" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="2" y="7" width="8" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="2" y="8" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="3" y="8" width="6" height="1" fill="#0f233d" />
-              <rect x="9" y="8" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="2" y="9" width="8" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-              <rect x="3" y="10" width="6" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
-            </svg>
-          </div>
-          <div
-            className={`truncate text-xs font-medium transition-colors ${
-              pgActive ? "text-[#7fb2ff]" : "text-white"
-            }`}
-          >
-            Postgres
-          </div>
-        </div>
-
-        {renderInnerArrow(phase === "to_slipstream", "#5ea0ff")}
-
-        {/* 3. Slipstream */}
-        <div className="flex items-center justify-center gap-2.5">
-          <div
-            className={`flex h-7 w-7 shrink-0 items-center justify-center border bg-[#040507] transition-colors ${
-              slipstreamActive ? "border-[#5ea0ff]" : "border-white/20"
-            }`}
-          >
-            <SlipstreamMark className="h-6 w-6" />
-          </div>
-
-          <div
-            className={`truncate text-xs font-medium transition-colors ${
-              slipstreamActive ? "text-[#7fb2ff]" : "text-white"
-            }`}
-          >
-            Slipstream
-          </div>
-        </div>
+        ) : null}
       </div>
     );
   };
@@ -337,7 +399,7 @@ export function HeroSyncStage() {
     setDraft: (v: string) => void
   ) => {
     const isWriting =
-      (clicking?.client === id) || (phase === "to_api" && writer === id);
+      (clicking?.client === id) || (phase === "backend" && writer === id);
     const isReceiving = phase === "to_peer" && writer !== id;
 
     return (
@@ -502,7 +564,6 @@ export function HeroSyncStage() {
 
   return (
     <section
-      id="sync-flow"
       className="prime-crosshair-grid relative w-full border-b border-white/15 text-white"
     >
       <div className="mx-auto grid max-w-[1440px] grid-cols-1 border-x border-white/10 lg:grid-cols-12">
@@ -520,11 +581,18 @@ export function HeroSyncStage() {
             </h1>
 
             <p className="mt-6 max-w-[440px] text-[16px] leading-[1.6] text-zinc-400 sm:text-[17px]">
-              TypeScript &amp; Node 24 re-implementation of{" "}
-              <span className="text-zinc-200">ElectricSQL v1</span>. Stream live
-              PostgreSQL tables to your React app—with built-in auth, row-level
-              security, and optimistic updates on one{" "}
-              <span className="font-medium text-white">$1.50/mo</span> process.
+              Stream live PostgreSQL tables to your React app—with built-in
+              auth, row-level security, and optimistic updates. TypeScript &amp;
+              Node 24, inspired by{" "}
+              <a
+                href="https://electric.ax"
+                target="_blank"
+                rel="noreferrer"
+                className="whitespace-nowrap text-zinc-200 underline decoration-white/30 underline-offset-4 transition-colors hover:text-white hover:decoration-white"
+              >
+                ElectricSQL v1
+              </a>
+              .
             </p>
 
             {/* Two clean CTAs */}
@@ -547,34 +615,6 @@ export function HeroSyncStage() {
                 <span aria-hidden="true">↗</span>
               </a>
             </div>
-
-            {/* Clean 3-stat strip */}
-            <div className="mt-10 grid grid-cols-3 border border-white/15 bg-[#080b10]">
-              <div className="border-r border-white/15 p-3.5">
-                <div className="font-mono text-[10px] tracking-[0.12em] text-zinc-500 uppercase">
-                  RUNTIME DEPS
-                </div>
-                <div className="mt-1 font-mono text-xl font-semibold text-white">
-                  0
-                </div>
-              </div>
-              <div className="border-r border-white/15 p-3.5">
-                <div className="font-mono text-[10px] tracking-[0.12em] text-zinc-500 uppercase">
-                  IDLE MEMORY
-                </div>
-                <div className="mt-1 font-mono text-xl font-semibold text-white">
-                  ~32 MB
-                </div>
-              </div>
-              <div className="p-3.5">
-                <div className="font-mono text-[10px] tracking-[0.12em] text-zinc-500 uppercase">
-                  SINGLE INSTANCE
-                </div>
-                <div className="mt-1 font-mono text-xl font-semibold text-[#c4f86b]">
-                  $1.50/mo
-                </div>
-              </div>
-            </div>
           </div>
         </div>
 
@@ -590,137 +630,11 @@ export function HeroSyncStage() {
             </span>
           </div>
 
-          {/* DESKTOP (sm+): Narrow stacked server box in center; outer green arrows UP into Your Backend, bottom blue arrows DOWN from Slipstream */}
-          <div className="hidden sm:block">
-            <div className="relative h-[222px] w-full">
-              {/* Outer write arrows (UP from clients -> left/right of Your Backend) + bottom sync arrows (DOWN from Slipstream -> clients) */}
-              <svg
-                viewBox="0 0 600 222"
-                preserveAspectRatio="none"
-                className="pointer-events-none absolute inset-0 h-full w-full"
-                aria-hidden="true"
-              >
-                {/* Left outer write path: Alec -> up -> right into Your Backend */}
-                <path
-                  d="M72,222 L72,28 L161,28"
-                  fill="none"
-                  stroke={
-                    phase === "to_api" && writer === "a"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.2)"
-                  }
-                  strokeWidth={
-                    phase === "to_api" && writer === "a" ? "2" : "1.2"
-                  }
-                  strokeDasharray="4 4"
-                  className={
-                    phase === "to_api" && writer === "a"
-                      ? "animate-dash-flow"
-                      : undefined
-                  }
-                />
-                <polygon
-                  points="167,28 159,24 159,32"
-                  fill={
-                    phase === "to_api" && writer === "a"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.32)"
-                  }
-                />
-
-                {/* Right outer write path: Sam -> up -> left into Your Backend */}
-                <path
-                  d="M528,222 L528,28 L439,28"
-                  fill="none"
-                  stroke={
-                    phase === "to_api" && writer === "b"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.2)"
-                  }
-                  strokeWidth={
-                    phase === "to_api" && writer === "b" ? "2" : "1.2"
-                  }
-                  strokeDasharray="4 4"
-                  className={
-                    phase === "to_api" && writer === "b"
-                      ? "animate-dash-flow"
-                      : undefined
-                  }
-                />
-                <polygon
-                  points="433,28 441,24 441,32"
-                  fill={
-                    phase === "to_api" && writer === "b"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.32)"
-                  }
-                />
-
-                {/* Bottom-left sync arrow: Slipstream -> straight down into Alec */}
-                <line
-                  x1="228"
-                  y1="186"
-                  x2="228"
-                  y2="215"
-                  stroke={
-                    phase === "to_peer" && writer === "b"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.2)"
-                  }
-                  strokeWidth={
-                    phase === "to_peer" && writer === "b" ? "2" : "1.2"
-                  }
-                  strokeDasharray="4 4"
-                  className={
-                    phase === "to_peer" && writer === "b"
-                      ? "animate-dash-flow"
-                      : undefined
-                  }
-                />
-                <polygon
-                  points="228,221 224,214 232,214"
-                  fill={
-                    phase === "to_peer" && writer === "b"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.32)"
-                  }
-                />
-
-                {/* Bottom-right sync arrow: Slipstream -> straight down into Sam */}
-                <line
-                  x1="372"
-                  y1="186"
-                  x2="372"
-                  y2="215"
-                  stroke={
-                    phase === "to_peer" && writer === "a"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.2)"
-                  }
-                  strokeWidth={
-                    phase === "to_peer" && writer === "a" ? "2" : "1.2"
-                  }
-                  strokeDasharray="4 4"
-                  className={
-                    phase === "to_peer" && writer === "a"
-                      ? "animate-dash-flow"
-                      : undefined
-                  }
-                />
-                <polygon
-                  points="372,221 368,214 376,214"
-                  fill={
-                    phase === "to_peer" && writer === "a"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.32)"
-                  }
-                />
-              </svg>
-
-              {/* Centered narrow stacked server box (44% width -> x=168..432) */}
-              <div className="relative z-10 mx-auto w-[44%]">
-                {renderUnifiedServerBox()}
-              </div>
+          <div>
+            {renderServerRow()}
+            <div className="grid grid-cols-2 gap-4" aria-hidden="true">
+              {renderWire("a")}
+              {renderWire("b")}
             </div>
 
             <div className="grid grid-cols-2 gap-4">
@@ -739,123 +653,6 @@ export function HeroSyncStage() {
                 setDraftB
               )}
             </div>
-          </div>
-
-          {/* MOBILE (< sm): Alec -> Unified Server Box -> Sam */}
-          <div className="flex flex-col sm:hidden">
-            {renderClientCard(
-              "a",
-              "Alec's laptop",
-              clientATodos,
-              draftA,
-              setDraftA
-            )}
-
-            <div className="flex h-9 w-full items-center justify-center">
-              <svg viewBox="0 0 24 36" className="h-full w-6" aria-hidden="true">
-                <line
-                  x1="12"
-                  y1="6"
-                  x2="12"
-                  y2="30"
-                  stroke={
-                    phase === "to_api" && writer === "a"
-                      ? "#c4f86b"
-                      : phase === "to_peer" && writer === "b"
-                        ? "#5ea0ff"
-                        : "rgba(255,255,255,0.2)"
-                  }
-                  strokeWidth={
-                    (phase === "to_api" && writer === "a") ||
-                    (phase === "to_peer" && writer === "b")
-                      ? "2"
-                      : "1.2"
-                  }
-                  strokeDasharray="4 4"
-                  className={
-                    phase === "to_api" && writer === "a"
-                      ? "animate-dash-flow"
-                      : phase === "to_peer" && writer === "b"
-                        ? "animate-dash-flow-reverse"
-                        : undefined
-                  }
-                />
-                <polygon
-                  points="12,1 8.5,6 15.5,6"
-                  fill={
-                    phase === "to_peer" && writer === "b"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.28)"
-                  }
-                />
-                <polygon
-                  points="12,35 8.5,30 15.5,30"
-                  fill={
-                    phase === "to_api" && writer === "a"
-                      ? "#c4f86b"
-                      : "rgba(255,255,255,0.28)"
-                  }
-                />
-              </svg>
-            </div>
-
-            {renderUnifiedServerBox()}
-
-            <div className="flex h-9 w-full items-center justify-center">
-              <svg viewBox="0 0 24 36" className="h-full w-6" aria-hidden="true">
-                <line
-                  x1="12"
-                  y1="6"
-                  x2="12"
-                  y2="30"
-                  stroke={
-                    phase === "to_api" && writer === "b"
-                      ? "#c4f86b"
-                      : phase === "to_peer" && writer === "a"
-                        ? "#5ea0ff"
-                        : "rgba(255,255,255,0.2)"
-                  }
-                  strokeWidth={
-                    (phase === "to_api" && writer === "b") ||
-                    (phase === "to_peer" && writer === "a")
-                      ? "2"
-                      : "1.2"
-                  }
-                  strokeDasharray="4 4"
-                  className={
-                    phase === "to_api" && writer === "b"
-                      ? "animate-dash-flow-reverse"
-                      : phase === "to_peer" && writer === "a"
-                        ? "animate-dash-flow"
-                        : undefined
-                  }
-                />
-                <polygon
-                  points="12,1 8.5,6 15.5,6"
-                  fill={
-                    phase === "to_api" && writer === "b"
-                      ? "#c4f86b"
-                      : "rgba(255,255,255,0.28)"
-                  }
-                />
-                <polygon
-                  points="12,35 8.5,30 15.5,30"
-                  fill={
-                    phase === "to_peer" && writer === "a"
-                      ? "#5ea0ff"
-                      : "rgba(255,255,255,0.28)"
-                  }
-                />
-              </svg>
-            </div>
-
-            {renderClientCard(
-              "b",
-              "Sam's browser",
-              clientBTodos,
-              draftB,
-              setDraftB
-            )}
           </div>
         </div>
       </div>
