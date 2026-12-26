@@ -210,6 +210,12 @@ npx slipstream-ts`,
         },
         {
           type: "callout",
+          variant: "tip",
+          title: "Install a fixed version in production",
+          text: "`npx slipstream-ts` is meant for trying Slipstream and for local development: it can pick a newer version when it restarts, and it may need the npm registry to start. On a server, run `npm install --save-exact slipstream-ts`, commit the lockfile and set the start script to `slipstream-ts`.",
+        },
+        {
+          type: "callout",
           variant: "warning",
           title: "Production: always deploy 1 always-on replica with persistent storage",
           text: "PostgreSQL logical replication slots allow one active consumer at a time. Run **1 always-on instance** (no scale-to-zero, no multi-replica horizontal scaling on the same slot) with a small persistent volume mounted at `/data` for `shapes.sqlite`, colocated in the **same region as your Postgres database**.",

@@ -40,6 +40,10 @@ export default defineConfig({
     },
     {
       type: "paragraph",
+      text: "`npx slipstream-ts` can load a config that only imports `slipstream-ts/server` from any folder. Install anything else that it imports, such as `jose` or an auth SDK, with `npm install` in that folder.",
+    },
+    {
+      type: "paragraph",
       text: "Keep one `defineConfig` call. Add the options below alongside any existing hooks. If you embed Slipstream, pass the file path as `configFile` or the object as `auth` to [startServer](/docs/programmatic-api).",
     },
     {
