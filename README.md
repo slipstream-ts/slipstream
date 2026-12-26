@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/logo-dark.svg">
+  <img src=".github/logo-light.svg" width="80" height="80" alt="Slipstream logo">
+</picture>
+
 # Slipstream
 
 Real-time Postgres sync for TypeScript. Write a SQL query and your app stays up to date as the data changes.
