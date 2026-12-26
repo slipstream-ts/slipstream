@@ -29,6 +29,12 @@ import type {
 } from "../types.ts";
 import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
 import { normalizeWireValue, resolvePgTypeOid } from "./oids.ts";
+import {
+  CommitNotVisibleError,
+  CommitVisibilityGate,
+  type SnapshotVisibilityRequirement,
+  unmetVisibility,
+} from "./commit-visibility.ts";
 import { parsePgSnapshot } from "./xid.ts";
 import { qualifySubqueryTables } from "../where/parser.ts";
 import { getOwn, setOwn } from "../own-keys.ts";
@@ -1523,15 +1529,47 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   /** How long a snapshot waits for another session's lock on the table before it gives up. */
   private readonly snapshotLockTimeoutMs: number = 10_000;
   private closed = false;
+  private readonly commitVisibilityWaitMs: number | undefined;
+  /**
+   * Replicated commits no snapshot has shown as finished yet. Every snapshot this
+   * provider takes waits until it shows them all (see `beginVisibleTableSnapshot`).
+   */
+  commitVisibility: CommitVisibilityGate;
 
   constructor(
     databaseUrl: string,
     streamFactory?: () => PgTransportStream | Promise<PgTransportStream>,
-    maxConnections = 4
+    maxConnections = 4,
+    options: { commitVisibilityWaitMs?: number } = {}
   ) {
     this.databaseUrl = databaseUrl;
     this.streamFactory = streamFactory;
     this.maxConnections = Math.max(1, maxConnections);
+    this.commitVisibilityWaitMs = options.commitVisibilityWaitMs;
+    this.commitVisibility = this.newCommitVisibilityGate();
+  }
+
+  private newCommitVisibilityGate(): CommitVisibilityGate {
+    const gate = new CommitVisibilityGate(this.commitVisibilityWaitMs);
+    gate.probe = async () => {
+      if (this.closed) return undefined;
+      return this.withClient(async (client) => {
+        const res = await client.query("SELECT pg_current_snapshot()::text AS snapshot");
+        const text = res[0]?.rows[0]?.snapshot;
+        return text ? parsePgSnapshot(text) : undefined;
+      });
+    };
+    return gate;
+  }
+
+  /** Tells the provider that replication delivered the commit of `xid`. */
+  noteReplicatedCommit(xid: number): void {
+    this.commitVisibility.noteCommit(xid);
+  }
+
+  /** A new gate: snapshots taken before this must not confirm commits that come after. */
+  forgetReplicatedCommits(): void {
+    this.commitVisibility = this.newCommitVisibilityGate();
   }
 
   private createPool(forcePlain: boolean): pg.Pool {
@@ -1690,7 +1728,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     return columns.map(c => quoteIdent(c.name)).join(", ");
   }
 
-  async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
+  async queryTableSnapshot(
+    def: ShapeDefinition,
+    visibility?: SnapshotVisibilityRequirement
+  ): Promise<TableSnapshot> {
     if (this.streamFactory) {
       return this.withClient(async (client) => {
         const relation = await this.fetchRelationMetadata(client, def.schema, def.table);
@@ -1698,7 +1739,12 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
           throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
         }
 
-        const { lsn, pgSnapshot } = await this.beginTableSnapshot(client, def.schema, def.table);
+        const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
+          client,
+          def.schema,
+          def.table,
+          visibility
+        );
         await client.query(LIFT_READ_TIMEOUTS);
 
         let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
@@ -1721,7 +1767,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       def,
       (batch) => {
         for (const r of batch) collected.push(r);
-      }
+      },
+      undefined,
+      undefined,
+      visibility
     );
     return { relation, lsn, pgSnapshot, rows: collected };
   }
@@ -1733,10 +1782,11 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       meta: { relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }
     ) => void | Promise<void>,
     batchSize = 2000,
-    knownRelation?: RelationInfo
+    knownRelation?: RelationInfo,
+    visibility?: SnapshotVisibilityRequirement
   ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }> {
     if (this.streamFactory) {
-      const snap = await this.queryTableSnapshot(def);
+      const snap = await this.queryTableSnapshot(def, visibility);
       const meta = {
         relation: snap.relation,
         lsn: snap.lsn,
@@ -1756,7 +1806,12 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
 
-      const { lsn, pgSnapshot } = await this.beginTableSnapshot(client, def.schema, def.table);
+      const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
+        client,
+        def.schema,
+        def.table,
+        visibility
+      );
       await client.query(LIFT_READ_TIMEOUTS);
       const meta = { relation, lsn, pgSnapshot };
 
@@ -1785,7 +1840,8 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   async querySubsetSnapshot(
     def: ShapeDefinition,
     subset: SubsetParams,
-    knownRelation?: RelationInfo
+    knownRelation?: RelationInfo,
+    visibility?: SnapshotVisibilityRequirement
   ): Promise<SubsetSnapshotResult> {
     return this.withClient(async (client) => {
       const relation =
@@ -1795,7 +1851,12 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
 
-      const { lsn, pgSnapshot } = await this.beginTableSnapshot(client, def.schema, def.table);
+      const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
+        client,
+        def.schema,
+        def.table,
+        visibility
+      );
 
       const baseParams = def.where
         ? buildOrderedParamList(def.params, def.where)
@@ -1847,7 +1908,8 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     schema: string,
     table: string,
     whereClause?: string,
-    params?: unknown[]
+    params?: unknown[],
+    visibility?: SnapshotVisibilityRequirement
   ): Promise<{
     relation: RelationInfo;
     lsn: bigint;
@@ -1860,7 +1922,15 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         throw new Error(`Relation "${schema}"."${table}" does not exist`);
       }
 
-      const { lsn, pgSnapshot } = await this.beginTableSnapshot(client, schema, table);
+      // A read of rows made in reaction to a delivered commit. A failure usually costs
+      // the caller more than a retry, so it always waits the full limit for an
+      // invisible commit.
+      const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
+        client,
+        schema,
+        table,
+        visibility ?? this.commitVisibility.requirement(true)
+      );
 
       let sql = `SELECT * FROM ${quoteIdent(schema)}.${quoteIdent(table)}`;
       if (whereClause) {
@@ -1919,6 +1989,52 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         relRow.rel_name
       );
     });
+  }
+
+  /**
+   * `beginTableSnapshot`, repeated until the snapshot shows every replicated commit as
+   * finished.
+   *
+   * A commit can reach the server through replication before Postgres makes it visible
+   * to queries (see `commit-visibility.ts`). A snapshot taken in that window is thrown
+   * away, and after a short wait the transaction is opened again from the start, lock
+   * included. `visibility` is given by a caller on another thread (the snapshot worker);
+   * otherwise the provider's own gate is read here. Either way the list is read before
+   * Postgres takes the snapshot, which is what the caller's WAL buffer relies on.
+   */
+  private async beginVisibleTableSnapshot(
+    client: PostgresWireClient,
+    schema: string,
+    table: string,
+    visibility?: SnapshotVisibilityRequirement
+  ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
+    const gate = this.commitVisibility;
+    let required = visibility ?? gate.requirement();
+    // The limit counts from the first snapshot that misses a commit, so time spent
+    // waiting for the table lock is not taken for a standby that stays away.
+    let waitingSince: number | undefined;
+    let delayMs = 1;
+    for (;;) {
+      const context = await this.beginTableSnapshot(client, schema, table);
+      const { pgSnapshot } = context;
+      if (!pgSnapshot) return context;
+      gate.confirm(pgSnapshot);
+      required = required && unmetVisibility(required, pgSnapshot);
+      if (!required) return context;
+
+      waitingSince ??= Date.now();
+      const remainingMs = required.maxWaitMs - (Date.now() - waitingSince);
+      if (remainingMs <= 0) {
+        gate.noteTimeout(required.maxWaitMs);
+        throw new CommitNotVisibleError();
+      }
+      // End the transaction before waiting, so the wait holds no snapshot and no lock.
+      await client.query("ROLLBACK");
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, Math.min(delayMs, remainingMs))
+      );
+      delayMs = Math.min(delayMs * 2, 50);
+    }
   }
 
   /**

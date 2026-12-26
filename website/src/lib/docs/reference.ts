@@ -174,6 +174,11 @@ export const REFERENCE_GROUP: DocGroup = {
               "Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips.",
             ],
             [
+              "`SLIPSTREAM_COMMIT_VISIBILITY_WAIT_MS`",
+              "`5000`",
+              "How long a new shape or live query waits for a commit that has been replicated but is not visible to queries yet (synchronous replication), before answering `503` with `Retry-After`.",
+            ],
+            [
               "`SLIPSTREAM_SNAPSHOT_WORKERS`",
               "one per CPU, max 4",
               "Snapshot worker threads (`0` = main thread). Together they run up to 4 snapshot queries at once, each on its own Postgres connection (one per worker with more than 4 workers). Idle workers stop after 30 s.",

@@ -37,6 +37,7 @@ import { webHandlerFromCore, type SlipstreamRequestView } from "../http/handler.
 import { isStorageWriteError } from "../storage/errors.ts";
 import { isValidShapeOffset } from "../offset.ts";
 import { getOwn } from "../own-keys.ts";
+import { CommitNotVisibleError } from "../pg/commit-visibility.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import {
   isInsufficientPrivilegeError,
@@ -1499,7 +1500,7 @@ function mapQueryErrorToResponse(
   ) {
     return jsonResponse({ message: err.message }, err.statusCode, sendCacheHeaders);
   }
-  if (err instanceof LiveQueryQuotaExceededError) {
+  if (err instanceof CommitNotVisibleError || err instanceof LiveQueryQuotaExceededError) {
     const res = jsonResponse({ message: err.message }, err.statusCode, false);
     res.headers["retry-after"] = "1";
     return res;

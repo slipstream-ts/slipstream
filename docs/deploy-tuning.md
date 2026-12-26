@@ -191,6 +191,28 @@ What this means:
 `SLIPSTREAM_AUTO_COMPACT_THRESHOLD=0` turns both off: histories then grow with every write.
 A larger value means fewer refetches and more disk.
 
+## Synchronous replication
+
+With `synchronous_standby_names` set (for example Patroni in synchronous mode), Postgres writes a
+commit to the WAL, waits for the standby, and only then lets queries see the transaction. Logical
+replication sends the commit to slipstream-ts as soon as it is in the WAL. Two things follow.
+
+- **New shapes and live queries wait for commits in that state.** A first read taken during the
+  wait would not contain the commit, and the commit would never reach that shape. So slipstream-ts
+  checks every snapshot against the commits it has received and takes the snapshot again until it
+  shows them all. With a healthy standby this adds one standby round trip, and only when a commit
+  is waiting at that moment. If a commit stays invisible for `SLIPSTREAM_COMMIT_VISIBILITY_WAIT_MS`
+  (default 5000, for example while the standby is down), the request gets `503` with
+  `Retry-After: 1`; shapes that already exist keep serving.
+- **Clients of existing shapes can see a row before the application's `COMMIT` returns.** If the
+  primary fails before the standby has the commit, clients hold a row that the promoted standby
+  does not have. On Postgres 17 and later, list the standby's physical replication slot in
+  `synchronized_standby_slots` to make logical replication wait until the standby has received
+  the WAL.
+
+Without synchronous replication the same window exists but lasts microseconds, and the same check
+covers it.
+
 ## Small machines (256–512 MB)
 
 Measured with `scripts/mem-profile.ts` (200k-row table, one full-table shape plus 2,000 filtered
