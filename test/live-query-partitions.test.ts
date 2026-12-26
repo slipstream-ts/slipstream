@@ -21,6 +21,8 @@ import { after, before, describe, it } from "node:test";
 import {
   LiveQueryStream,
   PostgresWireClient,
+  Shape,
+  ShapeStream,
   startServer,
   type RowData,
   type RunningSlipstreamServer,
@@ -281,6 +283,90 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await settles(middle, branch, "intermediate parent after leaf truncate");
     assert.equal(sibling.handle, original);
     assert.equal(sorted(sibling.rows), sorted([{ id: 51 }]));
+  });
+
+  it("follows every level of a partition tree, whichever is queried first", { timeout: 60_000 }, async () => {
+    for (const order of ["top last", "top first"]) {
+      const n = (name: string) => t(`${name}_${order.replace(" ", "_")}`);
+      await admin.query(`
+        CREATE TABLE ${n("deep")} (id int PRIMARY KEY, val text) PARTITION BY RANGE (id);
+        CREATE TABLE ${n("deep_a")} PARTITION OF ${n("deep")} FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+        CREATE TABLE ${n("deep_a1")} PARTITION OF ${n("deep_a")} FOR VALUES FROM (0) TO (50) PARTITION BY RANGE (id);
+        CREATE TABLE ${n("deep_a1x")} PARTITION OF ${n("deep_a1")} FOR VALUES FROM (0) TO (50);
+        CREATE TABLE ${n("deep_a2")} PARTITION OF ${n("deep_a")} FOR VALUES FROM (50) TO (100);
+        INSERT INTO ${n("deep")} VALUES (1, 'a'), (51, 'b');
+      `);
+      const levels = ["deep_a1x", "deep_a1", "deep_a", "deep"].map((name) => `SELECT id, val FROM ${n(name)}`);
+      if (order === "top first") levels.reverse();
+      const streams: LiveQueryStream[] = [];
+      for (const sql of levels) streams.push(await follow(sql));
+      const handles = streams.map((s) => s.handle);
+      const check = async (what: string) => {
+        for (const [i, sql] of levels.entries()) await settles(streams[i]!, sql, `${order}, ${what} (${sql})`);
+      };
+      await check("before any write");
+      await admin.query(`INSERT INTO ${n("deep")} VALUES (2, 'c'), (52, 'd')`);
+      await check("an insert");
+      await admin.query(`UPDATE ${n("deep_a1x")} SET val = 'e' WHERE id = 1`);
+      await admin.query(`DELETE FROM ${n("deep_a")} WHERE id = 2`);
+      await check("an update and a delete");
+      assert.deepEqual(streams.map((s) => s.handle), handles, "a query was started over");
+    }
+  });
+
+  it("refetches the levels a leaf leaves when it moves up in the tree", { timeout: 60_000 }, async () => {
+    await admin.query(`
+      CREATE TABLE ${t("mv")} (id int PRIMARY KEY) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("mv_a")} PARTITION OF ${t("mv")} FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("mv_leaf")} PARTITION OF ${t("mv_a")} FOR VALUES FROM (0) TO (50);
+      INSERT INTO ${t("mv")} VALUES (1);
+    `);
+    const [middleSql, topSql] = [`SELECT id FROM ${t("mv_a")}`, `SELECT id FROM ${t("mv")}`];
+    const middle = await follow(middleSql);
+    const top = await follow(topSql);
+    const first = middle.handle;
+    await admin.query(`
+      BEGIN;
+      ALTER TABLE ${t("mv_a")} DETACH PARTITION ${t("mv_leaf")};
+      UPDATE ${t("mv_leaf")} SET id = 101;
+      ALTER TABLE ${t("mv")} ATTACH PARTITION ${t("mv_leaf")} FOR VALUES FROM (100) TO (200);
+      COMMIT;
+      INSERT INTO ${t("mv")} VALUES (102);
+    `);
+    await settles(middle, middleSql, "the level it left");
+    await settles(top, topSql, "the level it is in now");
+    await admin.query(`INSERT INTO ${t("mv")} VALUES (103)`);
+    await settles(top, topSql, "a write after the move");
+    await settles(middle, middleSql, "the level it left, after another write");
+    assert.notEqual(middle.handle, first);
+  });
+
+  it("follows a table that is queried itself and then attached empty, at every level", { timeout: 60_000 }, async () => {
+    await admin.query(`
+      CREATE TABLE ${t("ae")} (id int PRIMARY KEY) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("ae_a")} PARTITION OF ${t("ae")} FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("ae_leaf")} (id int PRIMARY KEY);
+    `);
+    const tables = ["ae_leaf", "ae_a", "ae"];
+    const followed = tables.map(
+      (table) => new ShapeStream({ url: `${electric.url}/v1/shape`, params: { table: `${schema}.${table}` } })
+    );
+    const shapes = followed.map((stream) => new Shape(stream));
+    try {
+      for (const shape of shapes) assert.deepEqual(await shape.rows, []);
+      const handles = followed.map((stream) => stream.shapeHandle);
+      await admin.query(`ALTER TABLE ${t("ae_a")} ATTACH PARTITION ${t("ae_leaf")} FOR VALUES FROM (0) TO (50)`);
+      // The schema check, every 5 s, accepts it while it is empty.
+      await new Promise((r) => setTimeout(r, 6500));
+      await admin.query(`INSERT INTO ${t("ae")} VALUES (2)`);
+      const ids = () => shapes.map((shape) => shape.currentRows.map((r) => r.id));
+      const deadline = Date.now() + 8000;
+      while (ids().some((rows) => rows.length === 0) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(ids(), tables.map(() => [2]));
+      assert.deepEqual(followed.map((stream) => stream.shapeHandle), handles, "a shape was started over");
+    } finally {
+      for (const stream of followed) stream.stop();
+    }
   });
 
   it("tells columns that differ only by case apart", { timeout: 60_000 }, async () => {
