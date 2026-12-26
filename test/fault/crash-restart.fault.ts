@@ -118,7 +118,8 @@ describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () 
     for (const [i, f] of followers.entries()) {
       console.log(`[fault/crash] follower ${i} ${JSON.stringify(f.stats)}`);
       assert.equal(f.stats.duplicateInserts, 0, `follower ${i} saw duplicate inserts`);
-      assert.equal(f.stats.orphanChanges, 0, `follower ${i} saw updates/deletes for unknown rows`);
+      assert.equal(f.stats.orphanChanges, 0, `follower ${i} saw updates for unknown rows`);
+      assert.equal(f.stats.orphanDeletes, 0, `follower ${i} saw deletes for unknown rows`);
       assert.equal(f.stats.mustRefetch, 0, `follower ${i} was told to refetch after a crash`);
       assert.equal(f.handle, handlesBefore[i], `follower ${i} shape handle changed across crashes`);
     }
