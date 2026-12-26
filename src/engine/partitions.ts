@@ -149,6 +149,15 @@ export class PartitionRegistry {
     return { detachedRoots };
   }
 
+  /** Routes these partitions' changes to `rootKey` too. */
+  addPartitions(rootKey: string, added: Iterable<{ oid: number; schema: string; table: string }>): void {
+    for (const { oid, schema, table } of added) {
+      const key = `${schema}.${table}`;
+      this.link(key, rootKey);
+      this.trackedHierarchyOids.set(oid, key);
+    }
+  }
+
   private link(childKey: string, rootKey: string): void {
     let roots = this.partitionToRoots.get(childKey);
     if (!roots) this.partitionToRoots.set(childKey, (roots = new Set()));

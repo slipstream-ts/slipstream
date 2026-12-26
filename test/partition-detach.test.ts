@@ -545,3 +545,68 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
     assert.equal(rootOnlyShape.isInvalidated, true);
   });
 });
+
+describe("Partitions of partitions", () => {
+  const ref = (oid: number, table: string) => ({ oid, schema: "public", table });
+  const [top, middle, leaf] = [ref(60000, "t_top"), ref(60001, "t_middle"), ref(60002, "t_leaf")];
+  const base = { replicaIdentity: "f" as const, columns };
+
+  async function world() {
+    const state = { moved: false, fail: false };
+    const catalog = (oid: number): RelationInfo | null => {
+      if (oid === top.oid) return { ...top, ...base, relkind: "p", children: [middle, leaf] };
+      if (oid === middle.oid) {
+        return { ...middle, ...base, relkind: "p", parent: top, ancestors: [top], children: state.moved ? [] : [leaf] };
+      }
+      if (oid === leaf.oid) {
+        return { ...leaf, ...base, relkind: "r", parent: top, ancestors: state.moved ? [top] : [middle, top] };
+      }
+      return null;
+    };
+    const manager = new ShapeManager({
+      store: new SqliteShapeLogStore(":memory:"),
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          const oid = [top, middle, leaf].find((r) => r.table === def.table)!.oid;
+          return { relation: catalog(oid)!, lsn: 100n, rows: [] };
+        },
+        async getRelationInfo(_schema, table) {
+          return catalog([top, middle, leaf].find((r) => r.table === table)!.oid);
+        },
+        async getRelationInfoByOid(oid) {
+          if (state.fail) throw new Error("connection lost");
+          return catalog(oid);
+        },
+      },
+    });
+    const shape = (r: typeof top) => manager.getOrCreateShape({ schema: "public", table: r.table, replica: "default" });
+    return { state, manager, shape, before: catalog(leaf.oid)! };
+  }
+
+  it("a leaf that moves up starts only the level it left over", async () => {
+    const { state, manager, shape, before } = await world();
+    const [onTop, onMiddle, onLeaf] = [await shape(top), await shape(middle), await shape(leaf)];
+    state.moved = true;
+    // The assembler sends the hierarchy it knew with the frame.
+    await manager.handleObservedRelation(before);
+    assert.deepEqual(
+      [onTop.isInvalidated, onMiddle.isInvalidated, onLeaf.isInvalidated],
+      [false, true, false]
+    );
+    assert.deepEqual(manager.partitions.getAncestors("public.t_leaf"), ["public.t_top"]);
+    assert.deepEqual(manager.partitions.getAncestors("public.t_middle"), ["public.t_top"]);
+  });
+
+  it("a frame with an old hierarchy does not bring back a level the leaf left", async () => {
+    const { state, manager, shape, before } = await world();
+    await shape(top);
+    await shape(leaf);
+    state.moved = true;
+    const fresh = await shape(middle);
+    await manager.handleObservedRelation(before);
+    assert.equal(fresh.isInvalidated, false);
+    state.fail = true;
+    await manager.handleObservedRelation(before);
+    assert.equal(manager.partitions.getAncestors("public.t_leaf").includes("public.t_middle"), false);
+  });
+});

@@ -21,6 +21,8 @@ import { after, before, describe, it } from "node:test";
 import {
   LiveQueryStream,
   PostgresWireClient,
+  Shape,
+  ShapeStream,
   startServer,
   type RowData,
   type RunningSlipstreamServer,
@@ -322,6 +324,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     const [middleSql, topSql] = [`SELECT id FROM ${t("mv_a")}`, `SELECT id FROM ${t("mv")}`];
     const middle = await follow(middleSql);
     const top = await follow(topSql);
+    const first = middle.handle;
     await admin.query(`
       BEGIN;
       ALTER TABLE ${t("mv_a")} DETACH PARTITION ${t("mv_leaf")};
@@ -335,6 +338,35 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await admin.query(`INSERT INTO ${t("mv")} VALUES (103)`);
     await settles(top, topSql, "a write after the move");
     await settles(middle, middleSql, "the level it left, after another write");
+    assert.notEqual(middle.handle, first);
+  });
+
+  it("follows a table that is queried itself and then attached empty, at every level", { timeout: 60_000 }, async () => {
+    await admin.query(`
+      CREATE TABLE ${t("ae")} (id int PRIMARY KEY) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("ae_a")} PARTITION OF ${t("ae")} FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("ae_leaf")} (id int PRIMARY KEY);
+    `);
+    const tables = ["ae_leaf", "ae_a", "ae"];
+    const followed = tables.map(
+      (table) => new ShapeStream({ url: `${electric.url}/v1/shape`, params: { table: `${schema}.${table}` } })
+    );
+    const shapes = followed.map((stream) => new Shape(stream));
+    try {
+      for (const shape of shapes) assert.deepEqual(await shape.rows, []);
+      const handles = followed.map((stream) => stream.shapeHandle);
+      await admin.query(`ALTER TABLE ${t("ae_a")} ATTACH PARTITION ${t("ae_leaf")} FOR VALUES FROM (0) TO (50)`);
+      // The schema check, every 5 s, accepts it while it is empty.
+      await new Promise((r) => setTimeout(r, 6500));
+      await admin.query(`INSERT INTO ${t("ae")} VALUES (2)`);
+      const ids = () => shapes.map((shape) => shape.currentRows.map((r) => r.id));
+      const deadline = Date.now() + 8000;
+      while (ids().some((rows) => rows.length === 0) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(ids(), tables.map(() => [2]));
+      assert.deepEqual(followed.map((stream) => stream.shapeHandle), handles, "a shape was started over");
+    } finally {
+      for (const stream of followed) stream.stop();
+    }
   });
 
   it("tells columns that differ only by case apart", { timeout: 60_000 }, async () => {

@@ -2740,6 +2740,8 @@ export class LiveQueryManager {
     added: Array<{ oid: number; schema: string; table: string }>
   ): void {
     const key = `${relation.schema}.${relation.table}`;
+    // One that was queried on its own before has no parent yet, and may not be read again.
+    this.partitions.addPartitions(key, added);
     this.partitionAdded(key, added.map((p) => p.oid));
     const users = [...this.byHandle.values()].filter(
       (inst) => !inst.isInvalidated() && inst.getShapeDefinition() !== undefined &&
@@ -2852,12 +2854,16 @@ export class LiveQueryManager {
     const shouldInspect =
       !this.partitions.hasInspectedOid(rel.oid) ||
       this.partitions.isTrackedHierarchyOid(rel.oid);
-    this.recordKnownRelation(rel);
-    if (!shouldInspect) return;
     if (
-      this.partitions.hasAnyPartitions() &&
-      this.snapshotProvider.getRelationInfoByOid
+      !shouldInspect ||
+      !this.partitions.hasAnyPartitions() ||
+      !this.snapshotProvider.getRelationInfoByOid
     ) {
+      this.recordKnownRelation(rel);
+    } else {
+      // The frame repeats the hierarchy known before it: only the catalog's is registered.
+      this.knownRelations.set(rel.oid, rel);
+      this.knownRelationsByName.set(`${rel.schema}.${rel.table}`, rel);
       try {
         const fullRel = await this.snapshotProvider.getRelationInfoByOid(
           rel.oid
@@ -2878,28 +2884,27 @@ export class LiveQueryManager {
           for (const ancestor of this.partitions.getAncestors(`${merged.schema}.${merged.table}`)) {
             this.partitionAdded(ancestor, [merged.oid]);
           }
-          for (const rootKey of detachedRoots) {
-            const dot = rootKey.indexOf(".");
-            const schema = dot >= 0 ? rootKey.slice(0, dot) : this.defaultSchema;
-            const table = dot >= 0 ? rootKey.slice(dot + 1) : rootKey;
-            this.invalidateQueriesForRelations([{ schema, table }]);
-          }
+          this.partitionLeft(detachedRoots);
         } else if (this.partitions.isTrackedHierarchyOid(rel.oid)) {
           const { detachedRoots } = this.partitions.evictRelation({
             oid: rel.oid,
             schema: rel.schema,
             table: rel.table,
           });
-          for (const rootKey of detachedRoots) {
-            const dot = rootKey.indexOf(".");
-            const schema = dot >= 0 ? rootKey.slice(0, dot) : this.defaultSchema;
-            const table = dot >= 0 ? rootKey.slice(dot + 1) : rootKey;
-            this.invalidateQueriesForRelations([{ schema, table }]);
-          }
+          this.partitionLeft(detachedRoots);
         }
       } catch {
         // Ignore transient catalog lookup errors during WAL ingestion
       }
+    }
+  }
+
+  /** The tables themselves stay, and so does what is known of their other partitions. */
+  private partitionLeft(keys: Set<string>): void {
+    if (keys.size === 0) return;
+    this.pendingRelations.clear();
+    for (const key of keys) {
+      this.dropQueriesOnTable(key, `A partition left referenced table "${key}"`);
     }
   }
 
@@ -2937,12 +2942,7 @@ export class LiveQueryManager {
     this.knownRelationsByName.set(`${rel.schema}.${rel.table}`, rel);
     const { detachedRoots } = this.partitions.registerRelation(rel);
     this.assembler?.seedRelation(rel);
-    for (const rootKey of detachedRoots) {
-      const dot = rootKey.indexOf(".");
-      const schema = dot >= 0 ? rootKey.slice(0, dot) : this.defaultSchema;
-      const table = dot >= 0 ? rootKey.slice(dot + 1) : rootKey;
-      this.invalidateQueriesForRelations([{ schema, table }]);
-    }
+    this.partitionLeft(detachedRoots);
   }
 
   // ==========================================================================

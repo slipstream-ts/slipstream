@@ -2285,6 +2285,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
           JOIN pg_inherits inh ON inh.inhrelid = cur.oid
           JOIN pg_class gp ON gp.oid = inh.inhparent
           JOIN pg_namespace gpn ON gpn.oid = gp.relnamespace
+          WHERE cur.relispartition
         )
         SELECT oid, schema_name, rel_name, relispartition FROM parents
       `;
