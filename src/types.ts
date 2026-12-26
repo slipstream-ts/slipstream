@@ -174,7 +174,11 @@ export interface RelationInfo {
   table: string;
   replicaIdentity: "d" | "n" | "f" | "i";
   relkind?: "r" | "p";
+  /** The topmost table this one is a partition of. */
   parent?: QualifiedTable;
+  /** Every table this one is a partition of, from the nearest to `parent`. */
+  ancestors?: QualifiedTable[];
+  /** Every partition below this table, at any depth. */
   children?: QualifiedTable[];
   columns: RelationColumn[];
   /** The database's default collation (used for text literals compared to each other). */

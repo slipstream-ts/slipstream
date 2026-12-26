@@ -283,6 +283,60 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     assert.equal(sorted(sibling.rows), sorted([{ id: 51 }]));
   });
 
+  it("follows every level of a partition tree, whichever is queried first", { timeout: 60_000 }, async () => {
+    for (const order of ["top last", "top first"]) {
+      const n = (name: string) => t(`${name}_${order.replace(" ", "_")}`);
+      await admin.query(`
+        CREATE TABLE ${n("deep")} (id int PRIMARY KEY, val text) PARTITION BY RANGE (id);
+        CREATE TABLE ${n("deep_a")} PARTITION OF ${n("deep")} FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+        CREATE TABLE ${n("deep_a1")} PARTITION OF ${n("deep_a")} FOR VALUES FROM (0) TO (50) PARTITION BY RANGE (id);
+        CREATE TABLE ${n("deep_a1x")} PARTITION OF ${n("deep_a1")} FOR VALUES FROM (0) TO (50);
+        CREATE TABLE ${n("deep_a2")} PARTITION OF ${n("deep_a")} FOR VALUES FROM (50) TO (100);
+        INSERT INTO ${n("deep")} VALUES (1, 'a'), (51, 'b');
+      `);
+      const levels = ["deep_a1x", "deep_a1", "deep_a", "deep"].map((name) => `SELECT id, val FROM ${n(name)}`);
+      if (order === "top first") levels.reverse();
+      const streams: LiveQueryStream[] = [];
+      for (const sql of levels) streams.push(await follow(sql));
+      const handles = streams.map((s) => s.handle);
+      const check = async (what: string) => {
+        for (const [i, sql] of levels.entries()) await settles(streams[i]!, sql, `${order}, ${what} (${sql})`);
+      };
+      await check("before any write");
+      await admin.query(`INSERT INTO ${n("deep")} VALUES (2, 'c'), (52, 'd')`);
+      await check("an insert");
+      await admin.query(`UPDATE ${n("deep_a1x")} SET val = 'e' WHERE id = 1`);
+      await admin.query(`DELETE FROM ${n("deep_a")} WHERE id = 2`);
+      await check("an update and a delete");
+      assert.deepEqual(streams.map((s) => s.handle), handles, "a query was started over");
+    }
+  });
+
+  it("refetches the levels a leaf leaves when it moves up in the tree", { timeout: 60_000 }, async () => {
+    await admin.query(`
+      CREATE TABLE ${t("mv")} (id int PRIMARY KEY) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("mv_a")} PARTITION OF ${t("mv")} FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+      CREATE TABLE ${t("mv_leaf")} PARTITION OF ${t("mv_a")} FOR VALUES FROM (0) TO (50);
+      INSERT INTO ${t("mv")} VALUES (1);
+    `);
+    const [middleSql, topSql] = [`SELECT id FROM ${t("mv_a")}`, `SELECT id FROM ${t("mv")}`];
+    const middle = await follow(middleSql);
+    const top = await follow(topSql);
+    await admin.query(`
+      BEGIN;
+      ALTER TABLE ${t("mv_a")} DETACH PARTITION ${t("mv_leaf")};
+      UPDATE ${t("mv_leaf")} SET id = 101;
+      ALTER TABLE ${t("mv")} ATTACH PARTITION ${t("mv_leaf")} FOR VALUES FROM (100) TO (200);
+      COMMIT;
+      INSERT INTO ${t("mv")} VALUES (102);
+    `);
+    await settles(middle, middleSql, "the level it left");
+    await settles(top, topSql, "the level it is in now");
+    await admin.query(`INSERT INTO ${t("mv")} VALUES (103)`);
+    await settles(top, topSql, "a write after the move");
+    await settles(middle, middleSql, "the level it left, after another write");
+  });
+
   it("tells columns that differ only by case apart", { timeout: 60_000 }, async () => {
     const queries = [
       `SELECT "Id", id FROM ${t("cased")} WHERE id = 'lower'`,

@@ -18,6 +18,7 @@ import type {
   PgCanonicalizeResult,
   PgCollationInfo,
   PgSnapshot,
+  QualifiedTable,
   RelationColumn,
   RelationInfo,
   RowData,
@@ -2265,8 +2266,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       return col;
     });
 
-    let parent: { schema: string; table: string; oid?: number } | undefined;
-    let children: Array<{ schema: string; table: string; oid?: number }> | undefined;
+    let parent: QualifiedTable | undefined;
+    let ancestors: QualifiedTable[] | undefined;
+    let children: QualifiedTable[] | undefined;
 
     try {
       const inhSql = `
@@ -2284,16 +2286,23 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
           JOIN pg_class gp ON gp.oid = inh.inhparent
           JOIN pg_namespace gpn ON gpn.oid = gp.relnamespace
         )
-        SELECT oid, schema_name, rel_name FROM parents WHERE NOT relispartition LIMIT 1
+        SELECT oid, schema_name, rel_name, relispartition FROM parents
       `;
       const parentRes = await client.query(inhSql);
-      const pRow = parentRes[0]?.rows[0];
-      if (pRow?.schema_name && pRow?.rel_name) {
-        parent = {
-          schema: pRow.schema_name,
-          table: pRow.rel_name,
-          oid: pRow.oid ? Number(pRow.oid) : undefined,
+      const above: QualifiedTable[] = [];
+      for (const row of parentRes[0]?.rows ?? []) {
+        if (!row.schema_name || !row.rel_name) continue;
+        const table: QualifiedTable = {
+          schema: row.schema_name,
+          table: row.rel_name,
+          oid: row.oid ? Number(row.oid) : undefined,
         };
+        above.push(table);
+        if (row.relispartition !== "t") {
+          parent = table;
+          ancestors = above;
+          break;
+        }
       }
 
       if (relkind === "p") {
@@ -2335,6 +2344,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       replicaIdentity,
       relkind,
       parent,
+      ...(ancestors ? { ancestors } : {}),
       children,
       columns,
       ...(defaultCollation ? { defaultCollation } : {}),

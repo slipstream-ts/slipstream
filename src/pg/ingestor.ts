@@ -363,6 +363,7 @@ export class PgOutputTransactionAssembler {
           replicaIdentity: msg.replicaIdentity,
           relkind: prevRel?.relkind,
           parent: prevRel?.parent,
+          ancestors: prevRel?.ancestors,
           children: prevRel?.children,
           columns,
         };

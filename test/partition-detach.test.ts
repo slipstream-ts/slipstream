@@ -94,9 +94,9 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
       replica: "default",
     });
 
-    assert.equal(
-      manager.partitions.getRootForPartition("public.events_us"),
-      "public.events"
+    assert.deepEqual(
+      manager.partitions.getAncestors("public.events_us"),
+      ["public.events"]
     );
 
     // 1. Simulate `ALTER TABLE events DETACH PARTITION events_us` followed by a pgoutput Relation frame for `events_us`
@@ -110,9 +110,9 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
     });
 
     // Mapping for `events_us -> events` was evicted, `rootShape1` was invalidated (409), while `directUsShape` remains active!
-    assert.equal(
-      manager.partitions.getRootForPartition("public.events_us"),
-      undefined
+    assert.deepEqual(
+      manager.partitions.getAncestors("public.events_us"),
+      []
     );
     assert.equal(rootShape1.isInvalidated, true);
     assert.equal(directUsShape.isInvalidated, false);
@@ -182,9 +182,9 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
       replicaIdentity: "f",
       columns,
     });
-    assert.equal(
-      manager.partitions.getRootForPartition("public.events_us"),
-      "public.events"
+    assert.deepEqual(
+      manager.partitions.getAncestors("public.events_us"),
+      ["public.events"]
     );
 
     const root2OffsetBeforeReattachWrite = rootShape2.currentOffset;
@@ -225,9 +225,9 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
     });
     assert.equal(directUsFiltered.isInvalidated, false);
     assert.equal(rootShape2.isInvalidated, true);
-    assert.equal(
-      manager.partitions.getRootForPartition("public.events_us"),
-      undefined
+    assert.deepEqual(
+      manager.partitions.getAncestors("public.events_us"),
+      []
     );
 
     // 3. Vanished partition (dropped before getRelationInfoByOid runs -> returns null) also evicts cleanly
@@ -250,9 +250,9 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
       table: "events",
       replica: "default",
     });
-    assert.equal(
-      managerDrop.partitions.getRootForPartition("public.events_eu"),
-      "public.events"
+    assert.deepEqual(
+      managerDrop.partitions.getAncestors("public.events_eu"),
+      ["public.events"]
     );
 
     euDropped = true;
@@ -263,9 +263,9 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
       replicaIdentity: "f",
       columns,
     });
-    assert.equal(
-      managerDrop.partitions.getRootForPartition("public.events_eu"),
-      undefined
+    assert.deepEqual(
+      managerDrop.partitions.getAncestors("public.events_eu"),
+      []
     );
     assert.equal(rootBeforeDrop.isInvalidated, true);
 
@@ -285,16 +285,16 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
       table: "events",
       replica: "default",
     });
-    assert.equal(
-      managerPubDrop.partitions.getRootForPartition("public.events_us"),
-      "public.events"
+    assert.deepEqual(
+      managerPubDrop.partitions.getAncestors("public.events_us"),
+      ["public.events"]
     );
     managerPubDrop.invalidateShapesForRelations([
       { oid: 50001, schema: "public", table: "events_us" },
     ]);
-    assert.equal(
-      managerPubDrop.partitions.getRootForPartition("public.events_us"),
-      undefined
+    assert.deepEqual(
+      managerPubDrop.partitions.getAncestors("public.events_us"),
+      []
     );
     assert.equal(rootBeforePubDrop.isInvalidated, true);
   });

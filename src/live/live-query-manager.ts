@@ -2841,8 +2841,7 @@ export class LiveQueryManager {
       keys.add(`${evt.previous.schema}.${evt.previous.table}`);
     }
     for (const key of [...keys]) {
-      const root = this.partitions.getRootForPartition(key);
-      if (root) keys.add(root);
+      for (const ancestor of this.partitions.getAncestors(key)) keys.add(ancestor);
     }
     for (const tKey of keys) {
       this.dropQueriesOnTable(tKey, `Schema changed on referenced table "${tKey}"`);
@@ -2869,14 +2868,16 @@ export class LiveQueryManager {
             ...walRel,
             relkind: fullRel.relkind,
             parent: fullRel.parent,
+            ancestors: fullRel.ancestors,
             children: fullRel.children,
           };
           const { detachedRoots } = this.partitions.registerRelation(merged);
           this.knownRelations.set(merged.oid, merged);
           this.knownRelationsByName.set(`${merged.schema}.${merged.table}`, merged);
           this.assembler?.seedRelation(merged);
-          const root = this.partitions.getRootForPartition(`${merged.schema}.${merged.table}`);
-          if (root) this.partitionAdded(root, [merged.oid]);
+          for (const ancestor of this.partitions.getAncestors(`${merged.schema}.${merged.table}`)) {
+            this.partitionAdded(ancestor, [merged.oid]);
+          }
           for (const rootKey of detachedRoots) {
             const dot = rootKey.indexOf(".");
             const schema = dot >= 0 ? rootKey.slice(0, dot) : this.defaultSchema;

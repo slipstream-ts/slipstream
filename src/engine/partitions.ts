@@ -3,8 +3,8 @@
  *
  * Mirrors `Electric.Shapes.Partitions` (`partitions.ex`):
  * - Tracks partitioned root <-> child partition hierarchies (single-level & multi-level)
- * - Routes child partition DML (`insert`, `update`, `delete`) to shapes on the parent root table
- *   (rewriting `relation` to the root table for root shapes while preserving child relation for partition shapes)
+ * - Routes child partition DML (`insert`, `update`, `delete`) to shapes on every table above it
+ *   (rewriting `relation` to that table while preserving child relation for partition shapes)
  * - Expands `TRUNCATE` bidirectionally:
  *   - Truncating a child partition invalidates shapes on that partition AND shapes on its root table
  *     (leaving sibling partition shapes untouched)
@@ -14,9 +14,9 @@
 import type { RelationInfo, WalChange } from "../types.ts";
 
 export class PartitionRegistry {
-  /** `"childSchema.childTable"` -> `"rootSchema.rootTable"` */
-  private readonly partitionToRoot = new Map<string, string>();
-  /** `"rootSchema.rootTable"` -> `Set<"childSchema.childTable">` */
+  /** `"childSchema.childTable"` -> the partitioned tables above it, at every level */
+  private readonly partitionToRoots = new Map<string, Set<string>>();
+  /** `"rootSchema.rootTable"` -> every `"childSchema.childTable"` below it, at any depth */
   private readonly rootToPartitions = new Map<string, Set<string>>();
   /** `"rootSchema.rootTable"` -> `RelationInfo` */
   private readonly rootRelations = new Map<string, RelationInfo>();
@@ -47,12 +47,7 @@ export class PartitionRegistry {
     // If this OID was previously tracked under a different `schema.table` name, evict old key
     const prevKeyForOid = this.trackedHierarchyOids.get(relation.oid);
     if (prevKeyForOid && prevKeyForOid !== selfKey) {
-      const prevRoot = this.partitionToRoot.get(prevKeyForOid);
-      if (prevRoot) {
-        this.partitionToRoot.delete(prevKeyForOid);
-        this.rootToPartitions.get(prevRoot)?.delete(prevKeyForOid);
-        detachedRoots.add(prevRoot);
-      }
+      this.unlinkFromAll(prevKeyForOid, detachedRoots);
     }
 
     if (
@@ -71,8 +66,7 @@ export class PartitionRegistry {
         for (const child of relation.children) {
           const childKey = `${child.schema}.${child.table}`;
           currentChildKeys.add(childKey);
-          set.add(childKey);
-          this.partitionToRoot.set(childKey, selfKey);
+          this.link(childKey, selfKey);
           if (child.oid !== undefined) {
             this.knownOids.add(child.oid);
             this.trackedHierarchyOids.set(child.oid, childKey);
@@ -81,10 +75,7 @@ export class PartitionRegistry {
         if (isAuthoritativeCatalog) {
           for (const existingChildKey of Array.from(set)) {
             if (!currentChildKeys.has(existingChildKey)) {
-              set.delete(existingChildKey);
-              if (this.partitionToRoot.get(existingChildKey) === selfKey) {
-                this.partitionToRoot.delete(existingChildKey);
-              }
+              this.unlink(existingChildKey, selfKey);
               detachedRoots.add(selfKey);
             }
           }
@@ -92,35 +83,30 @@ export class PartitionRegistry {
       }
     }
 
-    if (relation.parent) {
-      const rootKey = `${relation.parent.schema}.${relation.parent.table}`;
-      const oldRoot = this.partitionToRoot.get(selfKey);
-      if (oldRoot && oldRoot !== rootKey) {
-        this.rootToPartitions.get(oldRoot)?.delete(selfKey);
-        detachedRoots.add(oldRoot);
+    const ancestors = relation.ancestors ?? (relation.parent ? [relation.parent] : []);
+    // A relation stored before `ancestors` existed names only the topmost table. That does
+    // not say that the partition left the tables in between.
+    const namesEveryAncestor = relation.ancestors !== undefined || !relation.parent;
+    const wasPartition = this.partitionToRoots.has(selfKey);
+    if (isAuthoritativeCatalog && namesEveryAncestor) {
+      const current = new Set(ancestors.map((a) => `${a.schema}.${a.table}`));
+      for (const rootKey of this.getAncestors(selfKey)) {
+        if (current.has(rootKey)) continue;
+        this.unlink(selfKey, rootKey);
+        detachedRoots.add(rootKey);
       }
-      this.partitionToRoot.set(selfKey, rootKey);
+    }
+    for (const ancestor of ancestors) {
+      const rootKey = `${ancestor.schema}.${ancestor.table}`;
+      this.link(selfKey, rootKey);
+      if (ancestor.oid !== undefined) {
+        this.trackedHierarchyOids.set(ancestor.oid, rootKey);
+      }
+    }
+    // Also once detached, so that the Relation frame after an `ATTACH PARTITION` makes the
+    // server read the catalog again.
+    if (wasPartition || ancestors.length > 0) {
       this.trackedHierarchyOids.set(relation.oid, selfKey);
-      if (relation.parent.oid !== undefined) {
-        this.trackedHierarchyOids.set(relation.parent.oid, rootKey);
-      }
-      let set = this.rootToPartitions.get(rootKey);
-      if (!set) {
-        set = new Set();
-        this.rootToPartitions.set(rootKey, set);
-      }
-      set.add(selfKey);
-    } else if (isAuthoritativeCatalog) {
-      // Authoritative catalog confirms `relation` has no parent (e.g. `ALTER TABLE ... DETACH PARTITION`).
-      // Retain `relation.oid` in `trackedHierarchyOids` if it was previously part of a hierarchy so a
-      // subsequent `ATTACH PARTITION` Relation frame remains eligible for catalog re-inspection.
-      const oldRoot = this.partitionToRoot.get(selfKey);
-      if (oldRoot) {
-        this.partitionToRoot.delete(selfKey);
-        this.rootToPartitions.get(oldRoot)?.delete(selfKey);
-        detachedRoots.add(oldRoot);
-        this.trackedHierarchyOids.set(relation.oid, selfKey);
-      }
     }
 
     return { detachedRoots };
@@ -150,19 +136,10 @@ export class PartitionRegistry {
     }
 
     for (const key of keysToEvict) {
-      const oldRoot = this.partitionToRoot.get(key);
-      if (oldRoot) {
-        this.partitionToRoot.delete(key);
-        this.rootToPartitions.get(oldRoot)?.delete(key);
-        detachedRoots.add(oldRoot);
-      }
+      this.unlinkFromAll(key, detachedRoots);
       const children = this.rootToPartitions.get(key);
       if (children) {
-        for (const childKey of children) {
-          if (this.partitionToRoot.get(childKey) === key) {
-            this.partitionToRoot.delete(childKey);
-          }
-        }
+        for (const childKey of [...children]) this.unlink(childKey, key);
         this.rootToPartitions.delete(key);
         this.rootRelations.delete(key);
         detachedRoots.add(key);
@@ -172,35 +149,40 @@ export class PartitionRegistry {
     return { detachedRoots };
   }
 
-  /**
-   * Stops routing these partitions' changes to `rootKey` (they were detached from it or
-   * dropped). Mappings to another root, and the partitions' own entries, are kept.
-   */
-  removePartitionsFromRoot(rootKey: string, partitionKeys: Iterable<string>): void {
-    const set = this.rootToPartitions.get(rootKey);
-    for (const key of partitionKeys) {
-      set?.delete(key);
-      if (this.partitionToRoot.get(key) === rootKey) {
-        this.partitionToRoot.delete(key);
-      }
+  private link(childKey: string, rootKey: string): void {
+    let roots = this.partitionToRoots.get(childKey);
+    if (!roots) this.partitionToRoots.set(childKey, (roots = new Set()));
+    roots.add(rootKey);
+    let children = this.rootToPartitions.get(rootKey);
+    if (!children) this.rootToPartitions.set(rootKey, (children = new Set()));
+    children.add(childKey);
+  }
+
+  private unlink(childKey: string, rootKey: string): void {
+    this.rootToPartitions.get(rootKey)?.delete(childKey);
+    const roots = this.partitionToRoots.get(childKey);
+    if (roots?.delete(rootKey) && roots.size === 0) this.partitionToRoots.delete(childKey);
+  }
+
+  private unlinkFromAll(childKey: string, detachedRoots: Set<string>): void {
+    for (const rootKey of this.getAncestors(childKey)) {
+      this.unlink(childKey, rootKey);
+      detachedRoots.add(rootKey);
     }
   }
 
-  getRootForPartition(partitionTableKey: string): string | undefined {
-    return this.partitionToRoot.get(partitionTableKey);
+  /** The known partitioned tables above this one, at every level. */
+  getAncestors(partitionTableKey: string): string[] {
+    return [...(this.partitionToRoots.get(partitionTableKey) ?? [])];
   }
 
   getRootRelation(rootTableKey: string): RelationInfo | undefined {
     return this.rootRelations.get(rootTableKey);
   }
 
-  getPartitionsForRoot(rootTableKey: string): ReadonlySet<string> | undefined {
-    return this.rootToPartitions.get(rootTableKey);
-  }
-
   hasAnyPartitions(): boolean {
     return (
-      this.partitionToRoot.size > 0 ||
+      this.partitionToRoots.size > 0 ||
       this.rootToPartitions.size > 0 ||
       this.rootRelations.size > 0 ||
       this.trackedHierarchyOids.size > 0
@@ -208,31 +190,20 @@ export class PartitionRegistry {
   }
 
   /**
-   * Expands a DML change on a child partition into an additional synthetic change
-   * targeting the parent root table (if a root is registered).
+   * Expands a DML change on a child partition into one more change for every known
+   * partitioned table above it.
    */
   expandDmlChange(
     change: Exclude<WalChange, { kind: "truncate" }>
   ): Array<Exclude<WalChange, { kind: "truncate" }>> {
-    const selfKey = `${change.relation.schema}.${change.relation.table}`;
-    const rootKey = this.partitionToRoot.get(selfKey);
-    if (!rootKey) {
-      return [change];
+    const expanded = [change];
+    const roots = this.partitionToRoots.get(`${change.relation.schema}.${change.relation.table}`);
+    for (const rootKey of roots ?? []) {
+      const [schema, table] = splitTableKey(rootKey);
+      const relation = this.rootRelations.get(rootKey) ?? { ...change.relation, schema, table };
+      expanded.push({ ...change, relation });
     }
-
-    const [rootSchema, rootTable] = splitTableKey(rootKey);
-    const rootRel: RelationInfo =
-      this.rootRelations.get(rootKey) ?? {
-        ...change.relation,
-        schema: rootSchema,
-        table: rootTable,
-      };
-
-    const rootChange: Exclude<WalChange, { kind: "truncate" }> = {
-      ...change,
-      relation: rootRel,
-    };
-    return [change, rootChange];
+    return expanded;
   }
 
   // A parent catalog lists all descendants, even when another query also
