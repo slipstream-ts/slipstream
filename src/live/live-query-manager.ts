@@ -1728,7 +1728,11 @@ export class LiveQueryManager {
       // Still on disk: a restart would bring it back, so keep it and its changes going.
       return;
     }
-    this.hardEvictInstance(inst);
+    try {
+      this.hardEvictInstance(inst);
+    } catch {
+      // Unregistered and invalidated already. The commit it happened in must go on.
+    }
   }
 
   /**

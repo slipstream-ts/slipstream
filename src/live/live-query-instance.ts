@@ -886,7 +886,12 @@ export class LiveQueryInstance {
    * while the snapshot is still being taken, and would start over again and again.
    */
   public hasOutgrownHistory(): boolean {
-    return this.historyOutgrown && performance.now() >= this.keepUntil;
+    return (
+      this.historyOutgrown &&
+      performance.now() >= this.keepUntil &&
+      // Rows may have come back since the compaction that set the flag.
+      this.outgrowsRows(this.store.getEntryCount(this.handle))
+    );
   }
 
   /** Rows the store holds for this query, or `null` when the store keeps no count. */

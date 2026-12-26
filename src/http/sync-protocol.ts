@@ -733,6 +733,9 @@ async function refetchBehindPurge(
   if (source.isInvalidated) {
     return await refetchAfterInvalidation(source, sendCacheHeaders);
   }
+  if (source.startOverBehindPurge) {
+    return retryableUnavailablePlan("The history could not be started over; retry shortly", sendCacheHeaders);
+  }
   return mustRefetchPlan(source.handle, sendCacheHeaders);
 }
 
