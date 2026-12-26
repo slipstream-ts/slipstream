@@ -1307,6 +1307,9 @@ export class LiveQueryInstance {
           rehydrateExistingState: false,
           enableSharedRightJoin: this.enableSharedRightJoin,
           pushdowns: this.pushdownByTable,
+          // Shared right tables are filled after this compile: seed the unit once they hold
+          // their snapshot (first private batch or `completeStreamingInit`), see #316.
+          deferUnitSeed: true,
         },
       });
       this.columns = this.circuit.columns;
@@ -1445,6 +1448,8 @@ export class LiveQueryInstance {
       // Shared right join tables are populated directly under `sharedHandle` by `LiveQueryManager`!
       return [];
     }
+    // `LiveQueryManager` streams private tables only after every shared right table is populated.
+    circuit.seedDeferredUnit();
 
     this.ivmStore.runInTransaction(() => {
       const gatedBatch: Array<[RowData, number]> = [];
@@ -1472,6 +1477,8 @@ export class LiveQueryInstance {
   }
 
   private completeStreamingInitGuarded(): void {
+    // Queries whose only base tables are shared right tables never got a private batch.
+    this.circuit?.seedDeferredUnit();
     const maxSnapLsn = this.streamingMaxSnapLsn;
     this.globalLastSeenLsn = maxSnapLsn;
 
@@ -1920,6 +1927,10 @@ export class LiveQueryInstance {
       this.completeStreamingInit();
       return;
     }
+    // As in `completeStreamingInit`: when no private batch arrived (only shared tables, or
+    // empty private tables) the unit row is still unseeded, and reconciling without it would
+    // delete rows such as the one of `count(*)` over no rows.
+    runWithEvalLimits(this.evalLimits, () => this.circuit?.seedDeferredUnit());
 
     const maxSnapLsn =
       this.streamingMaxSnapLsn > meta.snapshotLsn

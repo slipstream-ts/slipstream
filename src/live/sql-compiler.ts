@@ -76,6 +76,9 @@ import {
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
+  FRAMEOPTION_GROUPS,
+  FRAMEOPTION_NONDEFAULT,
+  FRAMEOPTION_ROWS,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
@@ -145,6 +148,14 @@ export interface SqliteCircuitStateBinding {
   readonly enableSharedRightJoin?: boolean;
   /** Optional pushed-down base-table predicates so shared join handles incorporate static `WHERE` gates. */
   readonly pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
+  /**
+   * When `true` and the circuit joins a shared right table, the 1-row unit stream is not seeded at
+   * compile time: `seedDeferredUnit()` seeds it once the shared tables hold their snapshot. Rows that
+   * come from the unit (`VALUES`, `generate_series`, the base term of a recursive CTE, the empty-group
+   * row of a global aggregate) then probe a full shared index, as base-table rows do (#316). The
+   * shared index is filled without deltas, so a unit row seeded before it never meets its matches.
+   */
+  readonly deferUnitSeed?: boolean;
 }
 
 export interface SharedRightTableDescriptor {
@@ -217,6 +228,8 @@ export interface CompiledLiveSqlCircuit {
   ): void;
   /** Returns the current materialized SQL result rows (in `ORDER BY` order if specified, with bag duplicates preserved). */
   getOrderedRows(): RowData[];
+  /** Seeds the unit stream held back by `deferUnitSeed`; does nothing when it is already seeded. */
+  seedDeferredUnit(): void;
   /**
    * The current keyed rows (`ChangeMessage.key -> row`) in result order, for diffing into
    * `ShapeLogStore`, each with its sort key when the circuit has a top-level `ORDER BY`.
@@ -708,6 +721,15 @@ export function compileLiveSqlCircuit(options: {
   };
 
   const compiled = compileSelectStmt(parsed.stmt, env, true);
+  // State saved before #316 holds wrong window values for named windows and RANGE-offset or
+  // GROUPS frames: a different signature makes a restart rebuild those queries from a snapshot.
+  if (usesWindowSemanticsFixedIn316(parsed.stmt)) {
+    planRecorder.tokens.push("W316");
+  }
+
+  // Old shared joins may have probed empty indexes during initial seeding. Record
+  // this on both creation and rehydration, even when the unit seed is skipped.
+  if (sharedRightTables.size > 0) planRecorder.tokens.push("seed316");
 
   // A keyless shape always selects the entire primary row. Predicates and
   // joins need typed values, but its output identity is the exact Postgres
@@ -796,7 +818,7 @@ export function compileLiveSqlCircuit(options: {
   // Seed the 1-row unit stream `["0", []]` once on initial creation!
   // On zero-resnapshot restart rehydration (`rehydrateExistingState: true`), SQLite operators
   // already contain the seeded unit state and base-table B-trees!
-  if (!ivmState?.rehydrateExistingState) {
+  const seedUnit = (): void => {
     if (ivmState) {
       ivmState.store.runInTransaction(() => {
         unitInput.sendData(new MultiSet([[["0", [] as TupleValues], 1]]));
@@ -805,6 +827,14 @@ export function compileLiveSqlCircuit(options: {
     } else {
       unitInput.sendData(new MultiSet([[["0", [] as TupleValues], 1]]));
       graph.run();
+    }
+  };
+  let unitSeedPending = false;
+  if (!ivmState?.rehydrateExistingState) {
+    if (ivmState?.deferUnitSeed && sharedRightTables.size > 0) {
+      unitSeedPending = true;
+    } else {
+      seedUnit();
     }
   }
   lastTickTouched.clear();
@@ -971,6 +1001,24 @@ export function compileLiveSqlCircuit(options: {
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
+
+    seedDeferredUnit() {
+      if (!unitSeedPending) return;
+      unitSeedPending = false;
+      stepWorkUnits = 0;
+      const prevMaterializedOutputRows = totalMaterializedOutputRows;
+      const prevMaterializedStateUnits = totalMaterializedStateUnits;
+      try {
+        seedUnit();
+      } catch (err) {
+        unitSeedPending = true;
+        totalMaterializedOutputRows = prevMaterializedOutputRows;
+        totalMaterializedStateUnits = prevMaterializedStateUnits;
+        throw err;
+      } finally {
+        lastTickTouched.clear();
+      }
+    },
 
     pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
       stepWorkUnits = 0;
@@ -1310,6 +1358,8 @@ function compileSelectFrom(
     ...expandedTargets.map((t) => t.expr),
     ...(stmt.havingClause ? [stmt.havingClause] : []),
     ...(stmt.sortClause ?? []),
+    // Postgres computes aggregates of the WINDOW clause too, even of a window no call uses.
+    ...(stmt.windowClause ?? []),
   ]);
   const hasGroupBy = groupNodes.length > 0;
   const hasAggregates = aggCalls.length > 0;
@@ -1337,7 +1387,7 @@ function compileSelectFrom(
     ...(stmt.sortClause ?? []),
   ]);
   let precomputedWindowMap = new Map<string, number>();
-  if (windowCalls.length > 0) {
+  if (windowCalls.length > 0 || stmt.windowClause?.length) {
     const windowed = compileWindowFunctions(
       current,
       windowCalls,
@@ -1348,7 +1398,7 @@ function compileSelectFrom(
     current = windowed.rel;
     precomputedWindowMap = windowed.winKeyToSlot;
     // Window outputs may have duplicate/per-row values beyond group keys
-    semanticKeyIndices = undefined;
+    if (windowCalls.length) semanticKeyIndices = undefined;
   }
 
   // 8. Attach any remaining `SubLink`s inside `SELECT` target expressions or `ORDER BY`
@@ -3380,6 +3430,11 @@ function combineStreamsWithJoin(
     if (
       env.ivmBinding?.enableSharedRightJoin &&
       env.opSharedRightJoin &&
+      // A query with one base table reads it through the single-table snapshot path, which
+      // leaves a shared table to `LiveQueryManager`'s multi-table phases and so never fills it:
+      // `(VALUES ...) v JOIN t`, `generate_series(...) g JOIN t` and a recursive CTE joined to
+      // `t` matched no row of `t` until another query had filled the same shared index (#316).
+      env.baseTableStreams.size > 1 &&
       env.domain.corrKeys.length === 0 &&
       (ivmJoinType === "inner" || ivmJoinType === "left") &&
       usingResolved.length === 0 &&
@@ -5200,11 +5255,20 @@ function compileWindowFunctions(
   rel: CompiledRelation;
   winKeyToSlot: Map<string, number>;
 } {
-  // Build named `WINDOW w AS (...)` lookup map
+  // Build named `WINDOW w AS (...)` lookup map. A definition may build on an earlier one
+  // (`WINDOW a AS (PARTITION BY x), b AS (a ORDER BY y)`), as in Postgres.
   const namedWindows = new Map<string, WindowDef>();
   for (const wn of windowClauseDefs) {
     if ("WindowDef" in wn && wn.WindowDef?.name) {
-      namedWindows.set(wn.WindowDef.name.toLowerCase(), wn.WindowDef);
+      const key = wn.WindowDef.name;
+      if (namedWindows.has(key)) {
+        throw new LiveSqlValidationError(
+          `window "${wn.WindowDef.name}" is already defined`
+        );
+      }
+      const definition = copyReferencedWindow(wn.WindowDef, namedWindows);
+      checkWindowFrame(definition, inputRel.layout);
+      namedWindows.set(key, definition);
     }
   }
 
@@ -5213,6 +5277,7 @@ function compileWindowFunctions(
 
   for (const { fc, key } of windowCalls) {
     const winDef = resolveWindowDef(fc.over!, namedWindows);
+    const integerRange = checkWindowFrame(winDef, curRel.layout);
     const curWidth = curRel.layout.width;
     const newSlotIdx = curWidth;
 
@@ -5278,7 +5343,8 @@ function compileWindowFunctions(
           fc,
           winDef,
           orderedTuples,
-          winCtx
+          winCtx,
+          integerRange
         );
 
         const counts = new Map<
@@ -5334,26 +5400,181 @@ function compileWindowFunctions(
   return { rel: curRel, winKeyToSlot };
 }
 
+/**
+ * The window a call runs over. `OVER w` (libpg_query sets `name`) is the named window as defined;
+ * `OVER (w ORDER BY ...)` (it sets `refname`) copies `w` under Postgres' rules. Before #316 a bare
+ * `OVER w` was read as an empty `OVER ()`, one partition over every row.
+ */
 function resolveWindowDef(
   winDef: WindowDef,
   namedWindows: ReadonlyMap<string, WindowDef>
 ): WindowDef {
+  if (!winDef.refname && winDef.name) {
+    const named = namedWindows.get(winDef.name);
+    if (!named) {
+      throw new LiveSqlValidationError(`window "${winDef.name}" does not exist`);
+    }
+    return named;
+  }
+  return copyReferencedWindow(winDef, namedWindows);
+}
+
+/** Postgres `transformWindowDefinitions`: what a window may take from the window it names. */
+function copyReferencedWindow(
+  winDef: WindowDef,
+  namedWindows: ReadonlyMap<string, WindowDef>
+): WindowDef {
   if (!winDef.refname) return winDef;
-  const base = namedWindows.get(winDef.refname.toLowerCase());
+  const base = namedWindows.get(winDef.refname);
   if (!base) {
     throw new LiveSqlValidationError(`window "${winDef.refname}" does not exist`);
   }
+  if ((winDef.partitionClause?.length ?? 0) > 0) {
+    throw new LiveSqlValidationError(
+      `cannot override PARTITION BY clause of window "${winDef.refname}"`
+    );
+  }
+  const ownOrder = (winDef.orderClause?.length ?? 0) > 0;
+  if (ownOrder && (base.orderClause?.length ?? 0) > 0) {
+    throw new LiveSqlValidationError(
+      `cannot override ORDER BY clause of window "${winDef.refname}"`
+    );
+  }
+  if (((base.frameOptions ?? 0) & FRAMEOPTION_NONDEFAULT) !== 0) {
+    throw new LiveSqlValidationError(
+      `cannot copy window "${winDef.refname}" because it has a frame clause`
+    );
+  }
   return {
-    ...base,
-    partitionClause: winDef.partitionClause ?? base.partitionClause,
-    orderClause: winDef.orderClause ?? base.orderClause,
-    frameOptions:
-      winDef.frameOptions && (winDef.frameOptions & 1) !== 0
-        ? winDef.frameOptions
-        : base.frameOptions,
-    startOffset: winDef.startOffset ?? base.startOffset,
-    endOffset: winDef.endOffset ?? base.endOffset,
+    ...winDef,
+    refname: undefined,
+    partitionClause: base.partitionClause,
+    orderClause: ownOrder ? winDef.orderClause : base.orderClause,
   };
+}
+
+const NUMBER_TYPE_NAMES = new Set([
+  "int2", "int4", "int8", "smallint", "integer", "int", "bigint",
+  "float4", "float8", "real", "double precision",
+]);
+
+/**
+ * Frame checks Postgres makes when it plans the window, so that a bad frame is a 400 up front
+ * instead of a wrong answer: GROUPS needs ORDER BY, a RANGE offset needs exactly one ORDER BY
+ * column, and offsets cannot read columns. Returns true for integer RANGE arithmetic.
+ */
+function checkWindowFrame(winDef: WindowDef, layout: RowLayout): boolean {
+  const opts = winDef.frameOptions ?? 0;
+  if ((opts & FRAMEOPTION_NONDEFAULT) === 0) return false;
+  const order = winDef.orderClause ?? [];
+  const mode =
+    (opts & FRAMEOPTION_ROWS) !== 0
+      ? "ROWS"
+      : (opts & FRAMEOPTION_GROUPS) !== 0
+        ? "GROUPS"
+        : "RANGE";
+  if (mode === "GROUPS" && order.length === 0) {
+    throw new LiveSqlValidationError("GROUPS mode requires an ORDER BY clause");
+  }
+  if (!winDef.startOffset && !winDef.endOffset) return false;
+  for (const off of [winDef.startOffset, winDef.endOffset]) {
+    if (off && astHasColumnRef(off)) {
+      throw new LiveSqlValidationError(
+        `argument of ${mode} must not contain variables`
+      );
+    }
+  }
+  if (mode !== "RANGE") return false;
+  if (order.length !== 1) {
+    throw new LiveSqlValidationError(
+      "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
+    );
+  }
+  const sortNode = "SortBy" in order[0]! ? order[0]!.SortBy?.node : undefined;
+  const typeName = sortNode
+    ? inferProjectedColumnType({ name: "", expr: sortNode }, layout)
+    : undefined;
+  // Numeric keys have already lost decimal precision by evaluation time. Do not
+  // silently shift frame boundaries (e.g. 0.8 - 0.1), or guess expression types.
+  if (!typeName || !NUMBER_TYPE_NAMES.has(typeName.toLowerCase())) {
+    throw new LiveSqlValidationError(
+      `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${typeName ?? "unknown"} in live queries`
+    );
+  }
+  // An integer column takes integer offsets only: Postgres has no in_range for an integer
+  // column and a numeric offset, and reads a quoted offset as the column's own type.
+  const intType = INTEGER_TYPE_PG_NAMES[typeName.toLowerCase()];
+  if (!intType) return false;
+  for (const off of [winDef.startOffset, winDef.endOffset]) {
+    const c = off && "A_Const" in off ? off.A_Const : undefined;
+    if (!off) continue;
+    if (!c) {
+      const offsetType = inferProjectedColumnType({ name: "", expr: off }, layout);
+      if (offsetType && INTEGER_TYPE_PG_NAMES[offsetType]) continue;
+      throw new LiveSqlValidationError(
+        `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${intType} and offset type ${offsetType ?? "unknown"}`
+      );
+    }
+    // Integers past int32 come as `fval` too.
+    if (c.fval && !/^[+-]?\d+$/.test(c.fval.fval ?? "")) {
+      throw new LiveSqlValidationError(
+        `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${intType} and offset type numeric`
+      );
+    }
+    const text = c.sval?.sval;
+    if (text !== undefined && !/^\s*[+-]?\d+\s*$/.test(text)) {
+      throw new LiveSqlValidationError(
+        `invalid input syntax for type ${intType}: "${text}"`
+      );
+    }
+  }
+  return true;
+}
+
+const INTEGER_TYPE_PG_NAMES: Record<string, string> = {
+  int2: "smallint", smallint: "smallint",
+  int4: "integer", integer: "integer", int: "integer",
+  int8: "bigint", bigint: "bigint",
+};
+
+function usesWindowSemanticsFixedIn316(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some(usesWindowSemanticsFixedIn316);
+  const rec = node as Record<string, unknown>;
+  if ("WindowDef" in rec && rec.WindowDef) {
+    const wd = rec.WindowDef as WindowDef;
+    const opts = wd.frameOptions ?? 0;
+    const rows = (opts & FRAMEOPTION_ROWS) !== 0;
+    // Only a plain non-negative ROWS count retains its earlier meaning.
+    if (
+      wd.name ||
+      wd.refname ||
+      (opts & FRAMEOPTION_GROUPS) !== 0 ||
+      [wd.startOffset, wd.endOffset].some((o) => o && (!rows || !isPlainRowCount(o)))
+    ) {
+      return true;
+    }
+  }
+  if ("FuncCall" in rec && rec.FuncCall) {
+    const over = (rec.FuncCall as FuncCall).over;
+    if (over && usesWindowSemanticsFixedIn316({ WindowDef: over })) return true;
+  }
+  return Object.values(rec).some(usesWindowSemanticsFixedIn316);
+}
+
+function isPlainRowCount(node: Node): boolean {
+  const c = "A_Const" in node ? node.A_Const : undefined;
+  if (!c) return false;
+  if (c.ival) return (c.ival.ival ?? 0) >= 0;
+  return c.fval !== undefined && /^\d+$/.test(c.fval.fval ?? "");
+}
+
+function astHasColumnRef(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some(astHasColumnRef);
+  const rec = node as Record<string, unknown>;
+  if ("ColumnRef" in rec && rec.ColumnRef) return true;
+  return Object.values(rec).some(astHasColumnRef);
 }
 
 // ============================================================================
