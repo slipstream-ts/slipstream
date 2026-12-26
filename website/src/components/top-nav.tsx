@@ -95,7 +95,7 @@ export function TopNav() {
             className="hidden items-center gap-2 border-l border-white/15 px-4 font-mono text-[11px] whitespace-nowrap tracking-[0.08em] text-zinc-300 transition-colors hover:bg-white/[0.06] hover:text-white lg:flex cursor-pointer"
           >
             <span className="inline-block h-1.5 w-1.5 bg-[#c4f86b]" />
-            <span>{copied ? "COPIED CLI CMD" : "$ NPX SLIPSTREAM-TS@ALPHA"}</span>
+            <span>{copied ? "COPIED CLI CMD" : "$ NPX SLIPSTREAM-TS"}</span>
           </button>
 
           <a
