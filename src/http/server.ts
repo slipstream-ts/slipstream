@@ -2605,9 +2605,10 @@ export async function ensureSlotCanResume(
   // Postgres waits for every open transaction before it creates a slot, so queries can see
   // all commits before it. The database may also be another one by now, one that never
   // reaches the transaction ids seen so far: waiting for those would refuse every query.
+  let slotIsNew = false;
   const freshSlot = async () => {
     const lsn = await recreateReplicationSlot(client, opts.slotName);
-    opts.liveQueryManager.forgetReplicatedCommits();
+    slotIsNew = true;
     return lsn;
   };
   const storedLsn = opts.store.getLastAppliedLsn();
@@ -2628,6 +2629,7 @@ export async function ensureSlotCanResume(
     verifier: null,
     reset: () => {
       const dropped = opts.liveQueryManager.resetAllQueries(startLsn);
+      if (slotIsNew) opts.liveQueryManager.forgetReplicatedCommits();
       // The new start can be below the old position (a slot recreated after the
       // database was restored), so the position is set, not only moved forward.
       rewindStoredLsn(opts.store, startLsn);
@@ -2709,6 +2711,7 @@ export async function ensureSlotCanResume(
   // here so its starting point is recorded before any snapshot is persisted.
   if (check.kind === "missing" && !hasShapes && storedLsn === 0n) {
     const start = await freshSlot();
+    opts.liveQueryManager.forgetReplicatedCommits();
     opts.store.setLastAppliedLsn(start);
     rememberIdentity();
     return { startLsn: start, verifier: null, reset: null };

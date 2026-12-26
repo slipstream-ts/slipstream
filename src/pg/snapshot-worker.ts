@@ -321,6 +321,8 @@ interface PendingCall {
   batchError?: Error;
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
+  /** The gate its snapshot was asked to satisfy, see `commit-visibility.ts`. */
+  gate?: CommitVisibilityGate;
   /** Wait limit of the visibility requirement sent with the request, if any. */
   visibilityWaitMs?: number;
 }
@@ -422,7 +424,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
   }
 
   forgetReplicatedCommits(): void {
-    this.fallback.commitVisibility.clear();
+    this.fallback.forgetReplicatedCommits();
   }
 
   async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
@@ -611,7 +613,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           if (msg.type === "meta") {
             pending.meta = msg.meta;
             if (msg.meta.pgSnapshot) {
-              this.fallback.commitVisibility.confirm(msg.meta.pgSnapshot);
+              pending.gate?.confirm(msg.meta.pgSnapshot);
             }
             return;
           }
@@ -683,7 +685,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           if (commitNotVisible) {
             // Before the next queued request reads its wait limit. Only a wait of the
             // full limit starts the shortened waits.
-            this.fallback.commitVisibility.noteTimeout(pending.visibilityWaitMs ?? 0);
+            pending.gate?.noteTimeout(pending.visibilityWaitMs ?? 0);
           }
           this.startQueued();
 
@@ -708,7 +710,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
               msg.result as { pgSnapshot?: PgSnapshot } | null | undefined
             )?.pgSnapshot;
             if (snapshotOfResult) {
-              this.fallback.commitVisibility.confirm(snapshotOfResult);
+              pending.gate?.confirm(snapshotOfResult);
             }
             pending.batchChain
               .then(() => {
@@ -808,10 +810,11 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
       slot.worker.ref();
       // Read as late as possible: commits noted after this point are in the caller's
       // buffer, and the worker takes the snapshot only after it receives the message.
+      call.gate = this.fallback.commitVisibility;
       const visibility =
         req.action === "getRelationInfo" || req.action === "getRelationInfoByOid"
           ? undefined
-          : this.fallback.commitVisibility.requirement(req.action === "queryRows");
+          : call.gate.requirement(req.action === "queryRows");
       call.visibilityWaitMs = visibility?.maxWaitMs;
       slot.inflight.set(req.id, call);
       try {

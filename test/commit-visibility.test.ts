@@ -308,6 +308,23 @@ describe("snapshots wait for replicated commits (live Postgres)", { skip: !pgAva
     }
   });
 
+  it("a snapshot from before replication started over does not confirm later commits", async () => {
+    const provider = new WorkerSnapshotProvider({ databaseUrl: LIVE_PG_URL, poolSize: 1 });
+    try {
+      const { session, xid } = await openWriter(150);
+      const before = provider.commitVisibility;
+      provider.noteReplicatedCommit(xid);
+      provider.forgetReplicatedCommits();
+      assert.equal(provider.commitVisibility.requirement(), undefined);
+      provider.noteReplicatedCommit(xid);
+      before.confirm({ xmin: BigInt(xid) + 10n, xmax: BigInt(xid) + 10n, xipList: [] });
+      assert.deepEqual(provider.commitVisibility.requirement()?.mustSeeXids, [xid]);
+      await session.query("ROLLBACK");
+    } finally {
+      await provider.close();
+    }
+  });
+
   it("a new slot ends the wait for commits the database no longer has", { timeout: 60_000 }, async () => {
     // As after restoring a backup or losing the last commits in a failover: the server has
     // seen a transaction id that this database will not reach for a long time.
@@ -336,16 +353,20 @@ describe("snapshots wait for replicated commits (live Postgres)", { skip: !pgAva
         changes: [],
       });
       assert.equal(await read("id > 1"), 503);
-      await admin.query(
-        `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '${slotName}' AND active_pid IS NOT NULL`
-      );
-      for (;;) {
-        const dropped = await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).then(() => true, () => false);
-        if (dropped) break;
-        await new Promise((r) => setTimeout(r, 5));
+      const drop = async () => {
         await admin.query(
           `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '${slotName}' AND active_pid IS NOT NULL`
         );
+        await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`);
+      };
+      // The server reconnects at once and can hold the slot again before it is dropped.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await drop();
+          break;
+        } catch (err) {
+          if (attempt === 200 || !/is active/.test(String(err))) throw err;
+        }
       }
       let status = 0;
       for (const until = Date.now() + 20_000; status !== 200 && Date.now() < until; ) {

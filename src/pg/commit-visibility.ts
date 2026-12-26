@@ -174,12 +174,6 @@ export class CommitVisibilityGate {
     };
   }
 
-  /** Forgets every xid. Only right when queries are known to see all commits so far. */
-  clear(): void {
-    this.unconfirmed.clear();
-    this.floorXid = undefined;
-  }
-
   /** Forgets every xid `snapshot` shows as finished. A finished transaction stays finished. */
   confirm(snapshot: PgSnapshot): void {
     if (this.unconfirmed.size === 0 && this.floorXid === undefined) return;

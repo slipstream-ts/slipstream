@@ -1529,11 +1529,12 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   /** How long a snapshot waits for another session's lock on the table before it gives up. */
   private readonly snapshotLockTimeoutMs: number = 10_000;
   private closed = false;
+  private readonly commitVisibilityWaitMs: number | undefined;
   /**
    * Replicated commits no snapshot has shown as finished yet. Every snapshot this
    * provider takes waits until it shows them all (see `beginVisibleTableSnapshot`).
    */
-  readonly commitVisibility: CommitVisibilityGate;
+  commitVisibility: CommitVisibilityGate;
 
   constructor(
     databaseUrl: string,
@@ -1544,8 +1545,13 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     this.databaseUrl = databaseUrl;
     this.streamFactory = streamFactory;
     this.maxConnections = Math.max(1, maxConnections);
-    this.commitVisibility = new CommitVisibilityGate(options.commitVisibilityWaitMs);
-    this.commitVisibility.probe = async () => {
+    this.commitVisibilityWaitMs = options.commitVisibilityWaitMs;
+    this.commitVisibility = this.newCommitVisibilityGate();
+  }
+
+  private newCommitVisibilityGate(): CommitVisibilityGate {
+    const gate = new CommitVisibilityGate(this.commitVisibilityWaitMs);
+    gate.probe = async () => {
       if (this.closed) return undefined;
       return this.withClient(async (client) => {
         const res = await client.query("SELECT pg_current_snapshot()::text AS snapshot");
@@ -1553,6 +1559,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         return text ? parsePgSnapshot(text) : undefined;
       });
     };
+    return gate;
   }
 
   /** Tells the provider that replication delivered the commit of `xid`. */
@@ -1560,8 +1567,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     this.commitVisibility.noteCommit(xid);
   }
 
+  /** A new gate: snapshots taken before this must not confirm commits that come after. */
   forgetReplicatedCommits(): void {
-    this.commitVisibility.clear();
+    this.commitVisibility = this.newCommitVisibilityGate();
   }
 
   private createPool(forcePlain: boolean): pg.Pool {
@@ -2000,7 +2008,8 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     table: string,
     visibility?: SnapshotVisibilityRequirement
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
-    let required = visibility ?? this.commitVisibility.requirement();
+    const gate = this.commitVisibility;
+    let required = visibility ?? gate.requirement();
     // The limit counts from the first snapshot that misses a commit, so time spent
     // waiting for the table lock is not taken for a standby that stays away.
     let waitingSince: number | undefined;
@@ -2009,14 +2018,14 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       const context = await this.beginTableSnapshot(client, schema, table);
       const { pgSnapshot } = context;
       if (!pgSnapshot) return context;
-      this.commitVisibility.confirm(pgSnapshot);
+      gate.confirm(pgSnapshot);
       required = required && unmetVisibility(required, pgSnapshot);
       if (!required) return context;
 
       waitingSince ??= Date.now();
       const remainingMs = required.maxWaitMs - (Date.now() - waitingSince);
       if (remainingMs <= 0) {
-        this.commitVisibility.noteTimeout(required.maxWaitMs);
+        gate.noteTimeout(required.maxWaitMs);
         throw new CommitNotVisibleError();
       }
       // End the transaction before waiting, so the wait holds no snapshot and no lock.
