@@ -21,9 +21,9 @@ import { after, before, describe, it } from "node:test";
 import {
   LiveQueryStream,
   PostgresWireClient,
-  startElectricServer,
+  startServer,
   type RowData,
-  type RunningElectricServer,
+  type RunningSlipstreamServer,
 } from "../src/index.ts";
 import { PublicationManager } from "../src/pg/publication-manager.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -51,7 +51,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
   const pubName = `ets_lqp_pub_${tag}`;
   const t = (name: string) => `"${schema}".${name}`;
   let admin: PostgresWireClient;
-  let electric: RunningElectricServer;
+  let electric: RunningSlipstreamServer;
   const streams: LiveQueryStream[] = [];
 
   before(async () => {
@@ -74,7 +74,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
       CREATE TABLE ${t("cased_b")} (id text PRIMARY KEY, note text);
       INSERT INTO ${t("cased_b")} VALUES ('lower', 'n1'), ('other', 'n2'), ('UPPER-1', 'not a match');
     `);
-    electric = await startElectricServer({
+    electric = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
@@ -302,14 +302,19 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
   });
 });
 
-describe("live queries on a partitioned table when the operator manages the publication", { skip: !pgAvailable }, () => {
+for (const reason of ["the operator manages the publication", "the server's role may not change the publication"]) {
+describe(`live queries on a partitioned table when ${reason}`, { skip: !pgAvailable }, () => {
+  const manualPublishing = reason.startsWith("the operator");
+  const role = `ets_lqm_role_${Math.floor(Math.random() * 1e9).toString(36)}`;
+  const serverUrl = new URL(LIVE_PG_URL);
+  if (!manualPublishing) serverUrl.username = role;
   const tag = `${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`;
   const schema = `ets_lqm_${tag}`;
   const slotName = `ets_lqm_slot_${tag}`;
   const pubName = `ets_lqm_pub_${tag}`;
   const t = (name: string) => `"${schema}".${name}`;
   let admin: PostgresWireClient;
-  let electric: RunningElectricServer;
+  let electric: RunningSlipstreamServer;
   let manual: PublicationManager;
 
   before(async () => {
@@ -328,15 +333,19 @@ describe("live queries on a partitioned table when the operator manages the publ
       INSERT INTO ${t("events")} VALUES (1, 'eu', 'a'), (2, 'us', 'b');
       CREATE PUBLICATION "${pubName}" FOR TABLE ${t("events")};
     `);
+    if (!manualPublishing) {
+      await admin.query(`CREATE ROLE "${role}" LOGIN REPLICATION PASSWORD '${decodeURIComponent(serverUrl.password)}'`);
+      await admin.query(`GRANT USAGE ON SCHEMA "${schema}" TO "${role}"; GRANT SELECT ON ALL TABLES IN SCHEMA "${schema}" TO "${role}"`);
+    }
     manual = new PublicationManager({
-      databaseUrl: LIVE_PG_URL,
+      databaseUrl: serverUrl.href,
       publicationName: pubName,
-      manualTablePublishing: true,
+      manualTablePublishing: manualPublishing,
     });
-    electric = await startElectricServer({
+    electric = await startServer({
       port: 0,
       hostname: "127.0.0.1",
-      databaseUrl: LIVE_PG_URL,
+      databaseUrl: serverUrl.href,
       slotName,
       publicationName: pubName,
       publicationManager: manual,
@@ -352,6 +361,7 @@ describe("live queries on a partitioned table when the operator manages the publ
       await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
       await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
       await admin.query(`DROP PUBLICATION IF EXISTS "${pubName}"`).catch(() => {});
+      await admin.query(`DROP ROLE IF EXISTS "${role}"`).catch(() => {});
       await admin.close().catch(() => {});
     }
   });
@@ -368,6 +378,9 @@ describe("live queries on a partitioned table when the operator manages the publ
           setTimeout(() => reject(new Error("the live query was not served")), 10000)
         ),
       ]);
+      const first = await fetch(`${electric.url}/v1/query?${new URLSearchParams({ sql, offset: "-1" })}`);
+      const handle = first.headers.get("electric-handle");
+      await first.body?.cancel();
       await admin.query(`INSERT INTO ${t("events_us")} VALUES (3, 'us', 'c')`);
       await admin.query(`DELETE FROM ${t("events")} WHERE id = 1`);
       const res = await admin.query(sql);
@@ -377,8 +390,17 @@ describe("live queries on a partitioned table when the operator manages the publ
         await new Promise((r) => setTimeout(r, 25));
       }
       assert.equal(sorted(stream.rows), want);
+      // A query on a partition itself is refused, and must not end the one on its parent.
+      const direct = new URLSearchParams({ sql: `SELECT id FROM ${t("events_eu")}`, offset: "-1" });
+      const refused = await fetch(`${electric.url}/v1/query?${direct}`);
+      assert.equal(refused.status, 400, await refused.text());
+      const parent = new URLSearchParams({ sql, offset: "-1" });
+      const served = await fetch(`${electric.url}/v1/query?${parent}`);
+      assert.equal(served.status, 200);
+      assert.equal(served.headers.get("electric-handle"), handle);
     } finally {
       stream.close();
     }
   });
 });
+}

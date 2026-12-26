@@ -1495,9 +1495,7 @@ export class LiveQueryManager {
           // Older releases published only the parent, which also covers its
           // partitions. Let restoreShapes validate and add those children by
           // OID, but never resume across a gap in a directly queried table.
-          if (!pub) {
-            return inst.baseTables.some((t) => t.schema === rel.schema && t.table === rel.table);
-          }
+          if (!pub) return !rel.viaParent;
           return rel.oid > 0 && pub.oid > 0 && pub.oid !== rel.oid;
         });
         if (missingOrRecreated) {
@@ -2548,39 +2546,32 @@ export class LiveQueryManager {
   }
 
   /**
-   * What to register on `PublicationManager` for these tables: each table and every
-   * partition below it. Registering the partitions gives them `REPLICA IDENTITY FULL`, also
-   * one attached after the parent was first published: a row deleted or updated in a
+   * What to register on `PublicationManager` for these tables: each table and, for live SQL,
+   * every partition below it. Registering the partitions gives them `REPLICA IDENTITY FULL`,
+   * also one attached after the parent was first published: a row deleted or updated in a
    * partition must arrive whole for the parent's live queries to take the old row out (#118).
-   *
-   * Not when the operator manages the publication: there a partition is published through
-   * its parent and is not listed in the publication itself, so registering it would refuse
-   * the live query as "missing from the publication". Its replica identity is then the
-   * operator's to set, like every other table's.
    */
   private publicationRelsFor(rels: Iterable<RelationInfo>, liveSql: boolean): PublishedRelation[] {
+    const out = new Map<string, PublishedRelation>();
+    const tables = [...rels];
+    for (const { oid, schema, table } of tables) out.set(`${schema}.${table}`, { oid, schema, table });
     // Shapes follow the parent and can adopt an empty child without explicitly
     // publishing it. Their restart must require only the same parent.
-    const withPartitions = liveSql && !this.publicationManager?.publishesTablesManually;
-    const out: PublishedRelation[] = [];
-    const seen = new Set<string>();
-    const add = (r: PublishedRelation) => {
-      const k = `${r.schema}.${r.table}`;
-      if (seen.has(k)) return;
-      seen.add(k);
-      out.push(r);
-    };
-    for (const rel of rels) {
-      add({ oid: rel.oid, schema: rel.schema, table: rel.table });
-      if (!withPartitions || rel.relkind !== "p") continue;
-      for (const child of rel.children ?? []) {
-        if (child.oid === undefined) continue;
-        add({ oid: child.oid, schema: child.schema, table: child.table });
+    if (!liveSql) return [...out.values()];
+    for (const rel of tables) {
+      if (rel.relkind !== "p") continue;
+      for (const { oid, schema, table } of rel.children ?? []) {
+        const key = `${schema}.${table}`;
+        if (oid !== undefined && !out.has(key)) out.set(key, { oid, schema, table, viaParent: true });
       }
     }
-    return out;
+    return [...out.values()];
   }
 
+  /**
+   * Invalidates live queries referencing tables removed from the publication
+   * (invoked by `PublicationManager` via `onRemoveShapesForRelations`).
+   */
   public invalidateQueriesForRelations(
     relations: Iterable<{ oid?: number; schema: string; table: string }>
   ): void {
@@ -3704,18 +3695,13 @@ export class LiveQueryManager {
             if (!publishedPreSnapshot) {
               const rels = this.publicationRelsFor([...metas.values()].map((m) => m.relation), !shapeConfig);
               await this.publicationManager.addShape(handle, rels);
-            } else if (!shapeConfig && !this.publicationManager.publishesTablesManually) {
-              // DDL can land while addShape waits, before the WAL buffer exists.
-              let registered: Set<number> | undefined;
-              for (const { relation } of metas.values()) {
-                if (!relation.children?.length) continue;
-                registered ??= new Set(publishedPreSnapshot.map((r) => r.oid));
-                for (const child of relation.children) {
-                  if (child.oid !== undefined && !registered.has(child.oid)) {
-                    throw new SnapshotWalBufferOverflowError("Partitions changed while publishing the query");
-                  }
-                }
-              }
+              return;
+            }
+            // DDL can land while addShape waits, before the WAL buffer exists.
+            const registered = new Set(publishedPreSnapshot.map((r) => r.oid));
+            const now = this.publicationRelsFor([...metas.values()].map((m) => m.relation), !shapeConfig);
+            if (now.some((r) => r.viaParent && !registered.has(r.oid))) {
+              throw new SnapshotWalBufferOverflowError("Partitions changed while publishing the query");
             }
           }
         );
