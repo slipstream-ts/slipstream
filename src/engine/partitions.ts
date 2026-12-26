@@ -235,27 +235,27 @@ export class PartitionRegistry {
     return [change, rootChange];
   }
 
-  /**
-   * Expands truncated table keys bidirectionally:
-   * - If a child partition is truncated -> adds its root table
-   * - If a root table is truncated -> adds all its child partitions
-   */
-  expandTruncatedTables(truncatedKeys: Iterable<string>): Set<string> {
-    const out = new Set<string>();
-    for (const key of truncatedKeys) {
-      out.add(key);
-      const root = this.partitionToRoot.get(key);
-      if (root) {
-        out.add(root);
-      }
-      const children = this.rootToPartitions.get(key);
-      if (children) {
-        for (const child of children) {
-          out.add(child);
+  // A parent catalog lists all descendants, even when another query also
+  // tracks an intermediate parent. Only fully emptied tables get a truncate.
+  // Callers that need to distinguish partial truncation receive those parents
+  // separately. Otherwise keep the public API's union of affected tables.
+  expandTruncatedTables(truncatedKeys: Iterable<string>, partial?: Set<string>): Set<string> {
+    const keys = new Set(truncatedKeys);
+    const full = new Set(keys);
+    for (const key of keys) {
+      for (const child of this.rootToPartitions.get(key) ?? []) full.add(child);
+    }
+    for (const [parent, children] of this.rootToPartitions) {
+      if (full.has(parent)) continue;
+      const [small, large] = children.size < keys.size ? [children, keys] : [keys, children];
+      for (const key of small) {
+        if (large.has(key)) {
+          (partial ?? full).add(parent);
+          break;
         }
       }
     }
-    return out;
+    return full;
   }
 }
 
