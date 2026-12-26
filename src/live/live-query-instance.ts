@@ -427,6 +427,9 @@ const EMPTY_TABLE_DELTAS: ReadonlyMap<string, Array<[RowData, number]>> =
 
 export const SORT_KEY_SUFFIX = ":sort-keys-v1";
 
+/** A query serves at least this many times as long as its snapshot took before it is started over. */
+const SERVE_PER_SNAPSHOT_TIME = 20;
+
 export class LiveQueryInstance {
   private positions?: Map<string, number>;
 
@@ -449,6 +452,9 @@ export class LiveQueryInstance {
   private nextAutoCompactAt = 0;
   /** Set by an automatic compaction that could not bring the history back to the rows (#155). */
   private historyOutgrown = false;
+  private readonly createdAt = performance.now();
+  /** Before this, starting over would cost Postgres more than the history costs clients. */
+  private keepUntil = 0;
   public readonly shapeConfig?: ShapeWireConfig;
 
   private readonly store: ShapeLogStore;
@@ -868,15 +874,19 @@ export class LiveQueryInstance {
   }
 
   /**
-   * True once an automatic compaction has left more history beyond the rows than the
-   * rows themselves (and than `autoCompactThreshold`). Compaction folds the changes of
+   * True once an automatic compaction has left more history beyond three entries per
+   * row than there are rows (and than `autoCompactThreshold`). Compaction folds the changes of
    * a row that is still there, but a row that left stays in the log as a delete for
    * good, so a small table that many rows pass through grows without bound (#155). The
    * manager starts such a query over under a new handle: followers get `409
    * must-refetch` and read the rows again, which is by then less than the history.
+   *
+   * Not before the query has served for a while compared to how long its snapshot took:
+   * a busy query that reads a large table (a count, say) could outgrow its few rows
+   * while the snapshot is still being taken, and would start over again and again.
    */
   public hasOutgrownHistory(): boolean {
-    return this.historyOutgrown;
+    return this.historyOutgrown && performance.now() >= this.keepUntil;
   }
 
   /** Rows the store holds for this query, or `null` when the store keeps no count. */
@@ -888,8 +898,9 @@ export class LiveQueryInstance {
     const rows = this.storedRowCount();
     // Without a row count there is nothing to compare with: keep the handle.
     if (rows === null) return false;
+    // Compaction can leave a row that is still there a delete, an insert and an update.
     return (
-      remainingEntries - this.autoCompactKeepTail - rows >
+      remainingEntries - this.autoCompactKeepTail - 3 * rows >
       Math.max(this.autoCompactThreshold, rows)
     );
   }
@@ -1754,6 +1765,8 @@ export class LiveQueryInstance {
 
     this.persistQueryMetaToIvmStore(maxSnapLsn);
     this.refreshAutoCompactBaseline(true);
+    const now = performance.now();
+    this.keepUntil = now + (now - this.createdAt) * SERVE_PER_SNAPSHOT_TIME;
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.initialized = true;
@@ -3495,7 +3508,7 @@ export class LiveQueryInstance {
       this.autoCompactThreshold > 0 &&
       this.store.getEntryCount(this.handle) >= this.nextAutoCompactAt
     ) {
-      const stats = this.compact({ keepTailCount: this.autoCompactKeepTail });
+      const stats = this.compact();
       this.historyOutgrown = this.outgrowsRows(stats.remainingEntries);
     }
 

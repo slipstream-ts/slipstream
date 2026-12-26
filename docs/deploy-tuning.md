@@ -164,14 +164,14 @@ ways.
 
 - **It is compacted.** Once a history has gained `SLIPSTREAM_AUTO_COMPACT_THRESHOLD` entries
   (default `5000`) and has grown by half or more since the last time, the entries of each row
-  are folded into one. The newest entries (1,000 by default) are kept as written, so clients
+  are folded into at most a delete, an insert and one update. The newest entries (1,000 by default) are kept as written, so clients
   keep their handle and their place.
 - **It is started over.** Compaction keeps the `delete` of every row that has left, because a
   client that still holds the row needs it. On a table whose rows come and go (a job queue,
   sessions, anything a retention job cleans), those deletes are soon most of the history. The
   same goes for a live query whose rows have no key of their own (a join, for example), where
   an update is recorded as a delete and an insert. Once a compacted history holds more entries
-  beyond its rows than the larger of `SLIPSTREAM_AUTO_COMPACT_THRESHOLD` and the number of rows
+  beyond three per row than the larger of `SLIPSTREAM_AUTO_COMPACT_THRESHOLD` and the number of rows
   (not counting the newest entries kept as written), the server drops it. Clients that follow
   it get `409 must-refetch` and read a fresh snapshot under a new handle, which the official
   clients do on their own. A shape or live query nobody asks for again is simply gone.

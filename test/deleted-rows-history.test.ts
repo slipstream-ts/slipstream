@@ -86,6 +86,8 @@ const LIVE_JOIN: Target = {
 interface QueueConfig {
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  /** How long Postgres takes to answer a snapshot. */
+  snapshotMs?: number;
   store?: ShapeLogStore;
   /** The server that ran before this one, on the same storage: its tables are taken over. */
   after?: Queue;
@@ -129,6 +131,7 @@ class Queue {
         getRelationInfo: async (_schema, table) => world.db[table as Table]?.rel ?? null,
         queryTableSnapshot: async (def) => {
           const entry = world.db[def.table as Table];
+          if (config.snapshotMs) await new Promise((r) => setTimeout(r, config.snapshotMs));
           return { relation: entry.rel, lsn: world.lsn, rows: [...entry.rows.values()].map((r) => ({ ...r })) };
         },
       },
@@ -144,7 +147,7 @@ class Queue {
     await this.server.stop();
   }
 
-  private async commit(changes: WalChange[]): Promise<void> {
+  async commit(changes: WalChange[]): Promise<void> {
     this.lsn += 10n;
     const tx = { xid: Number(this.lsn), lsn: this.lsn, commitTimestampUs: this.lsn * 1000n, changes };
     // Shapes and live queries run on one engine: this reaches both.
@@ -303,11 +306,11 @@ class Queue {
 const THRESHOLD = 60;
 const KEEP_TAIL = 10;
 /**
- * The most a client that arrives new may read: a compacted log may hold `rows` and
+ * The most a client that arrives new may read: a compacted log may hold three entries per row and
  * max(threshold, rows) more entries plus the newest ones kept as written, and the next
  * compaction comes when the log has doubled.
  */
-const mostMessages = (rows: number): number => 2 * (rows + Math.max(THRESHOLD, rows) + KEEP_TAIL) + 2;
+const mostMessages = (rows: number): number => 2 * (3 * rows + Math.max(THRESHOLD, rows) + KEEP_TAIL) + 2;
 
 describe("rows that come and go do not stay in a history for good (issue 155)", () => {
   for (const [name, target] of Object.entries({ "a shape on the table": ALL_JOBS, "a shape with a filter": PASSING_JOBS, "a live query on the table": LIVE_JOBS })) {
@@ -357,6 +360,8 @@ describe("rows that come and go do not stay in a history for good (issue 155)", 
       for (let round = 1; round <= 80; round++) {
         await world.bump();
         await world.converges(follower, LIVE_JOIN, `round ${round}`);
+        // It is not started over before it has served for a while.
+        await new Promise((r) => setTimeout(r, 5));
         longest = Math.max(longest, (await world.download(LIVE_JOIN)).messages);
       }
       assert.ok(longest <= mostMessages(STAYING), `a new client read ${longest} messages, more than ${mostMessages(STAYING)}`);
@@ -383,6 +388,78 @@ describe("rows that come and go do not stay in a history for good (issue 155)", 
         assert.ok(last.messages <= mostMessages(STAYING), `${t.route}: ${last.messages} messages`);
         assert.equal(followers[i]!.refetches(), 0);
       }
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("deleting, adding back and updating every row never starts a table larger than the threshold over", async () => {
+    // The most compaction keeps of a row that is still there: a delete, an insert and an update.
+    const world = await Queue.start({ autoCompactThreshold: THRESHOLD, autoCompactKeepTail: KEEP_TAIL });
+    try {
+      const rows = THRESHOLD * 4;
+      for (let i = STAYING + 1; i <= rows; i++) {
+        world.db.jobs.rows.set(String(i), { id: String(i), kind: "staying", owner: "1", n: "0" });
+      }
+      const follower = world.follow(ALL_JOBS);
+      await world.converges(follower, ALL_JOBS, "first sync");
+      const first = await world.download(ALL_JOBS);
+      for (let round = 1; round <= 5; round++) {
+        const all = [...world.db.jobs.rows.values()].map((row) => ({ ...row }));
+        // A few at a time: in one transaction they would be updates, and all at once the
+        // table would be empty in between.
+        for (let i = 0; i < all.length; i += 20) {
+          const some = all.slice(i, i + 20);
+          await world.commit(some.map((oldRow) => ({ kind: "delete", relation: jobsRel, oldRow, keyRow: null })));
+          await world.commit(some.map((newRow) => ({ kind: "insert", relation: jobsRel, newRow })));
+        }
+        await world.bump();
+      }
+      await world.converges(follower, ALL_JOBS, "after the changes");
+      const last = await world.download(ALL_JOBS);
+      assert.equal(last.handle, first.handle, "the shape was started over");
+      assert.ok(last.messages <= mostMessages(rows), `${last.messages} messages`);
+      assert.equal(follower.refetches(), 0);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("a query with a slow snapshot is not started over until it has served for a while", async () => {
+    const world = await Queue.start({ autoCompactThreshold: THRESHOLD, autoCompactKeepTail: KEEP_TAIL, snapshotMs: 100 });
+    try {
+      const first = await world.download(ALL_JOBS);
+      const start = performance.now();
+      for (let round = 1; round <= 40; round++) await world.comeAndGo(10);
+      assert.ok(performance.now() - start < 1500, "too slow to tell");
+      assert.equal((await world.download(ALL_JOBS)).handle, first.handle, "started over right after its snapshot");
+      await new Promise((r) => setTimeout(r, 2500));
+      await world.comeAndGo(1);
+      assert.notEqual((await world.download(ALL_JOBS)).handle, first.handle, "never started over");
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("a query whose stored log cannot be deleted is kept and keeps its changes", async () => {
+    const world = await Queue.start({ autoCompactThreshold: THRESHOLD, autoCompactKeepTail: KEEP_TAIL });
+    try {
+      const store = world.server.store;
+      const deleteShape = store.deleteShape;
+      const follower = world.follow(ALL_JOBS);
+      await world.converges(follower, ALL_JOBS, "first sync");
+      const first = await world.download(ALL_JOBS);
+      store.deleteShape = () => {
+        throw new Error("disk full");
+      };
+      for (let round = 1; round <= 60; round++) await world.comeAndGo(10);
+      await world.bump();
+      await world.converges(follower, ALL_JOBS, "while the disk is full");
+      assert.equal((await world.download(ALL_JOBS)).handle, first.handle);
+      store.deleteShape = deleteShape;
+      await world.bump();
+      await world.converges(follower, ALL_JOBS, "after");
+      assert.notEqual((await world.download(ALL_JOBS)).handle, first.handle, "never started over");
     } finally {
       await world.stop();
     }
@@ -739,11 +816,11 @@ describe("rows that come and go, against Postgres", { skip: !pgOk }, () => {
     );
     for (const f of followers) {
       // The shapes keep their newest 500 entries as written, the live queries 60. On
-      // top of that a compacted log may hold the rows and LIMIT more, and the next
+      // top of that a compacted log may hold three entries per row and LIMIT more, and the next
       // compaction comes when it has doubled. Before, the two shapes and the join
       // ended at more than 3,600 messages and the live query at more than 1,800.
       const tail = targets[f.name]!.route === "/v1/shape" ? 500 : 60;
-      const most = 2 * (ROWS + LIMIT + tail) + 140;
+      const most = 2 * (3 * ROWS + LIMIT + tail) + 140;
       assert.ok(longest[f.name]! <= most, `${f.name}: a new client read ${longest[f.name]} messages, more than ${most}`);
       assert.ok(f.refetches >= 1, `${f.name} was never started over`);
       // Each round sends a follower at most 140 entries.

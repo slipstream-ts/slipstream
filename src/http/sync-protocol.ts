@@ -707,6 +707,7 @@ async function refetchAfterInvalidation(
     const fresh = await source.recreateOnInvalidation?.();
     if (fresh) replacement = fresh;
   } catch (err) {
+    if (isTransientDatabaseError(err)) return transientDatabaseErrorPlan(sendCacheHeaders);
     if (
       err instanceof Error &&
       (err as { statusCode?: number }).statusCode === 503
@@ -951,10 +952,8 @@ export function serveLiveSsePlan(opts: {
     // acknowledging a frame. Never fetch another chunk while a write stalls.
     const flushPending = async (final: boolean): Promise<boolean> => {
       while (!connection.aborted) {
-        if (source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
-          // The request this stream's client sends next must not find its old handle (#157).
-          source.startOverBehindPurge?.(cursorOffset);
-        }
+        // The request this stream's client sends next must not find its old handle (#157).
+        source.startOverBehindPurge?.(cursorOffset);
         if (source.isInvalidated || source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
           await mustRefetch();
           return false;
@@ -1001,9 +1000,7 @@ export function serveLiveSsePlan(opts: {
           if (held) await held;
           if (connection.aborted) return;
         }
-        if (source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
-          source.startOverBehindPurge?.(cursorOffset);
-        }
+        source.startOverBehindPurge?.(cursorOffset);
         if (result === "invalidated" || source.isInvalidated ||
             source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
           void source.recreateOnInvalidation?.().catch(() => {});

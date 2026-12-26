@@ -214,6 +214,11 @@ export const REFERENCE_GROUP: DocGroup = {
               "Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot.",
             ],
             [
+              "`SLIPSTREAM_AUTO_COMPACT_THRESHOLD`",
+              "`5000`",
+              "Log entries at which the history of a shape or live query is compacted (`0` = never). A history that is still too long for its rows after compaction, because deleted rows stay in it, is started over: clients get `409` with a new handle and read the rows again.",
+            ],
+            [
               "`SLIPSTREAM_LIVE_EXPIRE_MS`",
               "off",
               "Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap.",
