@@ -182,6 +182,8 @@ export interface LiveQueryHttpHandlerOptions {
 
 /** Maximum positional parameters accepted on `/v1/query` (prevents sparse-array OOM DoS). */
 const MAX_LIVE_QUERY_PARAMS = 10_000;
+/** Statements longer than this wait for their turn before they are scanned and parsed. */
+const LONG_STATEMENT_LENGTH = 4 * 1024;
 const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 /**
  * Identity of every caller that presents the shared `SLIPSTREAM_SECRET`. Its prefix is one an auth
@@ -1029,6 +1031,10 @@ export function createLiveQueryCoreHandler(
         sendCacheHeaders
       );
     }
+
+    // Scanning and parsing a long statement can take over 100 ms, before any limit on
+    // its evaluation applies, so a burst of them takes turns from here on (#368).
+    if (sql.length > LONG_STATEMENT_LENGTH) await liveQueryManager.nextEvaluationTurn();
 
     const queryName =
       (typeof postBody?.name === "string" ? postBody.name : undefined) ??
