@@ -545,10 +545,15 @@ export function HeroSyncStage() {
             <p className="mt-6 max-w-[440px] text-[16px] leading-[1.6] text-zinc-400 sm:text-[17px]">
               Stream live PostgreSQL tables to your React app—with built-in
               auth, row-level security, and optimistic updates. TypeScript &amp;
-              Node 24 re-implementation of{" "}
-              <span className="whitespace-nowrap text-zinc-200">
+              Node 24, inspired by{" "}
+              <a
+                href="https://electric.ax"
+                target="_blank"
+                rel="noreferrer"
+                className="whitespace-nowrap text-zinc-200 underline decoration-white/30 underline-offset-4 transition-colors hover:text-white hover:decoration-white"
+              >
                 ElectricSQL v1
-              </span>
+              </a>
               .
             </p>
 
