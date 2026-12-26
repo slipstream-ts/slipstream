@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { AUTHOR } from "@/lib/author";
 import { DitherCanvas } from "./dither-canvas";
 
 export function DeployMatrix() {
@@ -27,6 +28,17 @@ export function DeployMatrix() {
           <p className="mt-3 max-w-[440px] text-[15px] leading-[1.55] text-white/85">
             TypeScript Postgres-to-client sync engine for
             Node.js 24+ and Bun.
+          </p>
+          <p className="mt-6 text-[15px]">
+            Built by{" "}
+            <a
+              href={AUTHOR.url}
+              target="_blank"
+              rel="noreferrer"
+              className="font-medium underline underline-offset-4 hover:no-underline"
+            >
+              {AUTHOR.name}
+            </a>
           </p>
         </div>
 

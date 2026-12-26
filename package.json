@@ -79,6 +79,7 @@
     "typescript": "^5.8.0"
   },
   "license": "Apache-2.0",
+  "author": "Alec Watts (https://github.com/alec-watts)",
   "dependencies": {
     "@tanstack/db-ivm": "^1.0.0-rc.1.5",
     "libpg-query": "^18.3.0",
