@@ -27,6 +27,7 @@ import type {
   RelationInfo,
 } from "../types.ts";
 import { evaluateConstant, withWhereAst, type CompiledWhereFilter } from "./evaluator.ts";
+import { PgNumeric } from "./numeric.ts";
 import type { WhereAst } from "./parser.ts";
 import { canonicalizeUuid, isCanonicalPgText } from "./pgtypes.ts";
 import {
@@ -88,6 +89,12 @@ function sqlNameOf(type: SqlType, enumType: PgEnumType | undefined): string | nu
     default:
       return type; // date, timestamptz, uuid, text, numeric, bool, ... are their own names
   }
+}
+
+/** `value` with every numeric the evaluator computed (`1.5 + 1`, `1e999`) as the text Postgres prints. */
+function numericsAsText(value: unknown): unknown {
+  if (value instanceof PgNumeric) return value.toString();
+  return Array.isArray(value) ? value.map(numericsAsText) : value;
 }
 
 function toTarget(info: NodeInfo): TargetType | null {
@@ -168,7 +175,7 @@ function foldConstants(
       return node;
     }
     if (value === null || value === undefined) return node; // NULL stays NULL
-    const text = serializeParamForPg(value);
+    const text = serializeParamForPg(numericsAsText(value));
     if (text === null) return node;
     const base: PgCanonicalizeRequest = { value: text, type, isArray, ...(from ? { from } : {}) };
     const req: FoldRequest = {
