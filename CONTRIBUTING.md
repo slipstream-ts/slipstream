@@ -53,10 +53,12 @@ The checkout goes to `/tmp/electric-upstream` (set `UPSTREAM_REPO_DIR` to change
 
 ## Releases
 
-Publishing a GitHub release publishes the same version to npm, through [`publish.yml`](.github/workflows/publish.yml):
+Merging a new `version` in `package.json` to `main` publishes it to npm and creates the matching GitHub release, through [`publish.yml`](.github/workflows/publish.yml). To change the version in `package.json` and `package-lock.json`, run this on a branch:
 
-1. Merge a pull request that changes `version` in `package.json` and `package-lock.json`.
-2. [Create a release](https://github.com/slipstream-ts/slipstream/releases/new) on `main` with the tag `v` plus that version, such as `v0.2.0`, and write the release notes.
-3. The workflow checks the tag, runs CI and publishes. npm's `latest` tag moves to the new version. If a job fails for a temporary reason, re-run it from the Actions tab.
+```bash
+npm version minor --no-git-tag-version
+```
 
-npm needs a one-time setup by a package owner, **right before the first release that uses the workflow**: npm drops it if nothing is published through it within 2 days. In the package's settings on npmjs.com, add a trusted publisher for GitHub Actions with the organization `slipstream-ts`, the repository `slipstream` and the workflow filename `publish.yml`, and allow direct publishing with `npm publish`.
+npm never lets a version be published twice, so a bad release needs another version. If the workflow fails for a temporary reason, re-run it from the Actions tab.
+
+npm needs a one-time setup by a package owner, **shortly before the first release that uses the workflow**: npm drops it if nothing is published through it within 2 days. In the package's settings on npmjs.com, add a trusted publisher for GitHub Actions with the organization `slipstream-ts`, the repository `slipstream` and the workflow filename `publish.yml`, and allow direct publishing with `npm publish`.

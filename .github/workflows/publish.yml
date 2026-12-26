@@ -1,45 +1,19 @@
 name: Publish to npm
 
-# Publishing a GitHub release, such as v0.2.0, publishes that version to npm.
-# npm trusts this repository and this file name, so there is no npm token.
+# Merging a new `version` in package.json publishes it to npm and creates the GitHub
+# release. npm trusts this repository and this file name, so there is no npm token.
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+    paths: [package.json]
 
-permissions:
-  contents: read
+concurrency: publish
 
 jobs:
-  version:
-    name: Check the release tag
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Tag must match package.json and be on main
-        run: |
-          version="v$(jq -r .version package.json)"
-          if [ "$GITHUB_REF_NAME" != "$version" ]; then
-            echo "::error::Release tag $GITHUB_REF_NAME does not match package.json ($version)."
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "::error::$GITHUB_REF_NAME is not on main."
-            exit 1
-          fi
-
-  test:
-    needs: version
-    uses: ./.github/workflows/ci.yml
-
   publish:
-    needs: test
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write # Creates the tag and release.
       id-token: write # Proves to npm that this workflow is running.
     steps:
       - uses: actions/checkout@v6
@@ -52,7 +26,21 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
 
-      - run: npm ci
+      # Each step skips what is already done, so a failed run can be re-run.
+      - name: Publish the version if npm does not have it
+        run: |
+          package="$(jq -r '.name + "@" + .version' package.json)"
+          if [ -n "$(npm view "$package" version 2>/dev/null)" ]; then
+            echo "$package is already on npm."
+            exit 0
+          fi
+          npm ci
+          npm publish
 
-      # `prepack` builds the package. `publishConfig` moves the `latest` tag.
-      - run: npm publish
+      - name: Create the GitHub release if it does not exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(jq -r .version package.json)"
+          gh release view "$tag" >/dev/null 2>&1 ||
+            gh release create "$tag" --target "$GITHUB_SHA" --generate-notes
