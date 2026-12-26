@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { PostgresMark } from "./postgres-mark";
 import { SlipstreamMark } from "./slipstream-mark";
 
 interface TodoItem {
@@ -312,32 +313,7 @@ export function HeroSyncStage() {
       {renderServerArrow("postgres")}
       {renderServerPart(
         "postgres",
-        <svg
-          viewBox="0 0 12 12"
-          className="h-5 w-5"
-          shapeRendering="crispEdges"
-          aria-hidden="true"
-        >
-          {/* Pixel database cylinder */}
-          <rect x="3" y="1" width="6" height="1" fill="#5ea0ff" />
-          <rect x="2" y="2" width="1" height="1" fill="#5ea0ff" />
-          <rect x="3" y="2" width="6" height="1" fill="#1e3a5f" />
-          <rect x="9" y="2" width="1" height="1" fill="#5ea0ff" />
-          <rect x="2" y="3" width="8" height="1" fill="#5ea0ff" />
-          <rect x="2" y="4" width="1" height="1" fill="#5ea0ff" />
-          <rect x="3" y="4" width="6" height="1" fill="#0f233d" />
-          <rect x="9" y="4" width="1" height="1" fill="#5ea0ff" />
-          <rect x="2" y="5" width="8" height="1" fill="#5ea0ff" />
-          <rect x="2" y="6" width="1" height="1" fill="#5ea0ff" />
-          <rect x="3" y="6" width="6" height="1" fill="#0f233d" />
-          <rect x="9" y="6" width="1" height="1" fill="#5ea0ff" />
-          <rect x="2" y="7" width="8" height="1" fill="#5ea0ff" />
-          <rect x="2" y="8" width="1" height="1" fill="#5ea0ff" />
-          <rect x="3" y="8" width="6" height="1" fill="#0f233d" />
-          <rect x="9" y="8" width="1" height="1" fill="#5ea0ff" />
-          <rect x="2" y="9" width="8" height="1" fill="#5ea0ff" />
-          <rect x="3" y="10" width="6" height="1" fill="#5ea0ff" />
-        </svg>,
+        <PostgresMark className="h-5 w-5" />,
         "Postgres"
       )}
       {renderServerArrow("slipstream")}
