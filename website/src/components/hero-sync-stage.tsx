@@ -11,7 +11,7 @@ interface TodoItem {
 }
 
 type ClientId = "a" | "b";
-type SyncPhase = "idle" | "to_server" | "to_peer";
+type SyncPhase = "idle" | "backend" | "postgres" | "slipstream" | "to_peer";
 
 const INITIAL_TODOS: TodoItem[] = [
   { id: "1", title: "Buy coffee beans", done: true },
@@ -121,24 +121,28 @@ export function HeroSyncStage() {
       setSource((prev) => apply(prev, "local"));
       setWriter(source);
       setTraffic(nextTraffic);
-      setPhase("to_server");
+      setPhase("backend");
 
-      // 2. The update streams down to the other client.
-      schedule(() => showPhase("to_peer"), 1300);
+      // 2. The change passes through Postgres to Slipstream.
+      schedule(() => showPhase("postgres"), 900);
+      schedule(() => showPhase("slipstream"), 1300);
+
+      // 3. The update streams down to the other client.
+      schedule(() => showPhase("to_peer"), 1700);
       schedule(() => {
         setPeer((prev) => apply(prev, "remote"));
         setSource((prev) =>
           prev.map((t) => (t.flash ? { ...t, flash: undefined } : t))
         );
-      }, 1700);
+      }, 2100);
 
-      // 3. Settle.
+      // 4. Settle.
       schedule(() => {
         setPeer((prev) =>
           prev.map((t) => (t.flash ? { ...t, flash: undefined } : t))
         );
         showPhase("idle");
-      }, 3200);
+      }, 3500);
     },
     []
   );
@@ -233,30 +237,59 @@ export function HeroSyncStage() {
     };
   }, [runAutoInteraction]);
 
-  const renderServerPart = (icon: React.ReactNode, label: string) => (
+  const renderServerPart = (
+    step: SyncPhase,
+    icon: React.ReactNode,
+    label: string
+  ) => (
     <div className="flex items-center gap-2.5">
-      <div className="flex h-7 w-7 shrink-0 items-center justify-center border border-white/20 bg-[#040507]">
+      <div
+        className={`flex h-7 w-7 shrink-0 items-center justify-center border transition-colors duration-200 ${
+          phase === step
+            ? "border-[#5ea0ff] bg-[#1f69eb]/30"
+            : "border-white/20 bg-[#040507]"
+        }`}
+      >
         {icon}
       </div>
-      <span className="text-xs font-medium whitespace-nowrap text-white">
+      <span
+        className={`text-xs font-medium whitespace-nowrap transition-colors duration-200 ${
+          phase === step ? "text-[#7fb2ff]" : "text-white"
+        }`}
+      >
         {label}
       </span>
     </div>
   );
 
-  const renderServerArrow = () => (
-    <span className="text-xs text-zinc-500" aria-hidden="true">
-      →
-    </span>
+  /** Lights up as the change arrives at the step it points to. */
+  const renderServerArrow = (step: SyncPhase) => (
+    <svg
+      viewBox="0 0 40 10"
+      className="h-2.5 w-10 shrink-0"
+      aria-hidden="true"
+    >
+      <line
+        x1="0"
+        y1="5"
+        x2="32"
+        y2="5"
+        stroke={phase === step ? "#5ea0ff" : "rgba(255,255,255,0.22)"}
+        strokeWidth={phase === step ? 2 : 1.2}
+        strokeDasharray="4 4"
+        className={phase === step ? "animate-dash-flow" : undefined}
+      />
+      <polygon
+        points="39,5 32,1 32,9"
+        fill={phase === step ? "#5ea0ff" : "rgba(255,255,255,0.38)"}
+      />
+    </svg>
   );
 
   const renderServerRow = () => (
-    <div
-      className={`flex h-16 items-center justify-between border bg-[#080c12]/95 px-4 transition-colors duration-200 md:px-8 ${
-        phase === "to_server" ? "border-[#5ea0ff]" : "border-white/25"
-      }`}
-    >
+    <div className="flex h-16 items-center justify-between border border-white/25 bg-[#080c12]/95 px-4 md:px-8">
       {renderServerPart(
+        "backend",
         <svg
           viewBox="0 0 12 12"
           className="h-5 w-5"
@@ -276,8 +309,9 @@ export function HeroSyncStage() {
         </svg>,
         "Your Backend"
       )}
-      {renderServerArrow()}
+      {renderServerArrow("postgres")}
       {renderServerPart(
+        "postgres",
         <svg
           viewBox="0 0 12 12"
           className="h-5 w-5"
@@ -306,14 +340,18 @@ export function HeroSyncStage() {
         </svg>,
         "Postgres"
       )}
-      {renderServerArrow()}
-      {renderServerPart(<SlipstreamMark className="h-6 w-6" />, "Slipstream")}
+      {renderServerArrow("slipstream")}
+      {renderServerPart(
+        "slipstream",
+        <SlipstreamMark className="h-6 w-6" />,
+        "Slipstream"
+      )}
     </div>
   );
 
   /** One line per client: requests travel up it, updates travel down it. */
   const renderWire = (id: ClientId) => {
-    const sending = phase === "to_server" && writer === id;
+    const sending = phase === "backend" && writer === id;
     const receiving = phase === "to_peer" && writer !== id;
     const active = sending || receiving;
 
@@ -361,7 +399,7 @@ export function HeroSyncStage() {
     setDraft: (v: string) => void
   ) => {
     const isWriting =
-      (clicking?.client === id) || (phase === "to_server" && writer === id);
+      (clicking?.client === id) || (phase === "backend" && writer === id);
     const isReceiving = phase === "to_peer" && writer !== id;
 
     return (
