@@ -5,7 +5,7 @@
  * transactions, we repeatedly (a) reset every proxied TCP connection, (b) refuse new
  * connections for a while (Postgres "down"), and (c) terminate the walsender from the Postgres
  * side. Afterwards every live shape follower must converge to exactly what Postgres holds, with
- * no duplicate deliveries, no orphan updates/deletes and no must-refetch.
+ * no duplicate deliveries, no orphan updates and no must-refetch.
  */
 
 import assert from "node:assert/strict";
@@ -136,7 +136,7 @@ describe("fault: Postgres connection drops during replication", { skip: !pgOk },
     for (const [i, f] of followers.entries()) {
       console.log(`[fault/replication] follower ${i} ${JSON.stringify(f.stats)}`);
       assert.equal(f.stats.duplicateInserts, 0, `follower ${i} saw duplicate inserts`);
-      assert.equal(f.stats.orphanChanges, 0, `follower ${i} saw updates/deletes for unknown rows`);
+      assert.equal(f.stats.orphanChanges, 0, `follower ${i} saw updates for unknown rows`);
       assert.equal(f.stats.mustRefetch, 0, `follower ${i} was told to refetch`);
     }
     assert.ok(writer.committedTx > 20, "writer made progress");

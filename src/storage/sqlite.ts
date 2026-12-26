@@ -102,6 +102,13 @@ export function findNextCheckpoint(
   return lo < checkpoints.length ? checkpoints[lo]! : null;
 }
 
+/** The head entries of one row that a compaction without a purge keeps. */
+interface KeptRowEntries {
+  delete?: number;
+  insert?: number;
+  update?: { seq: number; message: ChangeMessage; json: string };
+}
+
 // An insert or delete replaces all previous values. Updates preserve the
 // insert operation when the client has never seen this key.
 function foldChange(
@@ -1487,7 +1494,16 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   /**
-   * Folds every head entry (all but the newest `keepTailCount`) into one entry per row key.
+   * Compacts every head entry (all but the newest `keepTailCount`).
+   *
+   * A client can resume from any offset in the head, so per row key this keeps the last
+   * delete, the last insert after it, and one update merged from those after that insert,
+   * each at its own offset. Folding the updates into the insert would move the insert past
+   * clients that already read it, and they would get it twice. A client can still get a
+   * delete for a row it never had, which clients ignore.
+   *
+   * `purgeTombstones` makes every offset in the head refetch, so it folds each row into a
+   * single insert and drops deletes.
    *
    * Memory stays proportional to the rows that changed since the last compaction, not
    * to the size of the shape: SQL picks the keys whose entries can change, one
@@ -1543,11 +1559,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     // Fold as the cursor advances. Keep one value per unfinished key, even
     // when a single row has thousands of versions. Do not mutate the log
-    // until the cursor closes. The survivor retains the last row's exact seq.
+    // until the cursor closes. Survivors retain their exact seq.
     const candidateSeqs: number[] = [];
-    const compacted = new Map<number, { operation: StoredEntryOperation; json: string }>();
+    // Surviving seqs, with their new content or null when it is unchanged.
+    const compacted = new Map<number, { operation: StoredEntryOperation; json: string } | null>();
     if (pendingCounts.size > 0) {
       const open = new Map<string, ChangeMessage>();
+      const openKept = new Map<string, KeptRowEntries>();
       // For sparse changes let SQLite skip unrelated JSON before it crosses
       // into JS. Bound the key list and keep dense folds on the plain scan.
       const sparse = pendingCounts.size * 8 < compactCount && keyChars <= 64 * 1024;
@@ -1564,6 +1582,34 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         if (remaining === undefined) continue;
         const seq = Number(r.seq);
         candidateSeqs.push(seq);
+        if (!purgeTombstones) {
+          let kept = openKept.get(r.row_key);
+          if (!kept) openKept.set(r.row_key, (kept = {}));
+          if (r.operation === "update") {
+            const message = foldChange(kept.update?.message, "update", JSON.parse(r.message_json));
+            kept.update = { seq, message, json: r.message_json };
+          } else {
+            kept.update = undefined;
+            kept.insert = undefined;
+            kept[r.operation] = seq;
+          }
+          if (remaining > 1) {
+            pendingCounts.set(r.row_key, remaining - 1);
+            continue;
+          }
+          openKept.delete(r.row_key);
+          pendingCounts.delete(r.row_key);
+          if (kept.delete !== undefined) compacted.set(kept.delete, null);
+          if (kept.insert !== undefined) compacted.set(kept.insert, null);
+          if (kept.update) {
+            const json = JSON.stringify(kept.update.message);
+            compacted.set(
+              kept.update.seq,
+              json === kept.update.json ? null : { operation: "update", json }
+            );
+          }
+          continue;
+        }
         const message = foldChange(open.get(r.row_key), r.operation, JSON.parse(r.message_json));
         if (remaining > 1) {
           open.set(r.row_key, message);
@@ -1573,7 +1619,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         open.delete(r.row_key);
         pendingCounts.delete(r.row_key);
         const operation = message.headers.operation;
-        if (purgeTombstones && operation === "delete") continue;
+        if (operation === "delete") continue;
         compacted.set(seq, { operation, json: JSON.stringify(message) });
       }
     }
@@ -1595,7 +1641,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         for (const seq of candidateSeqs) {
           const entry = compacted.get(seq);
           if (entry) this.stmts.updateLogBySeq.run(entry.operation, entry.json, seq);
-          else this.stmts.deleteLogBySeq.run(seq);
+          else if (entry === undefined) this.stmts.deleteLogBySeq.run(seq);
         }
         this.stmts.deleteChunksByHandle.run(handle);
 
