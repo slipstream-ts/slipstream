@@ -1,6 +1,6 @@
 {
   "name": "slipstream-ts",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0",
   "description": "Slipstream — real-time Postgres sync for TypeScript, with an ElectricSQL v1 compatible server, browser client and React hooks.",
   "type": "module",
   "main": "./dist/client/index.js",
@@ -82,6 +82,10 @@
     "@types/pg": "^8.23.1"
   },
   "homepage": "https://slipstream-ts.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/slipstream-ts/slipstream.git"
+  },
   "files": [
     "dist"
   ],

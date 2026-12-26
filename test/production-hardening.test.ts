@@ -18,7 +18,7 @@ import { describe, it } from "node:test";
 import tls from "node:tls";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import type { ShapeHandleView } from "../src/live/shape-adapter.ts";
-import { createElectricHttpHandler } from "../src/http/handler.ts";
+import { createSlipstreamHttpHandler } from "../src/http/handler.ts";
 import { WorkerSnapshotProvider } from "../src/pg/snapshot-worker.ts";
 import {
   parsePostgresUrl,
@@ -314,7 +314,7 @@ describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () =
     const memAfterCompact = readAllRaw(memShape);
     const sqlAfterCompact = readAllRaw(sqlShape);
     assert.deepEqual(sqlAfterCompact, memAfterCompact);
-    const updatedItem1 = memAfterCompact.find(
+    const updatedItem1 = memAfterCompact.findLast(
       (m) => m.key === `"public"."hardening_items"/"1"`
     );
     assert.equal(updatedItem1?.value?.title, "Updated Title After WAL");
@@ -329,7 +329,7 @@ describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () =
         },
       },
     });
-    const handler = createElectricHttpHandler({ shapeManager: manager });
+    const handler = createSlipstreamHttpHandler({ shapeManager: manager });
     const resp = await handler(
       new Request("http://localhost:3000/v1/shape?table=hardening_items&offset=-1")
     );
@@ -413,7 +413,7 @@ describe("3. Per-Shape Fault Isolation in ShapeManager", () => {
     assert.equal(siblingDelta.entries.length, 1);
     assert.equal(siblingDelta.entries[0]!.value.title, "new-row");
 
-    const handler = createElectricHttpHandler({ shapeManager: manager });
+    const handler = createSlipstreamHttpHandler({ shapeManager: manager });
     const res409 = await handler(
       new Request(
         `http://localhost:3000/v1/shape?table=hardening_items&where=${encodeURIComponent("id = 1")}&offset=0_0&handle=${brokenShape.handle}`

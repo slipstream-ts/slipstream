@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { defineAuth } from "../src/http/auth.ts";
+import { defineConfig } from "../src/http/auth.ts";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
 
@@ -59,10 +59,10 @@ function describeHeaders(res: Response): string {
 const bearer = { authorization: `Bearer ${SECRET}` };
 
 describe("Cache-Control for secret-authorised shape responses (#73)", () => {
-  describe("ELECTRIC_SECRET only", () => {
-    let server: RunningElectricServer;
+  describe("SLIPSTREAM_SECRET only", () => {
+    let server: RunningSlipstreamServer;
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         secret: SECRET,
         snapshotProvider,
@@ -149,10 +149,10 @@ describe("Cache-Control for secret-authorised shape responses (#73)", () => {
     });
   });
 
-  describe("ELECTRIC_SECRET with an auth hook that asks for public caching", () => {
-    let server: RunningElectricServer;
+  describe("SLIPSTREAM_SECRET with an auth hook that asks for public caching", () => {
+    let server: RunningSlipstreamServer;
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         secret: SECRET,
         snapshotProvider,
@@ -202,14 +202,14 @@ describe("Cache-Control for secret-authorised shape responses (#73)", () => {
     });
   });
 
-  describe("ELECTRIC_SECRET with a policy that marks the table public", () => {
-    let server: RunningElectricServer;
+  describe("SLIPSTREAM_SECRET with a policy that marks the table public", () => {
+    let server: RunningSlipstreamServer;
     before(async () => {
-      server = await startElectricServer({
+      server = await startServer({
         port: 0,
         secret: SECRET,
         snapshotProvider,
-        auth: defineAuth({
+        auth: defineConfig({
           async authenticate() {
             return null;
           },
@@ -236,5 +236,47 @@ describe("Cache-Control for secret-authorised shape responses (#73)", () => {
       await res.arrayBuffer();
       assert.match(res.headers.get("cache-control") ?? "", /^public\b/);
     });
+  });
+});
+
+describe("Cache-Control with an authorizeRequest hook", () => {
+  const authorizeRequest = (req: Request) =>
+    req.headers.get("authorization") ? null : new Response("no", { status: 401 });
+
+  async function shapeResponses(sendCacheHeaders?: boolean): Promise<Response[]> {
+    const server = await startServer({
+      listenHttp: false,
+      port: 0,
+      snapshotProvider,
+      authorizeRequest,
+      sendCacheHeaders,
+    });
+    const get = (query: string, headers: Record<string, string> = bearer) =>
+      server.handler(new Request(`http://localhost/v1/shape?table=items&${query}`, { headers }));
+    try {
+      assert.equal((await get("offset=-1", {})).status, 401);
+      const initial = await get("offset=-1");
+      assert.equal(initial.status, 200);
+      const handle = initial.headers.get("electric-handle")!;
+      const next = await get(`handle=${handle}&offset=${initial.headers.get("electric-offset")}`);
+      assert.equal(next.status, 200);
+      const stale = await get("handle=not-a-handle&offset=0_0");
+      assert.equal(stale.status, 409);
+      return [initial, next, stale];
+    } finally {
+      await server.stop();
+    }
+  }
+
+  it("answers private by default", async () => {
+    for (const res of await shapeResponses()) {
+      assert.equal(sharedCacheMayReplay(res), false, `${res.status}: ${describeHeaders(res)}`);
+      assert.match(res.headers.get("cache-control") ?? "", /\bprivate\b|\bno-store\b/);
+    }
+  });
+
+  it("keeps public headers when sendCacheHeaders is set", async () => {
+    const [initial] = await shapeResponses(true);
+    assert.match(initial!.headers.get("cache-control") ?? "", /^public, max-age=604800/);
   });
 });

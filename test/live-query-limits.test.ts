@@ -12,12 +12,12 @@ import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
 import {
   CHUNK_LAST_OFFSET_HEADER,
-  defineAuth,
+  defineConfig,
   SHAPE_HANDLE_HEADER,
-  startElectricServer,
+  startServer,
   type RelationInfo,
   type RowData,
-  type RunningElectricServer,
+  type RunningSlipstreamServer,
   type SnapshotProvider,
 } from "../src/index.ts";
 
@@ -51,13 +51,13 @@ const snapshotProvider: SnapshotProvider = {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function queryUrl(server: RunningElectricServer, sql: string, extra = ""): string {
+function queryUrl(server: RunningSlipstreamServer, sql: string, extra = ""): string {
   return `${server.url}/v1/query?sql=${encodeURIComponent(sql)}${extra}`;
 }
 
 /** Creates a live query and returns its handle and offset after the initial snapshot. */
 async function subscribe(
-  server: RunningElectricServer,
+  server: RunningSlipstreamServer,
   sql: string,
   headers: Record<string, string> = {}
 ): Promise<{ handle: string; offset: string }> {
@@ -75,7 +75,7 @@ async function subscribe(
  * between them (the moment a query used to count as idle). Records every status it sees.
  */
 function follow(
-  server: RunningElectricServer,
+  server: RunningSlipstreamServer,
   sql: string,
   start: { handle: string; offset: string },
   pauseMs: number,
@@ -115,7 +115,7 @@ function follow(
 describe("live query limits (#90)", () => {
   it("never deletes a followed query to make room; refuses the newcomer with 503 instead", async () => {
     const warn = mock.method(console, "warn", () => {});
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -160,7 +160,7 @@ describe("live query limits (#90)", () => {
       );
       assert.equal(retryAfter, "1");
       assert.match(message, /all 3 live queries are in use/);
-      assert.match(message, /ELECTRIC_LIVE_MAX_QUERIES/);
+      assert.match(message, /SLIPSTREAM_LIVE_MAX_QUERIES/);
       assert.equal(snapshotCount, snapshotsBefore, "a refused newcomer costs Postgres nothing");
       for (const f of followers) {
         assert.ok(f.run.statuses.length >= 5, `${f.sql} long-polled ${f.run.statuses.length} times`);
@@ -173,7 +173,7 @@ describe("live query limits (#90)", () => {
         .map((c) => String(c.arguments[0]))
         .filter((line) => line.includes("live query limit reached"));
       assert.equal(refusals.length, 1, refusals.join("\n"));
-      assert.equal(JSON.parse(refusals[0] ?? "{}").limit, "ELECTRIC_LIVE_MAX_QUERIES");
+      assert.equal(JSON.parse(refusals[0] ?? "{}").limit, "SLIPSTREAM_LIVE_MAX_QUERIES");
 
       // The first client stops following. Once the grace window has passed its query is the one
       // that makes room, and the client gets 409 must-refetch when it comes back.
@@ -216,7 +216,7 @@ describe("live query limits (#90)", () => {
   });
 
   it("with queryInUseGraceMs 0, only a parked request protects a query (the old rule)", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -242,7 +242,7 @@ describe("live query limits (#90)", () => {
   });
 
   it("a shared secret is one identity, so only the total limit applies to it", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -267,14 +267,13 @@ describe("live query limits (#90)", () => {
   });
 
   it("still limits each identity an auth hook names, and a shared secret alongside the hook is not capped per identity", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
       secret: "s3cret",
-      maxPersistedQueriesPerPrincipal: 2,
-      maxPersistedQueries: 10,
-      auth: defineAuth({
+      auth: defineConfig({
+        limits: { queriesPerIdentity: 2, maxQueries: 10 },
         shape: () => false,
         query: ({ request, hasValidSecret }) => {
           if (hasValidSecret) return true;
@@ -293,7 +292,7 @@ describe("live query limits (#90)", () => {
       assert.equal(third.status, 503);
       assert.match(
         ((await third.json()) as { message: string }).message,
-        /this caller already has 2 live queries in use.*ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY/
+        /this caller already has 2 live queries in use.*SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY/
       );
 
       // An auth hook whose user is literally named "__secret__" is still its own identity.
@@ -316,26 +315,26 @@ describe("live query limits (#90)", () => {
     }
   });
 
-  it("reads the limits from ELECTRIC_LIVE_MAX_QUERIES, _PER_IDENTITY and ELECTRIC_LIVE_QUERY_GRACE_MS", async () => {
+  it("reads the limits from SLIPSTREAM_LIVE_MAX_QUERIES, _PER_IDENTITY and SLIPSTREAM_LIVE_QUERY_GRACE_MS", async () => {
     const saved = {
-      total: process.env.ELECTRIC_LIVE_MAX_QUERIES,
-      perIdentity: process.env.ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY,
-      grace: process.env.ELECTRIC_LIVE_QUERY_GRACE_MS,
+      total: process.env.SLIPSTREAM_LIVE_MAX_QUERIES,
+      perIdentity: process.env.SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY,
+      grace: process.env.SLIPSTREAM_LIVE_QUERY_GRACE_MS,
     };
     const restore = () => {
       for (const [name, value] of [
-        ["ELECTRIC_LIVE_MAX_QUERIES", saved.total],
-        ["ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY", saved.perIdentity],
-        ["ELECTRIC_LIVE_QUERY_GRACE_MS", saved.grace],
+        ["SLIPSTREAM_LIVE_MAX_QUERIES", saved.total],
+        ["SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY", saved.perIdentity],
+        ["SLIPSTREAM_LIVE_QUERY_GRACE_MS", saved.grace],
       ] as const) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
       }
     };
     try {
-      process.env.ELECTRIC_LIVE_MAX_QUERIES = "2";
-      process.env.ELECTRIC_LIVE_QUERY_GRACE_MS = "60000";
-      const server = await startElectricServer({
+      process.env.SLIPSTREAM_LIVE_MAX_QUERIES = "2";
+      process.env.SLIPSTREAM_LIVE_QUERY_GRACE_MS = "60000";
+      const server = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         snapshotProvider,
@@ -351,7 +350,7 @@ describe("live query limits (#90)", () => {
       }
 
       // A value passed in code wins over the environment.
-      const configured = await startElectricServer({
+      const configured = await startServer({
         port: 0,
         hostname: "127.0.0.1",
         snapshotProvider,
@@ -366,14 +365,14 @@ describe("live query limits (#90)", () => {
       }
 
       for (const [name, bad] of [
-        ["ELECTRIC_LIVE_MAX_QUERIES", "lots"],
-        ["ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY", "-1"],
-        ["ELECTRIC_LIVE_QUERY_GRACE_MS", "1.5"],
+        ["SLIPSTREAM_LIVE_MAX_QUERIES", "lots"],
+        ["SLIPSTREAM_LIVE_MAX_QUERIES_PER_IDENTITY", "-1"],
+        ["SLIPSTREAM_LIVE_QUERY_GRACE_MS", "1.5"],
       ] as const) {
         restore();
         process.env[name] = bad;
         await assert.rejects(
-          startElectricServer({ port: 0, hostname: "127.0.0.1", snapshotProvider }),
+          startServer({ port: 0, hostname: "127.0.0.1", snapshotProvider }),
           new RegExp(name)
         );
       }
@@ -384,7 +383,7 @@ describe("live query limits (#90)", () => {
 });
 
 describe("automatic query admission", () => {
-  const start = () => startElectricServer({ port: 0, hostname: "127.0.0.1", snapshotProvider });
+  const start = () => startServer({ port: 0, hostname: "127.0.0.1", snapshotProvider });
   const sql = "SELECT id FROM users";
 
   for (const resource of ["memory", "disk"]) {
@@ -474,7 +473,7 @@ describe("automatic query admission", () => {
 
   it("shortens grace only until the first request after a restart", async () => {
     const dir = mkdtempSync(join(tmpdir(), "query-reconnect-"));
-    const open = () => startElectricServer({
+    const open = () => startServer({
       port: 0, hostname: "127.0.0.1", snapshotProvider, sqlitePath: join(dir, "queries.sqlite"),
     });
     let server = await open();

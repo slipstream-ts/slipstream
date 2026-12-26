@@ -7,8 +7,8 @@ import { TelemetrySection } from "./components/TelemetrySection.tsx";
 import { TopBar } from "./components/TopBar.tsx";
 import type { DashboardStats, PostgresHealth } from "./types.ts";
 
-const SECRET_KEY = "electric_ts_dashboard_secret";
-const THEME_KEY = "electric_ts_dashboard_theme";
+const SECRET_KEY = "slipstream_dashboard_secret";
+const THEME_KEY = "slipstream_dashboard_theme";
 
 function getApiBase(): string {
   return `${window.location.pathname.replace(/\/+$/, "")}/api`;

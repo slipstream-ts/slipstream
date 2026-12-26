@@ -11,8 +11,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/http/server.ts";
 import { computeElectricShapeRowKey } from "../src/live/shape-adapter.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
@@ -105,10 +105,10 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
   const pubName = `pub318_${tag}`;
   let admin: PostgresWireClient;
   let dir: string;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
   const base = () => server.url.replace(/\/$/, "");
   const start = () =>
-    startElectricServer({
+    startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

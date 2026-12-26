@@ -139,6 +139,12 @@ export interface RelationColumn {
   enumLabels?: string[];
   /** Effective collation of a collatable (text-like) column, from the catalog. */
   collation?: PgCollationInfo;
+  /**
+   * The column's number in the table (`pg_attribute.attnum`), never reused: a column dropped
+   * and added back gets a new one. Absent when unknown: metadata stored before the field
+   * existed, or read from a replication `Relation` message, which does not carry it.
+   */
+  attnum?: number;
 }
 
 /**

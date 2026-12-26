@@ -19,6 +19,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -26,13 +27,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import {
   Shape,
   ShapeStream,
   parseRetryAfterMs,
 } from "../src/client/shape-stream.ts";
 import { EXPOSED_ELECTRIC_HEADERS } from "../src/http/headers.ts";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import type { RelationInfo, RowData } from "../src/types.ts";
 import { ShapeFollower } from "./fault/harness.ts";
@@ -196,7 +198,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
 
   it("keeps SSE initial electric-offset header at parsedReq.offset so early stream drops never skip unread changes", async () => {
     const rows: RowData[] = [{ id: "1", title: "seed", done: "f" }];
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot() {
@@ -278,11 +280,11 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "ets-slot-gate-"));
     const sqliteA = path.join(dir, "a.sqlite");
     const sqliteB = path.join(dir, "b.sqlite");
-    let serverA: RunningElectricServer | undefined;
-    let serverB: RunningElectricServer | undefined;
+    let serverA: RunningSlipstreamServer | undefined;
+    let serverB: RunningSlipstreamServer | undefined;
 
     try {
-      serverA = await startElectricServer({
+      serverA = await startServer({
         listenHttp: false,
         databaseUrl: pg.connectionUrl,
         pgStreamFactory: () => pg.connectInMemoryStream(),
@@ -296,7 +298,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
 
       // Start serverB while serverA still holds `shared_slot` (`55006 slot is active`),
       // with a short `initialConnectTimeoutMs` so we can probe serverB before takeover.
-      serverB = await startElectricServer({
+      serverB = await startServer({
         listenHttp: false,
         databaseUrl: pg.connectionUrl,
         pgStreamFactory: () => pg.connectInMemoryStream(),
@@ -413,7 +415,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
       },
     });
 
-    const s1 = await startElectricServer({
+    const s1 = await startServer({
       port: 0,
       sqlitePath,
       snapshotProvider: makeProvider(),
@@ -454,7 +456,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
 
       // Restart `s2` on the same SQLite file: `todos` (snapshotted at LSN 200) must NOT regress
       // `global_last_seen_lsn` below 900!
-      const s2 = await startElectricServer({
+      const s2 = await startServer({
         port: 0,
         sqlitePath,
         snapshotProvider: makeProvider(),
@@ -501,7 +503,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
       ],
     };
 
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot(def) {
@@ -625,7 +627,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     });
 
     const startInstance = () =>
-      startElectricServer({
+      startServer({
         port,
         hostname: "127.0.0.1",
         databaseUrl: pg.connectionUrl,
@@ -637,7 +639,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
         sseHeartbeatIntervalMs: 10_000,
       });
 
-    let activeServer: RunningElectricServer | undefined = await startInstance();
+    let activeServer: RunningSlipstreamServer | undefined = await startInstance();
 
     let resets = 0;
     const shapeUrl = `http://127.0.0.1:${port}/v1/shape`;
@@ -813,6 +815,73 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     }
   });
 
+  it("answers every connection still waiting to be accepted when stop() closes the listener", async () => {
+    const clients = 24;
+    const server = await startServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider: {
+        getRelationInfo: async () => null,
+        queryTableSnapshot: async () => {
+          throw new Error("not used");
+        },
+      },
+    });
+    // The clients run in a worker, so they connect while this thread is held up below.
+    const state = new Int32Array(new SharedArrayBuffer(8));
+    const worker = new Worker(
+      `const net = require("node:net");
+       const { parentPort, workerData } = require("node:worker_threads");
+       const { state, port, clients } = workerData;
+       parentPort.once("message", () => {
+         let done = 0;
+         const results = [];
+         for (let i = 0; i < clients; i++) {
+           let body = "";
+           const sock = net.connect(port, "127.0.0.1", () => {
+             sock.write("GET /v1/shape?table=todos&offset=-1 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n", () => {
+               Atomics.add(state, 0, 1);
+             });
+           });
+           sock.on("data", (d) => { body += d; });
+           sock.on("error", (err) => { body += err.code; });
+           sock.on("close", () => {
+             results.push(body.split("\\r\\n")[0]);
+             if (++done === clients) parentPort.postMessage(results);
+           });
+         }
+       });`,
+      { eval: true, workerData: { state, port: server.port, clients } }
+    );
+    try {
+      await once(worker, "online");
+      // Makes stop() wait its 200 ms grace period.
+      await (await fetch(`${server.url}/v1/health`)).arrayBuffer();
+      const results = once(worker, "message");
+      const stopped = server.stop();
+      await sleep(50);
+      worker.postMessage("connect");
+      // Hold this thread until every request is sent and the grace period is over, so that
+      // stop() goes on with all of the connections still in the kernel's accept queue.
+      const until = performance.now() + 400;
+      while (Atomics.load(state, 0) < clients || performance.now() < until) {
+        if (performance.now() > until + 10_000) break;
+        Atomics.wait(state, 1, 0, 10);
+      }
+      assert.equal(Atomics.load(state, 0), clients);
+      const [lines] = (await results) as [string[]];
+      await stopped;
+      assert.deepEqual(
+        lines.filter((line) => !line.startsWith("HTTP/1.1 503")),
+        []
+      );
+      assert.equal(lines.length, clients);
+    } finally {
+      await server.stop();
+      await worker.terminate();
+    }
+  });
+
   it("tight keep-alive loops never lose a request the server accepted across repeated graceful stop() cycles", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "ets-keepalive-drain-"));
     const sqlitePath = path.join(dir, "shapes.db");
@@ -835,7 +904,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     });
 
     const startInstance = () =>
-      startElectricServer({
+      startServer({
         port,
         hostname: "127.0.0.1",
         databaseUrl: pg.connectionUrl,
@@ -845,7 +914,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
         livePollTimeoutMs: 2_000,
       });
 
-    let activeServer: RunningElectricServer | undefined = await startInstance();
+    let activeServer: RunningSlipstreamServer | undefined = await startInstance();
     const base = `http://127.0.0.1:${port}/v1/shape?table=todos`;
 
     let writing = true;
@@ -1001,7 +1070,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
   it("answers a request already sent on an idle keep-alive socket with 503 instead of resetting it during stop()", async () => {
     const pg = new MockPostgresTcpServer({ authMode: "trust", initialLsn: 0x5000n });
     const dir = mkdtempSync(path.join(tmpdir(), "ets-unread-idle-"));
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: pg.connectionUrl,
@@ -1046,7 +1115,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
   it("answers a connection still in the accept queue when stop() closes the listener with 503 instead of resetting it", async () => {
     const pg = new MockPostgresTcpServer({ authMode: "trust", initialLsn: 0x5000n });
     const dir = mkdtempSync(path.join(tmpdir(), "ets-accept-queue-"));
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: pg.connectionUrl,
@@ -1123,13 +1192,13 @@ describe(
         env: {
           ...process.env,
           DATABASE_URL: LIVE_PG_URL,
-          ELECTRIC_INSECURE: "true",
+          SLIPSTREAM_INSECURE: "true",
           HOST: "127.0.0.1",
           PORT: String(port),
           SQLITE_PATH: path.join(dir, "shapes.sqlite"),
-          ELECTRIC_REPLICATION_SLOT: slot,
-          ELECTRIC_PUBLICATION_NAME: pub,
-          ELECTRIC_SQLITE_LOCK_TIMEOUT_MS: "30000",
+          SLIPSTREAM_REPLICATION_SLOT: slot,
+          SLIPSTREAM_PUBLICATION_NAME: pub,
+          SLIPSTREAM_SQLITE_LOCK_TIMEOUT_MS: "30000",
         },
         stdio: ["ignore", "pipe", "pipe"],
       });

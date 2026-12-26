@@ -9,9 +9,7 @@
  *
  * Every `/dashboard/api/*` route requires the dashboard secret (`Authorization: Bearer <secret>` or
  * `?secret=`), compared in constant time. The page keeps the secret in `sessionStorage` and only
- * ever sends it as a header, so there are no cookies and no CSRF surface. Without a secret the API
- * stays closed (401) unless `allowUnauthenticated` is set, so a deployment that authenticates
- * through a policy file never exposes it by turning the dashboard on.
+ * ever sends it as a header.
  */
 
 import { timingSafeEqual } from "node:crypto";
@@ -40,16 +38,8 @@ export type DashboardNodeResponse = http.ServerResponse | http2.Http2ServerRespo
 export interface DashboardOptions {
   liveQueryManager: LiveQueryManager;
   store: ShapeLogStore;
-  /**
-   * Secret that guards `/dashboard/api/*`. Without one the API answers 401 to everyone, unless
-   * `allowUnauthenticated` is set.
-   */
-  secret?: string;
-  /**
-   * Serve the API with no secret at all. Only for local development, where the whole server is
-   * already open (the CLI sets it for `ELECTRIC_INSECURE=true`). Ignored when `secret` is set.
-   */
-  allowUnauthenticated?: boolean;
+  /** Dedicated password for the dashboard API. */
+  secret: string;
   /** Mount path. Default `/dashboard`. */
   basePath?: string;
   /** SQLite file backing the store, for file/WAL size. Omit or `:memory:` to skip. */
@@ -69,7 +59,7 @@ export interface DashboardOptions {
   maxShapes?: number;
 }
 
-export interface ElectricDashboard {
+export interface SlipstreamDashboard {
   readonly basePath: string;
   /** Returns a Response for dashboard paths, `null` for everything else. */
   handle(request: Request): Promise<Response | null>;
@@ -92,7 +82,7 @@ export interface ElectricDashboard {
 const HISTORY_SIZE = 150;
 const PG_CACHE_MS = 10_000;
 
-export function createDashboard(options: DashboardOptions): ElectricDashboard {
+export function createDashboard(options: DashboardOptions): SlipstreamDashboard {
   const basePath = (options.basePath ?? "/dashboard").replace(/\/+$/, "");
   const apiPrefix = `${basePath}/api/`;
   const appJsPath = `${basePath}/app.js`;
@@ -100,7 +90,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
   const dashboardHtml = renderDashboardHtml(basePath);
   const maxShapes = options.maxShapes ?? 500;
   const { liveQueryManager, store } = options;
-  const secretBuf = options.secret ? Buffer.from(options.secret) : null;
+  const secretBuf = Buffer.from(options.secret);
 
   const sqlitePath =
     options.sqlitePath && options.sqlitePath !== ":memory:" ? options.sqlitePath : null;
@@ -334,7 +324,6 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
   }
 
   function authorized(request: Request, url: URL): boolean {
-    if (!secretBuf) return options.allowUnauthenticated === true;
     const header = request.headers.get("authorization");
     const candidate = header?.startsWith("Bearer ")
       ? header.slice(7).trim()
@@ -395,14 +384,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
     }
 
     if (!authorized(request, url)) {
-      return json(
-        {
-          error: secretBuf
-            ? "Unauthorized: invalid or missing secret"
-            : "Unauthorized: the dashboard API is closed because no dashboard secret is configured (set ELECTRIC_SECRET or ELECTRIC_DASHBOARD_SECRET)",
-        },
-        401
-      );
+      return json({ error: "Unauthorized: invalid or missing secret" }, 401);
     }
 
     const route = pathname.slice(apiPrefix.length);

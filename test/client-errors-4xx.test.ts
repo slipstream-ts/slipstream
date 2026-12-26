@@ -17,11 +17,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { after, before, describe, it } from "node:test";
 import {
-  defineAuth,
+  defineConfig,
   PostgresWireClient,
-  startElectricServer,
+  startServer,
   type RelationInfo,
-  type RunningElectricServer,
+  type RunningSlipstreamServer,
   type SnapshotProvider,
 } from "../src/index.ts";
 import { parseTableIdentifier, ShapeValidationError } from "../src/engine/key.ts";
@@ -90,7 +90,7 @@ function rawRequest(
 }
 
 function postQuery(
-  server: RunningElectricServer,
+  server: RunningSlipstreamServer,
   sql: string,
   headers: Record<string, string> = {}
 ): Promise<Response> {
@@ -225,21 +225,21 @@ describe("HTTP answers client mistakes with a 4xx", () => {
     }),
   };
 
-  let withSecret: RunningElectricServer;
-  let withPolicy: RunningElectricServer;
+  let withSecret: RunningSlipstreamServer;
+  let withPolicy: RunningSlipstreamServer;
 
   before(async () => {
-    withSecret = await startElectricServer({
+    withSecret = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
       secret: "s3cret",
     });
-    withPolicy = await startElectricServer({
+    withPolicy = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: (request: Request) =>
           request.headers.get("x-user") ? { org: 1 } : null,
         tables: {
@@ -304,7 +304,7 @@ describe("live Postgres: malformed shape requests get 400, not 503", { skip: !pg
   const slotName = `c4xx_slot_${tag}`;
   const pubName = `c4xx_pub_${tag}`;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
 
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -313,14 +313,14 @@ describe("live Postgres: malformed shape requests get 400, not 503", { skip: !pg
       `CREATE TABLE "${table}" (id int PRIMARY KEY, owner int NOT NULL);
        INSERT INTO "${table}" VALUES (1, 1), (2, 2)`
     );
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,
       slotName,
       publicationName: pubName,
       // A policy that adds its own parameter: a client's unused parameter used to shift it.
-      auth: defineAuth({
+      auth: defineConfig({
         authenticate: (request: Request) => {
           const user = request.headers.get("x-user");
           return user && /^[0-9]+$/.test(user) ? { owner: Number(user) } : null;

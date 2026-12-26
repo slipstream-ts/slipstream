@@ -28,7 +28,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
           ordered: true,
           items: [
             "`SQLITE_PATH` (explicit file path, if set)",
-            "`ELECTRIC_STORAGE_DIR/shapes.sqlite`",
+            "`SLIPSTREAM_STORAGE_DIR/shapes.sqlite`",
             "`RAILWAY_VOLUME_MOUNT_PATH/shapes.sqlite`",
             "`/data/shapes.sqlite` (if `/data` is writable) or `./data/shapes.sqlite`",
           ],
@@ -49,7 +49,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "By default, the server checks the Postgres catalog at startup and every five seconds. This catches changes made while the server was offline or while a table had no writes, including added or removed columns, type changes, changes to primary-key membership or nullability, and renamed enum labels. Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to adjust the interval. Setting it to `0` disables both checks.",
+          text: "By default, the server checks the Postgres catalog at startup and every five seconds. This catches changes made while the server was offline or while a table had no writes, including added or removed columns, type changes, changes to primary-key membership or nullability, and renamed enum labels. Set `SLIPSTREAM_SCHEMA_CHECK_INTERVAL_MS` to adjust the interval. Setting it to `0` disables both checks.",
         },
         {
           type: "paragraph",
@@ -59,7 +59,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
           type: "callout",
           variant: "tip",
           title: "Roll out breaking changes in stages",
-          text: "To rename a column, add the new column first, keep both columns in sync, and migrate readers and writers before dropping the old one. A refetch cannot repair a query that still names a removed column. If a migration rewrites values without changing the watched schema, plan an explicit refresh of affected subscriptions.",
+          text: "To rename a column, add the new column first, keep both columns in sync, and migrate readers and writers before dropping the old one. A refetch cannot repair a query that still names a removed column. If a migration rewrites values without changing the watched schema, plan an explicit refresh of affected subscriptions. Examples are replacing the last column with an identical definition, reordering the same primary-key columns, and `ALTER COLUMN ... TYPE ... USING` that keeps the type.",
         },
         {
           type: "heading",
@@ -69,7 +69,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "When your platform sends `SIGTERM` during a rolling deploy, Slipstream executes a clean drain sequence (bounded by `ELECTRIC_SHUTDOWN_TIMEOUT_MS`, default `20000` ms):",
+          text: "When your platform sends `SIGTERM` during a rolling deploy, Slipstream executes a clean drain sequence (bounded by `SLIPSTREAM_SHUTDOWN_TIMEOUT_MS`, default `20000` ms):",
         },
         {
           type: "list",
@@ -86,7 +86,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
           type: "callout",
           variant: "tip",
           title: "Avoid lock contention during overlapping deploys",
-          text: "If a new container starts slightly before the old one exits, `ELECTRIC_SQLITE_LOCK_TIMEOUT_MS` (default `60000` ms) lets the new instance wait cleanly for the old process to release `shapes.sqlite`.",
+          text: "If a new container starts slightly before the old one exits, `SLIPSTREAM_SQLITE_LOCK_TIMEOUT_MS` (default `60000` ms) lets the new instance wait cleanly for the old process to release `shapes.sqlite`.",
         },
         {
           type: "heading",
@@ -129,7 +129,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
             "**Raw Postgres Wire & Logical Replication**: Connects directly to PostgreSQL over TCP/TLS (`sslmode=require` supported) using the v3 wire protocol and `pgoutput` logical replication (`wal_level = logical`).",
             "**Non-Blocking Initial Snapshots**: When a client requests a new shape, initial snapshots run in bounded batches on worker threads (`WorkerSnapshotProvider`) so heavy first-time table loads never block live WAL ingestion or SSE heartbeats.",
             "**Persistent `node:sqlite` Shape Logs**: Shape metadata, handles, offsets, and compacted logs are stored in built-in `node:sqlite` (`shapes.sqlite`). Deploys and restarts resume cleanly without triggering `409 must-refetch` storms.",
-            "**In-Process Auth (`electric.auth.ts`)**: Optionally verifies Clerk, Better Auth, JWT, or session cookies right inside Slipstream and enforces fail-closed per-table row policies and allowed columns.",
+            "**In-Process Auth (`slipstream.config.ts`)**: Optionally verifies Clerk, Better Auth, JWT, or session cookies right inside Slipstream and enforces fail-closed per-table row policies and allowed columns.",
             "**Native HTTP/2 & HTTP/1.1**: Serves `/v1/shape` over native `h2` (TLS), `h2c`, and HTTP/1.1, multiplexing hundreds of live long-poll or SSE streams onto a single connection.",
           ],
         },
@@ -200,7 +200,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
             "**Stateless fast-path**: Single-table `SELECT` queries without joins or aggregates bypass heavy IVM state completely and route WAL changes directly.",
             "**SQLite-backed DBSP state & hibernation**: Stateful `JOIN` and `GROUP BY` operator tables live in SQLite rather than V8 heap, and idle queries hibernate and evict automatically when clients disconnect.",
             "**O(1) algebraic aggregates & B-tree MIN/MAX**: `COUNT`, `SUM`, and `AVG` update in O(1); `MIN` and `MAX` maintain an O(log U) B-tree index.",
-            "**Predicate pushdown & equality routing**: `WHERE` filters (including RLS policies from `electric.auth.ts`) push down to base-table scans and index equality predicates for O(1) WAL routing.",
+            "**Predicate pushdown & equality routing**: `WHERE` filters (including RLS policies from `slipstream.config.ts`) push down to base-table scans and index equality predicates for O(1) WAL routing.",
           ],
         },
         {
@@ -212,6 +212,30 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         {
           type: "paragraph",
           text: "Initial Postgres snapshot queries stream in bounded batches (2,000 rows by default) with cooperative yielding and worker threads (`WorkerSnapshotProvider`) so heavy first-time loads never stall live WAL updates or SSE heartbeats. Slipstream also compacts older duplicate row operations in `shapes.sqlite` to make space for new changes. See [Memory & Disk Pressure](/docs/memory-disk-pressure).",
+        },
+        {
+          type: "heading",
+          id: "large-responses",
+          level: 2,
+          text: "Lower peak memory for large responses",
+        },
+        {
+          type: "paragraph",
+          text: "`ShapeStream` and `LiveQueryStream` parse large HTTP pages in batches as they arrive, and subscribers still receive complete pages. In a [synthetic benchmark](https://github.com/slipstream-ts/slipstream/blob/main/bench/subset-memory.ts) of 715 messages with 339 MiB of text, peak memory for a subset snapshot fell 65% on the server and 59% on the bundled client.",
+        },
+        {
+          type: "table",
+          headers: ["Median peak RSS", "Before", "With batching"],
+          rows: [
+            ["Shape subset, server (339 MiB)", "1,704 MiB", "599 MiB"],
+            ["Shape subset, client (339 MiB)", "1,534 MiB", "630 MiB"],
+            ["Shape sync, client (32 MiB)", "299 MiB", "253 MiB"],
+            ["Live SQL sync, client (32 MiB)", "300 MiB", "253 MiB"],
+          ],
+        },
+        {
+          type: "paragraph",
+          text: "Five runs per version on Node 24.22.3, macOS ARM64, over uncompressed HTTP with rows already in memory. The requested rows must still fit in memory, and a single row can exceed the batch target. Callers of `/v1/query?format=rows` that use `response.json()` still buffer the whole document.",
         },
       ],
     },

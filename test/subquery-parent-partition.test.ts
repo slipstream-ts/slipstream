@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
@@ -39,7 +39,7 @@ describe("Subquery shapes on a parent table with large text values (#164)", { sk
     `/v1/shape?table=${schema}.children&where=` +
     encodeURIComponent(`parent_id IN (${innerOf(owner)})`);
   let admin: PostgresWireClient;
-  let server: RunningElectricServer | undefined;
+  let server: RunningSlipstreamServer | undefined;
   let handle = "";
 
   const q = (sql: string) => admin.query(sql);
@@ -120,7 +120,7 @@ describe("Subquery shapes on a parent table with large text values (#164)", { sk
       INSERT INTO "${schema}".children
       SELECT p * 10 + n, p FROM generate_series(1, 4) p, generate_series(1, 2) n
     `);
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

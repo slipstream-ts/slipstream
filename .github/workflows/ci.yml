@@ -12,9 +12,9 @@ concurrency:
 jobs:
   test:
     name: Typecheck & Test (Node 24 + Bun + Postgres 17)
-    runs-on: jog
+    runs-on: ubuntu-24.04
     env:
-      ELECTRIC_TEST_REQUIRE_PG: "1"
+      SLIPSTREAM_TEST_REQUIRE_PG: "1"
 
     steps:
       - name: Checkout
@@ -82,7 +82,7 @@ jobs:
       - name: Verify recovery after WAL retention invalidates a slot
         env:
           DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
-          ELECTRIC_TEST_ALTER_SYSTEM: "1"
+          SLIPSTREAM_TEST_ALTER_SYSTEM: "1"
         run: node --test --test-name-pattern='max_slot_wal_keep_size' test/replication-slot-loss.test.ts
 
       - name: Stop PostgreSQL 17

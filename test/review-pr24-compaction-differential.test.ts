@@ -37,14 +37,20 @@ function mulberry32(seed: number): () => number {
 
 type ClientState = Map<string, RowData>;
 
-function applyToClient(state: ClientState, msgs: ShapeLogMessage[]): void {
+/**
+ * TanStack DB throws on an insert for a row it holds, and an update for a row it lacks
+ * leaves a partial row. A delete for an unknown row is ignored.
+ */
+function applyToClient(state: ClientState, msgs: ShapeLogMessage[], label = "log"): void {
   for (const m of msgs) {
     if (!isChangeMessage(m)) continue;
     const op = m.headers.operation;
     if (op === "insert") {
+      assert.ok(!state.has(m.key), `${label}: insert for a row the client already has: ${m.key}`);
       state.set(m.key, { ...m.value });
     } else if (op === "update") {
-      state.set(m.key, { ...(state.get(m.key) ?? {}), ...m.value });
+      assert.ok(state.has(m.key), `${label}: update for a row the client lacks: ${m.key}`);
+      state.set(m.key, { ...state.get(m.key), ...m.value });
     } else {
       state.delete(m.key);
     }
@@ -265,7 +271,7 @@ function checkConvergence(sc: Scenario, label: string, minValid: string): void {
       for (const limit of [3, 1000]) {
         const { messages, offsets } = drain(store, sc.handle, start.offset, limit);
         const state: ClientState = new Map(Object.entries(start.state));
-        applyToClient(state, messages);
+        applyToClient(state, messages, `${label}: ${name} from ${start.offset}`);
         assert.deepEqual(
           snapshotOf(state),
           finalState,

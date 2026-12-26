@@ -14,7 +14,7 @@ import {
   SHAPE_HANDLE_HEADER,
   SNAPSHOT_HEADER,
 } from "../src/http/headers.ts";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import { parsePgSnapshot } from "../src/pg/xid.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
@@ -40,7 +40,7 @@ const itemsRel: RelationInfo = {
 
 describe("Upstream Port: Structured Subset Queries, Snapshot Visibility & Byte Chunking", () => {
   it("validates subset parameters, sequential $1..$n numbering, order_by requirements, and rejects subqueries & SSE", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: {
         async queryTableSnapshot() {
@@ -243,7 +243,7 @@ describe("Upstream Port: Structured Subset Queries, Snapshot Visibility & Byte C
         category: "bulk",
       }));
 
-      const server = await startElectricServer({
+      const server = await startServer({
         listenHttp: false,
         store,
         chunkBytesThreshold: 1200, // ~1.2 kB chunks -> multiple chunks across 30 rows!
@@ -342,9 +342,9 @@ it("streams large subsets as ordinary JSON and decodes batches across arbitrary 
   const rows = Array.from({ length: 9 }, (_, i) => ({
     id: String(i), title: "🦊\n,]}\\\"".padEnd(190_000, String(i)), score: null, category: "a",
   }));
-  const server = await startElectricServer({
+  const server = await startServer({
     listenHttp: false,
-    corsOrigin: "https://example.org",
+    cors: { origins: ["https://example.org"] },
     snapshotProvider: {
       async queryTableSnapshot() { return { ...meta, rows: [] }; },
       async querySubsetSnapshot() { return { ...meta, rows }; },

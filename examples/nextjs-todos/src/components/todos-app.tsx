@@ -106,10 +106,10 @@ function formatRelativeTime(date: Date | string): string {
 
 export function TodosApp({
   initialTodos,
-  electricUrl,
+  slipstreamUrl,
 }: {
   initialTodos: Todo[];
-  electricUrl?: string;
+  slipstreamUrl: string;
 }) {
   const [collection, setCollection] = React.useState<TodosCollection | null>(
     null
@@ -120,10 +120,8 @@ export function TodosApp({
   });
 
   React.useEffect(() => {
-    const resolvedUrl =
-      electricUrl ?? `${window.location.origin}/api/shape`;
     const col = createTodosCollection({
-      shapeUrl: resolvedUrl,
+      slipstreamUrl,
       onSyncActivity: (patch) => {
         setSync((prev) => ({
           ...prev,
@@ -136,7 +134,7 @@ export function TodosApp({
     return () => {
       void col.cleanup();
     };
-  }, [electricUrl]);
+  }, [slipstreamUrl]);
 
   if (!collection) {
     return (
@@ -158,7 +156,7 @@ export function TodosApp({
 
   return (
     <LiveTodosBridge
-      key={electricUrl ?? "default"}
+      key={slipstreamUrl}
       collection={collection}
       initialTodos={initialTodos}
       sync={sync}
@@ -316,7 +314,7 @@ function TodosSurface({
     setIsDark(next);
     document.documentElement.classList.toggle("dark", next);
     try {
-      localStorage.setItem("electric-todos-theme", next ? "dark" : "light");
+      localStorage.setItem("slipstream-todos-theme", next ? "dark" : "light");
     } catch {
       // ignore storage restrictions
     }
@@ -855,7 +853,7 @@ function TodosSurface({
             <div className="text-muted-foreground flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
               <div className="flex items-center gap-2 font-mono text-[11px]">
                 <Layers className="size-3.5 shrink-0" />
-                <span>electricCollectionOptions&lt;Todo&gt;</span>
+                <span>Live SQL · /v1/query</span>
               </div>
 
               {counts.completed > 0 ? (

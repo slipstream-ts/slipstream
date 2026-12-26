@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
 
 const rel: RelationInfo = {
@@ -22,7 +22,7 @@ const provider: SnapshotProvider = {
 
 describe("graceful shutdown", () => {
   it("answers pending long-polls and ends SSE streams at the client's offset on stop()", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       port: 0,
       snapshotProvider: provider,
       livePollTimeoutMs: 60_000,
@@ -69,7 +69,7 @@ describe("graceful shutdown", () => {
   });
 
   it("delivers a transaction applied between the drain wake-up and the SSE close", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: provider,
       sseTimeoutMs: 60_000,
@@ -109,7 +109,7 @@ describe("graceful shutdown", () => {
   });
 
   it("drains in-memory-only servers too (listenHttp: false)", async () => {
-    const server = await startElectricServer({
+    const server = await startServer({
       listenHttp: false,
       snapshotProvider: provider,
       livePollTimeoutMs: 60_000,

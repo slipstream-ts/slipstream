@@ -11,6 +11,32 @@ import {
 } from "../src/pg/pgoutput.ts";
 
 describe("pgoutput binary codec & transaction assembler", () => {
+  it("keeps a leading U+FEFF in values, keys and names, as a snapshot does", () => {
+    const text = (value: string) => ({ kind: "text" as const, value });
+    const messages: PgOutputMessage[] = [
+      {
+        tag: "relation",
+        relationOid: 1,
+        namespace: "\uFEFFs",
+        relationName: "\uFEFFt",
+        replicaIdentity: "f",
+        columns: [{ flags: 1, name: "\uFEFFid", typeOid: 25, typeMod: -1 }],
+      },
+      { tag: "insert", relationOid: 1, newTuple: [text("\uFEFFk")] },
+      {
+        tag: "update",
+        relationOid: 1,
+        oldTupleType: "O",
+        oldTuple: [text("\uFEFFk")],
+        newTuple: [text("\uFEFF")],
+      },
+      { tag: "delete", relationOid: 1, oldTupleType: "O", oldTuple: [text("\uFEFF\uFEFFk")] },
+    ];
+    for (const msg of messages) {
+      assert.deepEqual(decodePgOutputMessage(encodePgOutputMessage(msg)), msg);
+    }
+  });
+
   it("round-trips every pgoutput message type byte-for-byte", () => {
     const messages: PgOutputMessage[] = [
       {
@@ -50,7 +76,7 @@ describe("pgoutput binary codec & transaction assembler", () => {
         relationOid: 16384,
         newTuple: [
           { kind: "text", value: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" },
-          { kind: "text", value: "Ship electric-ts" },
+          { kind: "text", value: "Ship slipstream-ts" },
           { kind: "text", value: "f" },
           { kind: "text", value: "in_progress" },
           { kind: "text", value: "{sync,postgres}" },
@@ -63,7 +89,7 @@ describe("pgoutput binary codec & transaction assembler", () => {
         oldTupleType: "O",
         oldTuple: [
           { kind: "text", value: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" },
-          { kind: "text", value: "Ship electric-ts" },
+          { kind: "text", value: "Ship slipstream-ts" },
           { kind: "text", value: "f" },
           { kind: "text", value: "in_progress" },
           { kind: "text", value: "{sync,postgres}" },

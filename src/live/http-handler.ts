@@ -1,7 +1,7 @@
 /**
  * Web-standard HTTP, Long-Polling (`live=true`), and Server-Sent Events (`live_sse=true`)
  * Handler for `/v1/query`, integrated directly with `Slipstream`'s built-in auth
- * architecture (`defineAuth` / `electric.auth.ts` `query` hook + `ELECTRIC_SECRET`).
+ * architecture (`defineConfig` / `slipstream.config.ts` `query` hook + `SLIPSTREAM_SECRET`).
  *
  * Wire-compatible with ElectricSQL's ShapeLog HTTP protocol (`offset=-1`, `0_0`,
  * `electric-handle`, `electric-offset`, `electric-schema`, `electric-up-to-date`,
@@ -25,14 +25,15 @@ import {
   invalidPlainObjectReason,
   mustRefetchPlan,
   retryableUnavailablePlan,
+  logAuthHookError,
   runOnRequestHook,
   serveSyncStreamPlan,
   type SyncStreamSource,
 } from "../http/sync-protocol.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
-import type { ElectricAuthConfigObject } from "../http/auth.ts";
-import { baseCorsHeaders, parseCorsOrigins } from "../http/headers.ts";
-import { webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
+import type { SlipstreamAuthConfigObject } from "../http/auth.ts";
+import { baseCorsHeaders, normalizeCors, type CorsConfig } from "../http/headers.ts";
+import { webHandlerFromCore, type SlipstreamRequestView } from "../http/handler.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
 import { isValidShapeOffset } from "../offset.ts";
 import { getOwn } from "../own-keys.ts";
@@ -57,7 +58,7 @@ import {
 
 export type LiveAuthParamsInput = Record<string, unknown> | readonly unknown[];
 
-export interface ElectricLiveQueryAuthContext {
+export interface SlipstreamLiveQueryAuthContext {
   /** Incoming Web-standard Request (compatible with `@clerk/backend`, `jose`, `better-auth`, etc.) */
   readonly request: Request;
   /** Parsed request URL */
@@ -70,11 +71,11 @@ export interface ElectricLiveQueryAuthContext {
   readonly queryName?: string;
   /** Positional `$1..$N` parameter array */
   readonly params: readonly unknown[];
-  /** `true` when `ELECTRIC_SECRET` is configured and matched `?secret=` or `Authorization: Bearer` */
+  /** `true` when `SLIPSTREAM_SECRET` is configured and matched `?secret=` or `Authorization: Bearer` */
   readonly hasValidSecret: boolean;
 }
 
-export interface ElectricLiveQueryDeleteAuthContext {
+export interface SlipstreamLiveQueryDeleteAuthContext {
   readonly request: Request;
   readonly url: URL;
   readonly handle?: string;
@@ -97,14 +98,14 @@ export interface LiveQueryTableSecurityPolicy {
       };
 }
 
-export interface ElectricLiveQueryAuthTransform {
+export interface SlipstreamLiveQueryAuthTransform {
   /** Replace or define the SQL `SELECT` query to execute (e.g. resolving `queryName` or overriding client SQL) */
   sql?: string;
   /** Positional `$1..$N` parameters (`[v1, v2]` or `{ "1": v1, "2": v2 }`) */
   params?: LiveAuthParamsInput;
   /**
    * Per-table RLS security-barrier policies (`"schema.table"` or `"table"` -> `{ columns, where }`).
-   * Automatically synthesized when using declarative `defineAuth({ authenticate, tables })`.
+   * Automatically synthesized when using declarative `defineConfig({ authenticate, tables })`.
    */
   tablePolicies?: Readonly<Record<string, LiveQueryTableSecurityPolicy>>;
   /**
@@ -134,17 +135,17 @@ export interface ElectricLiveQueryAuthTransform {
   headers?: Record<string, string>;
 }
 
-export type ElectricLiveQueryAuthResult =
+export type SlipstreamLiveQueryAuthResult =
   | Response
-  | ElectricLiveQueryAuthTransform
+  | SlipstreamLiveQueryAuthTransform
   | boolean
   | void
   | null
   | undefined;
 
-export type ElectricLiveQueryAuthFn = (
-  ctx: ElectricLiveQueryAuthContext
-) => ElectricLiveQueryAuthResult | Promise<ElectricLiveQueryAuthResult>;
+export type SlipstreamLiveQueryAuthFn = (
+  ctx: SlipstreamLiveQueryAuthContext
+) => SlipstreamLiveQueryAuthResult | Promise<SlipstreamLiveQueryAuthResult>;
 
 export interface LiveQueryHttpHandlerOptions {
   liveQueryManager: LiveQueryManager;
@@ -161,15 +162,15 @@ export interface LiveQueryHttpHandlerOptions {
   secret?: string;
   /** False before the initial replication slot handshake completes on boot, answering `/v1/query` with 503 Retry-After: 1. */
   isReady?: () => boolean;
-  corsOrigin?: string | readonly string[];
-  onRequest?: ElectricAuthConfigObject["onRequest"];
+  cors?: CorsConfig;
+  onRequest?: SlipstreamAuthConfigObject["onRequest"];
   /**
-   * Built-in `electric.auth.ts` / `defineAuth` hook for authorizing, resolving,
+   * Built-in `slipstream.config.ts` / `defineConfig` hook for authorizing, resolving,
    * or tenant-scoping `/v1/query` requests directly in-process (no `seal()` round-trip required).
    */
-  authorizeQuery?: ElectricLiveQueryAuthFn;
+  authorizeQuery?: SlipstreamLiveQueryAuthFn;
   authorizeDeleteQuery?: (
-    ctx: ElectricLiveQueryDeleteAuthContext
+    ctx: SlipstreamLiveQueryDeleteAuthContext
   ) =>
     | Response
     | boolean
@@ -183,7 +184,7 @@ export interface LiveQueryHttpHandlerOptions {
 const MAX_LIVE_QUERY_PARAMS = 10_000;
 const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 /**
- * Identity of every caller that presents the shared `ELECTRIC_SECRET`. Its prefix is one an auth
+ * Identity of every caller that presents the shared `SLIPSTREAM_SECRET`. Its prefix is one an auth
  * hook's `principalId` (always `principal:...`) cannot produce.
  */
 const SHARED_SECRET_PRINCIPAL_ID = "secret:shared";
@@ -666,13 +667,13 @@ function assertAllBaseTablesInsideAuthBarrier(
 }
 
 /**
- * Applies an `ElectricLiveQueryAuthTransform` (`sql`, `params`, `tablePolicies`, `andWhere`) safely
+ * Applies an `SlipstreamLiveQueryAuthTransform` (`sql`, `params`, `tablePolicies`, `andWhere`) safely
  * after validating SQL fragments through PostgreSQL's C parser (`libpg-query`).
  */
 export function applyLiveQueryAuthTransform(
   baseSql: string,
   baseParams: readonly unknown[],
-  transform: ElectricLiveQueryAuthTransform,
+  transform: SlipstreamLiveQueryAuthTransform,
   defaultSchema = "public"
 ): { sql: string; params: unknown[] } {
   let sql = ("sql" in transform && transform.sql !== undefined
@@ -871,7 +872,7 @@ export function createLiveQueryHttpHandler(
 
 export function createLiveQueryCoreHandler(
   options: LiveQueryHttpHandlerOptions
-): (request: ElectricRequestView) => Promise<SyncResponsePlan> {
+): (request: SlipstreamRequestView) => Promise<SyncResponsePlan> {
   const defaultPageSize = options.defaultPageSize ?? 100_000;
   const livePollTimeoutMs = options.livePollTimeoutMs ?? 20_000;
   const sseHeartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? 15_000;
@@ -880,19 +881,19 @@ export function createLiveQueryCoreHandler(
   const cacheStaleAge = options.cacheStaleAge ?? 300;
   const allowQueryDeletion = options.allowQueryDeletion ?? true;
   const sendCacheHeaders = options.sendCacheHeaders ?? true;
-  const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
+  const cors = normalizeCors(options.cors);
   const { liveQueryManager } = options;
 
   return async function handleLiveQueryRequest(
-    request: ElectricRequestView
+    request: SlipstreamRequestView
   ): Promise<SyncResponsePlan> {
     const requestOrigin = request.getHeader("origin");
     const response = await handleLiveQueryRequestInner(request, requestOrigin);
-    return applyCorsToPlan(response, requestOrigin, allowedCorsOrigins);
+    return applyCorsToPlan(response, requestOrigin, cors);
   };
 
   async function handleLiveQueryRequestInner(
-    request: ElectricRequestView,
+    request: SlipstreamRequestView,
     requestOrigin: string | null
   ): Promise<SyncResponsePlan> {
     const url = request.url;
@@ -901,7 +902,7 @@ export function createLiveQueryCoreHandler(
       return {
         status: 204,
         body: { kind: "empty" },
-        headers: baseCorsHeaders(requestOrigin, allowedCorsOrigins),
+        headers: baseCorsHeaders(requestOrigin, cors),
       };
     }
 
@@ -1054,7 +1055,7 @@ export function createLiveQueryCoreHandler(
     if (options.authorizeQuery) {
       await ensurePgParserLoaded();
       forcePrivateCache = true;
-      let authRes: ElectricLiveQueryAuthResult;
+      let authRes: SlipstreamLiveQueryAuthResult;
       try {
         authRes = await options.authorizeQuery({
           request: request.toWebRequest(),
@@ -1066,13 +1067,7 @@ export function createLiveQueryCoreHandler(
           hasValidSecret,
         });
       } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth query hook threw an exception",
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+        logAuthHookError("query", err);
         return attachExtraHeaders(
           jsonResponse(
             { message: "Internal authentication error" },
@@ -1167,7 +1162,7 @@ export function createLiveQueryCoreHandler(
     } else if (!principalId) {
       principalId = "anon";
     }
-    // Callers of a shared `ELECTRIC_SECRET` (a trusted backend speaking for all of its users), and
+    // Callers of a shared `SLIPSTREAM_SECRET` (a trusted backend speaking for all of its users), and
     // every caller of a server without auth, are one identity that stands for the whole deployment.
     // A per-identity limit on it would silently become the deployment's limit (#90), so only the
     // total limit (`maxPersistedQueries`) applies to their queries.
@@ -1322,6 +1317,7 @@ export function createLiveQueryCoreHandler(
           liveQueryManager.getGlobalLastSeenLsn() ||
             instance.getGlobalLastSeenLsn()
         ),
+      getAppliedLsnString: () => String(liveQueryManager.getAppliedLsn()),
       readChunkRaw: (afterOffset, limit) => instance.readChunkRaw(afterOffset, limit),
       waitForChanges: (afterOffset, timeoutMs, signal) =>
         instance.waitForChanges(afterOffset, timeoutMs, signal),
@@ -1381,7 +1377,7 @@ async function handleDeleteLiveQuery(
   allowQueryDeletion: boolean,
   sendCacheHeaders: boolean,
   secret?: string,
-  authorizeQuery?: ElectricLiveQueryAuthFn,
+  authorizeQuery?: SlipstreamLiveQueryAuthFn,
   authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"]
 ): Promise<SyncResponsePlan> {
   if (!allowQueryDeletion) {
@@ -1404,13 +1400,7 @@ async function handleDeleteLiveQuery(
         hasValidSecret,
       });
     } catch (err) {
-      console.error(
-        JSON.stringify({
-          level: "error",
-          msg: "auth onDeleteQuery hook threw an exception",
-          error: err instanceof Error ? err.message : String(err),
-        })
-      );
+      logAuthHookError("onDeleteQuery", err);
       return jsonResponse(
         { message: "Internal authentication error" },
         500,
@@ -1422,7 +1412,7 @@ async function handleDeleteLiveQuery(
       return jsonResponse({ message: "Forbidden" }, 403, false);
     }
   } else if (authorizeQuery && !hasValidSecret) {
-    // Match `electric.auth.ts` safe default: client DELETE without secret or explicit delete hook is 403
+    // Match `slipstream.config.ts` safe default: client DELETE without secret or explicit delete hook is 403
     return jsonResponse({ message: "Forbidden" }, 403, false);
   } else if (secret && !hasValidSecret) {
     return jsonResponse({ message: "Unauthorized" }, 401, false);

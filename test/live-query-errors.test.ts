@@ -18,8 +18,8 @@ import { after, before, describe, it } from "node:test";
 import {
   LiveQueryStream,
   PostgresWireClient,
-  startElectricServer,
-  type RunningElectricServer,
+  startServer,
+  type RunningSlipstreamServer,
 } from "../src/index.ts";
 import { requestFaultSqlState, isTransientDatabaseError } from "../src/http/sync-protocol.ts";
 import { PostgresQueryError } from "../src/pg/wire.ts";
@@ -54,7 +54,7 @@ describe("live Postgres: /v1/query answers values it cannot read with 400 (#313)
   const slotName = `lqe_slot_${tag}`;
   const pubName = `lqe_pub_${tag}`;
   let admin: PostgresWireClient;
-  let server: RunningElectricServer;
+  let server: RunningSlipstreamServer;
 
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -68,7 +68,7 @@ describe("live Postgres: /v1/query answers values it cannot read with 400 (#313)
        INSERT INTO "${table}" VALUES
          (1, gen_random_uuid(), 1, '2024-01-01', '5', 'a', 'happy', '[1,5)', '{"a":1}')`
     );
-    server = await startElectricServer({
+    server = await startServer({
       port: 0,
       hostname: "127.0.0.1",
       databaseUrl: LIVE_PG_URL,

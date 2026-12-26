@@ -6,7 +6,7 @@
  *   (`unprivileged` / `password`, created by `npm run test:setup`).
  * - `probeLivePostgres()` checks that the server is reachable. When it is not,
  *   it prints a clear warning and the live suites are skipped, or it throws
- *   when `ELECTRIC_TEST_REQUIRE_PG=1` so that CI cannot pass by skipping them.
+ *   when `SLIPSTREAM_TEST_REQUIRE_PG=1` so that CI cannot pass by skipping them.
  */
 
 import net from "node:net";
@@ -25,7 +25,7 @@ function withCredentials(urlStr: string, user: string, password: string): string
 }
 
 export const LIVE_PG_UNPRIV_URL =
-  process.env.ELECTRIC_TEST_UNPRIV_DATABASE_URL ??
+  process.env.SLIPSTREAM_TEST_UNPRIV_DATABASE_URL ??
   withCredentials(LIVE_PG_URL, "unprivileged", "password");
 
 function isTruthy(value: string | undefined): boolean {
@@ -63,10 +63,10 @@ export function probeLivePostgres(): Promise<boolean> {
     const howToFix =
       `Start Postgres with wal_level=logical, set DATABASE_URL if it is not ` +
       `${DEFAULT_TEST_DATABASE_URL}, and run \`npm run test:setup\`. ` +
-      `See "Tests" in the README.`;
-    if (isTruthy(process.env.ELECTRIC_TEST_REQUIRE_PG)) {
+      `See "Tests" in CONTRIBUTING.md.`;
+    if (isTruthy(process.env.SLIPSTREAM_TEST_REQUIRE_PG)) {
       throw new Error(
-        `${unreachable}, and ELECTRIC_TEST_REQUIRE_PG is set, so the live ` +
+        `${unreachable}, and SLIPSTREAM_TEST_REQUIRE_PG is set, so the live ` +
           `Postgres tests cannot be skipped. ${howToFix}`
       );
     }

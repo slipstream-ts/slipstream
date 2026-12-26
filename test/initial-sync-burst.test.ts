@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import zlib from "node:zlib";
-import { startElectricServer } from "../src/http/server.ts";
+import { startServer } from "../src/http/server.ts";
 
 it("bounds simultaneous snapshot compression without blocking health or live requests", async () => {
   const gzip = zlib.gzip;
@@ -19,7 +19,7 @@ it("bounds simultaneous snapshot compression without blocking health or live req
       else run();
     },
   });
-  const server = await startElectricServer({
+  const server = await startServer({
     port: 0,
     authorizeRequest: (request) => {
       if (request.headers.has("x-cancel")) sawCancelledRequest();

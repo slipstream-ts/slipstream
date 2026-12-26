@@ -80,7 +80,7 @@ async function runScenario(
   txCount: number,
   shapeWritesPerTx: number
 ) {
-  const dir = mkdtempSync(path.join(tmpdir(), "electric-ts-bench-"));
+  const dir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-bench-"));
   const store = new SqliteShapeLogStore(path.join(dir, "shapes.db"));
   const manager = new ShapeManager({
     store,

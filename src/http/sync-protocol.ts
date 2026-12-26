@@ -29,6 +29,7 @@ import {
 import type { ControlMessage, ShapeLogMessage, PostgresSnapshotWire } from "../types.ts";
 import {
   baseCorsHeaders,
+  type CorsConfig,
   JSON_BATCH_HEADER,
   buildShapeResponseHeadersRecord,
   computeNextLiveCursor,
@@ -178,6 +179,8 @@ export interface SyncStreamSource {
   getLatestOffset(): ShapeLogOffset;
   getSchemaJson(): string;
   getGlobalLastSeenLsnString(): string;
+  /** Every commit up to this position is in the log. Safe to resume from, unlike the above. */
+  getAppliedLsnString(): string;
   readChunkRaw(afterOffset: string, limit: number): ReadRawChunkResult | null;
   waitForChanges(
     afterOffset: string,
@@ -199,6 +202,43 @@ export function constantTimeSecretEqual(a: string | null, b: string): boolean {
   return timingSafeEqual(da, db);
 }
 
+/** Names and codes come from application code too, so only identifier-like ones are logged. */
+function identifierOf(read: () => unknown, pattern: RegExp): string | undefined {
+  try {
+    const value = read();
+    return typeof value === "string" && pattern.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Logs that an auth hook threw. The message is left out, because application errors can
+ * carry credentials, tokens or request data. The error's class and code (`TypeError`,
+ * `ECONNREFUSED`) say what kind of failure it was; a hook that wants more in the log
+ * can catch the error and log it itself.
+ */
+export function logAuthHookError(
+  hook: "shape" | "query" | "onRequest" | "onDelete" | "onDeleteQuery",
+  err: unknown
+): void {
+  const errorType =
+    identifierOf(() => (err instanceof Error ? err.name : undefined), /^[A-Za-z]\w{0,63}$/) ??
+    (err instanceof Error ? "Error" : typeof err);
+  const errorCode = identifierOf(
+    () => (err as { code?: unknown } | null | undefined)?.code,
+    /^[A-Z0-9_]{1,64}$/
+  );
+  console.error(
+    JSON.stringify({
+      level: "error",
+      msg: `auth ${hook} hook threw an exception`,
+      errorType,
+      ...(errorCode ? { errorCode } : {}),
+    })
+  );
+}
+
 /** Header-only credentials cannot authorize a shared cache entry keyed by URL (#73). */
 export function secretAuthSource(
   url: URL,
@@ -216,16 +256,11 @@ export function secretAuthSource(
 export function applyCorsToResponse(
   response: Response,
   requestOrigin: string | null,
-  allowedCorsOrigins: readonly string[] | undefined,
+  policy: CorsConfig | undefined,
   varyAuth = false
 ): Response {
   const headers = new Headers();
-  const cors = allowedCorsOrigins
-    ? baseCorsHeaders(requestOrigin, allowedCorsOrigins)
-    : !response.headers.has("access-control-allow-origin")
-      ? baseCorsHeaders()
-      : null;
-
+  const cors = baseCorsHeaders(requestOrigin, policy);
   response.headers.forEach((value, key) => {
     if (key.toLowerCase() === "set-cookie") return;
     headers.set(key, value);
@@ -233,18 +268,12 @@ export function applyCorsToResponse(
   for (const cookie of response.headers.getSetCookie()) {
     headers.append("set-cookie", cookie);
   }
-  if (cors) {
-    if (allowedCorsOrigins) {
-      headers.delete("access-control-allow-origin");
-      headers.delete("access-control-allow-credentials");
-    }
-    for (const [k, v] of Object.entries(cors)) {
-      if (k === "vary") {
-        appendHeaderToken(headers, "vary", v);
-      } else {
-        headers.set(k, v);
-      }
-    }
+  // Apply the server policy even when a hook supplied its own CORS headers.
+  headers.delete("access-control-allow-origin");
+  headers.delete("access-control-allow-credentials");
+  for (const [key, value] of Object.entries(cors)) {
+    if (key === "vary") appendHeaderToken(headers, key, value);
+    else headers.set(key, value);
   }
   if (varyAuth) {
     appendHeaderToken(headers, "vary", "Authorization");
@@ -259,7 +288,7 @@ export function applyCorsToResponse(
 export function applyCorsToPlan(
   plan: SyncResponsePlan,
   requestOrigin: string | null,
-  allowedCorsOrigins: readonly string[] | undefined
+  policy: CorsConfig | undefined
 ): SyncResponsePlan {
   if (plan.body.kind === "web-response") {
     return {
@@ -270,20 +299,20 @@ export function applyCorsToPlan(
         response: applyCorsToResponse(
           plan.body.response,
           requestOrigin,
-          allowedCorsOrigins
+          policy
         ),
       },
     };
   }
-  if (!allowedCorsOrigins) return plan;
-  const cors = baseCorsHeaders(requestOrigin, allowedCorsOrigins);
   delete plan.headers["access-control-allow-origin"];
   delete plan.headers["access-control-allow-credentials"];
+  if (!policy?.origins?.length) return plan;
+  const cors = baseCorsHeaders(requestOrigin, policy);
   for (const [k, v] of Object.entries(cors)) {
     if (k === "vary") {
       plan.headers["vary"] = mergeHeaderToken(plan.headers["vary"], v);
     } else {
-      plan.headers[k] = v;
+      plan.headers[k] ??= v;
     }
   }
   return plan;
@@ -298,13 +327,7 @@ export async function runOnRequestHook(
   try {
     intercepted = await onRequest(getWebRequest());
   } catch (err) {
-    console.error(
-      JSON.stringify({
-        level: "error",
-        msg: "auth onRequest hook threw an exception",
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
+    logAuthHookError("onRequest", err);
     return jsonErrorPlan("Internal authentication error", 500, sendCacheHeaders);
   }
   if (intercepted instanceof Response) {
@@ -386,11 +409,13 @@ export function retryableUnavailablePlan(
  * `08P01` (protocol violation) is in the connection class but is not an outage: Postgres
  * raises it for a message it cannot accept, such as a NUL byte inside a string or a bind
  * with the wrong number of parameters, and sending the same request again fails the same way.
+ * `25P03` and `25P04` are the idle and transaction timeouts, which end the connection as `57014`
+ * (`statement_timeout`) ends a statement.
  * Class `28` (invalid authorization) and `3D000` (database does not exist) only happen while
  * connecting, so they mean the server's own database settings are broken, not the request.
  */
 const TRANSIENT_SQLSTATE =
-  /^(?:08(?!P01)...|28...|3D000|53...|57...|40001|40P01|55P03|55006)$/;
+  /^(?:08(?!P01)...|25P0[34]|28...|3D000|53...|57...|40001|40P01|55P03|55006)$/;
 
 /** `PostgresConnectionError`, also after crossing the snapshot worker as a plain `Error`. */
 const CONNECTION_ERROR_MESSAGE = new RegExp(
@@ -399,7 +424,7 @@ const CONNECTION_ERROR_MESSAGE = new RegExp(
 
 /** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
 const TRANSIENT_CONNECTION_MESSAGE =
-  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
+  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|Snapshot worker pool closed|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
 
 /** The SQLSTATE of a Postgres error, also after crossing the snapshot worker as a plain `Error`. */
 function sqlStateOf(err: Error): string | undefined {
@@ -870,16 +895,17 @@ export function serveLiveSsePlan(opts: {
   } = opts;
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
-    const rawGlobalStr = source.getGlobalLastSeenLsnString();
     const parsed = parseConcreteOffset(offsetStr);
-    const rawGlobal = BigInt(rawGlobalStr);
-    if (!parsed) return rawGlobal.toString(10);
-    // `@electric-sql/client` derives SSE offset from `${global_last_seen_lsn}_0`.
+    // `@electric-sql/client` derives SSE offset from `${global_last_seen_lsn}_0`, so this
+    // must not pass a commit that has not reached the log yet: the client would resume
+    // after it and never get its rows. Only the applied position guarantees that.
+    const applied = BigInt(source.getAppliedLsnString());
+    if (!parsed) return applied.toString(10);
     // When `opOffset > 0`, bump by 1 byte in LSN space so reconnects at `${lsn}_0`
     // are strictly past all operations of `parsed.txOffset`.
     const minNeeded =
       parsed.opOffset > 0 ? parsed.txOffset + 1n : parsed.txOffset;
-    const effective = rawGlobal > minNeeded ? rawGlobal : minNeeded;
+    const effective = applied > minNeeded ? applied : minNeeded;
     return effective.toString(10);
   };
 
