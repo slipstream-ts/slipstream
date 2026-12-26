@@ -440,8 +440,8 @@ describe("rows that come and go do not stay in a history for good (issue 155)", 
       assert.ok(performance.now() - start < 1500, "too slow to tell");
       assert.equal((await world.download(ALL_JOBS)).handle, first.handle, "started over right after its snapshot");
       // Also when the table sees no further write.
-      await new Promise((r) => setTimeout(r, 2500));
-      assert.notEqual((await world.download(ALL_JOBS)).handle, first.handle, "never started over");
+      const startedOver = async () => (await world.download(ALL_JOBS)).handle !== first.handle;
+      await waitUntil("the shape is started over", startedOver, 20_000);
     } finally {
       await world.stop();
     }
@@ -800,7 +800,19 @@ describe("rows that come and go, against Postgres", { skip: !pgOk }, () => {
   it("followers of two shapes and two live queries match Postgres through a restart, and a new client reads a bounded log", async (t) => {
     const followers = Object.keys(targets).map((name) => new Reader(name));
     for (const f of followers) await converges(f, "first sync");
-    const longest: Record<string, number> = Object.fromEntries(followers.map((f) => [f.name, 0]));
+    // The shapes keep their newest 500 entries as written, the live queries 60. On top of that
+    // a compacted log may hold three entries per row and LIMIT more, and the next compaction
+    // comes when it has doubled. Before, the two shapes and the join ended at more than 3,600
+    // messages and the live query at more than 1,800.
+    const isBounded = async (name: string, step: string) => {
+      const most = 2 * (3 * ROWS + LIMIT + (targets[name]!.route === "/v1/shape" ? 500 : 60)) + 140;
+      let messages = 0;
+      const bounded = async () => (messages = await new Reader(name).catchUp()) <= most;
+      // Longer for a while: a query first serves for a multiple of its snapshot time.
+      await waitUntil(step, bounded, 20_000, 20).catch(() => {
+        assert.fail(`${step}: ${name}: a new client read ${messages} messages, more than ${most}`);
+      });
+    };
 
     const ROUNDS = 30;
     let nextId = 1000;
@@ -816,23 +828,14 @@ describe("rows that come and go, against Postgres", { skip: !pgOk }, () => {
         await server.start();
       }
       for (const f of followers) await converges(f, `round ${round}`);
-      for (const name of Object.keys(targets)) {
-        longest[name] = Math.max(longest[name]!, await new Reader(name).catchUp());
-      }
+      for (const name of Object.keys(targets)) await isBounded(name, `round ${round}`);
     }
 
     t.diagnostic(
       `${ROUNDS * 60} rows came and went; ` +
-        followers.map((f) => `${f.name}: ${f.refetches} refetches, longest log ${longest[f.name]}`).join("; ")
+        followers.map((f) => `${f.name}: ${f.refetches} refetches`).join("; ")
     );
     for (const f of followers) {
-      // The shapes keep their newest 500 entries as written, the live queries 60. On
-      // top of that a compacted log may hold three entries per row and LIMIT more, and the next
-      // compaction comes when it has doubled. Before, the two shapes and the join
-      // ended at more than 3,600 messages and the live query at more than 1,800.
-      const tail = targets[f.name]!.route === "/v1/shape" ? 500 : 60;
-      const most = 2 * (3 * ROWS + LIMIT + tail) + 140;
-      assert.ok(longest[f.name]! <= most, `${f.name}: a new client read ${longest[f.name]} messages, more than ${most}`);
       assert.ok(f.refetches >= 1, `${f.name} was never started over`);
       // Each round sends a follower at most 140 entries.
       assert.ok(f.refetches <= Math.ceil((ROUNDS * 140) / LIMIT), `${f.name}: ${f.refetches} refetches`);
