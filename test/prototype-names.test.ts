@@ -331,8 +331,10 @@ describe("prototype names against Postgres (issue 306)", { skip: !pgAvailable },
     assert.deepEqual(asDoc([...g.rows.values()][0]!.o), JSON.parse('{"__proto__": 0}'));
 
     // Text of a JSON object holding an int8 (a bigint in the engine) is exact and does not throw.
+    // The right side is text: beside a quoted literal alone, `||` is the jsonb operator and
+    // Postgres refuses 'x' as a document.
     const big = await query(
-      `SELECT concat(jsonb_build_object('id', b)) AS v, jsonb_build_object('id', b) || 'x' AS w ` +
+      `SELECT concat(jsonb_build_object('id', b)) AS v, jsonb_build_object('id', b) || 'x'::text AS w ` +
         `FROM (SELECT 9007199254740993::int8 AS b) s`
     ).sync();
     const bigRow = [...big.rows.values()][0]!;

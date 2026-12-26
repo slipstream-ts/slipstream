@@ -122,7 +122,8 @@ describe("live SQL gives PostgreSQL's answer", () => {
     assert.equal(await one("4294967296::bigint >> 65"), "2147483648");
     let squares = "SELECT id, 9007199254740993 AS v FROM t";
     for (let k = 0; k < 24; k++) squares = `SELECT id, v * v AS v FROM (${squares}) q${k}`;
-    await refused(squares, /overflow/);
+    // The first square is already past bigint: PostgreSQL says "bigint out of range".
+    await refused(squares, /bigint out of range/);
   });
 
   it("BETWEEN SYMMETRIC with a NULL bound is unknown, never false", async () => {

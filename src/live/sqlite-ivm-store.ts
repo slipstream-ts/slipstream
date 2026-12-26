@@ -49,13 +49,17 @@ import {
 } from "./pg-ast.ts";
 import {
   canonicalValueKey,
+  checkTextOrderForNodes,
   EMPTY_EXISTS_SUBLINK,
   evalSqlExpr,
   evalSqlPredicate,
   looksLikeTimestamp,
   normalizePgTimestamp,
   parsePgTimestampMicros,
+  PgNumeric,
   RowLayout,
+  SqlFloat,
+  SqlInterval,
   SqlRowTuple,
   SqlTimestamp,
   type EvalContext,
@@ -63,6 +67,17 @@ import {
   type SublinkRuntimeValue,
   type TupleValues,
 } from "./sql-evaluator.ts";
+import {
+  isSqlNumber,
+  newSumState,
+  numberSortParts,
+  sqlNumberToJs,
+  sumStateAdd,
+  sumStateAvg,
+  sumStateSum,
+  type SqlNumber,
+  type SumState,
+} from "./sql-values.ts";
 
 // ============================================================================
 // 1. Zero-Copy Fast-Path IVM Codec & Pure-JS 128-Bit Compact Hashing
@@ -134,6 +149,17 @@ function toTaggedJsonValue(val: unknown): unknown {
       k: val.kind,
     };
   }
+  if (val instanceof PgNumeric) {
+    // The text keeps the scale: 1.50 and 1.5 are equal but are printed differently.
+    return { $ivm: "n", v: val.toString() };
+  }
+  if (val instanceof SqlFloat) {
+    const v = Number.isFinite(val.v) ? (Object.is(val.v, -0) ? "-0" : val.v) : String(val.v);
+    return val.single ? { $ivm: "f", v, s: 1 } : { $ivm: "f", v };
+  }
+  if (val instanceof SqlInterval) {
+    return { $ivm: "iv", m: val.months, d: val.days, u: val.micros.toString(10) };
+  }
   if (val instanceof SqlRowTuple) {
     return { $ivm: "rt", e: val.elements.map(toTaggedJsonValue) };
   }
@@ -197,6 +223,12 @@ function fromTaggedJsonValue(raw: unknown): unknown {
           BigInt(String(rec.m ?? "0")),
           (rec.k as SqlTemporalKind | undefined) ?? "timestamptz"
         );
+      case "n":
+        return PgNumeric.parse(String(rec.v)) ?? PgNumeric.NaN;
+      case "f":
+        return new SqlFloat(Number(rec.v), rec.s === 1);
+      case "iv":
+        return new SqlInterval(Number(rec.m ?? 0), Number(rec.d ?? 0), BigInt(String(rec.u ?? "0")));
       case "rt":
         return new SqlRowTuple(
           Array.isArray(rec.e) ? rec.e.map(fromTaggedJsonValue) : []
@@ -286,130 +318,77 @@ function encodeIndexKey(key: unknown): string {
 // 2. Prefix-Free Order-Preserving Sort Key Encoder (Hex String for SQLite B-Tree)
 // ============================================================================
 
-const FLOAT_BUF = new ArrayBuffer(8);
-const FLOAT_VIEW = new DataView(FLOAT_BUF);
-const FLOAT_BYTES = new Uint8Array(FLOAT_BUF);
-
-function pushOrderPreservingFloat64(out: number[], num: number): void {
-  if (Number.isNaN(num)) {
-    // PostgreSQL IEEE-754 float ordering places `NaN > +Infinity` (`0xfff0...`)
-    out.push(0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
+/**
+ * Prefix-free encoding of any number (int4, int8, numeric, float) that sorts bytewise in
+ * numeric order, exactly: the decimal exponent, then the significant digits.
+ *
+ *   0x00 -Infinity | 0x01 negative | 0x02 zero | 0x03 positive | 0x04 +Infinity | 0x05 NaN
+ *
+ * A positive value 0.d1d2d3... x 10^e is the exponent (4 bytes, biased), one byte per digit
+ * (digit + 1) and a 0x00 end mark; a negative value is the same bytes inverted.
+ */
+function pushOrderPreservingNumericValue(out: number[], val: SqlNumber): void {
+  const parts = numberSortParts(val);
+  if (parts === "nan") {
+    out.push(0x05);
     return;
   }
-  const normalized = num === 0 ? 0 : num;
-  FLOAT_VIEW.setFloat64(0, normalized, false); // big-endian
-  if ((FLOAT_BYTES[0]! & 0x80) !== 0) {
-    for (let i = 0; i < 8; i++) out.push(FLOAT_BYTES[i]! ^ 0xff);
-  } else {
-    out.push(FLOAT_BYTES[0]! ^ 0x80);
-    for (let i = 1; i < 8; i++) out.push(FLOAT_BYTES[i]!);
+  if (parts === "inf") {
+    out.push(0x04);
+    return;
   }
+  if (parts === "-inf") {
+    out.push(0x00);
+    return;
+  }
+  if (parts === "zero") {
+    out.push(0x02);
+    return;
+  }
+  const flip = parts.negative ? 0xff : 0x00;
+  out.push(parts.negative ? 0x01 : 0x03);
+  const biased = parts.exp + 0x80000000;
+  out.push(
+    ((biased >>> 24) & 0xff) ^ flip,
+    ((biased >>> 16) & 0xff) ^ flip,
+    ((biased >>> 8) & 0xff) ^ flip,
+    (biased & 0xff) ^ flip
+  );
+  for (let i = 0; i < parts.digits.length; i++) {
+    out.push((parts.digits.charCodeAt(i) - 47) ^ flip);
+  }
+  out.push(flip);
 }
 
-function encodePositiveRealAtLeastOne(
-  out: number[],
-  intPart: bigint,
-  fracPart: number
-): void {
-  const magBytes: number[] = [];
-  let rem = intPart;
-  while (rem > 0n) {
-    magBytes.push(Number(rem & 0xffn));
-    rem >>= 8n;
-  }
-  magBytes.reverse();
-  const len = magBytes.length;
-  if (len < 0xff) {
-    out.push(len);
-  } else {
-    out.push(
-      0xff,
-      (len >>> 24) & 0xff,
-      (len >>> 16) & 0xff,
-      (len >>> 8) & 0xff,
-      len & 0xff
-    );
-  }
-  for (let i = 0; i < len; i++) {
-    out.push(magBytes[i]!);
-  }
-  pushOrderPreservingFloat64(out, fracPart);
-}
+const UTF8_ENCODER = new TextEncoder();
 
 /**
- * Prefix-free arbitrary-precision `(number | bigint)` real-line encoder matching
- * `compareNumbersOrBigInts` across `-Infinity`, arbitrary-width negative `BigInt`s
- * (`< -2^63`), floats `<= -1`, sub-unit floats `(-1, 1)`, floats `>= 1`,
- * arbitrary-width positive `BigInt`s (`> 2^63`), `+Infinity`, and `NaN`.
+ * Text as its UTF-8 bytes, which sort in code point order (what Postgres' "C" collation and
+ * `sqlCompareNonNull` use). A zero byte is escaped so that the 0x00 0x00 end mark stays unique.
  */
-function pushOrderPreservingNumericValue(
-  out: number[],
-  val: number | bigint
-): void {
-  if (typeof val === "number") {
-    if (Number.isNaN(val)) {
-      out.push(0x05);
-      return;
-    }
-    if (val === Number.POSITIVE_INFINITY) {
-      out.push(0x04);
-      return;
-    }
-    if (val === Number.NEGATIVE_INFINITY) {
-      out.push(0x00);
-      return;
-    }
-    if (val > -1 && val < 1) {
-      out.push(0x02);
-      pushOrderPreservingFloat64(out, val);
-      return;
-    }
-    if (val >= 1) {
-      const trunc = Math.trunc(val);
-      out.push(0x03);
-      encodePositiveRealAtLeastOne(out, BigInt(trunc), val - trunc);
-      return;
-    }
-    const absVal = -val;
-    const absTrunc = Math.trunc(absVal);
-    out.push(0x01);
-    const mag: number[] = [];
-    encodePositiveRealAtLeastOne(mag, BigInt(absTrunc), absVal - absTrunc);
-    for (let i = 0; i < mag.length; i++) {
-      out.push(mag[i]! ^ 0xff);
-    }
-    return;
-  }
-
-  if (val === 0n) {
-    out.push(0x02);
-    pushOrderPreservingFloat64(out, 0);
-    return;
-  }
-  if (val >= 1n) {
-    out.push(0x03);
-    encodePositiveRealAtLeastOne(out, val, 0);
-    return;
-  }
-  out.push(0x01);
-  const mag: number[] = [];
-  encodePositiveRealAtLeastOne(mag, -val, 0);
-  for (let i = 0; i < mag.length; i++) {
-    out.push(mag[i]! ^ 0xff);
-  }
-}
-
-function pushOrderPreservingUtf16(out: number[], str: string): void {
+function pushOrderPreservingText(out: number[], str: string): void {
+  let ascii = true;
   for (let i = 0; i < str.length; i++) {
     const u = str.charCodeAt(i);
-    if (u === 0) {
-      out.push(0x00, 0x00, 0x01);
-    } else {
-      out.push((u >> 8) & 0xff, u & 0xff);
+    if (u === 0 || u > 0x7f) {
+      ascii = false;
+      break;
     }
   }
-  out.push(0x00, 0x00, 0x00);
+  if (ascii) {
+    for (let i = 0; i < str.length; i++) out.push(str.charCodeAt(i));
+  } else {
+    const bytes = UTF8_ENCODER.encode(str);
+    for (let i = 0; i < bytes.length; i++) {
+      const byte = bytes[i]!;
+      if (byte === 0) out.push(0x00, 0x01);
+      else out.push(byte);
+    }
+  }
+  out.push(0x00, 0x00);
 }
+
+const INTERVAL_SORT_BIAS = 1n << 79n;
 
 type TemporalEncodingMode = "none" | "iso-heuristic" | "pg-temporal";
 
@@ -506,38 +485,46 @@ export function encodeNonNullValuePrefixFree(
     out.push(0x10, val ? 0x01 : 0x00);
     return;
   }
-  if (typeof val === "number" || typeof val === "bigint") {
+  if (isSqlNumber(val)) {
     out.push(0x20);
     pushOrderPreservingNumericValue(out, val);
+    return;
+  }
+  if (val instanceof SqlInterval) {
+    out.push(0x2c);
+    const biased = val.cmpValue() + INTERVAL_SORT_BIAS;
+    for (let shift = 72n; shift >= 0n; shift -= 8n) {
+      out.push(Number((biased >> shift) & 0xffn));
+    }
     return;
   }
   if (val instanceof SqlTimestamp) {
     const lower = val.raw.trim().toLowerCase();
     if (lower === "-infinity") {
       out.push(0x28, 0x00);
-      pushOrderPreservingUtf16(out, "");
+      pushOrderPreservingText(out, "");
       return;
     }
     if (lower === "infinity" || lower === "+infinity") {
       out.push(0x28, 0x02);
-      pushOrderPreservingUtf16(out, "");
+      pushOrderPreservingText(out, "");
       return;
     }
     out.push(0x28, 0x01);
     pushOrderPreservingTemporalMicros72(out, val.micros);
-    pushOrderPreservingUtf16(out, "");
+    pushOrderPreservingText(out, "");
     return;
   }
   if (val instanceof Date) {
     const ms = val.getTime();
     if (Number.isNaN(ms)) {
       out.push(0x28, 0x03);
-      pushOrderPreservingUtf16(out, "");
+      pushOrderPreservingText(out, "");
       return;
     }
     out.push(0x28, 0x01);
     pushOrderPreservingTemporalMicros72(out, BigInt(Math.trunc(ms)) * 1000n);
-    pushOrderPreservingUtf16(out, "");
+    pushOrderPreservingText(out, "");
     return;
   }
   if (typeof val === "string") {
@@ -545,12 +532,12 @@ export function encodeNonNullValuePrefixFree(
       const lower = val.trim().toLowerCase();
       if (lower === "-infinity") {
         out.push(0x28, 0x00);
-        pushOrderPreservingUtf16(out, "");
+        pushOrderPreservingText(out, "");
         return;
       }
       if (lower === "infinity" || lower === "+infinity") {
         out.push(0x28, 0x02);
-        pushOrderPreservingUtf16(out, "");
+        pushOrderPreservingText(out, "");
         return;
       }
       const utcMicros =
@@ -558,12 +545,12 @@ export function encodeNonNullValuePrefixFree(
       if (utcMicros !== null) {
         out.push(0x28, 0x01);
         pushOrderPreservingTemporalMicros72(out, utcMicros);
-        pushOrderPreservingUtf16(out, "");
+        pushOrderPreservingText(out, "");
         return;
       }
     }
     out.push(0x30);
-    pushOrderPreservingUtf16(out, val);
+    pushOrderPreservingText(out, val);
     return;
   }
   if (val instanceof SqlRowTuple) {
@@ -595,7 +582,7 @@ export function encodeNonNullValuePrefixFree(
     return;
   }
   out.push(0x50);
-  pushOrderPreservingUtf16(out, canonicalValueKey(val));
+  pushOrderPreservingText(out, canonicalValueKey(val));
 }
 
 const HEX_TABLE: string[] = Array.from({ length: 256 }, (_, i) =>
@@ -635,6 +622,10 @@ function sortKeyPrefix(
       continue;
     }
 
+    if (typeof v === "string" || Array.isArray(v) || v instanceof SqlRowTuple) {
+      // Refused when the database would not order this text by code point.
+      checkTextOrderForNodes(ctx, [s.node], "ORDER BY with LIMIT");
+    }
     out.push(0x01);
     const compBytes: number[] = [];
     encodeNonNullValuePrefixFree(compBytes, v);
@@ -650,6 +641,18 @@ function sortKeyPrefix(
   }
 
   return out;
+}
+
+function pushOrderPreservingUtf16(out: number[], str: string): void {
+  for (let i = 0; i < str.length; i++) {
+    const u = str.charCodeAt(i);
+    if (u === 0) {
+      out.push(0x00, 0x00, 0x01);
+    } else {
+      out.push((u >> 8) & 0xff, u & 0xff);
+    }
+  }
+  out.push(0x00, 0x00, 0x00);
 }
 
 export function encodeSortKeyHex(
@@ -2061,7 +2064,7 @@ export interface AlgebraicAggSpec {
 
 type AlgebraicAccState =
   | { k: "c"; n: number }
-  | { k: "s"; n: number; bi: string; fc: number; fs: number; nan: number }
+  | { k: "s"; st: SumState }
   | { k: "b"; t: number; f: number }
   | {
       k: "m";
@@ -2453,7 +2456,7 @@ function createZeroAlgebraicAccs(
       return { k: "c", n: 0 };
     }
     if (s.kind === "sum" || s.kind === "avg") {
-      return { k: "s", n: 0, bi: "0", fc: 0, fs: 0, nan: 0 };
+      return { k: "s", st: newSumState() };
     }
     if (s.kind === "min" || s.kind === "max") {
       return { k: "m", n: 0, sk: null, vh: null, vj: null };
@@ -2512,25 +2515,11 @@ function applyRowDeltaToAlgebraicAccs(
     if (spec.kind === "count_val" && acc.k === "c") {
       acc.n += delta;
     } else if ((spec.kind === "sum" || spec.kind === "avg") && acc.k === "s") {
-      acc.n += delta;
-      if (typeof val === "bigint") {
-        acc.bi = (BigInt(acc.bi) + val * BigInt(delta)).toString(10);
-      } else if (
-        typeof val === "number" &&
-        Number.isInteger(val) &&
-        Number.isSafeInteger(val)
-      ) {
-        acc.bi = (BigInt(acc.bi) + BigInt(val) * BigInt(delta)).toString(10);
-      } else {
-        const num = Number(val);
-        if (!Number.isFinite(num)) {
-          acc.nan += delta;
-        } else {
-          acc.fc += delta;
-          acc.fs += num * delta;
-        }
-      }
+      sumStateAdd(acc.st, spec.kind, val, delta);
     } else if ((spec.kind === "min" || spec.kind === "max") && acc.k === "m") {
+      if (typeof val === "string") {
+        checkTextOrderForNodes(ctx, [spec.argExpr], `${spec.kind}()`);
+      }
       const sortHex = encodeScalarExtremaSortKeyHex(
         val,
         spec.kind === "max",
@@ -2588,22 +2577,10 @@ function finalizeAlgebraicAccValue(
   acc: AlgebraicAccState
 ): unknown {
   if (acc.k === "c") {
-    return Math.max(0, acc.n);
+    return BigInt(Math.max(0, acc.n));
   }
   if (acc.k === "s") {
-    if (acc.n <= 0) return null;
-    if (acc.nan > 0) return Number.NaN;
-    if (spec.kind === "sum") {
-      const bi = BigInt(acc.bi);
-      if (acc.fc > 0) {
-        return Number(bi) + acc.fs;
-      }
-      const asNum = Number(bi);
-      return Number.isSafeInteger(asNum) ? asNum : bi;
-    }
-    // `avg`
-    const total = Number(BigInt(acc.bi)) + acc.fs;
-    return total / acc.n;
+    return spec.kind === "sum" ? sumStateSum(acc.st) : sumStateAvg(acc.st);
   }
   if (acc.k === "m") {
     if (acc.n <= 0 || acc.vj === null) return null;
@@ -3904,11 +3881,11 @@ export function createSqliteTopKOperator(
             const offsetNum =
               offsetRaw === null || offsetRaw === undefined
                 ? 0
-                : Math.max(0, Number(offsetRaw));
+                : Math.max(0, sqlNumberToJs(offsetRaw));
             const limitNum =
               limitRaw === null || limitRaw === undefined
                 ? null
-                : Math.max(0, Number(limitRaw));
+                : Math.max(0, sqlNumberToJs(limitRaw));
 
             newSliceMap = store.readTopKSlice(
               handle,

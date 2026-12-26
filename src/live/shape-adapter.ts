@@ -20,6 +20,7 @@ import {
 } from "../engine/key.ts";
 import type { WaitResult } from "../engine/waiters.ts";
 import type { ShapeLogOffset } from "../offset.ts";
+import { jsonDocumentText, sqlValueToText, withSortedJsonMembers } from "./sql-values.ts";
 import { JSON_NULL } from "../pg/oids.ts";
 import { getOwn, hasOwn, setOwn } from "../own-keys.ts";
 import { buildOrderedParamList } from "../pg/wire.ts";
@@ -217,7 +218,7 @@ export function formatElectricWireValue(
   if (isScalarJson) {
     return normalizedJsonStrings && typeof val === "string"
       ? val
-      : JSON.stringify(val);
+      : jsonDocumentText(withSortedJsonMembers(val));
   }
 
   if (typeof val === "string") return val;
@@ -240,7 +241,7 @@ export function formatElectricWireValue(
     return `{${items.join(",")}}`;
   }
   if (typeof val === "object") {
-    return JSON.stringify(val);
+    return sqlValueToText(val);
   }
   return String(val);
 }

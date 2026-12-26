@@ -25,7 +25,7 @@ import {
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
-import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
+import { MessageParser } from "../pg/oids.ts";
 import { getOwn, hasOwn, setOwn } from "../own-keys.ts";
 import { formatPgSnapshotWire, isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
@@ -81,7 +81,15 @@ import {
   type SharedRightTableDescriptor,
   type TableSchemaCatalog,
 } from "./sql-compiler.ts";
-import { canonicalValueKey, shallowEqualRows } from "./sql-evaluator.ts";
+import { canonicalValueKey, rowValueKey, shallowEqualRows } from "./sql-evaluator.ts";
+import {
+  coerceLiveValue,
+  PgNumeric,
+  relationNeedsWireText,
+  SqlFloat,
+  SqlInterval,
+  SqlTimestamp,
+} from "./sql-values.ts";
 import {
   SqliteIvmStateStore,
   type PersistedLiveQueryIvmMeta,
@@ -107,6 +115,7 @@ import {
 // They need no SQL evaluator or retained SELECT tree after plan selection.
 type LinearPlan = StatelessLinearPlan | {
   readonly shape: ShapeWireConfig;
+  readonly planSignature?: undefined;
   readonly tableKey: string;
   readonly columns: readonly CompiledColumnMeta[];
 };
@@ -220,6 +229,16 @@ export function rowMayContainToastedValues(coercedRow: RowData): boolean {
     if (t === "string") {
       if ((val as string).length >= 96) return true;
       continue;
+    }
+    // float4/float8, date/timestamp and interval values have a fixed width in Postgres: they
+    // are never TOASTed, whatever class holds them here.
+    if (val instanceof SqlFloat || val instanceof SqlTimestamp || val instanceof SqlInterval) {
+      continue;
+    }
+    // numeric is a varlena: only a short one is certain to arrive in every change.
+    if (val instanceof PgNumeric) {
+      if (val.exactDouble() !== undefined || val.toString().length < 96) continue;
+      return true;
     }
     return true;
   }
@@ -683,10 +702,13 @@ export class LiveQueryInstance {
     return { ...row, [SHAPE_TEXT]: text };
   }
 
-  private hasPrimaryExactNumericColumns(rel: RelationInfo): boolean {
-    return rel.columns.some(
-      (c) => c.typeName === "numeric" && (c.dimensions ?? 0) === 0
-    ) && !this.isKeylessShapeTable(rel);
+  /**
+   * Whether the rows of the shape's own table are sent from the text Postgres gave, kept beside
+   * the circuit, and not from the values the circuit holds (see `relationNeedsWireText`). A
+   * keyless table carries that text through the circuit instead (`SHAPE_TEXT`).
+   */
+  private keepsPrimaryRawWireRows(rel: RelationInfo): boolean {
+    return relationNeedsWireText(rel) && !this.isKeylessShapeTable(rel);
   }
 
   private recordPrimaryRawWireRow(
@@ -701,7 +723,7 @@ export class LiveQueryInstance {
     ) {
       return;
     }
-    if (!this.hasPrimaryExactNumericColumns(rel)) return;
+    if (!this.keepsPrimaryRawWireRows(rel)) return;
     // Key by the coerced tentative wire key so lookup succeeds even when a `numeric`
     // column is part of the PK.
     const lookupKey = computeElectricShapeRowKey(
@@ -722,7 +744,7 @@ export class LiveQueryInstance {
     ) {
       return;
     }
-    if (!this.hasPrimaryExactNumericColumns(rel)) return;
+    if (!this.keepsPrimaryRawWireRows(rel)) return;
     const lookupKey = computeElectricShapeRowKey(
       rel,
       formatRowForElectricWire(coercedRow, rel)
@@ -735,8 +757,96 @@ export class LiveQueryInstance {
     wireKey: string
   ): RowData | null {
     if (!this.shapeConfig || this.executionMode !== "dbsp") return null;
-    if (!this.hasPrimaryExactNumericColumns(primaryRel)) return null;
+    if (!this.keepsPrimaryRawWireRows(primaryRel)) return null;
     return this.ivmStore.getBaseRow(this.handle, "__shape_raw__", wireKey);
+  }
+
+  /**
+   * Whether an update of the shape's own table only wrote a value another way (`{"a": 1}` as
+   * `{"a":1}`, `{1,2}` as `[2:3]={1,2}`). The circuit's row is then the one it had, so the
+   * circuit reports no change, while the text the shape sends for the row is another.
+   */
+  private primaryRowRewrittenAsEqual(
+    rel: RelationInfo,
+    rawOld: RowData | null | undefined,
+    rawNew: RowData,
+    coercedOld: RowData,
+    coercedNew: RowData
+  ): boolean {
+    if (!this.shapeConfig || !rawOld) return false;
+    if (
+      rel.schema !== this.shapeConfig.schema ||
+      rel.table !== this.shapeConfig.table ||
+      !this.keepsPrimaryRawWireRows(rel)
+    ) {
+      return false;
+    }
+    let textChanged = false;
+    for (const col of rel.columns) {
+      const before = rawOld[col.name];
+      const after = rawNew[col.name];
+      if (before === after) continue;
+      if (before == null || after == null || String(before) !== String(after)) {
+        textChanged = true;
+        break;
+      }
+    }
+    if (!textChanged) return false;
+    for (const col of rel.columns) {
+      if (rowValueKey(coercedOld[col.name]) !== rowValueKey(coercedNew[col.name])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Adds an update for each row of the shape whose text was rewritten while the circuit saw no
+   * change (see `primaryRowRewrittenAsEqual`), unless the circuit reports the row for another
+   * reason in the same transaction or the row is not in the shape.
+   */
+  private withRewrittenRowUpdates(
+    ops: IncrementalChangeOp[],
+    rewrittenRows: readonly RowData[]
+  ): IncrementalChangeOp[] {
+    const primaryRel = this.shapeConfig ? this.getPrimaryRelation() : undefined;
+    if (!this.shapeConfig || !primaryRel || rewrittenRows.length === 0) return ops;
+    const keyOf = (row: RowData): string =>
+      computeElectricShapeRowKey(
+        primaryRel,
+        formatRowForElectricWire(row, primaryRel, undefined, null, true)
+      );
+    const reported = new Set<string>();
+    for (const op of ops) {
+      reported.add(keyOf(op.value));
+      if (op.oldValue) reported.add(keyOf(op.oldValue));
+    }
+    let out = ops;
+    for (const coercedRow of rewrittenRows) {
+      const lookupKey = computeElectricShapeRowKey(
+        primaryRel,
+        formatRowForElectricWire(coercedRow, primaryRel)
+      );
+      if (reported.has(lookupKey)) continue;
+      reported.add(lookupKey);
+      const raw = this.lookupPrimaryRawWireRow(primaryRel, lookupKey);
+      if (!raw) continue;
+      const sent = this.store.getRowState(this.handle, computeElectricShapeRowKey(primaryRel, raw));
+      if (!sent) continue;
+      // Only what the shape sends counts: a rewritten column outside its column list is no change.
+      let visible = false;
+      for (const col in sent) {
+        const now = raw[col];
+        if ((sent[col] ?? null) !== (now == null ? null : String(now))) {
+          visible = true;
+          break;
+        }
+      }
+      if (!visible) continue;
+      if (out === ops) out = [...ops];
+      out.push({ operation: "update", key: lookupKey, value: coercedRow, oldValue: coercedRow });
+    }
+    return out;
   }
 
   // A transaction can touch a key repeatedly. Keep full rows in the overlay
@@ -1301,6 +1411,7 @@ export class LiveQueryInstance {
         catalog,
         defaultSchema: this.defaultSchema,
         maxQueryWorkBudget: this.maxQueryWorkBudget,
+        exactOutputValues: this.shapeConfig !== undefined,
         ivmState: {
           store: this.ivmStore,
           handle: this.handle,
@@ -1796,6 +1907,9 @@ export class LiveQueryInstance {
     if (persisted.executionMode === "stateless") {
       const linearPlan = this.compileLinearPlan(catalog);
       if (!linearPlan) return false;
+      // Rows stored under another version of the row keys cannot be matched by the keys this
+      // build computes (a later DELETE would miss them): reconcile against a snapshot instead.
+      if (persisted.planSignature !== linearPlan.planSignature) return false;
       this.executionMode = "stateless";
       this.statelessPlan = linearPlan;
       this.circuit = null;
@@ -1809,6 +1923,7 @@ export class LiveQueryInstance {
         catalog,
         defaultSchema: this.defaultSchema,
         maxQueryWorkBudget: this.maxQueryWorkBudget,
+        exactOutputValues: this.shapeConfig !== undefined,
         ivmState: {
           store: this.ivmStore,
           handle: this.handle,
@@ -1818,15 +1933,9 @@ export class LiveQueryInstance {
           pushdowns: this.pushdownByTable,
         },
       });
-      const planCompatible =
-        persisted.planSignature !== undefined
-          ? persisted.planSignature ===
-            this.persistedPlanSignature(compiledCircuit.planSignature)
-          : !compiledCircuit.usesAlgebraicExtrema &&
-            !compiledCircuit.usesTopK &&
-            !compiledCircuit.hasOrderBy &&
-            this.persistedPlanSignature(compiledCircuit.planSignature) ===
-              compiledCircuit.planSignature;
+      // Unsigned operator state predates typed keys and must be reconciled.
+      const planCompatible = persisted.planSignature ===
+        this.persistedPlanSignature(compiledCircuit.planSignature);
       if (!planCompatible) {
         this.circuit = null;
         return false;
@@ -1837,9 +1946,6 @@ export class LiveQueryInstance {
         for (const key of compiledCircuit.getKeyedOutput().keys()) this.positions.set(key, this.positions.size);
       }
       this.columns = this.circuit.columns;
-      if (persisted.planSignature === undefined) {
-        this.persistQueryMetaToIvmStore(persisted.lastAppliedLsn);
-      }
     }
 
     this.buildOutputSchema();
@@ -2204,6 +2310,7 @@ export class LiveQueryInstance {
       const deltasByTable = new Map<string, Array<[RowData, number]>>();
       let activeCircuit = circuit;
       let sawFullCircuitTruncateReset = false;
+      const rewrittenRows: RowData[] = [];
 
       for (const change of relevantChanges) {
         if (change.kind === "truncate") {
@@ -2343,6 +2450,20 @@ export class LiveQueryInstance {
               effectiveRawNew
             );
           }
+          if (
+            resolvedOld &&
+            oldPassedGate &&
+            newPassedGate &&
+            this.primaryRowRewrittenAsEqual(
+              fence.relation,
+              change.oldRow,
+              effectiveRawNew,
+              resolvedOld,
+              coercedNew
+            )
+          ) {
+            rewrittenRows.push(coercedNew);
+          }
 
           const list = getOrCreateDeltaList(deltasByTable, tKey);
           if (fence.pkColumns.length > 0 && oldPassedGate && newPassedGate && resolvedOld) {
@@ -2431,7 +2552,12 @@ export class LiveQueryInstance {
         (key) => this.store.getRowState(this.handle, key) ?? undefined
       );
       if (incrementalOps !== null && (!this.positionalOrder || incrementalOps.length === 0)) {
-        this.appendPendingChangeOps(incrementalOps, txOffset, tx.xid, tx.lsn);
+        this.appendPendingChangeOps(
+          this.withRewrittenRowUpdates(incrementalOps, rewrittenRows),
+          txOffset,
+          tx.xid,
+          tx.lsn
+        );
       } else {
         this.emitFullReconciledDiffBatch(txOffset, tx.xid, tx.lsn);
       }
@@ -2948,7 +3074,9 @@ export class LiveQueryInstance {
       fences,
       ...(this.circuit
         ? { planSignature: this.persistedPlanSignature(this.circuit.planSignature) }
-        : {}),
+        : this.statelessPlan
+          ? { planSignature: this.statelessPlan.planSignature }
+          : {}),
     });
   }
 
@@ -3010,6 +3138,7 @@ export class LiveQueryInstance {
       catalog,
       defaultSchema: this.defaultSchema,
       maxQueryWorkBudget: this.maxQueryWorkBudget,
+      exactOutputValues: this.shapeConfig !== undefined,
       ivmState: {
         store: this.ivmStore,
         handle: this.handle,
@@ -3333,12 +3462,17 @@ export class LiveQueryInstance {
       );
     }
 
-    for (let i = 0; i < effectiveOps.length; i++) {
-      const op = effectiveOps[i]!;
-      const isLast = i === effectiveOps.length - 1;
-      const offset = formatOffset(txOffset, i);
-      lastOffset = offset;
-
+    // What each op sends is worked out first: an update that changes nothing the shape sends is
+    // left out, and the messages that remain are numbered without a gap.
+    const resolved: Array<{
+      op: (typeof pendingOps)[number];
+      wireKey: string;
+      wireValue: RowData;
+      wireOldValue: RowData | undefined;
+      storedRowValue: RowData;
+      unchanged?: true;
+    }> = [];
+    for (const op of effectiveOps) {
       let wireKey = op.key;
       let wireValue = op.value;
       let wireOldValue = op.oldValue;
@@ -3392,10 +3526,15 @@ export class LiveQueryInstance {
             primaryRel,
             this.shapeConfig.replica
           );
-          if (payload) {
-            wireValue = payload.value;
-            wireOldValue = payload.oldValue;
+          if (!payload) {
+            // Only columns outside the shape's column list changed (the circuit follows whole
+            // rows, so it reports the row). To the client the row is the one it holds: nothing
+            // is sent, as for a shape without a subquery.
+            resolved.push({ op, wireKey, wireValue, wireOldValue, storedRowValue, unchanged: true });
+            continue;
           }
+          wireValue = payload.value;
+          wireOldValue = payload.oldValue;
         } else if (
           op.operation === "delete" &&
           this.shapeConfig.replica === "default"
@@ -3408,6 +3547,23 @@ export class LiveQueryInstance {
           wireValue = pkOnly;
         }
       }
+      resolved.push({ op, wireKey, wireValue, wireOldValue, storedRowValue });
+    }
+
+    let sentCount = 0;
+    for (const r of resolved) if (!r.unchanged) sentCount++;
+    let i = 0;
+    for (const { op, wireKey, wireValue, wireOldValue, storedRowValue, unchanged } of resolved) {
+      if (unchanged) {
+        // The row state is written in its place among the others, so a later op on the same
+        // key still has the last word.
+        mutations.push({ kind: "upsert", key: wireKey, row: storedRowValue });
+        continue;
+      }
+      const opOffset = i++;
+      const isLast = opOffset === sentCount - 1;
+      const offset = formatOffset(txOffset, opOffset);
+      lastOffset = offset;
 
       const msg: ChangeMessage = {
         key: wireKey,
@@ -3429,7 +3585,7 @@ export class LiveQueryInstance {
       const rawJson = JSON.stringify(msg);
       entries.push({
         txOffset,
-        opOffset: i,
+        opOffset,
         offset,
         key: wireKey,
         operation: op.operation,
@@ -3448,6 +3604,12 @@ export class LiveQueryInstance {
     if (silent) {
       for (const mutation of silent) mutations.push(mutation);
     }
+    if (entries.length === 0) {
+      if (mutations.length > 0) {
+        this.store.appendBatch(this.handle, [], mutations, this.latestOffset);
+      }
+      return;
+    }
     this.latestOffset = lastOffset;
     this.store.appendBatch(this.handle, entries, mutations, this.latestOffset);
 
@@ -3462,11 +3624,15 @@ export class LiveQueryInstance {
   }
 }
 
+/**
+ * A base table row as the evaluator's typed values: exact numerics, real floats, dates and
+ * intervals, so that every expression over them computes what Postgres computes.
+ */
 export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
   const out: RowData = {};
   for (const col of relation.columns) {
     const val = getOwn(raw, col.name);
-    setOwn(out, col.name, coerceTypedValue(val, col.typeName, col.dimensions ?? 0));
+    setOwn(out, col.name, coerceLiveValue(val, col.typeName, col.dimensions ?? 0));
   }
   return out;
 }

@@ -50,8 +50,13 @@ import type {
   SubLink,
   WindowDef,
 } from "libpg-query";
-import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
-import type { RelationInfo, RowData } from "../types.ts";
+import {
+  canonicalTupleKey,
+  hashLiveRowKeyShort,
+  normalizeOutputValue,
+  rowIdentityKey,
+} from "./row-output.ts";
+import type { PgCollationInfo, RelationInfo, RowData } from "../types.ts";
 import { getOwn, setOwn } from "../own-keys.ts";
 import { chargeEvalSteps } from "./eval-limits.ts";
 import {
@@ -66,7 +71,27 @@ import {
 import {
   buildTupleSortComparator,
   canonicalValueKey,
+  rowValueKey,
   shallowEqualRows,
+  equalityKey,
+  isFloatExpr,
+  staticArrayTypeName,
+  staticNumberTypeName,
+  staticAggregateTypeName,
+  staticIntervalOrBoolTypeName,
+  staticUnnestColumn,
+  staticPrintedTypeName,
+  staticJsonTypeName,
+  numberOrTimeTypeName,
+  checkConstantOperands,
+  declareStaticTypeName,
+  declareSublinkColumnTypeName,
+  differsFromColumnType,
+  isFloatTypeName,
+  setOperationColumnType,
+  staticCommonTypeName,
+  widenToTypeName,
+  checkTextOrderForNodes,
   containsAnyNull,
   EMPTY_ARRAY_SUBLINK,
   EMPTY_EXISTS_SUBLINK,
@@ -79,15 +104,27 @@ import {
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
+  sqlCompareNonNull,
   sqlCompareTotalOrder,
   SqlRowTuple,
   type ColumnSlot,
   type EvalContext,
   type SublinkRuntimeValue,
   type TupleValues,
+  type TextOrderPolicy,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
+import {
+  castSqlScalar,
+  PgNumeric,
+  SqlFloat,
+  SqlInterval,
+  sqlArith,
+  sqlNumberToJs,
+  sqlValueToJson,
+  relationNeedsWireText,
+} from "./sql-values.ts";
 import {
   createBoundedInMemoryJoinOperator,
   createSqliteAlgebraicGroupByOperator,
@@ -394,19 +431,19 @@ function createInMemoryTopKOperator(
     const offsetNum =
       offsetRaw === null || offsetRaw === undefined
         ? 0
-        : Math.max(0, Number(offsetRaw));
+        : Math.max(0, sqlNumberToJs(offsetRaw));
     const limitNum =
       limitRaw === null || limitRaw === undefined
         ? null
-        : Math.max(0, Number(limitRaw));
+        : Math.max(0, sqlNumberToJs(limitRaw));
 
     expanded.sort((a, b) => {
       if (sortCmp) {
         const c = sortCmp(a, b);
         if (c !== 0) return c;
       }
-      const ka = canonicalTupleKey(a);
-      const kb = canonicalTupleKey(b);
+      const ka = rowIdentityKey(a);
+      const kb = rowIdentityKey(b);
       return ka < kb ? -1 : ka > kb ? 1 : 0;
     });
 
@@ -418,7 +455,7 @@ function createInMemoryTopKOperator(
     const counts = new Map<string, { tuple: TupleValues; count: number }>();
     const mark = interner.beginPass();
     for (const t of sliced) {
-      const tk = canonicalTupleKey(t);
+      const tk = rowIdentityKey(t);
       const ex = counts.get(tk);
       if (ex) {
         ex.count++;
@@ -529,7 +566,7 @@ function createSqliteOperatorBackend(
         limitNode,
         offsetNode,
         evalCtx,
-        canonicalTupleKey,
+        rowIdentityKey,
         chargeWork,
         chargeMaterializedState
       );
@@ -583,6 +620,8 @@ interface CompilerEnv extends OperatorBackend {
   readonly catalog: TableSchemaCatalog;
   readonly defaultSchema: string;
   readonly params: readonly unknown[];
+  /** How the database orders text, for refusing text orderings that cannot be reproduced. */
+  readonly textOrder?: TextOrderPolicy;
   readonly baseTableStreams: Map<
     string,
     { relation: RelationInfo; input: RootStreamBuilder<TupleValues> }
@@ -607,6 +646,11 @@ export function compileLiveSqlCircuit(options: {
   defaultSchema?: string;
   ivmState?: SqliteCircuitStateBinding;
   maxQueryWorkBudget?: number;
+  /**
+   * Output rows keep exact numbers and JSON documents instead of their JSON response form.
+   * For a caller that writes each value's Postgres text itself (sync shapes).
+   */
+  exactOutputValues?: boolean;
 }): CompiledLiveSqlCircuit {
   const defaultSchema = options.defaultSchema ?? "public";
   const params = options.params ?? [];
@@ -662,6 +706,16 @@ export function compileLiveSqlCircuit(options: {
     });
   }
 
+  // Known once a table is read: every table's catalog entry carries the database default.
+  let textOrder: TextOrderPolicy | undefined;
+  for (const { relation } of baseTableStreams.values()) {
+    textOrder ??= { databaseDefault: relation.defaultCollation };
+    if (relation.defaultCollation) {
+      textOrder = { databaseDefault: relation.defaultCollation };
+      break;
+    }
+  }
+
   const unitInput = graph.newInput<KeyValue<string, TupleValues>>();
 
   const rootDomain: DomainContext = {
@@ -697,6 +751,7 @@ export function compileLiveSqlCircuit(options: {
     catalog: options.catalog,
     defaultSchema,
     params,
+    textOrder,
     baseTableStreams,
     unitInput,
     ctes: new Map(),
@@ -734,7 +789,9 @@ export function compileLiveSqlCircuit(options: {
         const tuple = keylessShape ? values[columns.length] as TupleValues : values;
         // Each output tuple is also written to the IVM store, in this same slice.
         chargeEvalSteps(16);
-        const tKey = canonicalTupleKey(tuple);
+        // A row is named by how its values print, so that a value that only changes its
+        // spelling (1 day to 24 hours, 1.0 to 1.00) leaves as one row and arrives as another.
+        const tKey = rowIdentityKey(tuple);
         let prevMult: number;
         let nextMult: number;
 
@@ -809,9 +866,10 @@ export function compileLiveSqlCircuit(options: {
   }
   lastTickTouched.clear();
 
+  const exactOutputValues = options.exactOutputValues === true;
   const colNames = columns.map((c) => c.name);
   const colIsScalarJson = columns.map(
-    (c) => !keylessShape && (c.typeName === "json" || c.typeName === "jsonb")
+    (c) => !keylessShape && (c.typeName === "json" ? "json" : c.typeName === "jsonb")
   );
   const semanticIndices = compiled.semanticKeyIndices;
   const outComparator = compiled.outputComparator;
@@ -904,7 +962,9 @@ export function compileLiveSqlCircuit(options: {
       setOwn(
         obj,
         colNames[i]!,
-        v === undefined ? null : normalizeOutputValue(v, colIsScalarJson[i]!, forWire)
+        v === undefined
+          ? null
+          : normalizeOutputValue(v, colIsScalarJson[i]!, forWire, exactOutputValues)
       );
     }
     return obj;
@@ -967,7 +1027,7 @@ export function compileLiveSqlCircuit(options: {
     // The suffix marks stored logs whose ordered rows carry `sort_key` and not the
     // `op_position` of before #304: state saved without it is rebuilt at restart, and
     // that sends every kept row its sort key.
-    planSignature: `v5:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}`,
+    planSignature: `v6:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
@@ -1239,6 +1299,7 @@ function compileSelectFrom(
   // ties without ORDER BY and exposes no key or inferred type metadata.
   const correlatedJoin = mode === "correlatedJoin";
   // 5. Compile `WHERE` clause (lowering any `SubLink`s inside `whereClause` first!)
+  checkConstantOperands(stmt.whereClause, current.layout, env.params);
   const indexed = isRootQuery && stmt.whereClause
     ? tryIndexedMembership(current, stmt.whereClause, env)
     : null;
@@ -1253,6 +1314,7 @@ function compileSelectFrom(
     const whereCtx: EvalContext = {
       layout: withWhereSublinks.rel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: withWhereSublinks.rel.outerSlotMap,
       sublinkSlotMap: withWhereSublinks.sublinkSlotMap,
     };
@@ -1373,13 +1435,15 @@ function compileSelectFrom(
       postFilterExprs,
       precomputedAggMap,
       precomputedWindowMap,
-      combinedPrecomputedSlots
+      combinedPrecomputedSlots,
+      current.layout
     );
   }
 
   const evalCtxForProjection: EvalContext = {
     layout: current.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: current.outerSlotMap,
     sublinkSlotMap: combinedPrecomputedSlots,
   };
@@ -1390,7 +1454,12 @@ function compileSelectFrom(
   const projCount = expandedTargets.length;
   const combinedLayout = buildProjectionAwareLayout(
     current.layout,
-    expandedTargets.map((t, i) => ({ name: t.name, index: preWidth + i }))
+    expandedTargets.map((t, i) => ({
+      name: t.name,
+      index: preWidth + i,
+      typeName: inferProjectedSlotType(t, current.layout),
+      collation: inferProjectedColumnCollation(t, current.layout),
+    }))
   );
 
   // Track whether group keys map 1:1 to projected output column indices
@@ -1452,6 +1521,7 @@ function compileSelectFrom(
   const combinedCtx: EvalContext = {
     layout: combinedLayout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: current.outerSlotMap,
     sublinkSlotMap: combinedPrecomputedSlots,
   };
@@ -1511,13 +1581,19 @@ function compileSelectFrom(
             candidates.sort((a, b) => {
               const ka = canonicalTupleKey(a[1]);
               const kb = canonicalTupleKey(b[1]);
-              return ka < kb ? -1 : ka > kb ? 1 : 0;
+              if (ka !== kb) return ka < kb ? -1 : 1;
+              // Equal values written differently: still one fixed choice.
+              const ia = rowIdentityKey(a[1]);
+              const ib = rowIdentityKey(b[1]);
+              return ia < ib ? -1 : ia > ib ? 1 : 0;
             });
           }
           const winner = candidates[0]!;
           const mark = interner.beginPass();
+          // Keyed by the row as it prints: a winner rewritten as an equal value
+          // (`1 day` to `24 hours`) is a new row for the client.
           const interned = interner.intern(
-            `${winner[0]}|${canonicalTupleKey(winner[1])}`,
+            `${winner[0]}|${rowIdentityKey(winner[1])}`,
             winner,
             mark
           );
@@ -1531,20 +1607,53 @@ function compileSelectFrom(
 
   // If plain `SELECT DISTINCT`, deduplicate projected output values BEFORE `LIMIT`/`OFFSET`!
   if (isPlainDistinct) {
+    // Two steps. Rows that print the same collapse first, which keeps a large group of
+    // equal rows cheap. Then one row stands for each group of equal values, chosen among
+    // the rows present now: when `1 day` is rewritten as `24 hours` the answer shows the
+    // new spelling, as Postgres does, instead of a value no row holds any more.
+    const distinctInterner = new TupleInterner<KeyValue<string, TupleValues>>();
+    const projectedOf = (tuple: TupleValues): TupleValues =>
+      tuple.slice(preWidth, preWidth + projCount);
     extendedStream = extendedStream.pipe(
-      env.opDistinct(([corrKey, tuple]) => {
-        const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
-        return `${corrKey}|${canonicalTupleKey(projectedSlice)}`;
-      }),
-      map(([_hash, tuple]) => {
-        // Recover corrKey from outerSlotMap if correlated, else "0"
-        const corrKey = extractCorrKeyFromTuple(
-          tuple,
-          current.outerSlotMap,
-          env.domain.corrKeys
+      // `opDistinct` outputs `[hash, input[1]]`, so the pair travels as the value.
+      map(([corrKey, tuple]) =>
+        [0, [corrKey, tuple] as KeyValue<string, TupleValues>] as KeyValue<
+          number,
+          KeyValue<string, TupleValues>
+        >
+      ),
+      env.opDistinct(
+        ([_z, [corrKey, tuple]]) =>
+          `${corrKey}|${rowIdentityKey(projectedOf(tuple))}`
+      ),
+      map(([_hash, pair]) =>
+        [
+          `${pair[0]}|${canonicalTupleKey(projectedOf(pair[1]))}`,
+          pair,
+        ] as KeyValue<string, KeyValue<string, TupleValues>>
+      ),
+      env.opReduce((entries) => {
+        let best: KeyValue<string, TupleValues> | undefined;
+        let bestKey = "";
+        for (const [pair, mult] of entries) {
+          if (mult <= 0) continue;
+          const key = rowIdentityKey(projectedOf(pair[1]));
+          if (best === undefined || key < bestKey) {
+            best = pair;
+            bestKey = key;
+          }
+        }
+        if (best === undefined) return [];
+        const mark = distinctInterner.beginPass();
+        const interned = distinctInterner.intern(
+          `${best[0]}|${bestKey}`,
+          best,
+          mark
         );
-        return [corrKey, tuple] as KeyValue<string, TupleValues>;
-      })
+        distinctInterner.sweep(mark);
+        return [[interned, 1]];
+      }),
+      map(([_groupKey, pair]) => pair)
     );
     projectedSemanticIndices = Array.from({ length: projCount }, (_, i) => i);
   }
@@ -1611,11 +1720,13 @@ function compileSelectFrom(
           out[i] = tuple[preWidth + i];
         }
         for (let s = 0; s < extraHiddenSortCount; s++) {
-          out[projCount + s] = evalSqlExpr(
-            evalSortExprs[s]!,
-            tuple,
-            combinedCtx
-          );
+          const sortValue = evalSqlExpr(evalSortExprs[s]!, tuple, combinedCtx);
+          if (typeof sortValue === "string" || Array.isArray(sortValue) || sortValue instanceof SqlRowTuple) {
+            // The order of the rows is part of the answer: refused when the database would
+            // not order this text by code point.
+            checkTextOrderForNodes(combinedCtx, [evalSortExprs[s]], "ORDER BY");
+          }
+          out[projCount + s] = sortValue;
         }
         return [corrKey, out] as KeyValue<string, TupleValues>;
       })
@@ -1651,6 +1762,7 @@ function compileSelectFrom(
       name: t.name,
       index: idx,
       typeName: inferProjectedColumnType(t, current.layout),
+      collation: inferProjectedColumnCollation(t, current.layout),
     }));
     for (let s = 0; s < extraHiddenSortCount; s++) {
       outSlots.push({
@@ -1706,7 +1818,8 @@ function compileSelectFrom(
     tableAlias: "",
     name: t.name,
     index: idx,
-    ...(correlatedJoin ? {} : { typeName: inferProjectedColumnType(t, current.layout) }),
+    typeName: inferProjectedSlotType(t, current.layout),
+    collation: inferProjectedColumnCollation(t, current.layout),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1732,6 +1845,56 @@ function compileSelectFrom(
   };
 }
 
+/** A projected column keeps its collation when it is a plain column (or `col COLLATE "C"`). */
+function inferProjectedColumnCollation(
+  target: { name: string; expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout
+): PgCollationInfo | undefined {
+  if (target.fromStarSlotIndex !== undefined) {
+    return layout.slots[target.fromStarSlotIndex]?.collation;
+  }
+  const expr = target.expr;
+  if ("CollateClause" in expr && expr.CollateClause) {
+    const names = extractStringList(expr.CollateClause.collname ?? []);
+    const name = names[names.length - 1] ?? "";
+    if (["c", "posix", "ucs_basic"].includes(name.toLowerCase())) {
+      return { name, byteOrder: true, asciiCase: true, deterministic: true };
+    }
+    return undefined;
+  }
+  if ("ColumnRef" in expr && expr.ColumnRef) {
+    const fields = expr.ColumnRef.fields ?? [];
+    const name = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (name) {
+      const res = layout.resolve(qualifier, name);
+      if (res.kind === "local") return layout.slots[res.index]?.collation;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The type of a projected column as the query around it reads it (a derived table, a CTE, an
+ * ORDER BY on the output). On top of `inferProjectedColumnType` it says that a computed
+ * column is a JSON document: `q.x::text` is then `[1, 2]`, not the `{1,2}` of an SQL array.
+ * The type sent to the client is not this one, so that what a client receives for a computed
+ * JSON column stays as it was.
+ */
+function inferProjectedSlotType(
+  target: { name: string; expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout
+): string | undefined {
+  return (
+    inferProjectedColumnType(target, layout) ??
+    staticJsonTypeName(target.expr, layout) ??
+    staticArrayTypeName(target.expr, layout) ??
+    staticPrintedTypeName(target.expr, layout) ??
+    staticIntervalOrBoolTypeName(target.expr, layout)
+  );
+}
+
 function inferProjectedColumnType(
   target: { name: string; expr: Node; fromStarSlotIndex?: number },
   layout: RowLayout
@@ -1753,6 +1916,7 @@ function inferProjectedColumnType(
   }
   if ("ColumnRef" in expr && expr.ColumnRef) {
     const fields = expr.ColumnRef.fields ?? [];
+    // A column of an enclosing query (`LATERAL (SELECT t.big AS b)`) hands its type on too.
     if (fields.length === 1) {
       const name = extractPgString(fields[0]);
       if (name) {
@@ -1760,6 +1924,7 @@ function inferProjectedColumnType(
         if (res.kind === "local") {
           return layout.slots[res.index]?.typeName;
         }
+        if (res.kind === "outer") return res.typeName;
       }
     } else if (fields.length >= 2) {
       const qualifier = extractPgString(fields[fields.length - 2]) ?? undefined;
@@ -1769,10 +1934,14 @@ function inferProjectedColumnType(
         if (res.kind === "local") {
           return layout.slots[res.index]?.typeName;
         }
+        if (res.kind === "outer") return res.typeName;
       }
     }
+    return undefined;
   }
-  return undefined;
+  // A computed column (`i + 0 AS x`, `sum(v) AS s`) keeps its number type, so that what reads
+  // it from a derived table or CTE types it as Postgres does.
+  return staticNumberTypeName(expr, layout);
 }
 
 // ============================================================================
@@ -1843,6 +2012,12 @@ function compileRecursiveCte(
   const outColNames = anchorRel.outputColumns.map(
     (c, idx) => colAliases?.[idx] ?? c.name
   );
+  // A column of a recursive CTE has the type of the non-recursive term's column. Only number
+  // and date/time types are carried: they decide how the column is computed with.
+  const outColTypes = outColNames.map((_name, idx) => {
+    const slot = anchorRel.layout.slots[idx];
+    return slot?.index === idx ? numberOrTimeTypeName(slot.typeName) : undefined;
+  });
 
   // Collect all physical base tables referenced in `recursiveStmt` (excluding `cteName`)
   const recTables = new Set<string>();
@@ -1905,6 +2080,22 @@ function compileRecursiveCte(
 
       if (anchorByCorr.size === 0) return [];
 
+      // A row of the recursive term takes the column types of the non-recursive term, as in
+      // Postgres: `SELECT 5.0 UNION ALL SELECT 5 FROM q` adds the numeric 5, not an integer.
+      const toCteColumnTypes = (row: TupleValues): TupleValues => {
+        let out: unknown[] | null = null;
+        for (let idx = 0; idx < outColTypes.length; idx++) {
+          const type = outColTypes[idx];
+          const v = row[idx];
+          if (type === undefined || v === null || v === undefined) continue;
+          const widened = widenToTypeName(v, type);
+          if (widened === v) continue;
+          out ??= [...row];
+          out[idx] = widened;
+        }
+        return out ?? row;
+      };
+
       const finalResults: Array<[KeyValue<string, TupleValues>, number]> = [];
       const mark = interner.beginPass();
 
@@ -1929,6 +2120,7 @@ function compileRecursiveCte(
           const stepOut = evaluateOneRecursiveStep(
             cteName,
             outColNames,
+            outColTypes,
             workingTable,
             recursiveStmt,
             baseSnapshot,
@@ -1936,7 +2128,8 @@ function compileRecursiveCte(
           );
           env.chargeWork(stepOut.length);
           const nextWorking: TupleValues[] = [];
-          for (const row of stepOut) {
+          for (const stepRow of stepOut) {
+            const row = toCteColumnTypes(stepRow);
             const tk = canonicalTupleKey(row);
             if (!isUnionAll) {
               if (seenUnionKeys.has(tk)) continue;
@@ -1950,7 +2143,7 @@ function compileRecursiveCte(
 
         const counts = new Map<string, { tuple: TupleValues; count: number }>();
         for (const t of accumulated) {
-          const tk = canonicalTupleKey(t);
+          const tk = rowIdentityKey(t);
           const ex = counts.get(tk);
           if (ex) ex.count++;
           else counts.set(tk, { tuple: t, count: 1 });
@@ -1975,19 +2168,21 @@ function compileRecursiveCte(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(outColTypes[idx] ? { typeName: outColTypes[idx] } : {}),
   }));
 
   return {
     stream: fixedPointStream,
     layout: new RowLayout(slots, { parent: env.domain.outerLayout }),
     outerSlotMap: new Map(),
-    outputColumns: outColNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: outColNames.map((name, idx) => ({ name, typeName: outColTypes[idx] ?? "text" })),
   };
 }
 
 function evaluateOneRecursiveStep(
   cteName: string,
   cteColNames: readonly string[],
+  cteColTypes: ReadonlyArray<string | undefined>,
   workingTuples: readonly TupleValues[],
   recursiveStmt: SelectStmt,
   baseSnapshot: ReadonlyMap<string, TupleValues[]>,
@@ -2013,6 +2208,7 @@ function evaluateOneRecursiveStep(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(cteColTypes[idx] ? { typeName: cteColTypes[idx] } : {}),
   }));
   const workingRel: CompiledRelation = {
     stream: workingInput,
@@ -2035,6 +2231,7 @@ function evaluateOneRecursiveStep(
     catalog: parentEnv.catalog,
     defaultSchema: parentEnv.defaultSchema,
     params: parentEnv.params,
+    textOrder: parentEnv.textOrder,
     baseTableStreams: miniBase,
     unitInput: miniUnit,
     ctes: miniCtes,
@@ -2123,6 +2320,28 @@ function collectReferencedBaseTablesInStmt(
 // Set Operations (`UNION`, `INTERSECT`, `EXCEPT` `[ALL]`) & `VALUES`
 // ============================================================================
 
+/**
+ * True when output column `index` of a plain SELECT is an untyped constant (`'5'`, `NULL`):
+ * in a set operation it takes the type of the other branch's column.
+ */
+function isUntypedConstantTarget(stmt: SelectStmt | undefined, index: number): boolean {
+  if (!stmt || (stmt.op && stmt.op !== "SETOP_NONE") || stmt.valuesLists) return false;
+  const targets = stmt.targetList ?? [];
+  if (index >= targets.length) return false;
+  for (let k = 0; k <= index; k++) {
+    const t = targets[k]!;
+    const val = "ResTarget" in t ? t.ResTarget?.val : undefined;
+    if (!val) return false;
+    // A `*` stands for several columns: positions after it are not those of the list.
+    if ("ColumnRef" in val && (val.ColumnRef?.fields ?? []).some((f) => "A_Star" in f)) return false;
+    if (k < index) continue;
+    if (!("A_Const" in val) || !val.A_Const) return false;
+    const c = val.A_Const as { sval?: unknown; isnull?: boolean };
+    return c.sval !== undefined || c.isnull === true;
+  }
+  return false;
+}
+
 function compileSetOperation(
   stmt: SelectStmt,
   env: CompilerEnv,
@@ -2144,13 +2363,58 @@ function compileSetOperation(
   const op = stmt.op;
   const isAll = Boolean(stmt.all);
 
+  // Each output column has one type in Postgres, the common type of the two branches:
+  // `SELECT 5 AS x UNION ALL SELECT 0.5` is a numeric column, so `x / 2` over it divides as
+  // numerics on the row that came from the integer branch too. Both branches are converted
+  // before they are combined (and before rows are compared for UNION/INTERSECT/EXCEPT).
+  const columnTypes: Array<string | undefined> = [];
+  const leftConvert: number[] = [];
+  const rightConvert: number[] = [];
+  for (let i = 0; i < colCount; i++) {
+    const leftType = left.layout.slots[i]?.typeName;
+    const rightType = right.layout.slots[i]?.typeName;
+    const leftUntyped = isUntypedConstantTarget(stmt.larg, i);
+    const rightUntyped = isUntypedConstantTarget(stmt.rarg, i);
+    const common = setOperationColumnType(leftType, leftUntyped, rightType, rightUntyped);
+    columnTypes.push(common);
+    if (common === undefined) continue;
+    if (leftUntyped || differsFromColumnType(leftType, common)) leftConvert.push(i);
+    if (rightUntyped || differsFromColumnType(rightType, common)) rightConvert.push(i);
+  }
+  const convertBranch = (stream: ScopedStream, indices: readonly number[]): ScopedStream => {
+    if (indices.length === 0) return stream;
+    return stream.pipe(
+      map(([corrKey, tuple]) => {
+        const out = tuple.slice();
+        for (const i of indices) out[i] = widenToTypeName(out[i], columnTypes[i]!);
+        return [corrKey, out] as KeyValue<string, TupleValues>;
+      })
+    );
+  };
+  const leftStream = convertBranch(left.stream, leftConvert);
+  const rightStream = convertBranch(right.stream, rightConvert);
+  const typedSlots: ColumnSlot[] = left.layout.slots.map((s, idx) =>
+    idx < colCount && columnTypes[idx] !== undefined && s.typeName !== columnTypes[idx]
+      ? { ...s, typeName: columnTypes[idx] }
+      : s
+  );
+  const typedLayout =
+    leftConvert.length === 0 && typedSlots.every((s, idx) => s === left.layout.slots[idx])
+      ? left.layout
+      : new RowLayout(typedSlots, { parent: left.layout.parent });
+  const typedOutputColumns: readonly CompiledColumnMeta[] = left.outputColumns.map((c, idx) =>
+    columnTypes[idx] !== undefined && c.typeName !== columnTypes[idx]
+      ? { ...c, typeName: columnTypes[idx]! }
+      : c
+  );
+
   // Fast path for `UNION ALL`: direct Z-set sum (`concat`)!
   let combinedStream: ScopedStream;
   if (op === "SETOP_UNION" && isAll) {
-    combinedStream = left.stream.pipe(concat(right.stream));
+    combinedStream = leftStream.pipe(concat(rightStream));
   } else {
     const interner = new TupleInterner<KeyValue<string, TupleValues>>();
-    const leftTagged = left.stream.pipe(
+    const leftTagged = leftStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
         const rowKey = canonicalTupleKey(proj);
@@ -2160,7 +2424,7 @@ function compileSetOperation(
         ] as KeyValue<string, [number, string, TupleValues]>;
       })
     );
-    const rightTagged = right.stream.pipe(
+    const rightTagged = rightStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
         const rowKey = canonicalTupleKey(proj);
@@ -2208,7 +2472,7 @@ function compileSetOperation(
         if (desired <= 0 || !sampleTuple) return [];
         const mark = interner.beginPass();
         const pair = interner.intern(
-          `${sampleCorrKey}|${canonicalTupleKey(sampleTuple)}`,
+          `${sampleCorrKey}|${rowIdentityKey(sampleTuple)}`,
           [sampleCorrKey, sampleTuple] as KeyValue<string, TupleValues>,
           mark
         );
@@ -2221,9 +2485,9 @@ function compileSetOperation(
 
   let resultRel: CompiledRelation = {
     stream: combinedStream,
-    layout: left.layout,
+    layout: typedLayout,
     outerSlotMap: left.outerSlotMap,
-    outputColumns: left.outputColumns,
+    outputColumns: typedOutputColumns,
   };
 
   // Top-level `ORDER BY` / `LIMIT` / `OFFSET` attached to the set operation (`(SELECT ...) UNION (SELECT ...) ORDER BY 1 LIMIT 5`)
@@ -2235,6 +2499,7 @@ function compileSetOperation(
     const ctx: EvalContext = {
       layout: resultRel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: resultRel.outerSlotMap,
     };
     const resolvedSort = resolveSortClauseOrdinals(
@@ -2323,10 +2588,22 @@ function compileValuesStmt(
     outerSlotMap.set(corrKeys[c]!, colCount + c);
   }
 
+  // Evaluate each VALUES row against the domain stream `[corrKey, corrTuple]`
+  const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
+
+  // A column of a VALUES list has one type, the common type of its rows: `VALUES (5), (0.5)`
+  // is a numeric column, and `x / 2` over it divides the 5 as a numeric.
+  const columnTypes: Array<string | undefined> = colNames.map((_name, idx) =>
+    rowsNodes.every((r) => r.length === colCount)
+      ? staticCommonTypeName(rowsNodes.map((r) => r[idx]), domainEvalLayout)
+      : undefined
+  );
+
   const slots: ColumnSlot[] = colNames.map((name, idx) => ({
     tableAlias: `__select_${idx}__`,
     name,
     index: idx,
+    ...(columnTypes[idx] !== undefined ? { typeName: columnTypes[idx] } : {}),
   }));
   for (let c = 0; c < corrKeys.length; c++) {
     slots.push({
@@ -2339,8 +2616,6 @@ function compileValuesStmt(
   }
   const layout = new RowLayout(slots, { parent: env.domain.outerLayout });
 
-  // Evaluate each VALUES row against the domain stream `[corrKey, corrTuple]`
-  const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
   const domainSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
     domainSlotMap.set(corrKeys[c]!, c);
@@ -2348,6 +2623,7 @@ function compileValuesStmt(
   const domainCtx: EvalContext = {
     layout: domainEvalLayout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: domainSlotMap,
   };
 
@@ -2357,7 +2633,8 @@ function compileValuesStmt(
       map(([corrKey, corrTuple]) => {
         const out = new Array<unknown>(colCount + corrKeys.length);
         for (let i = 0; i < colCount; i++) {
-          out[i] = evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
+          const v = evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
+          out[i] = columnTypes[i] !== undefined ? widenToTypeName(v, columnTypes[i]!) : v;
         }
         for (let c = 0; c < corrKeys.length; c++) {
           out[colCount + c] = corrTuple[c];
@@ -2372,7 +2649,7 @@ function compileValuesStmt(
     stream: combined ?? env.domain.stream,
     layout,
     outerSlotMap,
-    outputColumns: colNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: colNames.map((name, idx) => ({ name, typeName: columnTypes[idx] ?? "text" })),
   };
 
   if (
@@ -2383,6 +2660,7 @@ function compileValuesStmt(
     const ctx: EvalContext = {
       layout: resultRel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: resultRel.outerSlotMap,
     };
     const resolvedSort = resolveSortClauseOrdinals(
@@ -2534,6 +2812,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
     name: colAliases?.[idx] ?? col.name,
     index: idx,
     typeName: (col.dimensions ?? 0) > 0 ? `${col.typeName}[]` : col.typeName,
+    collation: col.collation,
   }));
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2563,6 +2842,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
       outputColumns: cols.map((c, idx) => ({
         name: colAliases?.[idx] ?? c.name,
         typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+        collation: c.collation,
       })),
       semanticKeyIndices: pkIndices.length > 0 ? pkIndices : undefined,
       directBaseTable: !colAliases
@@ -2602,6 +2882,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
     outputColumns: cols.map((c, idx) => ({
       name: colAliases?.[idx] ?? c.name,
       typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+        collation: c.collation,
     })),
   };
 }
@@ -2717,18 +2998,26 @@ function compileRangeFunction(
   const domainCtx: EvalContext = {
     layout: domainEvalLayout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: domainSlotMap,
   };
+
+  // The unnest column has the element type of its array, like a column of a table: without
+  // it `coalesce(0.1, x)` over a float8[] would stay an exact numeric.
+  const unnestColumn =
+    fnName === "unnest" && fc.args?.[0] ? staticUnnestColumn(fc.args[0], domainEvalLayout) : undefined;
 
   const stream: ScopedStream = env.domain.stream.pipe(
     flatMapLinearStream(([corrKey, corrTuple]) => {
       const args = (fc.args ?? []).map((a) =>
         evalSqlExpr(a, corrTuple, domainCtx)
       );
+      if (unnestColumn?.read && Array.isArray(args[0])) args[0] = unnestColumn.read(args[0]);
       const generatedValues = evaluateSetReturningFunction(
         fnName,
         args,
-        env.chargeWork
+        env.chargeWork,
+        unnestColumn?.flattenDepth
       );
       const rows = new Array<KeyValue<string, TupleValues>>(
         generatedValues.length
@@ -2745,8 +3034,25 @@ function compileRangeFunction(
     })
   );
 
+  // The series column is an integer, bigint or numeric column like one of a table.
+  let seriesTypeName: string | undefined;
+  if (fnName === "generate_series") {
+    const common = staticCommonTypeName((fc.args ?? []).slice(0, 3), domainEvalLayout);
+    seriesTypeName =
+      common === "int2" || common === "int4"
+        ? "int4"
+        : common === "int8" || common === "numeric"
+          ? common
+          : undefined;
+  }
+  const columnTypeName = seriesTypeName ?? unnestColumn?.typeName;
   const slots: ColumnSlot[] = [
-    { tableAlias: aliasName || fnName, name: outColName, index: 0 },
+    {
+      tableAlias: aliasName || fnName,
+      name: outColName,
+      index: 0,
+      ...(columnTypeName !== undefined ? { typeName: columnTypeName } : {}),
+    },
   ];
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2771,22 +3077,44 @@ function compileRangeFunction(
 function evaluateSetReturningFunction(
   fnName: string,
   args: readonly unknown[],
-  chargeWork?: (units: number) => void
+  chargeWork?: (units: number) => void,
+  flattenDepth = 0
 ): unknown[] {
   if (fnName === "generate_series") {
     if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
       return [];
     }
-    const start = Number(args[0]);
-    const stop = Number(args[1]);
-    const step = args.length >= 3 ? Number(args[2]) : 1;
-    if (
-      step === 0 ||
-      !Number.isFinite(start) ||
-      !Number.isFinite(stop) ||
-      !Number.isFinite(step)
-    ) {
-      throw new LiveSqlValidationError("step size cannot equal zero in generate_series");
+    if (args.length >= 3 && (args[2] === null || args[2] === undefined)) return [];
+    // The series has the type of the overload Postgres picks: numeric when an argument is
+    // a numeric, else bigint when one is a bigint, else integer. `x / 2` over
+    // `generate_series(5.0, 5.0)` then divides as numerics.
+    const given = args.slice(0, 3);
+    if (given.some((a) => a instanceof SqlFloat)) {
+      throw new LiveSqlValidationError(
+        "function generate_series(double precision, ...) does not exist; cast the arguments to numeric"
+      );
+    }
+    const isDecimal = (a: unknown) =>
+      a instanceof PgNumeric ||
+      (typeof a === "number" && !Number.isInteger(a)) ||
+      (typeof a === "string" && !/^\s*[+-]?\d+\s*$/.test(a));
+    const seriesType = given.some(isDecimal)
+      ? "numeric"
+      : given.some((a) => typeof a === "bigint")
+        ? "int8"
+        : "int4";
+    const typed = given.map((a) => castSqlScalar(a, seriesType));
+    const start = sqlNumberToJs(typed[0]);
+    const stop = sqlNumberToJs(typed[1]);
+    const step = typed.length >= 3 ? sqlNumberToJs(typed[2]) : 1;
+    if (Number.isNaN(start) || Number.isNaN(stop) || Number.isNaN(step)) {
+      throw new LiveSqlValidationError("generate_series() arguments cannot be NaN");
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(stop) || !Number.isFinite(step)) {
+      throw new LiveSqlValidationError("generate_series() arguments cannot be infinity");
+    }
+    if (step === 0) {
+      throw new LiveSqlValidationError("step size cannot equal zero");
     }
     const MAX_SERIES = 100_000;
     const expectedLen =
@@ -2801,14 +3129,19 @@ function evaluateSetReturningFunction(
     if (expectedLen > 0) {
       chargeWork?.(expectedLen);
     }
-    const out: number[] = [];
-    if (step > 0) {
-      for (let v = start; v <= stop && out.length < MAX_SERIES; v += step) {
-        out.push(v);
-      }
-    } else {
-      for (let v = start; v >= stop && out.length < MAX_SERIES; v += step) {
-        out.push(v);
+    const out: unknown[] = [];
+    const typedStep = typed.length >= 3 ? typed[2] : castSqlScalar(1, seriesType);
+    const ascending = step > 0;
+    let current = typed[0];
+    while (out.length < MAX_SERIES) {
+      const order = sqlCompareNonNull(current, typed[1]);
+      if (ascending ? order > 0 : order < 0) break;
+      out.push(current);
+      try {
+        current = sqlArith("+", current, typedStep);
+      } catch {
+        // The next value is outside the type's range: the series ends, as in Postgres.
+        break;
       }
     }
     return out;
@@ -2817,7 +3150,8 @@ function evaluateSetReturningFunction(
   if (fnName === "unnest") {
     const arr = args[0];
     if (arr === null || arr === undefined) return [];
-    const list = Array.isArray(arr) ? arr : [arr];
+    // unnest hands out the elements of every dimension of an SQL array.
+    const list = Array.isArray(arr) ? (flattenDepth > 0 ? (arr.flat(flattenDepth) as unknown[]) : arr) : [arr];
     chargeWork?.(list.length);
     return list;
   }
@@ -2892,7 +3226,7 @@ function compileLateralJoin(
   const cleanDomainStream: ScopedStream = left.stream.pipe(
     map(([corrKey, leftTuple]) => {
       const vals = extractIndices.map((idx) => leftTuple[idx]);
-      const dKey = `${corrKey}|${canonicalTupleKey(vals)}`;
+      const dKey = `${corrKey}|${correlationKey(vals)}`;
       return [0, [dKey, vals] as KeyValue<string, TupleValues>] as KeyValue<
         number,
         KeyValue<string, TupleValues>
@@ -2926,7 +3260,7 @@ function compileLateralJoin(
   const leftKeyed = left.stream.pipe(
     map(([corrKey, leftTuple]) => {
       const vals = extractIndices.map((idx) => leftTuple[idx]);
-      const dKey = `${corrKey}|${canonicalTupleKey(vals)}`;
+      const dKey = `${corrKey}|${correlationKey(vals)}`;
       return [
         dKey,
         [corrKey, leftTuple] as [string, TupleValues],
@@ -2945,10 +3279,13 @@ function compileLateralJoin(
   const mergedSlots: ColumnSlot[] = left.layout.slots.map((s) => ({ ...s }));
   for (let i = 0; i < rightVisibleCount; i++) {
     const rs = rightRel.layout.slots[i]!;
+    // The lateral side's columns keep their type and collation, like those of a plain join.
     mergedSlots.push({
       tableAlias: rs.tableAlias,
       name: rs.name,
       index: leftWidth + i,
+      ...(rs.typeName !== undefined ? { typeName: rs.typeName } : {}),
+      ...(rs.collation !== undefined ? { collation: rs.collation } : {}),
     });
   }
   const mergedLayout = new RowLayout(mergedSlots, {
@@ -2985,6 +3322,7 @@ function compileLateralJoin(
       const qCtx: EvalContext = {
         layout: withSub.rel.layout,
         params: env.params,
+        textOrder: env.textOrder,
         outerSlotMap: withSub.rel.outerSlotMap,
         sublinkSlotMap: withSub.sublinkSlotMap,
       };
@@ -3027,6 +3365,7 @@ function compileLateralJoin(
   const qCtx: EvalContext = {
     layout: withSub.rel.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: withSub.rel.outerSlotMap,
     sublinkSlotMap: withSub.sublinkSlotMap,
   };
@@ -3037,13 +3376,13 @@ function compileLateralJoin(
 
   const leftByRowKey = left.stream.pipe(
     map(([ck, lTup]) => [
-      `${ck}|${canonicalTupleKey(lTup)}`,
+      `${ck}|${rowIdentityKey(lTup)}`,
       [ck, lTup] as [string, TupleValues],
     ] as KeyValue<string, [string, TupleValues]>)
   );
   const matchedLeftKeys = innerMatched.pipe(
     map(([ck, mTup]) => [
-      `${ck}|${canonicalTupleKey(mTup.slice(0, leftWidth))}`,
+      `${ck}|${rowIdentityKey(mTup.slice(0, leftWidth))}`,
       1,
     ] as KeyValue<string, number>)
   );
@@ -3070,6 +3409,15 @@ interface EquiJoinPair {
   readonly leftExpr: Node;
   readonly rightExpr: Node;
   readonly nullMatchesNull: boolean; // true for `IS NOT DISTINCT FROM`, false for `=`
+  /** One side is a real or a double precision: Postgres compares the pair as double precision. */
+  readonly asFloat8: boolean;
+}
+
+/** True when the expression (or the slot of a USING column) is a real or a double precision. */
+function isFloatJoinSide(expr: Node, layout: RowLayout): boolean {
+  return isDirectSlotAst(expr)
+    ? isFloatTypeName(layout.slots[expr.__directSlotIdx]?.typeName)
+    : isFloatExpr(expr, layout);
 }
 
 function combineStreamsWithJoin(
@@ -3143,12 +3491,34 @@ function combineStreamsWithJoin(
   const usingHiddenRight = new Set(usingResolved.map((u) => u.rightIdx));
   const mergedUsingMap = new Map<string, number>();
 
+  // A USING column has one type in Postgres, the common type of the two columns it merges
+  // (`int JOIN float8 USING (x)` gives a double precision `x`), so the merged value is
+  // converted to it: `x + 1` is then computed in that type on every row.
+  const usingTypes: Array<string | undefined> = [];
+  const usingConvert: boolean[] = [];
   const mergedSlots: ColumnSlot[] = [];
   for (let u = 0; u < usingCount; u++) {
+    const leftSlot = left.layout.slots[usingResolved[u]!.leftIdx];
+    const rightSlot = right.layout.slots[usingResolved[u]!.rightIdx];
+    const sameType =
+      leftSlot?.typeName !== undefined &&
+      leftSlot.typeName.toLowerCase() === rightSlot?.typeName?.toLowerCase();
+    const common = sameType
+      ? undefined
+      : setOperationColumnType(leftSlot?.typeName, false, rightSlot?.typeName, false);
+    const typeName = sameType ? leftSlot!.typeName : common;
+    usingTypes.push(typeName);
+    usingConvert.push(common !== undefined);
+    const sameCollation =
+      JSON.stringify(leftSlot?.collation ?? null) === JSON.stringify(rightSlot?.collation ?? null);
     mergedSlots.push({
       tableAlias: "",
       name: usingResolved[u]!.name,
       index: u,
+      ...(typeName !== undefined ? { typeName } : {}),
+      ...(sameType && sameCollation && leftSlot?.collation !== undefined
+        ? { collation: leftSlot.collation }
+        : {}),
     });
     mergedUsingMap.set(usingResolved[u]!.name, u);
   }
@@ -3162,6 +3532,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + i,
       typeName: s.typeName,
+      collation: s.collation,
       hiddenFromStar: s.hiddenFromStar || usingHiddenLeft.has(s.index),
       usingMerged: s.usingMerged || usingHiddenLeft.has(s.index),
     });
@@ -3174,6 +3545,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + leftVisibleCount + i,
       typeName: s.typeName,
+      collation: s.collation,
       hiddenFromStar: s.hiddenFromStar || usingHiddenRight.has(s.index),
       usingMerged: s.usingMerged || usingHiddenRight.has(s.index),
     });
@@ -3210,7 +3582,8 @@ function combineStreamsWithJoin(
       const spec = usingResolved[u]!;
       const lv = lTup ? lTup[spec.leftIdx] : null;
       const rv = rTup ? rTup[spec.rightIdx] : null;
-      out[u] = lv !== null && lv !== undefined ? lv : (rv ?? null);
+      const merged = lv !== null && lv !== undefined ? lv : (rv ?? null);
+      out[u] = usingConvert[u] && merged !== null ? widenToTypeName(merged, usingTypes[u]!) : merged;
     }
     for (let i = 0; i < leftNonInternalSlots.length; i++) {
       const origIdx = leftNonInternalSlots[i]!.index;
@@ -3242,11 +3615,13 @@ function combineStreamsWithJoin(
   const leftCtx: EvalContext = {
     layout: left.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: left.outerSlotMap,
   };
   const rightCtx: EvalContext = {
     layout: right.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: right.outerSlotMap,
   };
 
@@ -3295,6 +3670,9 @@ function combineStreamsWithJoin(
       leftExpr: makeSlotDirectAst(u.leftIdx),
       rightExpr: makeSlotDirectAst(u.rightIdx),
       nullMatchesNull: false,
+      asFloat8:
+        isFloatTypeName(left.layout.slots[u.leftIdx]?.typeName) ||
+        isFloatTypeName(right.layout.slots[u.rightIdx]?.typeName),
     }));
     residualQual = effectiveQuals ?? null;
   } else if (effectiveQuals) {
@@ -3350,7 +3728,7 @@ function combineStreamsWithJoin(
         // SQL `NULL = NULL` is UNKNOWN (never matches!) — give left and right disjoint null namespaces!
         return `${corrKey}|__NULL_${side}__`;
       }
-      key += `|${canonicalValueKey(val)}`;
+      key += `|${equalityKey(val, pair.asFloat8)}`;
     }
     return key;
   }
@@ -3417,6 +3795,9 @@ function combineStreamsWithJoin(
           eq: equiPairs.map((p) =>
             normalizeLocalAstForSharedSig(p.rightExpr, right.layout)
           ),
+          // Keys differ when the pair is compared as double precision: such a join shares
+          // its right side only with joins that key it the same way.
+          ...(equiPairs.some((p) => p.asFloat8) ? { f8: equiPairs.map((p) => p.asFloat8) } : {}),
         });
         const sigHash = createHash("sha256")
           .update(sigPayload)
@@ -3427,6 +3808,7 @@ function combineStreamsWithJoin(
         const paramFreeRightCtx: EvalContext = {
           layout: right.layout,
           params: [],
+          textOrder: env.textOrder,
           outerSlotMap: right.outerSlotMap,
         };
         const rightCols = rightRelation.columns;
@@ -3454,7 +3836,7 @@ function combineStreamsWithJoin(
                 // In `inner` / `left` joins, a `NULL` equijoin key on the right side never matches any left row!
                 return null;
               }
-              joinKey += `|${canonicalValueKey(val)}`;
+              joinKey += `|${equalityKey(val, pair.asFloat8)}`;
             }
             return [joinKey, ["0", tuple]];
           },
@@ -3507,6 +3889,7 @@ function combineStreamsWithJoin(
       const resCtx: EvalContext = {
         layout: withSub.rel.layout,
         params: env.params,
+        textOrder: env.textOrder,
         outerSlotMap: withSub.rel.outerSlotMap,
         sublinkSlotMap: withSub.sublinkSlotMap,
       };
@@ -3555,6 +3938,7 @@ function combineStreamsWithJoin(
   const resCtx: EvalContext = {
     layout: withSub.rel.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: withSub.rel.outerSlotMap,
     sublinkSlotMap: withSub.sublinkSlotMap,
   };
@@ -3570,14 +3954,14 @@ function combineStreamsWithJoin(
   if (joinType === "JOIN_LEFT" || joinType === "JOIN_FULL") {
     const leftByIdentity = effectiveLeftStream.pipe(
       map(([ck, lTup]) => [
-        `${ck}|${canonicalTupleKey(lTup)}`,
+        `${ck}|${rowIdentityKey(lTup)}`,
         [ck, lTup] as [string, TupleValues],
       ] as KeyValue<string, [string, TupleValues]>)
     );
     const matchedLeftIdentities = matchedWithSides.pipe(
       map(([ck, tup]) => {
         const lTup = tup[totalMergedWidth] as TupleValues;
-        return [`${ck}|${canonicalTupleKey(lTup)}`, 1] as KeyValue<
+        return [`${ck}|${rowIdentityKey(lTup)}`, 1] as KeyValue<
           string,
           number
         >;
@@ -3599,14 +3983,14 @@ function combineStreamsWithJoin(
   if (joinType === "JOIN_RIGHT" || joinType === "JOIN_FULL") {
     const rightByIdentity = effectiveRightStream.pipe(
       map(([ck, rTup]) => [
-        `${ck}|${canonicalTupleKey(rTup)}`,
+        `${ck}|${rowIdentityKey(rTup)}`,
         [ck, rTup] as [string, TupleValues],
       ] as KeyValue<string, [string, TupleValues]>)
     );
     const matchedRightIdentities = matchedWithSides.pipe(
       map(([ck, tup]) => {
         const rTup = tup[totalMergedWidth + 1] as TupleValues;
-        return [`${ck}|${canonicalTupleKey(rTup)}`, 1] as KeyValue<
+        return [`${ck}|${rowIdentityKey(rTup)}`, 1] as KeyValue<
           string,
           number
         >;
@@ -3673,6 +4057,8 @@ function extractEquiJoinPairs(
             leftExpr: conj.A_Expr.lexpr,
             rightExpr: conj.A_Expr.rexpr,
             nullMatchesNull: isNotDist,
+            asFloat8:
+              isFloatJoinSide(conj.A_Expr.lexpr, leftLayout) || isFloatJoinSide(conj.A_Expr.rexpr, rightLayout),
           });
           continue;
         }
@@ -3681,6 +4067,8 @@ function extractEquiJoinPairs(
             leftExpr: conj.A_Expr.rexpr,
             rightExpr: conj.A_Expr.lexpr,
             nullMatchesNull: isNotDist,
+            asFloat8:
+              isFloatJoinSide(conj.A_Expr.rexpr, leftLayout) || isFloatJoinSide(conj.A_Expr.lexpr, rightLayout),
           });
           continue;
         }
@@ -3913,15 +4301,16 @@ function tryIndexedMembership(
   if (!("SubLink" in where) || !where.SubLink || !left.directBaseTable ||
       !env.ivmBinding?.enableSharedRightJoin || env.ctes.size ||
       env.physicalTableOccurrences.get(left.directBaseTable.tableKey) !== 1) return null;
-  // Shared indexes omit per-shape numeric and keyless row text.
+  // Shared indexes skip per-shape capture of the text Postgres gave, which a shape sends for
+  // the rows of a keyless table and of a table with numeric, JSON or array columns.
   const outer = left.directBaseTable.relation;
-  if (outer.columns.some(c => c.typeName === "numeric" || c.name === SHAPE_TEXT) ||
+  if (relationNeedsWireText(outer) || outer.columns.some(c => c.name === SHAPE_TEXT) ||
       outer.schema.includes(".") || outer.table.includes(".")) return null;
 
   // Older handles keep using their persisted set summary until the next
   // natural rebuild. Do not force a fresh Postgres snapshot during rollout.
   if (env.ivmBinding.rehydrateExistingState &&
-      !env.ivmBinding.persistedPlanSignature?.startsWith("v5:D1;")) return null;
+      !env.ivmBinding.persistedPlanSignature?.startsWith("v6:D1;")) return null;
 
   const sl = where.SubLink;
   if (sl.subLinkType !== "ANY_SUBLINK" || sl.operName?.length || !sl.testexpr) return null;
@@ -3955,7 +4344,7 @@ function tryIndexedMembership(
   );
   const joined = combineStreamsWithJoin(
     { ...rightRows, stream: members }, left, "JOIN_INNER", undefined, undefined, false, env,
-    [{ leftExpr: makeSlotDirectAst(0), rightExpr: makeSlotDirectAst(lhs.index), nullMatchesNull: false }]
+    [{ leftExpr: makeSlotDirectAst(0), rightExpr: makeSlotDirectAst(lhs.index), nullMatchesNull: false, asFloat8: false }]
   );
   return joined.stream.pipe(
     map(([key, tuple]) => [key, tuple.slice(1)] as KeyValue<string, TupleValues>)
@@ -4020,6 +4409,8 @@ function attachExpressionSublinks(
         sl.subLinkType ?? "EXPR_SUBLINK",
         env
       );
+      declareStaticTypeName(wrapperNode, sublinkResultTypeName(sl.subLinkType, subCompiled));
+    declareSublinkColumnTypeName(sl, sublinkColumnTypeName(subCompiled));
 
       const curOnZero = curRel.stream.pipe(
         map(([ck, tup]) => ["0", [ck, tup] as [string, TupleValues]] as KeyValue<
@@ -4083,7 +4474,7 @@ function attachExpressionSublinks(
     const domainStream: ScopedStream = curRel.stream.pipe(
       map(([_ck, tup]) => {
         const corrVals = extractLocalIndices.map((idx) => tup[idx]);
-        const dKey = canonicalTupleKey(corrVals);
+        const dKey = correlationKey(corrVals);
         return [0, [dKey, corrVals] as KeyValue<string, TupleValues>] as KeyValue<
           number,
           KeyValue<string, TupleValues>
@@ -4108,11 +4499,13 @@ function attachExpressionSublinks(
       sl.subLinkType ?? "EXPR_SUBLINK",
       env
     );
+    declareStaticTypeName(wrapperNode, sublinkResultTypeName(sl.subLinkType, subCompiled));
+    declareSublinkColumnTypeName(sl, sublinkColumnTypeName(subCompiled));
 
     const outerByDomainKey = curRel.stream.pipe(
       map(([ck, tup]) => {
         const corrVals = extractLocalIndices.map((idx) => tup[idx]);
-        const dKey = canonicalTupleKey(corrVals);
+        const dKey = correlationKey(corrVals);
         return [dKey, [ck, tup] as [string, TupleValues]] as KeyValue<
           string,
           [string, TupleValues]
@@ -4194,6 +4587,8 @@ function compileCorrelatedSelectOptimized(
           tableAlias: aliasName,
           name: colAliases?.[idx] ?? col.name,
           index: idx,
+          typeName: (col.dimensions ?? 0) > 0 ? `${col.typeName}[]` : col.typeName,
+          collation: col.collation,
         }));
         const outerSlotMap = new Map<string, number>();
         for (let c = 0; c < corrKeys.length; c++) {
@@ -4212,7 +4607,7 @@ function compileCorrelatedSelectOptimized(
 
         // Look for `inner.col = outer.col` equijoin pairs in top-level `WHERE` conjuncts
         const conjuncts = flattenAndConjuncts(stmt.whereClause);
-        const eqPairs: Array<{ innerIdx: number; corrPos: number }> = [];
+        const eqPairs: Array<{ innerIdx: number; corrPos: number; asFloat8: boolean }> = [];
         const remainingConjuncts: Node[] = [];
 
         for (const conj of conjuncts) {
@@ -4241,7 +4636,7 @@ function compileCorrelatedSelectOptimized(
                     [corrKey, corrTuple] as [string, TupleValues],
                   ] as KeyValue<string, [string, TupleValues]>;
                 }
-                jk += `|${canonicalValueKey(v)}`;
+                jk += `|${equalityKey(v, p.asFloat8)}`;
               }
               return [
                 jk,
@@ -4258,7 +4653,7 @@ function compileCorrelatedSelectOptimized(
                 if (v === null || v === undefined) {
                   return ["__NULL_TBL__", t] as KeyValue<string, TupleValues>;
                 }
-                jk += `|${canonicalValueKey(v)}`;
+                jk += `|${equalityKey(v, p.asFloat8)}`;
               }
               return [jk, t] as KeyValue<string, TupleValues>;
             })
@@ -4285,6 +4680,7 @@ function compileCorrelatedSelectOptimized(
             outputColumns: cols.map((c, idx) => ({
               name: colAliases?.[idx] ?? c.name,
               typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+        collation: c.collation,
             })),
           };
           return compileSelectFrom(
@@ -4305,7 +4701,7 @@ function matchSimpleInnerOuterEquality(
   conj: Node,
   candLayout: RowLayout,
   corrKeys: readonly string[]
-): { innerIdx: number; corrPos: number } | null {
+): { innerIdx: number; corrPos: number; asFloat8: boolean } | null {
   if (
     !("A_Expr" in conj) ||
     !conj.A_Expr ||
@@ -4321,13 +4717,18 @@ function matchSimpleInnerOuterEquality(
   const rCol = resolveSingleColumnRef(conj.A_Expr.rexpr, candLayout);
   if (!lCol || !rCol) return null;
 
+  // One side a real or a double precision: Postgres compares the pair as double precision.
+  const asFloat8 =
+    (lCol.kind === "local" || lCol.kind === "outer") &&
+    (rCol.kind === "local" || rCol.kind === "outer") &&
+    (isFloatTypeName(lCol.typeName) || isFloatTypeName(rCol.typeName));
   if (lCol.kind === "local" && rCol.kind === "outer") {
     const corrPos = corrKeys.indexOf(rCol.key);
-    if (corrPos !== -1) return { innerIdx: lCol.index, corrPos };
+    if (corrPos !== -1) return { innerIdx: lCol.index, corrPos, asFloat8 };
   }
   if (rCol.kind === "local" && lCol.kind === "outer") {
     const corrPos = corrKeys.indexOf(lCol.key);
-    if (corrPos !== -1) return { innerIdx: rCol.index, corrPos };
+    if (corrPos !== -1) return { innerIdx: rCol.index, corrPos, asFloat8 };
   }
   return null;
 }
@@ -4392,6 +4793,29 @@ function defaultEmptySublinkValue(subLinkType: string): SublinkRuntimeValue {
   }
 }
 
+/** The type of a subquery's column, when it has one column. */
+function sublinkColumnTypeName(subRel: CompiledRelation): string | undefined {
+  if (subRel.outputColumns.length !== 1) return undefined;
+  const slot = subRel.layout.slots[0];
+  return slot?.index === 0 ? slot.typeName : undefined;
+}
+
+/**
+ * The type of what a subquery expression gives: of its one column for a scalar subquery
+ * (`coalesce((SELECT max(i) FROM t), 0.5)` is then a numeric), an array of that type for
+ * `ARRAY(SELECT ...)` (so `(ARRAY(SELECT 0.5))[1]` is a numeric too), a boolean for EXISTS,
+ * IN, ANY and ALL. Undefined where the engine has no type for the column.
+ */
+function sublinkResultTypeName(subLinkType: string | undefined, subRel: CompiledRelation): string | undefined {
+  const kind = subLinkType ?? "EXPR_SUBLINK";
+  if (kind === "EXISTS_SUBLINK" || kind === "ANY_SUBLINK" || kind === "ALL_SUBLINK") return "bool";
+  const column = sublinkColumnTypeName(subRel);
+  if (kind === "EXPR_SUBLINK") return column;
+  if (kind !== "ARRAY_SUBLINK" || column === undefined) return undefined;
+  // A column of arrays gives an array of the same type with one more dimension.
+  return column.endsWith("[]") ? column : `${column}[]`;
+}
+
 function summarizeSubqueryStream(
   subRel: CompiledRelation,
   subLinkType: string,
@@ -4402,6 +4826,9 @@ function summarizeSubqueryStream(
   }
 
   const colCount = subRel.outputColumns.length;
+  if (subLinkType === "ARRAY_SUBLINK" && colCount !== 1) {
+    throw new LiveSqlValidationError("subquery must return only one column");
+  }
   const interner = new TupleInterner<SublinkRuntimeValue>();
 
   return subRel.stream.pipe(
@@ -4437,7 +4864,9 @@ function summarizeSubqueryStream(
           }
         }
         const cappedCount = totalRows > 1 ? 2 : 1;
-        internKey = `SCALAR:${cappedCount}:${canonicalValueKey(firstVal)}`;
+        // The value itself is what the outer row shows: `1 day` and `24 hours` are equal
+        // and print differently, so the summary is told apart by its printed form.
+        internKey = `SCALAR:${cappedCount}:${rowValueKey(firstVal)}`;
         summary = interner.intern(
           internKey,
           { kind: "scalar", count: cappedCount, value: firstVal },
@@ -4453,7 +4882,7 @@ function summarizeSubqueryStream(
               : (tup[0] ?? null);
           for (let c = 0; c < mult; c++) vals.push(v);
         }
-        internKey = `ARR:[${vals.map(canonicalValueKey).join(",")}]`;
+        internKey = `ARR:[${vals.map(rowValueKey).join(",")}]`;
         summary = interner.intern(
           internKey,
           { kind: "array", values: vals },
@@ -4831,6 +5260,8 @@ export function compileLiveSql(options: {
   defaultSchema?: string;
   ivmState?: SqliteCircuitStateBinding;
   maxQueryWorkBudget?: number;
+  /** See `compileLiveSqlCircuit`. */
+  exactOutputValues?: boolean;
 }): CompiledLiveSqlCircuit {
   const prev = findOuterCorrelationRefsCatalogRef;
   findOuterCorrelationRefsCatalogRef = {
@@ -4942,6 +5373,7 @@ function compileGroupByAndAggregates(
   const preGroupCtx: EvalContext = {
     layout: preGroupRel.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: preGroupRel.outerSlotMap,
     sublinkSlotMap: withAggSublinks.sublinkSlotMap,
   };
@@ -4961,10 +5393,14 @@ function compileGroupByAndAggregates(
     aggKeyToSlot.set(astStructuralKey(ge), g);
     // If `ge` is a `ColumnRef`, preserve its `(tableAlias, colName)` so `SELECT a.i` and `SELECT i` both work!
     const colInfo = extractColumnSlotIdentity(ge, preGroupRel.layout);
+    // A grouped value keeps the type and collation it had before grouping.
+    const groupTarget = { name: colInfo.name ?? "", expr: ge };
     postSlots.push({
       tableAlias: colInfo.tableAlias,
       name: colInfo.name ?? `__group_${g}`,
       index: g,
+      typeName: inferProjectedColumnType(groupTarget, preGroupRel.layout),
+      collation: inferProjectedColumnCollation(groupTarget, preGroupRel.layout),
     });
   }
 
@@ -4975,6 +5411,7 @@ function compileGroupByAndAggregates(
       tableAlias: "",
       name: `__agg_${a}`,
       index: slotIdx,
+      typeName: staticAggregateTypeName({ FuncCall: aggCalls[a]! } as Node, preGroupRel.layout),
       hiddenFromStar: true,
       internal: true,
     });
@@ -5057,7 +5494,7 @@ function compileGroupByAndAggregates(
 
         const mark = interner.beginPass();
         const pair = interner.intern(
-          `${sampleCorrKey}|${canonicalTupleKey(out)}`,
+          `${sampleCorrKey}|${rowIdentityKey(out)}`,
           [sampleCorrKey, out] as KeyValue<string, TupleValues>,
           mark
         );
@@ -5102,7 +5539,7 @@ function compileGroupByAndAggregates(
 
         const mark = tupleInterner.beginPass();
         const internedOut = tupleInterner.intern(
-          canonicalTupleKey(out),
+          rowIdentityKey(out),
           out,
           mark
         );
@@ -5123,10 +5560,17 @@ function compileGroupByAndAggregates(
   if (havingClause) {
     const withHavingSub = attachExpressionSublinks(postRel, [havingClause], env);
     const havingMap = new Map<object, number>(withHavingSub.sublinkSlotMap);
-    bindAstKeysToNodeRefs([havingClause], aggKeyToSlot, new Map(), havingMap);
+    bindAstKeysToNodeRefs(
+      [havingClause],
+      aggKeyToSlot,
+      new Map(),
+      havingMap,
+      withHavingSub.rel.layout
+    );
     const havingCtx: EvalContext = {
       layout: withHavingSub.rel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: withHavingSub.rel.outerSlotMap,
       sublinkSlotMap: havingMap,
     };
@@ -5225,11 +5669,12 @@ function compileWindowFunctions(
       ...(winDef.startOffset ? [winDef.startOffset] : []),
       ...(winDef.endOffset ? [winDef.endOffset] : []),
     ];
-    bindAstKeysToNodeRefs(allWinExprs, precomputedAggMap, winKeyToSlot, boundNodes);
+    bindAstKeysToNodeRefs(allWinExprs, precomputedAggMap, winKeyToSlot, boundNodes, curRel.layout);
 
     const winCtx: EvalContext = {
       layout: curRel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: curRel.outerSlotMap,
       sublinkSlotMap: boundNodes,
     };
@@ -5292,7 +5737,7 @@ function compileWindowFunctions(
           const ext = new Array<unknown>(curWidth + 1);
           for (let k = 0; k < curWidth; k++) ext[k] = origTup[k];
           ext[newSlotIdx] = winValues[i];
-          const tk = `${ck}|${canonicalTupleKey(ext)}`;
+          const tk = `${ck}|${rowIdentityKey(ext)}`;
           const ex = counts.get(tk);
           if (ex) {
             ex.count++;
@@ -5410,8 +5855,23 @@ function bindAstKeysToNodeRefs(
   roots: readonly Node[],
   aggMap: ReadonlyMap<string, number>,
   winMap: ReadonlyMap<string, number>,
-  targetMap: Map<object, number>
+  targetMap: Map<object, number>,
+  layout: RowLayout
 ): void {
+  // The kinds of expression that are grouped by (`{"FuncCall":...}` for `GROUP BY upper(s)`):
+  // only a node of one of these kinds can be a grouped expression.
+  const groupedKinds = new Set<string>();
+  for (const key of aggMap.keys()) {
+    const kind = /^\{"([A-Za-z_]+)":/.exec(key)?.[1];
+    if (kind && /^[A-Z]/.test(kind)) groupedKinds.add(kind);
+  }
+  // A bound node is read from its slot, so it has the type the slot was given before grouping.
+  const bind = (node: object, slotIdx: number): void => {
+    targetMap.set(node, slotIdx);
+    const slot = layout.slots[slotIdx];
+    declareStaticTypeName(node, slot?.index === slotIdx ? slot.typeName : undefined);
+  };
+
   function walk(n: unknown): void {
     if (!n || typeof n !== "object") return;
     if (Array.isArray(n)) {
@@ -5424,36 +5884,32 @@ function bindAstKeysToNodeRefs(
       if (sl.testexpr) walk(sl.testexpr);
       return;
     }
-    // Check if this exact AST node matches a `GROUP BY` expression, Aggregate `FuncCall`, or Window `FuncCall`!
+    // Check if this exact AST node matches an Aggregate `FuncCall` or Window `FuncCall`!
     if ("FuncCall" in rec && rec.FuncCall) {
       const fc = rec.FuncCall as FuncCall;
       const k = astStructuralKey(fc);
       const winSlot = winMap.get(k);
       if (winSlot !== undefined) {
-        targetMap.set(rec, winSlot);
+        bind(rec, winSlot);
         return;
       }
       const aggSlot = aggMap.get(k);
       if (aggSlot !== undefined) {
-        targetMap.set(rec, aggSlot);
+        bind(rec, aggSlot);
         return;
       }
     }
 
-    // Check non-FuncCall GROUP BY expression match (e.g. `GROUP BY a.i + 1` -> `SELECT (a.i + 1) * 2`)
-    if (
-      aggMap.size > 0 &&
-      ("A_Expr" in rec ||
-        "ColumnRef" in rec ||
-        "TypeCast" in rec ||
-        "CaseExpr" in rec ||
-        "CoalesceExpr" in rec)
-    ) {
-      const exprKey = astStructuralKey(rec);
-      const grpSlot = aggMap.get(exprKey);
-      if (grpSlot !== undefined) {
-        targetMap.set(rec, grpSlot);
-        return;
+    // Check `GROUP BY` expression match (e.g. `GROUP BY a.i + 1` -> `SELECT (a.i + 1) * 2`,
+    // `GROUP BY upper(s)` -> `SELECT upper(s)`)
+    if (groupedKinds.size > 0) {
+      const kinds = Object.keys(rec);
+      if (kinds.length === 1 && groupedKinds.has(kinds[0]!)) {
+        const grpSlot = aggMap.get(astStructuralKey(rec));
+        if (grpSlot !== undefined) {
+          bind(rec, grpSlot);
+          return;
+        }
       }
     }
 
@@ -5506,7 +5962,12 @@ function extractPositiveIntOrdinal(node: Node): number | null {
  */
 function buildProjectionAwareLayout(
   preLayout: RowLayout,
-  projectedAliases: ReadonlyArray<{ name: string; index: number }>
+  projectedAliases: ReadonlyArray<{
+    name: string;
+    index: number;
+    typeName?: string;
+    collation?: PgCollationInfo;
+  }>
 ): RowLayout {
   const slots: ColumnSlot[] = preLayout.slots.map((s) => ({ ...s }));
   const existingUnqualified = new Set(
@@ -5525,6 +5986,8 @@ function buildProjectionAwareLayout(
         tableAlias: `__select_${ordinal0}__`,
         name: p.name,
         index: p.index,
+        typeName: p.typeName,
+        collation: p.collation,
         hiddenFromStar: true,
       });
     } else {
@@ -5532,6 +5995,8 @@ function buildProjectionAwareLayout(
         tableAlias: `__select_${ordinal0}__`,
         name: p.name,
         index: p.index,
+        typeName: p.typeName,
+        collation: p.collation,
         hiddenFromStar: true,
         qualifiedOnly: true,
       });
@@ -5613,15 +6078,12 @@ function resolveOrdinalExprList(
   });
 }
 
-function extractCorrKeyFromTuple(
-  tuple: TupleValues,
-  outerSlotMap: ReadonlyMap<string, number>,
-  corrKeys: readonly string[]
-): string {
-  if (corrKeys.length === 0) return "0";
-  const vals = corrKeys.map((k) => {
-    const idx = outerSlotMap.get(k);
-    return idx !== undefined ? tuple[idx] : null;
-  });
-  return canonicalTupleKey(vals);
+/**
+ * The key of the outer values a correlated subquery or LATERAL item runs for. It tells
+ * apart equal values that print differently (`1 day` and `24 hours`, `1.50` and `1.5`),
+ * because the inner query can show the outer value or its text: each spelling gets its
+ * own run, and a rewritten outer value is a new run.
+ */
+function correlationKey(vals: TupleValues): string {
+  return rowIdentityKey(vals);
 }

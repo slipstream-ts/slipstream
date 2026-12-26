@@ -146,6 +146,15 @@ function overflowsNumeric(coef: bigint, scale: number): boolean {
   return absBig(coef) >> BigInt(bits) !== 0n;
 }
 
+const INT64_RANGE = 1n << 64n;
+
+/** About how many decimal digits `v` has: exact enough for a size limit, and never quadratic. */
+export function approxBigIntDigits(v: bigint): number {
+  if (v < INT64_RANGE && v > -INT64_RANGE) return 20;
+  // Hex digits are read off the limbs in linear time; a hex digit is 1.2041 decimal digits.
+  return Math.ceil(v.toString(16).length * 1.2042);
+}
+
 export class PgNumeric {
   /** 0 = finite, 1 = NaN, 2 = +Infinity, 3 = -Infinity. */
   readonly special: number;
@@ -168,6 +177,16 @@ export class PgNumeric {
     this.coefValue = coef;
     this.scale = scale;
     this.digits = digits;
+  }
+
+  /**
+   * About how many decimal digits the value prints, for size limits. A parsed value is not
+   * converted for it, and a computed one is measured in time linear in its length. The scale
+   * counts too: 1e-1000 has a coefficient of one digit and prints a thousand zeros before it.
+   */
+  get approxDigits(): number {
+    const held = this.digits !== undefined ? this.digits.length : approxBigIntDigits(this.coefValue ?? 0n);
+    return Math.max(held, this.scale + 1);
   }
 
   get coef(): bigint {
@@ -445,6 +464,53 @@ export class PgNumeric {
     }
     const quotient = divRoundHalfAway(n, d);
     return overflowsNumeric(quotient, rscale) ? null : new PgNumeric(0, quotient, rscale);
+  }
+
+  /**
+   * Rounds to `scale` digits after the decimal point, half away from zero (Postgres'
+   * `round(numeric, int)` and the rounding of a cast to `numeric(p, s)`). A negative scale
+   * rounds to the left of the point; the result then has scale 0. A larger scale pads zeros.
+   */
+  round(scale: number): PgNumeric {
+    if (this.special !== 0) return this;
+    return this.rescale(scale, divRoundHalfAway);
+  }
+
+  /** Like `round` but drops the extra digits (Postgres' `trunc(numeric, int)`). */
+  trunc(scale: number): PgNumeric {
+    if (this.special !== 0) return this;
+    return this.rescale(scale, (n, d) => n / d);
+  }
+
+  /** The nearest integer at or below the value (scale 0). */
+  floor(): PgNumeric {
+    if (this.special !== 0) return this;
+    return this.rescale(0, (n, d) => {
+      const q = n / d;
+      return n % d < 0n ? q - 1n : q;
+    });
+  }
+
+  /** The nearest integer at or above the value (scale 0). */
+  ceil(): PgNumeric {
+    if (this.special !== 0) return this;
+    return this.rescale(0, (n, d) => {
+      const q = n / d;
+      return n % d > 0n ? q + 1n : q;
+    });
+  }
+
+  private rescale(scale: number, divide: (n: bigint, d: bigint) => bigint): PgNumeric {
+    const target = Math.min(scale, NUMERIC_MAX_SCALE);
+    if (target >= this.scale) {
+      if (target === this.scale) return this;
+      return new PgNumeric(0, this.coef * pow10(target - this.scale), target);
+    }
+    // More digits to drop than the value has: the result is zero (or one unit, when rounding).
+    const drop = this.scale - target;
+    const quotient = divide(this.coef, pow10(drop));
+    if (target >= 0) return new PgNumeric(0, quotient, target);
+    return new PgNumeric(0, quotient * pow10(-target), 0);
   }
 
   /** Remainder of truncating division (`%`). Null for modulo by zero. */

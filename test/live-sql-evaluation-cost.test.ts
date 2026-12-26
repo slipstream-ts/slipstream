@@ -146,7 +146,8 @@ describe("live SQL evaluation cost", () => {
       const started = performance.now();
       const out = evaluateWindowCallForPartition(call, call.over!, tuples, ctx);
       const elapsed = performance.now() - started;
-      assert.equal(out[15_999], 127_992_000);
+      // A sum of integers is a bigint, as in Postgres.
+      assert.equal(out[15_999], 127_992_000n);
       // Was over 5 seconds; now a few milliseconds.
       assert.ok(elapsed < 1000, `${elapsed} ms`);
     });

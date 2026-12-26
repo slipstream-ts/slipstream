@@ -18,6 +18,7 @@
  */
 
 import { LiveSqlValidationError } from "./pg-ast.ts";
+import { approxBigIntDigits, PgNumeric } from "../where/numeric.ts";
 
 export interface LiveEvalLimits {
   /**
@@ -194,6 +195,8 @@ export function chargeBuiltValue(bytes: number, what: string): void {
   chargeEvalSteps(1 + (bytes >>> 8));
 }
 
+const INT8_BOUND = 1n << 63n;
+
 /** Rough byte size of an evaluated value, for the limits above. */
 export function approxValueBytes(v: unknown): number {
   if (v === null || v === undefined) return 1;
@@ -204,8 +207,12 @@ export function approxValueBytes(v: unknown): number {
     case "boolean":
       return 8;
     case "bigint":
-      return 16;
+      // An int8 is 16; an integer inside a JSON document can have any number of digits.
+      return v < INT8_BOUND && v > -INT8_BOUND ? 16 : approxBigIntDigits(v);
     case "object": {
+      // An exact numeric holds its digits in one BigInt (or as text until it is computed
+      // with): it is as large as what it prints.
+      if (v instanceof PgNumeric) return 16 + v.approxDigits;
       if (Array.isArray(v)) {
         let n = 8;
         for (const item of v) n += approxValueBytes(item);

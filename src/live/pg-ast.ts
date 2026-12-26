@@ -855,9 +855,32 @@ export function decodeAConst(ac: A_Const): unknown {
     return ac.sval.sval ?? "";
   }
   if ("bsval" in ac && ac.bsval !== undefined) {
-    return ac.bsval.bsval ?? "";
+    // The parser hands `B'1010'` on as "b1010" and `X'1f'` as "x1f".
+    return readBitStringText(ac.bsval.bsval ?? "");
   }
   return null;
+}
+
+/**
+ * A bit string as Postgres prints it (`1010`), from the forms it is written in: binary
+ * digits, with or without a `b` in front, or hexadecimal digits after an `x`.
+ */
+export function readBitStringText(text: string): string {
+  const first = text[0];
+  if (first === "x" || first === "X") {
+    let out = "";
+    for (const ch of text.slice(1)) {
+      const digit = /^[0-9a-f]$/i.test(ch) ? parseInt(ch, 16) : -1;
+      if (digit < 0) throw new LiveSqlValidationError(`"${ch}" is not a valid hexadecimal digit`);
+      out += digit.toString(2).padStart(4, "0");
+    }
+    return out;
+  }
+  const digits = first === "b" || first === "B" ? text.slice(1) : text;
+  for (const ch of digits) {
+    if (ch !== "0" && ch !== "1") throw new LiveSqlValidationError(`"${ch}" is not a valid binary digit`);
+  }
+  return digits;
 }
 
 /**
