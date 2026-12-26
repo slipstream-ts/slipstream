@@ -313,7 +313,7 @@ export function HeroSyncStage() {
       {renderServerArrow("postgres")}
       {renderServerPart(
         "postgres",
-        <PostgresMark className="h-5 w-5" />,
+        <PostgresMark className="h-6 w-6" />,
         "Postgres"
       )}
       {renderServerArrow("slipstream")}
