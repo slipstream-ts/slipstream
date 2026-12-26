@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Slipstream implements ElectricSQL's v1 HTTP Shape Sync Engine in TypeScript for Node 24+ and Bun (`WattsBros/slipstream-ts`).
+Slipstream implements ElectricSQL's v1 HTTP Shape Sync Engine in TypeScript for Node 24+ and Bun (`slipstream-ts/slipstream`).
 
 ## Product Direction & Non-Negotiables
 - **Performance parity** with upstream Elixir ElectricSQL on **as small a machine as possible** (low RAM/CPU footprint, cheap single-node VPS / tiny containers).

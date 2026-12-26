@@ -25,6 +25,7 @@ import {
   invalidPlainObjectReason,
   mustRefetchPlan,
   retryableUnavailablePlan,
+  logAuthHookError,
   runOnRequestHook,
   serveSyncStreamPlan,
   type SyncStreamSource,
@@ -1066,13 +1067,7 @@ export function createLiveQueryCoreHandler(
           hasValidSecret,
         });
       } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth query hook threw an exception",
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+        logAuthHookError("query", err);
         return attachExtraHeaders(
           jsonResponse(
             { message: "Internal authentication error" },
@@ -1322,6 +1317,7 @@ export function createLiveQueryCoreHandler(
           liveQueryManager.getGlobalLastSeenLsn() ||
             instance.getGlobalLastSeenLsn()
         ),
+      getAppliedLsnString: () => String(liveQueryManager.getAppliedLsn()),
       readChunkRaw: (afterOffset, limit) => instance.readChunkRaw(afterOffset, limit),
       waitForChanges: (afterOffset, timeoutMs, signal) =>
         instance.waitForChanges(afterOffset, timeoutMs, signal),
@@ -1407,13 +1403,7 @@ async function handleDeleteLiveQuery(
         hasValidSecret,
       });
     } catch (err) {
-      console.error(
-        JSON.stringify({
-          level: "error",
-          msg: "auth onDeleteQuery hook threw an exception",
-          error: err instanceof Error ? err.message : String(err),
-        })
-      );
+      logAuthHookError("onDeleteQuery", err);
       return jsonResponse(
         { message: "Internal authentication error" },
         500,

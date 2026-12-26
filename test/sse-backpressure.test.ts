@@ -19,6 +19,7 @@ function queuedChanges(signal: AbortSignal, finalRows?: string[], lsn = "999", i
       getLatestOffset: () => "999_0",
       getSchemaJson: () => "{}",
       getGlobalLastSeenLsnString: () => lsn,
+      getAppliedLsnString: () => lsn,
       beginActiveStream() { holds++; },
       endActiveStream() { holds--; },
       readChunkRaw(_cursor, limit) {

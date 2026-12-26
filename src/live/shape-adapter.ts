@@ -393,6 +393,8 @@ export interface ShapeBackend {
   ): Promise<{ result: SubsetSnapshotResult; subset: SubsetParams }>;
   deleteShape(opts: { handle?: string; definition?: ShapeDefinition }): boolean;
   getGlobalLastSeenLsnString(minLsn?: bigint): string;
+  /** See `LiveQueryManager.getAppliedLsn`. */
+  getAppliedLsnString(): string;
 }
 
 /**
@@ -552,6 +554,7 @@ export function createLiveQueryShapeBackend(
       const eff = minLsn && minLsn > g ? minLsn : g;
       return String(eff);
     },
+    getAppliedLsnString: () => String(liveQueryManager.getAppliedLsn()),
     applyTransaction: (tx) => liveQueryManager.applyTransaction(tx),
     drainLiveRequests: () => liveQueryManager.drainLiveRequests(),
     resetAllShapes: (newBaselineLsn) =>

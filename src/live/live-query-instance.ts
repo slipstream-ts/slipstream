@@ -38,6 +38,7 @@ import type {
   StoredLogEntry,
   StoredShapeMeta,
 } from "../storage/interface.ts";
+import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import {
   isChangeMessage,
   type ChangeMessage,
@@ -453,6 +454,8 @@ export class LiveQueryInstance {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
   private readonly ownsDefaultIvmStore: boolean;
+  /** `ivmStore` writes in the shape log's transactions, so the store's own position covers it. */
+  private readonly lsnStoredWithLog: boolean;
   private readonly enableSharedRightJoin: boolean;
   private readonly pushdownByTable: ReadonlyMap<string, TablePushdownPredicate>;
   private parsedSelect: ParsedLiveSelect | null = null;
@@ -518,6 +521,11 @@ export class LiveQueryInstance {
       this.ivmStore = new SqliteIvmStateStore(":memory:");
       this.ownsDefaultIvmStore = true;
     }
+    this.lsnStoredWithLog = this.ivmStore.sharesTransactionsWith(
+      (
+        options.store as { getSharedSqliteHandle?: () => SharedSqliteDatabase }
+      ).getSharedSqliteHandle?.()
+    );
     this.enableSharedRightJoin = Boolean(options.enableSharedRightJoin);
     this.parsedSelect = options.parsedSelect ?? null;
     this.pushdownByTable = options.pushdownByTable ?? new Map();
@@ -553,6 +561,24 @@ export class LiveQueryInstance {
    * reads `relation`.
    */
   public saveAdoptedPartitions(relation: RelationInfo): boolean {
+    return this.saveFenceRelation(relation);
+  }
+
+  /** Holds `relation` in place of this query's own copy of the same table's. */
+  public adoptRelation(tableKey: string, relation: RelationInfo): void {
+    const fence = this.tableFences.get(tableKey);
+    if (fence) this.tableFences.set(tableKey, { ...fence, relation });
+  }
+
+  /** `relation` (one of this query's fences) was changed in place: save it wherever it is stored. */
+  public saveRelation(relation: RelationInfo): void {
+    this.saveFenceRelation(relation);
+    if (this.shapeConfig && this.getPrimaryRelation() === relation) {
+      this.store.setShapeRelation?.(this.handle, relation);
+    }
+  }
+
+  private saveFenceRelation(relation: RelationInfo): boolean {
     const keys = new Set<string>();
     for (const fence of this.tableFences.values()) {
       if (fence.relation === relation) keys.add(fence.tableKey);
@@ -1768,6 +1794,16 @@ export class LiveQueryInstance {
   }
 
   /**
+   * Records how far this query is, for a restart. In the shape log's own database the
+   * position saved for the whole store, in the same transaction, already says it
+   * (`rehydrateFromPersistedIvmState` takes the higher one), so nothing is written per query.
+   */
+  private persistLastAppliedLsn(): void {
+    if (this.lsnStoredWithLog) return;
+    this.ivmStore.updateQueryLastAppliedLsn(this.handle, this.globalLastSeenLsn);
+  }
+
+  /**
    * **Zero-Resnapshot Instant Restart**:
    * Reattaches directly to persisted SQLite operator B-trees (`SqliteIvmStateStore`)
    * and `SqliteShapeLogStore` without querying PostgreSQL snapshots at all!
@@ -2265,8 +2301,10 @@ export class LiveQueryInstance {
           }
           // The ingestor copies unchanged values from FULL tuples. Prefer
           // complete WAL images over a potentially pre-partition SQLite row.
+          // The stored row can also be another one: see the note on deferrable keys in
+          // `applyStatelessLinearTransaction`.
           let needsToast = change.unchangedToastColumns.size > 0;
-          if (needsToast && fence.rowGate && change.oldRow) {
+          if (needsToast && change.oldRow) {
             needsToast = false;
             for (const col of change.unchangedToastColumns) {
               if (getOwn(change.oldRow, col) === undefined || getOwn(change.newRow, col) === undefined) {
@@ -2409,10 +2447,7 @@ export class LiveQueryInstance {
         activeCircuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
       }
       if (tx.lsn > 0n) {
-        this.ivmStore.updateQueryLastAppliedLsn(
-          this.handle,
-          this.globalLastSeenLsn
-        );
+        this.persistLastAppliedLsn();
       }
 
       const txOffset = this.nextMonotonicTxOffset(tx.lsn);
@@ -2442,7 +2477,12 @@ export class LiveQueryInstance {
     const fence = this.tableFences.get(plan.tableKey);
     if (!fence || !this.shouldApplyTxToFence(tx, fence)) return;
 
-    const txOverlay = new Map<string, { before: RowData | undefined; current: RowData | null }>();
+    const txOverlay = new Map<string, {
+      before: RowData | undefined;
+      current: RowData | null;
+      /** Other rows that hold this key for the moment; see `arriveRow`. */
+      others?: RowData[];
+    }>();
 
     const getEffectiveRow = (key: string): RowData | undefined => {
       const entry = txOverlay.get(key);
@@ -2454,8 +2494,48 @@ export class LiveQueryInstance {
 
     const setEffectiveRow = (key: string, current: RowData | null): void => {
       const entry = txOverlay.get(key);
-      if (entry) entry.current = current;
-      else txOverlay.set(key, { before: this.store.getRowState(this.handle, key) ?? undefined, current });
+      if (entry) {
+        entry.current = current;
+        if (current === null) entry.others = undefined;
+      } else txOverlay.set(key, { before: this.store.getRowState(this.handle, key) ?? undefined, current });
+    };
+
+    // A DEFERRABLE primary key is checked at commit (or after the statement), so inside a
+    // transaction two rows can hold one key: `SET id = id + 1` moves row 1 onto key 2 before
+    // row 2 leaves it. Row 2 leaving must then not take row 1 with it. Such a key cannot be
+    // a replica identity, so these changes always carry the complete old row, which says
+    // which of the rows is meant.
+    const hasPk = fence.pkColumns.length > 0;
+
+    /** Puts a row on a key it did not hold before. */
+    const arriveRow = (key: string, row: RowData): void => {
+      const entry = txOverlay.get(key);
+      const held = entry ? entry.current : (this.store.getRowState(this.handle, key) ?? null);
+      if (entry) entry.current = row;
+      else txOverlay.set(key, { before: held ?? undefined, current: row });
+      if (hasPk && held) (txOverlay.get(key)!.others ??= []).push(held);
+    };
+
+    /**
+     * Takes the row `oldRow` describes off a key this transaction already changed. False
+     * when that row was not in the result, so the row that holds the key now is another.
+     */
+    const departRow = (key: string, oldRow: RowData, coercedOld: RowData): boolean => {
+      const entry = txOverlay.get(key)!;
+      const leaving = this.evaluateStatelessRow(oldRow, coercedOld, fence, plan);
+      if (!leaving) return false;
+      const others = entry.others;
+      if (!others?.length) {
+        if (entry.current === null) return false;
+        entry.current = null;
+      } else if (shallowEqualRows(entry.current!, leaving.fullRow)) {
+        entry.current = others.pop()!;
+      } else {
+        // The row that was there first may be stored in another form, so it is the default.
+        const at = others.findIndex((row) => shallowEqualRows(row, leaving.fullRow));
+        others.splice(Math.max(0, at), 1);
+      }
+      return true;
     };
 
     let touchedTable = false;
@@ -2476,7 +2556,7 @@ export class LiveQueryInstance {
         for (const existingKey of currentKeys) {
           setEffectiveRow(existingKey, null);
         }
-        for (const entry of txOverlay.values()) entry.current = null;
+        for (const key of txOverlay.keys()) setEffectiveRow(key, null);
         continue;
       }
 
@@ -2496,9 +2576,7 @@ export class LiveQueryInstance {
           fence,
           plan
         );
-        if (evaluated) {
-          setEffectiveRow(evaluated.key, evaluated.fullRow);
-        }
+        if (evaluated) arriveRow(evaluated.key, evaluated.fullRow);
       } else if (change.kind === "delete") {
         const rawOld = change.oldRow ?? change.keyRow;
         if (!rawOld) continue;
@@ -2520,7 +2598,9 @@ export class LiveQueryInstance {
             continue;
           }
         }
-        if (getEffectiveRow(oldKey) !== undefined) {
+        if (hasPk && change.oldRow && txOverlay.has(oldKey)) {
+          departRow(oldKey, change.oldRow, coercedOld);
+        } else if (getEffectiveRow(oldKey) !== undefined) {
           setEffectiveRow(oldKey, null);
         }
       } else if (change.kind === "update") {
@@ -2535,6 +2615,8 @@ export class LiveQueryInstance {
         }
         let oldKey: string | null = null;
         let hasOldKey = false;
+        let coercedOldRow: RowData | undefined;
+        let oldMatched: boolean | undefined;
         let precomputedNewEvaluated:
           | { key: string; fullRow: RowData }
           | null
@@ -2544,6 +2626,7 @@ export class LiveQueryInstance {
           const coercedOld = skipCoerce
             ? change.oldRow
             : getCoercedOldRow(change, fence.relation, cCache)!;
+          coercedOldRow = coercedOld;
           oldKey = this.computeStatelessKeyFromPartialRow(
             change.oldRow,
             coercedOld,
@@ -2552,7 +2635,7 @@ export class LiveQueryInstance {
           );
           hasOldKey = true;
           if (!oldKey || !txOverlay.has(oldKey)) {
-            const oldMatched = this.matchesStatelessRow(
+            oldMatched = this.matchesStatelessRow(
               change.oldRow,
               coercedOld,
               fence,
@@ -2583,6 +2666,7 @@ export class LiveQueryInstance {
               : change.keyRow
                 ? getCoercedKeyRow(change, fence.relation, cCache)!
                 : getCoercedNewRow(change, fence.relation, cCache);
+          if (change.oldRow) coercedOldRow = keySourceCoerced;
           oldKey = this.computeStatelessKeyFromPartialRow(
             keySourceRaw,
             keySourceCoerced,
@@ -2590,6 +2674,7 @@ export class LiveQueryInstance {
             plan
           );
         }
+        const seenInTx = oldKey !== null && txOverlay.has(oldKey);
         const prevEffective = oldKey ? getEffectiveRow(oldKey) : undefined;
 
         let newEvaluated: { key: string; fullRow: RowData } | null;
@@ -2628,17 +2713,25 @@ export class LiveQueryInstance {
           );
         }
 
+        const sameKey = newEvaluated?.key === oldKey;
+        // With one row on the key, an update in place just replaces it. A row that did not
+        // match is never the one held, also when this is the first change on its key: a
+        // filtered-out row can have arrived here without a trace.
+        const identify = hasPk && prevEffective !== undefined && coercedOldRow !== undefined &&
+          ((seenInTx && (!sameKey || !!txOverlay.get(oldKey!)!.others?.length)) ||
+            !(oldMatched ?? this.matchesStatelessRow(change.oldRow!, coercedOldRow, fence, plan)));
         if (oldKey && prevEffective !== undefined) {
-          if (!newEvaluated || newEvaluated.key !== oldKey) {
-            setEffectiveRow(oldKey, null);
-          }
-          if (newEvaluated && newEvaluated.key !== oldKey) {
+          let left = true;
+          if (identify) left = departRow(oldKey, change.oldRow!, coercedOldRow!);
+          else if (!sameKey) setEffectiveRow(oldKey, null);
+          if (left && newEvaluated && !sameKey) {
             keyChangeToByKey.set(oldKey, newEvaluated.key);
             keyChangeFromByKey.set(newEvaluated.key, oldKey);
           }
         }
         if (newEvaluated) {
-          setEffectiveRow(newEvaluated.key, newEvaluated.fullRow);
+          if (sameKey && !identify) setEffectiveRow(newEvaluated.key, newEvaluated.fullRow);
+          else arriveRow(newEvaluated.key, newEvaluated.fullRow);
         }
       }
     }
@@ -2700,10 +2793,7 @@ export class LiveQueryInstance {
       return;
     }
     if (tx.lsn > 0n) {
-      this.ivmStore.updateQueryLastAppliedLsn(
-        this.handle,
-        this.globalLastSeenLsn
-      );
+      this.persistLastAppliedLsn();
     }
     const txOffset = this.nextMonotonicTxOffset(tx.lsn);
     this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn, silentFullRowMutations);

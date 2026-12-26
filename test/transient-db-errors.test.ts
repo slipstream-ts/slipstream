@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { isTransientDatabaseError } from "../src/http/handler.ts";
 import { startServer } from "../src/http/server.ts";
-import { PostgresConnectionError, PostgresQueryError } from "../src/pg/wire.ts";
+import { PostgresConnectionError, PostgresQueryError, PostgresSnapshotProvider } from "../src/pg/wire.ts";
 import type { RelationInfo } from "../src/types.ts";
 
 const itemsRel: RelationInfo = {
@@ -108,6 +108,7 @@ describe("isTransientDatabaseError", () => {
       new Error("PostgreSQL socket is not open"),
       new Error("PostgresWireClient is not connected"),
       new Error("Snapshot worker exited with code 1"),
+      new Error("Snapshot worker pool closed"),
       new Error("connect ECONNREFUSED 127.0.0.1:5432"),
       errno("ECONNRESET"),
       errno("ETIMEDOUT"),
@@ -157,4 +158,29 @@ describe("isTransientDatabaseError", () => {
       assert.equal(isTransientDatabaseError(err), false, String(err));
     }
   });
+});
+
+it("answers a table that is rewritten during every read attempt as retryable", async () => {
+  const provider = new PostgresSnapshotProvider("postgresql://127.0.0.1:1/none");
+  let attempts = 0;
+  // A role with column grants only, and a TRUNCATE between every snapshot and its read.
+  const client = {
+    query: async (sql: string) => {
+      if (sql.startsWith("LOCK TABLE")) throw new PostgresQueryError({ C: "42501", M: "permission denied" });
+      if (sql.includes("pg_relation_filenode")) attempts++;
+      return [{ rows: [{}] }];
+    },
+  };
+  const internals = provider as unknown as {
+    captureSnapshotContext: () => Promise<{ lsn: bigint }>;
+    beginTableSnapshot: (c: typeof client, schema: string, table: string) => Promise<unknown>;
+  };
+  internals.captureSnapshotContext = async () => ({ lsn: 1n });
+  await assert.rejects(internals.beginTableSnapshot(client, "public", "t"), (err: Error) => {
+    assert.match(err.message, /rewritten during every attempt/);
+    // Also as the plain `Error` that crosses the snapshot worker.
+    return isTransientDatabaseError(err) && isTransientDatabaseError(new Error(err.message));
+  });
+  assert.equal(attempts, 5);
+  await provider.close();
 });

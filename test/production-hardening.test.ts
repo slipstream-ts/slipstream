@@ -314,7 +314,7 @@ describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () =
     const memAfterCompact = readAllRaw(memShape);
     const sqlAfterCompact = readAllRaw(sqlShape);
     assert.deepEqual(sqlAfterCompact, memAfterCompact);
-    const updatedItem1 = memAfterCompact.find(
+    const updatedItem1 = memAfterCompact.findLast(
       (m) => m.key === `"public"."hardening_items"/"1"`
     );
     assert.equal(updatedItem1?.value?.title, "Updated Title After WAL");
