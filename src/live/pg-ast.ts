@@ -17,6 +17,12 @@ import {
   type SelectStmt,
 } from "libpg-query";
 import type { QualifiedTable } from "../types.ts";
+import {
+  AGGREGATE_FUNCTION_NAMES,
+  SCALAR_FUNCTION_NAMES,
+  SET_RETURNING_FUNCTION_NAMES,
+  WINDOW_ONLY_FUNCTION_NAMES,
+} from "./function-names.ts";
 
 export class LiveSqlSyntaxError extends Error {
   public readonly statusCode = 400;
@@ -691,7 +697,14 @@ function collectFromItem(
     const rf = node.RangeFunction;
     if (rf.functions) {
       for (const fnItem of rf.functions) {
-        walkExprNode(fnItem, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+        // Each item is a list: the call, then its column definitions.
+        const call = "List" in fnItem ? fnItem.List?.items?.[0] : undefined;
+        if (call && "FuncCall" in call && call.FuncCall) {
+          assertSupportedFunction(call.FuncCall, true);
+          walkExprNode(call.FuncCall, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+        } else {
+          walkExprNode(fnItem, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+        }
       }
     }
     return;
@@ -702,6 +715,37 @@ function collectFromItem(
       "TABLESAMPLE is non-deterministic and not supported in live queries"
     );
   }
+}
+
+/**
+ * Refuses a call the engine has no implementation for where the call stands: in an expression
+ * (scalar, aggregate or window function) or as a FROM item (set-returning function). The name
+ * is taken as Postgres resolves it, so `other_schema.lower(x)` and `"Lower"(x)` are not `lower`.
+ */
+function assertSupportedFunction(fc: FuncCall, inFrom: boolean): void {
+  const path = extractStringList(fc.funcname);
+  const name = path[path.length - 1] ?? "";
+  if (VOLATILE_FUNCTIONS.has(name.toLowerCase())) {
+    throw new LiveSqlValidationError(
+      `Volatile/non-deterministic function "${name.toLowerCase()}()" is not allowed in live queries`
+    );
+  }
+  const builtin = path.length === 1 || (path.length === 2 && path[0] === "pg_catalog");
+  const shown = builtin ? name : path.join(".");
+  if (inFrom) {
+    if (builtin && SET_RETURNING_FUNCTION_NAMES.has(name)) return;
+    throw new LiveSqlValidationError(`Unsupported set-returning function "${shown}()"`);
+  }
+  if (builtin && WINDOW_ONLY_FUNCTION_NAMES.has(name)) {
+    if (fc.over) return;
+    throw new LiveSqlValidationError(`window function ${name} requires an OVER clause`);
+  }
+  if (builtin && AGGREGATE_FUNCTION_NAMES.has(name)) return;
+  if (fc.over) {
+    throw new LiveSqlValidationError(`Unsupported window function "${shown}()"`);
+  }
+  if (builtin && SCALAR_FUNCTION_NAMES.has(name)) return;
+  throw new LiveSqlValidationError(`Unsupported SQL function "${shown}()"`);
 }
 
 function isTextConstant(node: Node | undefined): boolean {
@@ -752,16 +796,14 @@ function walkExprNode(
   }
 
   if ("FuncCall" in rec && rec.FuncCall) {
-    const fc = rec.FuncCall as { funcname?: Node[] };
-    const fnName = extractQualifiedNameLast(fc.funcname).toLowerCase();
-    if (VOLATILE_FUNCTIONS.has(fnName)) {
-      throw new LiveSqlValidationError(
-        `Volatile/non-deterministic function "${fnName}()" is not allowed in live queries`
-      );
-    }
+    const fc = rec.FuncCall as FuncCall;
+    assertSupportedFunction(fc, false);
     // A quoted second argument is a pattern to PostgreSQL, even when it is all digits. The
     // evaluator, which refuses the other patterns, would read it as a start position.
-    if (fnName === "substring" && isTextConstant((rec.FuncCall as FuncCall).args?.[1])) {
+    if (
+      extractQualifiedNameLast(fc.funcname) === "substring" &&
+      isTextConstant(fc.args?.[1])
+    ) {
       throw new LiveSqlValidationError(
         "substring() with a pattern is not supported in live queries; give a start position"
       );
