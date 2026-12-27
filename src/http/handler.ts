@@ -53,9 +53,7 @@ import {
   type ShapeBackend,
   type ShapeHandleView,
 } from "../live/shape-adapter.ts";
-import {
-  isValidShapeOffset,
-} from "../offset.ts";
+import { isValidShapeOffset } from "../offset.ts";
 import { CommitNotVisibleError } from "../pg/commit-visibility.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import { rowSecurityRefusalMessage } from "../pg/row-security.ts";

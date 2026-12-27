@@ -716,10 +716,10 @@ export async function startSchemaWatcher(options: {
       }
       // Only what was built on the old form: a query made on the same table after the
       // change holds the new form and stays.
-      const changed = stale
-        .filter((s) => s.kind === "columns" || s.kind === "partitions")
-        .map((s) => s.relation);
-      if (changed.length > 0) options.liveQueries.invalidateQueriesBuiltOn(changed);
+      for (const kind of ["columns", "partitions"]) {
+        const changed = stale.filter((s) => s.kind === kind).map((s) => s.relation);
+        if (changed.length > 0) options.liveQueries.invalidateQueriesBuiltOn(changed);
+      }
     },
     onPartitionsAccepted: (relation, added) => options.liveQueries.adoptEmptyPartitions(relation, added),
     onColumnsNumbered: (relations) => options.liveQueries.saveRelations(relations),
