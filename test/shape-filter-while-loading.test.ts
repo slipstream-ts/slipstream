@@ -1,6 +1,6 @@
 /**
- * Writes that arrive while a shape's snapshot loads are kept or skipped by the shape's own
- * filter, the one that decides about every later write.
+ * Writes that arrive while a shape's snapshot loads must reach it whenever the shape's own
+ * filter, the one that decides about every later write, matches them.
  */
 
 import assert from "node:assert/strict";

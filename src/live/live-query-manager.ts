@@ -855,7 +855,7 @@ class BoundedSnapshotWalBuffer {
 
   /**
    * Whether replay may need this row. The SQL gate and a shape's own filter compare some
-   * text differently, and either can be the one that replay uses, so one match is enough.
+   * text differently, so one match is enough.
    */
   private rowMayMatter(gate: CompiledRowGate, raw: RowData, coerced: RowData): boolean {
     try {
@@ -1386,7 +1386,8 @@ export class LiveQueryManager {
       pushdowns,
       params,
       true,
-      filter && relation && { filter, relation }
+      // Without a primary key a shape is replayed through the SQL evaluator, as the gate is.
+      filter && relation?.columns.some((c) => c.isKey) ? { filter, relation } : undefined
     );
   }
 
