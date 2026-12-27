@@ -88,7 +88,7 @@ describe("disk space of deleted rows", () => {
     });
   });
 
-  it("left from before a restart, or in a separate live query database, goes back too", { timeout: 60_000 }, async () => {
+  it("left from before a restart, or by a live query, goes back too", { timeout: 60_000 }, async () => {
     await withFile(async (file) => {
       const first = new SqliteShapeLogStore(file);
       addShape(first, "gone", 40);
@@ -96,26 +96,21 @@ describe("disk space of deleted rows", () => {
       first.close();
       assert.ok(fs.statSync(file).size > 40 * MB);
       const store = new SqliteShapeLogStore(file);
-      const ivmFile = `${file}-ivm`;
-      const ivm = new SqliteIvmStateStore(ivmFile);
+      const { db } = store.getSharedSqliteHandle();
+      await settle(() => pragma(db, "freelist_count") <= 2048);
+      assert.ok(fileBytes(db, file) < 12 * MB);
+      const ivm = new SqliteIvmStateStore(store.getSharedSqliteHandle());
       ivm.runInTransaction(() => {
         for (let i = 0; i < 40_000; i++) {
           ivm.putPkBaseRow("q", "public.items", String(i), { id: i, text: "x".repeat(1000) });
         }
       });
-      const ivmDb = (ivm as unknown as { db: DatabaseSync }).db;
       try {
-        const before = fileBytes(ivmDb, ivmFile);
-        assert.ok(before > 40 * MB);
+        assert.ok(fileBytes(db, file) > 40 * MB);
         ivm.deleteQueryAll("q");
-        const { db } = store.getSharedSqliteHandle();
-        await settle(
-          () => pragma(db, "freelist_count") <= 2048 && pragma(ivmDb, "freelist_count") <= 2048
-        );
+        await settle(() => pragma(db, "freelist_count") <= 2048);
         assert.ok(fileBytes(db, file) < 12 * MB);
-        assert.ok(fileBytes(ivmDb, ivmFile) < 12 * MB);
       } finally {
-        ivm.close();
         store.close();
       }
     });
@@ -185,19 +180,20 @@ describe("disk space of deleted rows", () => {
 
   it("does not grow the WAL while another connection reads an older state", { timeout: 60_000 }, async () => {
     await withFile(async (file) => {
-      const ivm = new SqliteIvmStateStore(file);
-      const { db } = ivm as unknown as { db: DatabaseSync };
+      const db = new DatabaseSync(file);
+      db.exec("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; CREATE TABLE t (x)");
+      const vacuum = new IdleVacuum(db);
       const reader = new DatabaseSync(file);
       try {
-        ivm.runInTransaction(() => {
-          for (let i = 0; i < 40_000; i++) {
-            ivm.putPkBaseRow("q", "public.items", String(i), { id: i, text: "x".repeat(1000) });
-          }
-        });
+        db.exec(
+          `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000)
+           INSERT INTO t SELECT zeroblob(1000) FROM n`
+        );
         db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         reader.exec("BEGIN");
-        reader.prepare("SELECT count(*) FROM ivm_base_rows").get();
-        ivm.deleteQueryAll("q");
+        reader.prepare("SELECT count(*) FROM t").get();
+        db.exec("DELETE FROM t");
+        vacuum.schedule();
         const deleted = pragma(db, "freelist_count");
         await settle(() => pragma(db, "freelist_count") < deleted);
         await delay(1_500);
@@ -205,7 +201,8 @@ describe("disk space of deleted rows", () => {
         assert.ok(freed > 0 && freed <= 4 * MB, `stops after four slices: ${freed}`);
       } finally {
         reader.close();
-        ivm.close();
+        vacuum.close();
+        db.close();
       }
     });
   });
@@ -246,10 +243,10 @@ describe("disk space of deleted rows", () => {
     });
   });
 
-  it("of the WAL goes back after a large transaction, in both databases", { timeout: 60_000 }, async () => {
+  it("of the WAL goes back after a large transaction", { timeout: 60_000 }, async () => {
     await withFile(async (file) => {
       const store = new SqliteShapeLogStore(file);
-      const ivm = new SqliteIvmStateStore(`${file}-ivm`);
+      const ivm = new SqliteIvmStateStore(store.getSharedSqliteHandle());
       try {
         const write = (rows: number) =>
           ivm.runInTransaction(() => {
@@ -260,16 +257,13 @@ describe("disk space of deleted rows", () => {
         addShape(store, "large", 40);
         write(40_000);
         assert.ok(fs.statSync(`${file}-wal`).size > 40 * MB);
-        assert.ok(fs.statSync(`${file}-ivm-wal`).size > 40 * MB);
         // The next commits after the checkpoint start the WAL again, and cut it.
         for (let i = 0; i < 3; i++) {
           store.setLastAppliedLsn(BigInt(100 + i));
           write(1);
         }
         assert.ok(fs.statSync(`${file}-wal`).size <= 16 * MB);
-        assert.ok(fs.statSync(`${file}-ivm-wal`).size <= 16 * MB);
       } finally {
-        ivm.close();
         store.close();
       }
     });

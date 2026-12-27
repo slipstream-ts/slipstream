@@ -70,7 +70,6 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       snapshotProvider,
     });
     try {
-      assert.equal(s1.liveQueryManager.getIvmStore().isSharedDatabase(), true);
       assert.equal(s1.liveQueryManager.getIvmStore().filename, dbPath);
 
       const shapeRes = await s1.handler(
@@ -104,7 +103,6 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       snapshotProvider,
     });
     try {
-      assert.equal(s2.liveQueryManager.getIvmStore().isSharedDatabase(), true);
       assert.equal(existsSync(`${dbPath}.ivm`), false);
 
       const resumeShape = await s2.handler(

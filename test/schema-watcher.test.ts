@@ -453,7 +453,6 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
       slotName,
       publicationName: pubName,
       sqlitePath: path.join(dir, "shapes.sqlite"),
-      ivmSqlitePath: path.join(dir, "ivm.sqlite"),
       livePollTimeoutMs: 300,
       schemaCheckIntervalMs,
     });
@@ -805,7 +804,6 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
       slotName,
       publicationName: pubName,
       sqlitePath: path.join(dir, "shapes.sqlite"),
-      ivmSqlitePath: path.join(dir, "ivm.sqlite"),
       livePollTimeoutMs: 300,
       schemaCheckIntervalMs: CHECK_MS,
     });

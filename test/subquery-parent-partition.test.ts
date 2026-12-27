@@ -127,7 +127,6 @@ describe("Subquery shapes on a parent table with large text values (#164)", { sk
       slotName,
       publicationName: pubName,
       sqlitePath: path.join(dir, "shapes.sqlite"),
-      ivmSqlitePath: path.join(dir, "ivm.sqlite"),
       livePollTimeoutMs: 300,
     });
     // A shape on the parents first: the server sets REPLICA IDENTITY FULL on a table when its

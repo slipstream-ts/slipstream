@@ -21,9 +21,7 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { WAL_SIZE_LIMIT_BYTES, type SharedSqliteDatabase } from "../storage/sqlite.ts";
-import { IdleVacuum } from "../storage/idle-vacuum.ts";
-import { preparePrivateDatabaseFile } from "../storage/private-file.ts";
+import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import {
   MultiSet,
   type IStreamBuilder,
@@ -742,9 +740,6 @@ export interface StoredGroupAccumulatorRow {
 }
 
 interface IvmPreparedStmts {
-  beginImmediate: StatementSync;
-  commit: StatementSync;
-  rollback: StatementSync;
 
   upsertQueryState: StatementSync;
   updateQueryLsn: StatementSync;
@@ -823,13 +818,6 @@ export function nextHandleSql(table: string, column: string): string {
   return `SELECT ${column} AS handle FROM ${table} WHERE ${column} > ? ORDER BY ${column} LIMIT 1`;
 }
 
-export interface SqliteIvmStoreOptions {
-  /** SQLite page cache in MB for standalone IVM databases (default 16). */
-  cacheSizeMb?: number;
-  /** SQLite mmap window in MB for standalone on-disk IVM databases (default 64; 0 for :memory:). */
-  mmapSizeMb?: number;
-}
-
 function readMult(row: unknown): number {
   return (row as { mult: number } | undefined)?.mult ?? 0;
 }
@@ -837,57 +825,15 @@ function readMult(row: unknown): number {
 export class SqliteIvmStateStore {
   public readonly filename: string;
   private readonly db: DatabaseSync;
-  private readonly ownsDatabase: boolean;
-  private readonly sharedTx: SharedSqliteDatabase | null;
+  private readonly shared: SharedSqliteDatabase;
   private readonly stmts: IvmPreparedStmts;
-  private txDepth = 0;
-  private lazyBatchDepth = 0;
-  private lazyBatchBegun = false;
   private closed = false;
-  /** Set for a database of its own; a shared one is vacuumed by its owner. */
-  private readonly vacuum: IdleVacuum | null;
-
-  constructor(
-    filenameOrShared: string | SharedSqliteDatabase = ":memory:",
-    options: SqliteIvmStoreOptions = {}
-  ) {
-    if (typeof filenameOrShared === "string") {
-      this.filename = filenameOrShared;
-      preparePrivateDatabaseFile(filenameOrShared);
-      this.db = new DatabaseSync(filenameOrShared);
-      this.ownsDatabase = true;
-      this.sharedTx = null;
-      const onDisk = filenameOrShared !== ":memory:" && filenameOrShared !== "";
-      const cacheKib = Math.round((options.cacheSizeMb ?? 16) * 1024);
-      const mmapBytes = onDisk
-        ? Math.round((options.mmapSizeMb ?? 64) * 1024 * 1024)
-        : 0;
-      if (onDisk) {
-        this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL;`);
-      }
-      this.db.exec(`
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA busy_timeout = 5000;
-        PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -${cacheKib};
-        PRAGMA mmap_size = ${mmapBytes};
-        PRAGMA wal_autocheckpoint = 4000;
-        PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};
-      `);
-    } else {
-      this.filename = filenameOrShared.filename;
-      this.db = filenameOrShared.db;
-      this.ownsDatabase = false;
-      this.sharedTx = filenameOrShared;
-      filenameOrShared.onClose?.(() => {
-        const stmtsRecord = this.stmts as unknown as Record<string, unknown>;
-        for (const key of Object.keys(stmtsRecord)) {
-          delete stmtsRecord[key];
-        }
-        this.closed = true;
-      });
-    }
+  /** Keeps its tables in the shape log's database, and writes in that store's transactions. */
+  constructor(shared: SharedSqliteDatabase) {
+    this.shared = shared;
+    this.filename = shared.filename;
+    this.db = shared.db;
+    shared.onClose?.(() => this.close());
 
     this.db.exec(`
 
@@ -987,9 +933,6 @@ export class SqliteIvmStateStore {
     `);
 
     this.stmts = {
-      beginImmediate: this.db.prepare(`BEGIN IMMEDIATE`),
-      commit: this.db.prepare(`COMMIT`),
-      rollback: this.db.prepare(`ROLLBACK`),
 
       upsertQueryState: this.db.prepare(`
         INSERT OR REPLACE INTO ivm_query_state (
@@ -1211,16 +1154,7 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_inflight_wal WHERE buf_id = ?
       `),
     };
-    this.vacuum = this.ownsDatabase && this.isPersistentDisk() ? new IdleVacuum(this.db) : null;
     this.scheduleVacuum(); // For the inflight rows of a crashed snapshot, deleted above.
-  }
-
-  /**
-   * Whether this store writes inside `shared`'s transactions, so that a rollback of the
-   * shape log also rolls back the operator state.
-   */
-  public sharesTransactionsWith(shared: SharedSqliteDatabase | undefined): boolean {
-    return this.sharedTx !== null && shared !== undefined && shared.db === this.db;
   }
 
   public isPersistentDisk(): boolean {
@@ -1231,89 +1165,25 @@ export class SqliteIvmStateStore {
     return this.closed;
   }
 
-  public isSharedDatabase(): boolean {
-    return !this.ownsDatabase;
-  }
-
   public close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.vacuum?.close();
     const stmtsRecord = this.stmts as unknown as Record<string, unknown>;
     for (const key of Object.keys(stmtsRecord)) {
       delete stmtsRecord[key];
     }
-    if (!this.ownsDatabase) {
-      return;
-    }
-    this.db.close();
   }
 
   private scheduleVacuum(): void {
-    if (this.sharedTx) this.sharedTx.scheduleVacuum?.();
-    else this.vacuum?.schedule();
+    this.shared.scheduleVacuum?.();
   }
 
   public runInTransaction<T>(fn: () => T): T {
-    if (this.sharedTx) {
-      return this.sharedTx.withWriteTx(fn);
-    }
-    if (this.txDepth > 0) {
-      return fn();
-    }
-    if (this.lazyBatchDepth > 0) {
-      if (!this.lazyBatchBegun) {
-        this.stmts.beginImmediate.run();
-        this.lazyBatchBegun = true;
-      }
-      return fn();
-    }
-    this.txDepth++;
-    this.stmts.beginImmediate.run();
-    try {
-      const res = fn();
-      this.stmts.commit.run();
-      this.txDepth--;
-      return res;
-    } catch (err) {
-      this.txDepth--;
-      try {
-        this.stmts.rollback.run();
-      } catch {
-        // Ignore secondary rollback error
-      }
-      throw err;
-    }
+    return this.shared.withWriteTx(fn);
   }
 
   public runInLazyBatch<T>(fn: () => T): T {
-    if (this.sharedTx) {
-      return this.sharedTx.runInLazyWriteBatch(fn);
-    }
-    if (this.txDepth > 0 || this.lazyBatchDepth > 0) {
-      return fn();
-    }
-    this.lazyBatchDepth = 1;
-    this.lazyBatchBegun = false;
-    try {
-      const res = fn();
-      if (this.lazyBatchBegun) {
-        this.stmts.commit.run();
-      }
-      return res;
-    } catch (err) {
-      if (this.lazyBatchBegun) {
-        try {
-          this.stmts.rollback.run();
-        } catch {
-          // Ignore secondary rollback error
-        }
-      }
-      throw err;
-    } finally {
-      this.lazyBatchDepth = 0;
-      this.lazyBatchBegun = false;
-    }
+    return this.shared.runInLazyWriteBatch(fn);
   }
 
   // --------------------------------------------------------------------------

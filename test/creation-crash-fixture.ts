@@ -255,16 +255,13 @@ export function snapshotProvider(snapshotOfTxCount: () => number): SnapshotProvi
 
 export async function startServer(
   dbFile: string,
-  provider: SnapshotProvider,
-  /** Keeps live query state in its own SQLite file instead of the shape store's. */
-  ivmSqlitePath?: string
+  provider: SnapshotProvider
 ): Promise<{ server: RunningSlipstreamServer; store: SqliteShapeLogStore }> {
   const store = new SqliteShapeLogStore(dbFile);
   const server = await startSlipstreamServer({
     port: 0,
     store,
     snapshotProvider: provider,
-    ivmSqlitePath,
     // What a server with a database URL does: restart from stored state, no snapshot.
     liveQueryRehydrateMode: "persisted",
     autoCompactThreshold: 0,

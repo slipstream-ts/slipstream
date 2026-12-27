@@ -39,10 +39,10 @@ async function withDbDir(fn: (dir: string) => Promise<void>): Promise<void> {
   }
 }
 
-function crashMidSnapshot(dbFile: string, index: number, ivmFile?: string): void {
+function crashMidSnapshot(dbFile: string, index: number): void {
   const child = spawnSync(
     process.execPath,
-    [CHILD, dbFile, "create", String(index), "mid-snapshot", ...(ivmFile ? [ivmFile] : [])],
+    [CHILD, dbFile, "create", String(index), "mid-snapshot"],
     { encoding: "utf8", timeout: 60_000 }
   );
   assert.equal(child.signal, "SIGKILL", `${child.stdout}\n${child.stderr}`);
@@ -71,21 +71,16 @@ function handlesOnDisk(file: string): string[] {
 }
 
 describe("operator state left by a crash while a query loads", () => {
-  for (const ownFile of [false, true]) {
-    it(`is deleted at the next start (${ownFile ? "state in its own file" : "one file"})`, async () => {
-      await withDbDir(async (dir) => {
-        const dbFile = path.join(dir, "db.sqlite");
-        const ivmFile = ownFile ? path.join(dir, "ivm.sqlite") : undefined;
-        const stateFile = ivmFile ?? dbFile;
-        crashMidSnapshot(dbFile, AGGREGATE, ivmFile);
-        assert.equal(handlesOnDisk(stateFile).length, 1, "the crash left rows behind");
-
-        const { server } = await startServer(dbFile, snapshotProvider(() => 0), ivmFile);
-        await server.stop();
-        assert.deepEqual(handlesOnDisk(stateFile), []);
-      });
+  it("is deleted at the next start", async () => {
+    await withDbDir(async (dir) => {
+      const dbFile = path.join(dir, "db.sqlite");
+      crashMidSnapshot(dbFile, AGGREGATE);
+      assert.equal(handlesOnDisk(dbFile).length, 1, "the crash left rows behind");
+      const { server } = await startServer(dbFile, snapshotProvider(() => 0));
+      await server.stop();
+      assert.deepEqual(handlesOnDisk(dbFile), []);
     });
-  }
+  });
 
   it("leaves stored queries and the join table they share as they were", async () => {
     await withDbDir(async (dir) => {

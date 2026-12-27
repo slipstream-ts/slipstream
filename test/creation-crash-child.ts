@@ -35,12 +35,11 @@ import {
   TRANSACTIONS,
 } from "./creation-crash-fixture.ts";
 
-const [dbFile, scenario, subIndex, point, ivmFile] = process.argv.slice(2) as [
+const [dbFile, scenario, subIndex, point] = process.argv.slice(2) as [
   string,
   "create" | "wake",
   string,
   "mid-snapshot" | "snapshot-stored" | "replay-applied" | "replay-committed",
-  string?,
 ];
 
 const die = (): never => {
@@ -52,7 +51,7 @@ const die = (): never => {
 const sub = SUBSCRIPTIONS[Number(subIndex)]!;
 const snapshotsAt = { txCount: 0 };
 const provider = snapshotProvider(() => snapshotsAt.txCount);
-const { server, store } = await startServer(dbFile, provider, ivmFile);
+const { server, store } = await startServer(dbFile, provider);
 const live = server.liveQueryManager;
 const client = newClient(sub.name);
 

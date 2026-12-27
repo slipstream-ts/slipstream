@@ -21,7 +21,6 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { startServer } from "../src/http/server.ts";
-import { SqliteIvmStateStore } from "../src/live/sqlite-ivm-store.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { preparePrivateDatabaseFile } from "../src/storage/private-file.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
@@ -93,17 +92,6 @@ describe("storage files are private (#87)", { skip: !posix }, () => {
       store.setLastAppliedLsn(42n); // a write, so the WAL file exists
       const files = modes(dir);
       assert.ok("shapes.sqlite" in files && "shapes.sqlite-wal" in files, JSON.stringify(files));
-      assert.deepEqual(exposed(dir), []);
-    } finally {
-      store.close();
-    }
-  });
-
-  it("the live-query state store is created 0600 too", () => {
-    const dir = tmp();
-    const store = new SqliteIvmStateStore(path.join(dir, "ivm.sqlite"));
-    try {
-      assert.ok("ivm.sqlite" in modes(dir));
       assert.deepEqual(exposed(dir), []);
     } finally {
       store.close();

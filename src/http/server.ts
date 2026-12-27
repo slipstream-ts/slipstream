@@ -131,7 +131,6 @@ export interface SlipstreamServerConfig extends ServerSettings {
   sqlitePath?: string;
   /** How long to wait for another process to release `sqlitePath` at startup (default 60000 ms). */
   sqliteLockTimeoutMs?: number;
-  ivmSqlitePath?: string;
   liveQueryRehydrateMode?: "persisted" | "resnapshot";
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
@@ -399,7 +398,6 @@ export async function startServer(
     snapshotProvider,
     publicationManager,
     deferPublicationRestore: true,
-    ivmSqlitePath: config.ivmSqlitePath,
     rehydrateMode:
       config.liveQueryRehydrateMode ??
       (config.databaseUrl ? "persisted" : "resnapshot"),

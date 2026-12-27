@@ -12,6 +12,7 @@ import type {
   ShapeLogMessage,
   ShapeSchema,
 } from "../types.ts";
+import type { SharedSqliteDatabase } from "./sqlite.ts";
 
 /** Identifies one applied WAL commit; see `CommittedTransaction`. */
 export interface AppliedCommit {
@@ -94,6 +95,8 @@ export interface ShapeLogStore {
   initShape(meta: StoredShapeMeta): void;
   getShapeMeta(handle: string): StoredShapeMeta | null;
   listHandles(): string[];
+  /** The database, for live query state that commits and rolls back with the log. */
+  getSharedSqliteHandle(): SharedSqliteDatabase;
   /**
    * Replaces the relation stored with a shape, for a change that does not touch its rows
    * (a partition that joined its table empty). A store without it keeps the old relation.
