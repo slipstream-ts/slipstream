@@ -2098,7 +2098,6 @@ export class LiveQueryManager {
       error: Error | null;
     }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
-    /** Shared joins this commit wrote to, to rebuild if their state cannot roll back. */
     /**
      * Shared joins whose rows this commit could not be evaluated for (a division by zero in
      * a pushed-down condition, a value the evaluator cannot read). Their queries are dropped
@@ -2392,11 +2391,7 @@ export class LiveQueryManager {
     try {
       // WAL evaluation runs outside a guarded slice; apply this manager's value caps.
       withAmbientLiveEvalLimits(this.evalLimits, () => {
-        if (this.store.transaction) {
-          this.store.transaction(runBody);
-        } else {
-          runBody();
-        }
+        this.store.transaction(runBody);
       });
     } catch (err) {
       // Restore in-memory shared-join replay fences so a rolled-back transaction is
@@ -2728,9 +2723,7 @@ export class LiveQueryManager {
       }
     };
     try {
-      const saveAll = () => this.ivmStore.runInTransaction(save);
-      if (this.store.transaction) this.store.transaction(saveAll);
-      else saveAll();
+      this.store.transaction(save);
       return true;
     } catch {
       return false; // Replication reports storage failures.
@@ -4586,11 +4579,7 @@ export class LiveQueryManager {
       this.store.setShapeRebuilding?.(inst.handle, false);
     };
     try {
-      if (this.store.transaction) {
-        this.store.transaction(replay);
-      } else {
-        replay();
-      }
+      this.store.transaction(replay);
       inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
     } catch (err) {
       // Also for a storage failure (#130): these transactions were buffered while the

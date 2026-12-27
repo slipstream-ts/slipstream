@@ -244,6 +244,13 @@ class RequestTimeoutError extends Error {
 export async function startServer(
   config: SlipstreamServerConfig
 ): Promise<RunningSlipstreamServer> {
+  if ("ivmSqlitePath" in config && config.ivmSqlitePath) {
+    // The shapes file may hold older state of the same queries, and nothing says which is right.
+    throw new Error(
+      "ivmSqlitePath is gone: live query state is kept in the sqlitePath file. " +
+        "Remove the setting and start with a new sqlitePath file; clients then sync again."
+    );
+  }
   // Checked before anything is opened, so a bad setting leaves nothing behind (issue #145).
   const chunkBytesThreshold =
     config.chunkBytesThreshold !== undefined

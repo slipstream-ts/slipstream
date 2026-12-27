@@ -20,7 +20,7 @@
  */
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import {
   MultiSet,

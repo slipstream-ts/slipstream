@@ -713,8 +713,8 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     await server!.stop();
     // What a server from before the column numbers left behind.
     let stripped = 0;
-    for (const [file, table, column] of [["shapes", "shapes", "relation_json"], ["shapes", "ivm_query_state", "fences_json"], ["ivm", "ivm_query_state", "fences_json"]]) {
-      const db = new DatabaseSync(path.join(dir, `${file}.sqlite`));
+    for (const [table, column] of [["shapes", "relation_json"], ["ivm_query_state", "fences_json"]]) {
+      const db = new DatabaseSync(path.join(dir, "shapes.sqlite"));
       // Only `exec` writes: on Bun a prepared statement keeps the file locked after `close`
       // until it is collected. Bun has no `db.function` either.
       try {
@@ -738,7 +738,7 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     // Joins the same table the same way, so it reads the rows stored for the first join.
     followers.push(await follow(base, live(`SELECT p.id, p.val, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`)));
     await server!.stop();
-    const saved = new DatabaseSync(path.join(dir, "ivm.sqlite"));
+    const saved = new DatabaseSync(path.join(dir, "shapes.sqlite"));
     const fences = saved.prepare("SELECT handle, fences_json FROM ivm_query_state").all() as Array<{ handle: string; fences_json: string }>;
     saved.close();
     assert.ok(fences.some((f) => f.handle.startsWith("__sjoin__")));

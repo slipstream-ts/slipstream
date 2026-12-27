@@ -108,7 +108,7 @@ export interface ShapeLogStore {
    * write made inside `fn` into a single transaction; writes inside still fail and
    * roll back individually. Stores without it run `fn` directly.
    */
-  transaction?<T>(fn: () => T): T;
+  transaction<T>(fn: () => T): T;
 
   getLastAppliedLsn(): bigint;
   /**

@@ -213,4 +213,9 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("refuses the removed ivmSqlitePath instead of trusting older state", async () => {
+    const config = { listenHttp: false, sqlitePath: ":memory:", ivmSqlitePath: "ivm.sqlite" };
+    await assert.rejects(startServer(config), /ivmSqlitePath is gone/);
+  });
 });

@@ -36,10 +36,10 @@ describe("the position of queries across a restart", () => {
     const provider = snapshotProvider(() => 0);
     try {
       for (let applied = 0; applied <= TRANSACTIONS.length; applied++) {
+        const snapshots = provider.calls;
         const { server, store } = await startServer(dbFile, provider);
         try {
           const live = server.liveQueryManager;
-          const snapshots = provider.calls;
           for (const c of clients) {
             await catchUp(server.url, c);
             assert.deepEqual(answerOf(c), subscriptionOf(c).expected(tablesAfter(applied)), c.name);
