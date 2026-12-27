@@ -78,6 +78,7 @@ it("shares one child index across owners and retains it when one shape leaves", 
   const manager = new LiveQueryManager({
     store,
     snapshotProvider: {
+      getRelationInfo: async (_schema, table) => (table === "children" ? children : parents),
       async queryTableSnapshot(def) {
         if (def.table === "children") snapshots++;
         return provider.queryTableSnapshot(def);

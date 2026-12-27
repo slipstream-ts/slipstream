@@ -70,7 +70,6 @@ import type {
   RowData,
   ShapeDefinition,
   SnapshotProvider,
-  TableSnapshot,
   WalChange,
 } from "../types.ts";
 import {
@@ -584,17 +583,6 @@ class BoundedSnapshotWalBuffer {
     if (this.overflowError) {
       throw this.overflowError;
     }
-  }
-
-  public seedFrom(source: BoundedSnapshotWalBuffer): void {
-    source.throwIfOverflowed();
-    if (source.maxSeenLsn > this.maxSeenLsn) {
-      this.maxSeenLsn = source.maxSeenLsn;
-    }
-    source.forEachTransaction((tx) => {
-      this.push(tx);
-    });
-    this.throwIfOverflowed();
   }
 
   public push(
@@ -1363,8 +1351,7 @@ export class LiveQueryManager {
   private createInFlightWalBuffer(
     relevantTables: Iterable<string>,
     pushdowns?: ReadonlyMap<string, TablePushdownPredicate>,
-    params?: readonly unknown[],
-    register = true
+    params?: readonly unknown[]
   ): BoundedSnapshotWalBuffer {
     const bufId = this.nextWalBufferId++;
     const buf = new BoundedSnapshotWalBuffer({
@@ -1376,9 +1363,7 @@ export class LiveQueryManager {
       onExcludeTable: (b, tKey) => this.detachWalBufferFromTable(b, tKey),
       onUnregister: (b) => this.unregisterInFlightWalBuffer(b),
     });
-    if (register) {
-      this.registerInFlightWalBuffer(buf);
-    }
+    this.registerInFlightWalBuffer(buf);
     return buf;
   }
 
@@ -3800,6 +3785,42 @@ export class LiveQueryManager {
     }
   }
 
+  /** Reads one table in batches, letting other work run in between. */
+  private async readTableSnapshot(
+    def: ShapeDefinition,
+    relation: RelationInfo | undefined,
+    onBatch: (rows: RowData[], meta: TableSnapshotMeta) => void
+  ): Promise<TableSnapshotMeta> {
+    let first = true;
+    const take = async (rows: RowData[], meta: TableSnapshotMeta) => {
+      if (!first) await yieldToEventLoop();
+      first = false;
+      onBatch(rows, meta);
+    };
+    const size = this.snapshotBatchSize;
+    if (this.snapshotProvider.queryTableSnapshotStream) {
+      return this.snapshotProvider.queryTableSnapshotStream(def, take, size, relation);
+    }
+    const { rows, ...meta } = await this.snapshotProvider.queryTableSnapshot(def);
+    for (let i = 0; i < rows.length; i += size) await take(rows.slice(i, i + size), meta);
+    return meta;
+  }
+
+  /** A circuit over several tables is compiled before any of them is read. */
+  private async ensureRelationsKnown(
+    tables: readonly QualifiedTable[],
+    snapshotDef: (table: QualifiedTable) => ShapeDefinition
+  ): Promise<void> {
+    for (const table of tables) {
+      if (this.knownRelationsByName.has(`${table.schema}.${table.table}`)) continue;
+      const relation =
+        (await this.snapshotProvider.getRelationInfo?.(table.schema, table.table)) ??
+        // Only a provider that cannot say what a table looks like is read twice.
+        (await this.snapshotProvider.queryTableSnapshot(snapshotDef(table))).relation;
+      this.recordKnownRelation(relation);
+    }
+  }
+
   /**
    * Streams initial table snapshots (with pushed-down `where` + `params`) into `inst`
    * in bounded `snapshotBatchSize` batches so large base tables never materialize in V8 RAM!
@@ -3815,8 +3836,6 @@ export class LiveQueryManager {
     ) => Promise<void>
   ): Promise<Map<string, TableSnapshotMeta>> {
     const metas = new Map<string, TableSnapshotMeta>();
-    // Read before anything waits: the caller created `preSnapshotWalBuf` in this same turn.
-    const epoch = this.resetEpoch;
     // From here until `replayBufferedWalOnInstance` has run, what is stored for this query
     // is not the whole truth: see `ShapeLogStore.setShapeRebuilding`.
     this.store.setShapeRebuilding?.(inst.handle, true);
@@ -3833,27 +3852,8 @@ export class LiveQueryManager {
       return metas;
     }
 
-    // When `queryTableSnapshotStream` is available (real Postgres / Worker pool) AND we
-    // already know `RelationInfo` for all tables, we can begin streaming immediately with
-    // zero intermediate buffering! Otherwise we collect the first batch/meta per table, call
-    // `beginStreamingInit`, and stream all remaining batches straight through.
-    const canStreamDirect =
-      typeof this.snapshotProvider.queryTableSnapshotStream === "function" &&
-      parsed.baseTables.every((qt) =>
-        this.knownRelationsByName.has(`${qt.schema}.${qt.table}`)
-      );
-
     const seenStatelessKeys = new Set<string>();
     const statelessRehydrateOps: Array<StatelessRehydrateOp> = [];
-
-    if (canStreamDirect && this.snapshotProvider.queryTableSnapshotStream) {
-      // Seed provisional relation metadata; exact LSN / pgSnapshot per table updates as streams run!
-      // Wait: fences need each table's actual snapshot LSN/pgSnapshot BEFORE WAL ingestion starts,
-      // and `inst` isn't registered in `this.byTable` (or is mid-wake) until streaming finishes!
-      // Let's stream table-by-table into staged SQLite / buffered metas? Even cleaner:
-      // capture `(meta, batches)` via streaming cursor if multi-table, OR for single-table (and known relations)
-      // open stream, call `beginStreamingInit` on first `onRowsBatch` callback!
-    }
 
     const shapeDef = inst.getShapeDefinition();
     const snapshotDefForTable = (qt: { schema: string; table: string }): ShapeDefinition => {
@@ -3887,22 +3887,16 @@ export class LiveQueryManager {
       };
     };
 
-    if (
-      parsed.baseTables.length === 1 &&
-      typeof this.snapshotProvider.queryTableSnapshotStream === "function"
-    ) {
+    if (parsed.baseTables.length === 1) {
       const qt = parsed.baseTables[0]!;
       const tKey = `${qt.schema}.${qt.table}`;
       const def = snapshotDefForTable(qt);
 
       let began = false;
-      let batchCount = 0;
-      const finalMeta = await this.snapshotProvider.queryTableSnapshotStream(
+      const finalMeta = await this.readTableSnapshot(
         def,
-        async (batchRows, batchMeta) => {
-          if (batchCount++ > 0) {
-            await yieldToEventLoop();
-          }
+        this.knownRelationsByName.get(tKey),
+        (batchRows, batchMeta) => {
           preSnapshotWalBuf?.throwIfOverflowed();
           this.recordKnownRelation(batchMeta.relation);
           if (batchMeta.lsn > this.globalLastSeenLsn) {
@@ -3919,9 +3913,7 @@ export class LiveQueryManager {
             seenStatelessKeys
           );
           for (const op of ops) statelessRehydrateOps.push(op);
-        },
-        this.snapshotBatchSize,
-        this.knownRelationsByName.get(tKey)
+        }
       );
 
       preSnapshotWalBuf?.throwIfOverflowed();
@@ -3944,209 +3936,28 @@ export class LiveQueryManager {
       return metas;
     }
 
-    // Multi-table query when `knownRelationsByName` already has all `RelationInfo`s:
-    // Compile the circuit up front so any parameter-free `SharedRightJoin` table reuses the
-    // existing cross-query shared SQLite B-tree with ZERO Postgres snapshot queries!
-    if (
-      parsed.baseTables.every((qt) =>
-        this.knownRelationsByName.has(`${qt.schema}.${qt.table}`)
-      )
-    ) {
-      for (const qt of parsed.baseTables) {
-        const tKey = `${qt.schema}.${qt.table}`;
-        metas.set(tKey, {
-          relation: this.knownRelationsByName.get(tKey)!,
-          lsn: 0n,
-        });
-      }
-      inst.beginStreamingInit(metas, { isRehydrate });
-      const sharedDescs = inst.getSharedRightTables();
-      if (sharedDescs.size > 0) {
-        preSnapshotWalBuf?.excludeTables(sharedDescs.keys());
-      }
-
-      // Phase 1: Ensure any shared right-hand equijoin tables are populated FIRST!
-      const boundShared: SharedRightJoinEntry[] = [];
-      for (const [tKey, desc] of sharedDescs) {
-        const sharedEntry = await this.ensureSharedRightJoinPopulated(
-          desc,
-          pushdowns.get(tKey)
-        );
-        this.bindHandleToSharedJoin(inst.handle, sharedEntry);
-        boundShared.push(sharedEntry);
-        metas.set(tKey, {
-          relation: sharedEntry.relation,
-          lsn:
-            sharedEntry.lastAppliedLsn > sharedEntry.snapshotLsn
-              ? sharedEntry.lastAppliedLsn
-              : sharedEntry.snapshotLsn,
-          pgSnapshot: sharedEntry.pgSnapshot,
-        });
-      }
-      // Phase 2 registers itself below with no await in between, so from here on a
-      // retired copy reaches this query through `inFlightPhase2ByHandle`.
-      this.checkSharedJoins(boundShared);
-
-      const phase2State =
-        sharedDescs.size > 0
-          ? { inst, error: null as Error | null }
-          : null;
-
-      // Phase 2: Stream ONLY `inst`'s private/partitioned tables (`!sharedDescs.has(tKey)`)!
-      const runPhase2 = async (): Promise<void> => {
-        for (const qt of parsed.baseTables) {
-          if (phase2State?.error) throw phase2State.error;
-          const tKey = `${qt.schema}.${qt.table}`;
-          if (sharedDescs.has(tKey)) continue;
-          const def = snapshotDefForTable(qt);
-
-          if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
-            let batchCount = 0;
-            const tableMeta = await this.snapshotProvider.queryTableSnapshotStream(
-              def,
-              async (batchRows, batchMeta) => {
-                if (batchCount++ > 0) {
-                  await yieldToEventLoop();
-                }
-                if (phase2State?.error) throw phase2State.error;
-                preSnapshotWalBuf?.throwIfOverflowed();
-                metas.set(tKey, batchMeta);
-                const ops = inst.ingestSnapshotRowsBatch(
-                  tKey,
-                  batchRows,
-                  seenStatelessKeys
-                );
-                for (const op of ops) statelessRehydrateOps.push(op);
-              },
-              this.snapshotBatchSize,
-              this.knownRelationsByName.get(tKey)
-            );
-            if (phase2State?.error) throw phase2State.error;
-            preSnapshotWalBuf?.throwIfOverflowed();
-            metas.set(tKey, tableMeta);
-            this.recordKnownRelation(tableMeta.relation);
-            if (tableMeta.lsn > this.globalLastSeenLsn) {
-              this.globalLastSeenLsn = tableMeta.lsn;
-            }
-          } else {
-            const snap = await this.snapshotProvider.queryTableSnapshot(def);
-            if (phase2State?.error) throw phase2State.error;
-            preSnapshotWalBuf?.throwIfOverflowed();
-            this.recordKnownRelation(snap.relation);
-            if (snap.lsn > this.globalLastSeenLsn) {
-              this.globalLastSeenLsn = snap.lsn;
-            }
-            metas.set(tKey, {
-              relation: snap.relation,
-              lsn: snap.lsn,
-              pgSnapshot: snap.pgSnapshot,
-            });
-            for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-              if (i > 0) {
-                await yieldToEventLoop();
-              }
-              if (phase2State?.error) throw phase2State.error;
-              preSnapshotWalBuf?.throwIfOverflowed();
-              const ops = inst.ingestSnapshotRowsBatch(
-                tKey,
-                snap.rows.slice(i, i + this.snapshotBatchSize),
-                seenStatelessKeys
-              );
-              for (const op of ops) statelessRehydrateOps.push(op);
-            }
-          }
-        }
-      };
-
-      if (phase2State) {
-        this.inFlightPhase2ByHandle.set(inst.handle, phase2State);
-        let phase2Completed = false;
-        try {
-          await runPhase2();
-          if (phase2State.error) throw phase2State.error;
-          preSnapshotWalBuf?.throwIfOverflowed();
-          await beforeComplete?.(metas);
-          if (phase2State.error) throw phase2State.error;
-          preSnapshotWalBuf?.throwIfOverflowed();
-          phase2Completed = true;
-        } finally {
-          this.inFlightPhase2ByHandle.delete(inst.handle);
-          if (!phase2Completed) {
-            this.detachSharedJoinsForHandle(inst.handle);
-            this.ivmStore.deleteQueryAll(inst.handle);
-            if (
-              phase2State.error &&
-              this.byHandle.get(inst.handle) === inst
-            ) {
-              this.isolateQueryError(inst, phase2State.error);
-            }
-          }
-        }
-        for (const [tKey, desc] of sharedDescs) {
-          const entry = this.activeSharedJoins.get(desc.sharedHandle);
-          if (entry) {
-            metas.set(tKey, {
-              relation: entry.relation,
-              lsn:
-                entry.lastAppliedLsn > entry.snapshotLsn
-                  ? entry.lastAppliedLsn
-                  : entry.snapshotLsn,
-              pgSnapshot: entry.pgSnapshot,
-            });
-          }
-        }
-      } else {
-        await runPhase2();
-        preSnapshotWalBuf?.throwIfOverflowed();
-        await beforeComplete?.(metas);
-        preSnapshotWalBuf?.throwIfOverflowed();
-      }
-
-      // Refresh exact per-table snapshot fences (`snapshotLsn` & `pgSnapshot`) captured from each stream
-      inst.refreshTableFencesMeta(metas);
-
-      if (isRehydrate) {
-        inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
-      } else {
-        inst.completeStreamingInit();
-      }
-      return metas;
+    // Several tables: compile the circuit up front, so that a parameter-free shared right
+    // join reuses the copy other queries already loaded, without a snapshot of its own.
+    await this.ensureRelationsKnown(parsed.baseTables, snapshotDefForTable);
+    for (const qt of parsed.baseTables) {
+      const tKey = `${qt.schema}.${qt.table}`;
+      metas.set(tKey, {
+        relation: this.knownRelationsByName.get(tKey)!,
+        lsn: 0n,
+      });
     }
-
-    // Fallback for first-ever query on a custom/mock `SnapshotProvider` without `getRelationInfo`
-    const snapshots = await Promise.all(
-      parsed.baseTables.map(async (qt) => {
-        const tKey = `${qt.schema}.${qt.table}`;
-        const def = snapshotDefForTable(qt);
-        const snap = await this.snapshotProvider.queryTableSnapshot(def);
-        this.recordKnownRelation(snap.relation);
-        if (snap.lsn > this.globalLastSeenLsn) {
-          this.globalLastSeenLsn = snap.lsn;
-        }
-        metas.set(tKey, {
-          relation: snap.relation,
-          lsn: snap.lsn,
-          pgSnapshot: snap.pgSnapshot,
-        });
-        return [tKey, snap] as const;
-      })
-    );
-
-    preSnapshotWalBuf?.throwIfOverflowed();
     inst.beginStreamingInit(metas, { isRehydrate });
     const sharedDescs = inst.getSharedRightTables();
+    if (sharedDescs.size > 0) {
+      preSnapshotWalBuf?.excludeTables(sharedDescs.keys());
+    }
 
-    // Phase 1: Populate any shared right-hand equijoin tables FIRST
+    // Phase 1: Ensure any shared right-hand equijoin tables are populated FIRST!
     const boundShared: SharedRightJoinEntry[] = [];
-    for (const [tKey, snap] of snapshots) {
-      const desc = sharedDescs.get(tKey);
-      if (!desc) continue;
-      const sharedEntry = await this.populateSharedRightJoinFromLoadedSnapshot(
+    for (const [tKey, desc] of sharedDescs) {
+      const sharedEntry = await this.ensureSharedRightJoinPopulated(
         desc,
-        pushdowns.get(tKey),
-        snap,
-        preSnapshotWalBuf,
-        epoch
+        pushdowns.get(tKey)
       );
       this.bindHandleToSharedJoin(inst.handle, sharedEntry);
       boundShared.push(sharedEntry);
@@ -4159,46 +3970,53 @@ export class LiveQueryManager {
         pgSnapshot: sharedEntry.pgSnapshot,
       });
     }
-    if (sharedDescs.size > 0) {
-      preSnapshotWalBuf?.excludeTables(sharedDescs.keys());
-    }
+    // Phase 2 registers itself below with no await in between, so from here on a
+    // retired copy reaches this query through `inFlightPhase2ByHandle`.
     this.checkSharedJoins(boundShared);
 
-    const fallbackPhase2State =
+    const phase2State =
       sharedDescs.size > 0
         ? { inst, error: null as Error | null }
         : null;
 
-    // Phase 2: Ingest private tables (`!sharedDescs.has(tKey)`)
-    const runFallbackPhase2 = async (): Promise<void> => {
-      for (const [tKey, snap] of snapshots) {
-        if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
+    // Phase 2: Stream ONLY `inst`'s private/partitioned tables (`!sharedDescs.has(tKey)`)!
+    const runPhase2 = async (): Promise<void> => {
+      for (const qt of parsed.baseTables) {
+        if (phase2State?.error) throw phase2State.error;
+        const tKey = `${qt.schema}.${qt.table}`;
         if (sharedDescs.has(tKey)) continue;
-        for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-          if (i > 0) {
-            await yieldToEventLoop();
+        const def = snapshotDefForTable(qt);
+
+        const tableMeta = await this.readTableSnapshot(
+          def,
+          this.knownRelationsByName.get(tKey),
+          (batchRows, batchMeta) => {
+            if (phase2State?.error) throw phase2State.error;
+            preSnapshotWalBuf?.throwIfOverflowed();
+            metas.set(tKey, batchMeta);
+            const ops = inst.ingestSnapshotRowsBatch(tKey, batchRows, seenStatelessKeys);
+            for (const op of ops) statelessRehydrateOps.push(op);
           }
-          if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
-          preSnapshotWalBuf?.throwIfOverflowed();
-          const ops = inst.ingestSnapshotRowsBatch(
-            tKey,
-            snap.rows.slice(i, i + this.snapshotBatchSize),
-            seenStatelessKeys
-          );
-          for (const op of ops) statelessRehydrateOps.push(op);
+        );
+        if (phase2State?.error) throw phase2State.error;
+        preSnapshotWalBuf?.throwIfOverflowed();
+        metas.set(tKey, tableMeta);
+        this.recordKnownRelation(tableMeta.relation);
+        if (tableMeta.lsn > this.globalLastSeenLsn) {
+          this.globalLastSeenLsn = tableMeta.lsn;
         }
       }
     };
 
-    if (fallbackPhase2State) {
-      this.inFlightPhase2ByHandle.set(inst.handle, fallbackPhase2State);
+    if (phase2State) {
+      this.inFlightPhase2ByHandle.set(inst.handle, phase2State);
       let phase2Completed = false;
       try {
-        await runFallbackPhase2();
-        if (fallbackPhase2State.error) throw fallbackPhase2State.error;
+        await runPhase2();
+        if (phase2State.error) throw phase2State.error;
         preSnapshotWalBuf?.throwIfOverflowed();
         await beforeComplete?.(metas);
-        if (fallbackPhase2State.error) throw fallbackPhase2State.error;
+        if (phase2State.error) throw phase2State.error;
         preSnapshotWalBuf?.throwIfOverflowed();
         phase2Completed = true;
       } finally {
@@ -4207,10 +4025,10 @@ export class LiveQueryManager {
           this.detachSharedJoinsForHandle(inst.handle);
           this.ivmStore.deleteQueryAll(inst.handle);
           if (
-            fallbackPhase2State.error &&
+            phase2State.error &&
             this.byHandle.get(inst.handle) === inst
           ) {
-            this.isolateQueryError(inst, fallbackPhase2State.error);
+            this.isolateQueryError(inst, phase2State.error);
           }
         }
       }
@@ -4228,12 +4046,13 @@ export class LiveQueryManager {
         }
       }
     } else {
-      await runFallbackPhase2();
+      await runPhase2();
       preSnapshotWalBuf?.throwIfOverflowed();
       await beforeComplete?.(metas);
       preSnapshotWalBuf?.throwIfOverflowed();
     }
 
+    // Refresh exact per-table snapshot fences (`snapshotLsn` & `pgSnapshot`) captured from each stream
     inst.refreshTableFencesMeta(metas);
 
     if (isRehydrate) {
@@ -4415,48 +4234,22 @@ export class LiveQueryManager {
 
       try {
         try {
-          if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
-            let batchCount = 0;
-            const finalMeta = await this.snapshotProvider.queryTableSnapshotStream(
-              def,
-              async (batchRows, batchMeta) => {
-                if (batchCount++ > 0) {
-                  await yieldToEventLoop();
-                }
-                walBuf.throwIfOverflowed();
-                this.throwIfSupersededSince(epoch);
-                entry.relation = batchMeta.relation;
-                entry.snapshotLsn = batchMeta.lsn;
-                entry.pgSnapshot = batchMeta.pgSnapshot;
-                this.ingestSharedJoinSnapshotBatch(entry, batchRows);
-              },
-              this.snapshotBatchSize,
-              this.knownRelationsByName.get(desc.tableKey) ?? desc.relation
-            );
+          const takeMeta = (meta: TableSnapshotMeta) => {
             walBuf.throwIfOverflowed();
             this.throwIfSupersededSince(epoch);
-            entry.relation = finalMeta.relation;
-            entry.snapshotLsn = finalMeta.lsn;
-            entry.pgSnapshot = finalMeta.pgSnapshot;
-          } else {
-            const snap = await this.snapshotProvider.queryTableSnapshot(def);
-            walBuf.throwIfOverflowed();
-            this.throwIfSupersededSince(epoch);
-            entry.relation = snap.relation;
-            entry.snapshotLsn = snap.lsn;
-            entry.pgSnapshot = snap.pgSnapshot;
-            for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-              if (i > 0) {
-                await yieldToEventLoop();
-              }
-              walBuf.throwIfOverflowed();
-              this.throwIfSupersededSince(epoch);
-              this.ingestSharedJoinSnapshotBatch(
-                entry,
-                snap.rows.slice(i, i + this.snapshotBatchSize)
-              );
+            entry.relation = meta.relation;
+            entry.snapshotLsn = meta.lsn;
+            entry.pgSnapshot = meta.pgSnapshot;
+          };
+          const finalMeta = await this.readTableSnapshot(
+            def,
+            this.knownRelationsByName.get(desc.tableKey) ?? desc.relation,
+            (batchRows, batchMeta) => {
+              takeMeta(batchMeta);
+              this.ingestSharedJoinSnapshotBatch(entry, batchRows);
             }
-          }
+          );
+          takeMeta(finalMeta);
           // Nothing below waits, so from here to `registerSharedJoinEntry` no reset can
           // come in between.
           this.throwIfSupersededSince(epoch);
@@ -4484,98 +4277,6 @@ export class LiveQueryManager {
       this.persistSharedJoinMeta(entry);
       this.registerSharedJoinEntry(entry);
       return entry;
-    })().finally(() => {
-      this.inflightSharedJoinInits.delete(desc.sharedHandle);
-    });
-
-    this.inflightSharedJoinInits.set(desc.sharedHandle, initPromise);
-    return initPromise;
-  }
-
-  private async populateSharedRightJoinFromLoadedSnapshot(
-    desc: SharedRightTableDescriptor,
-    pushdown: TablePushdownPredicate | undefined,
-    snap: TableSnapshot,
-    preSnapshotWalBuf: BoundedSnapshotWalBuffer | undefined,
-    /** `resetEpoch` from before `snap` was read. */
-    epoch: number
-  ): Promise<SharedRightJoinEntry> {
-    const existing = this.activeSharedJoins.get(desc.sharedHandle);
-    if (existing) return existing;
-
-    const inflight = this.inflightSharedJoinInits.get(desc.sharedHandle);
-    if (inflight) return inflight;
-
-    const initPromise = (async (): Promise<SharedRightJoinEntry> => {
-      const again = this.activeSharedJoins.get(desc.sharedHandle);
-      if (again) return again;
-      this.throwIfSupersededSince(epoch);
-
-      const pushdownMap = pushdown
-        ? new Map([[desc.tableKey, pushdown]])
-        : undefined;
-      const walBuf = this.createInFlightWalBuffer(
-        [desc.tableKey],
-        pushdownMap,
-        [],
-        false
-      );
-
-      try {
-        if (preSnapshotWalBuf) {
-          walBuf.seedFrom(preSnapshotWalBuf);
-        }
-        this.registerInFlightWalBuffer(walBuf);
-
-        this.ivmStore.clearSharedIndex(desc.sharedHandle);
-        const entry: SharedRightJoinEntry = {
-          sharedHandle: desc.sharedHandle,
-          tableKey: desc.tableKey,
-          relation: snap.relation,
-          snapshotLsn: snap.lsn,
-          pgSnapshot: snap.pgSnapshot,
-          lastAppliedLsn: snap.lsn,
-          pkColumns: snap.relation.columns
-            .filter((c) => c.isKey)
-            .map((c) => c.name),
-          rowGate: compileTableRowGate(pushdown, snap.relation, []),
-          descriptor: desc,
-          refHandles: new Set(),
-        };
-
-        try {
-          for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-            if (i > 0) {
-              await yieldToEventLoop();
-            }
-            walBuf.throwIfOverflowed();
-            this.throwIfSupersededSince(epoch);
-            this.ingestSharedJoinSnapshotBatch(
-              entry,
-              snap.rows.slice(i, i + this.snapshotBatchSize)
-            );
-          }
-          // Nothing below waits: no reset can come in before `registerSharedJoinEntry`.
-          this.throwIfSupersededSince(epoch);
-        } catch (err) {
-          this.ivmStore.clearSharedIndex(desc.sharedHandle);
-          throw err;
-        } finally {
-          this.unregisterInFlightWalBuffer(walBuf);
-        }
-
-        try {
-          this.replayBufferedWalOnSharedEntry(entry, walBuf);
-        } catch (err) {
-          this.ivmStore.clearSharedIndex(desc.sharedHandle);
-          throw err;
-        }
-        this.persistSharedJoinMeta(entry);
-        this.registerSharedJoinEntry(entry);
-        return entry;
-      } finally {
-        walBuf.dispose();
-      }
     })().finally(() => {
       this.inflightSharedJoinInits.delete(desc.sharedHandle);
     });

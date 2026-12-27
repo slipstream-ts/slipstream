@@ -320,9 +320,8 @@ describe("all queries are dropped while a join's shared table is still loading (
   });
 
   it("a snapshot provider that cannot describe tables: the table loaded with the first query is not handed over either", async () => {
-    // Without `getRelationInfo` the first query reads all its tables before it stores
-    // any of them, and the shared table is stored from that read
-    // (`populateSharedRightJoinFromLoadedSnapshot`).
+    // Without `getRelationInfo` the first query learns its tables from a read of each,
+    // and only then loads them.
     const snapshotsAt = { txCount: 0 };
     const full = snapshotProvider(() => snapshotsAt.txCount);
     const store = new SqliteShapeLogStore(":memory:");

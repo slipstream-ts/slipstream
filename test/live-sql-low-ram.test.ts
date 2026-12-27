@@ -401,6 +401,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
       store: store1,
       rehydrateMode: "persisted",
       snapshotProvider: {
+        getRelationInfo: async (_schema, table) => (table === "posts" ? postsRel : commentsRel),
         async queryTableSnapshot(def) {
           snapshotQueryCount++;
           if (def.table === "posts") {
