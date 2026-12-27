@@ -738,9 +738,7 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     // Joins the same table the same way, so it reads the rows stored for the first join.
     followers.push(await follow(base, live(`SELECT p.id, p.val, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`)));
     await server!.stop();
-    const saved = new DatabaseSync(path.join(dir, "shapes.sqlite"));
-    const fences = saved.prepare("SELECT handle, fences_json FROM ivm_query_state").all() as Array<{ handle: string; fences_json: string }>;
-    saved.close();
+    const fences = storedFences(path.join(dir, "shapes.sqlite"));
     assert.ok(fences.some((f) => f.handle.startsWith("__sjoin__")));
     for (const f of fences) assert.match(f.fences_json, /"attnum":/, f.handle);
     await q(`ALTER TABLE readd DROP COLUMN extra; ALTER TABLE readd ADD COLUMN extra text DEFAULT 'last'`);
@@ -767,6 +765,17 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     for (const x of [f, child]) assert.equal(await statusOf(base, x), 200, x.path);
   });
 });
+
+function storedFences(file: string): Array<{ handle: string; fences_json: string }> {
+  const db = new DatabaseSync(file);
+  try {
+    return db.prepare("SELECT handle, fences_json FROM ivm_query_state").all() as ReturnType<typeof storedFences>;
+  } finally {
+    db.close();
+    // Bun closes a database only once its statements are collected; until then it stays locked.
+    (globalThis as { Bun?: { gc(sync: boolean): void } }).Bun?.gc(true);
+  }
+}
 
 /** What a new client of this shape ends up with: the `id` of every row. */
 async function idsOf(base: string, p: string): Promise<number[]> {
