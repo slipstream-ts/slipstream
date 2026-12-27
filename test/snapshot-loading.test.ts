@@ -92,4 +92,28 @@ describe("loading a query's tables", () => {
       store.close();
     }
   });
+
+  it("a query loaded again at a restart leaves the shared copy of a stored one as it was", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const row = (v: number) => [{ id: 1, v }];
+    const rows: Record<string, RowData[]> = { a: row(0), b: row(10), c: row(0) };
+    const first = new LiveQueryManager({ store, snapshotProvider: provider(rows, true) });
+    const older = await first.getOrCreateQuery({ sql: "SELECT a.id, b.v FROM a JOIN b ON b.id = a.id" });
+    const stored = await first.getOrCreateQuery({ sql: "SELECT c.id, b.v FROM c JOIN b ON b.id = c.id" });
+    store.setShapeRebuilding!(older.instance.handle, true);
+
+    const manager = new LiveQueryManager({
+      store, rehydrateMode: "persisted", snapshotProvider: provider(rows, true, new Set(["b"])),
+    });
+    try {
+      await manager.ensureRehydrated();
+      for (const { instance } of [older, stored]) {
+        const back = manager.getByHandle(instance.handle);
+        assert.deepEqual(back?.getCurrentOrderedRows().map((r) => Number(r.v)), [10]);
+      }
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
 });

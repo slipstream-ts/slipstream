@@ -3813,14 +3813,16 @@ export class LiveQueryManager {
     tables: ParsedLiveSelect["baseTables"],
     snapshotDef: (table: { schema: string; table: string }) => ShapeDefinition
   ): Promise<void> {
-    for (const table of tables) {
-      if (this.knownRelationsByName.has(`${table.schema}.${table.table}`)) continue;
+    await Promise.all(tables.map(async (table) => {
+      const known = this.knownRelationsByName.get(`${table.schema}.${table.table}`);
+      // A name with a dot in it can stand for two tables.
+      if (known?.schema === table.schema && known.table === table.table) return;
       const relation =
         (await this.snapshotProvider.getRelationInfo?.(table.schema, table.table)) ??
         // Only a provider that cannot say what a table looks like is read twice.
         (await this.snapshotProvider.queryTableSnapshot(snapshotDef(table))).relation;
       this.recordKnownRelation(relation);
-    }
+    }));
   }
 
   /**
@@ -5142,6 +5144,15 @@ export class LiveQueryManager {
     }
 
     await ensurePgParserLoaded();
+
+    // Stored queries first: loading a table that they share replaces its stored copy, which
+    // their results were built from. Once they are back, the others use that copy.
+    if (this.rehydrateMode === "persisted") {
+      const toLoad = new Set(
+        liveHandles.filter((h) => this.store.isShapeRebuilding?.(h) || !this.ivmStore.getQueryState(h))
+      );
+      liveHandles = [...liveHandles.filter((h) => !toLoad.has(h)), ...toLoad];
+    }
 
     let restoreCount = 0;
     for (const handle of liveHandles) {
