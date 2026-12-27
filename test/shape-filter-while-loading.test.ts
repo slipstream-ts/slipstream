@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import { createSlipstreamHttpHandler } from "../src/http/handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
-import type { CommittedTransaction, RelationInfo, RowData } from "../src/types.ts";
+import type { CommittedTransaction, RelationInfo, RowData, WalChange } from "../src/types.ts";
 
 const C = { name: "C", byteOrder: true, asciiCase: true, deterministic: true };
 const notes: RelationInfo = {
@@ -22,15 +22,28 @@ const notes: RelationInfo = {
   ],
 };
 
-const insert = (lsn: bigint, newRow: RowData): CommittedTransaction => ({
+/** What WAL changes carry: a relation message holds no collations. */
+const inWal = (relation: RelationInfo): RelationInfo => ({
+  ...relation,
+  columns: relation.columns.map(({ collation: _, ...column }) => column),
+});
+
+const commit = (lsn: bigint, change: WalChange): CommittedTransaction => ({
   xid: Number(lsn),
   lsn,
   commitTimestampUs: 0n,
-  changes: [{ kind: "insert", relation: notes, newRow }],
+  changes: [change],
 });
 
-/** The ids a client holds after one row arrived during the snapshot and one after it. */
-async function idsAfter(where: string, during: RowData, after: RowData): Promise<unknown[]> {
+/** The ids a client holds after `during` arrived while the snapshot loaded, and `after` later. */
+async function idsAfter(options: {
+  where: string;
+  relation?: RelationInfo;
+  rows?: RowData[];
+  during: (relation: RelationInfo) => WalChange[];
+  after?: RowData;
+}): Promise<unknown[]> {
+  const relation = options.relation ?? notes;
   let release = () => {};
   const held = new Promise<void>((resolve) => (release = resolve));
   let started = () => {};
@@ -38,48 +51,75 @@ async function idsAfter(where: string, during: RowData, after: RowData): Promise
   const manager = new LiveQueryManager({
     store: new SqliteShapeLogStore(":memory:"),
     snapshotProvider: {
-      async getRelationInfo() {
-        return notes;
-      },
+      getRelationInfo: async () => relation,
       async queryTableSnapshot() {
         started();
         await held;
-        return { relation: notes, lsn: 100n, pgSnapshot: { xmin: 10n, xmax: 10n, xipList: [] }, rows: [] };
+        const pgSnapshot = { xmin: 10n, xmax: 10n, xipList: [] };
+        return { relation, lsn: 100n, pgSnapshot, rows: options.rows ?? [] };
       },
     },
   });
   const handler = createSlipstreamHttpHandler({ liveQueryManager: manager });
-  const url = `http://localhost/v1/shape?table=notes&where=${encodeURIComponent(where)}`;
+  const url = `http://localhost/v1/shape?table=notes&replica=full&where=${encodeURIComponent(options.where)}`;
   try {
     const first = handler(new Request(`${url}&offset=-1`));
     await reading;
-    manager.applyTransaction(insert(200n, during));
+    let lsn = 200n;
+    for (const change of options.during(inWal(relation))) manager.applyTransaction(commit(lsn++, change));
     release();
     const handle = (await first).headers.get("electric-handle");
-    manager.applyTransaction(insert(300n, after));
-    const ids: unknown[] = [];
+    if (options.after) {
+      manager.applyTransaction(commit(300n, { kind: "insert", relation: inWal(relation), newRow: options.after }));
+    }
+    const rows = new Map<string, unknown>();
     let offset = "-1";
     for (let i = 0; i < 5; i++) {
       const answer = await handler(new Request(`${url}&offset=${offset}&handle=${handle}`));
       assert.equal(answer.status, 200);
-      for (const m of (await answer.json()) as Array<{ value?: RowData }>) if (m.value) ids.push(m.value.id);
+      type Message = { key?: string; value?: RowData; headers: { operation?: string } };
+      for (const m of (await answer.json()) as Message[]) {
+        if (m.headers.operation === "delete") rows.delete(m.key!);
+        else if (m.headers.operation) rows.set(m.key!, m.value!.id);
+      }
       const next = answer.headers.get("electric-offset")!;
       if (next === offset) break;
       offset = next;
     }
-    return ids;
+    return [...rows.values()];
   } finally {
     manager.close();
   }
 }
 
+const insert = (newRow: RowData) => (relation: RelationInfo): WalChange[] => [{ kind: "insert", relation, newRow }];
+
 describe("a row written while a shape loads", () => {
   it("is folded as the column's collation says", async () => {
     // Under C, lower() leaves É alone.
-    assert.deepEqual(await idsAfter("lower(t) = 'É'", { id: "1", t: "É" }, { id: "2", t: "É" }), ["1", "2"]);
+    const during = insert({ id: "1", t: "É" });
+    assert.deepEqual(await idsAfter({ where: "lower(t) = 'É'", during, after: { id: "2", t: "É" } }), ["1", "2"]);
   });
 
   it("is left out when the filter does not match it", async () => {
-    assert.deepEqual(await idsAfter("lower(t) = 'a'", { id: "1", t: "b" }, { id: "2", t: "A" }), ["2"]);
+    const during = insert({ id: "1", t: "b" });
+    assert.deepEqual(await idsAfter({ where: "lower(t) = 'a'", during, after: { id: "2", t: "A" } }), ["2"]);
+  });
+
+  it("does not outlive its delete on a table without a primary key", async () => {
+    // Such a shape goes through the SQL evaluator, which folds É whatever the collation.
+    const keyless = {
+      ...notes,
+      columns: notes.columns.map(({ pkIndex: _, ...column }) => ({ ...column, isKey: false })),
+    };
+    const during = (relation: RelationInfo): WalChange[] => [
+      {
+        kind: "update", relation, keyRow: null, unchangedToastColumns: new Set(),
+        oldRow: { id: "1", t: "é" }, newRow: { id: "1", t: "É" },
+      },
+      { kind: "delete", relation, keyRow: null, oldRow: { id: "1", t: "É" } },
+    ];
+    const rows = [{ id: "1", t: "é" }];
+    assert.deepEqual(await idsAfter({ where: "lower(t) = 'é'", relation: keyless, rows, during }), []);
   });
 });

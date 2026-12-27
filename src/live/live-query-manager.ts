@@ -489,6 +489,15 @@ interface SerializedSpillTx {
 }
 
 /**
+ * A shape's own filter, which decides about the writes after the snapshot. `relation` is
+ * the catalog's: the relation of a WAL change does not hold collations.
+ */
+interface BufferedShapeFilter {
+  readonly filter: CompiledWhereFilter;
+  readonly relation: RelationInfo;
+}
+
+/**
  * Table- & predicate-filtered, memory-bounded WAL buffer for an in-flight snapshot initialization:
  * - Drops all WAL changes to unrelated tables in `O(1)` (`0` bytes allocated).
  * - Soundly drops `insert` / `delete(oldRow)` / `update(oldRow, 0 toast)` changes rejected by
@@ -498,15 +507,6 @@ interface SerializedSpillTx {
  * - Enforces per-buffer and manager-wide hard caps (`SnapshotWalBufferOverflowError` -> HTTP 503),
  *   immediately freeing buffered storage if a stalled snapshot falls too far behind replication.
  */
-/**
- * A shape's own filter, which decides about every write after the snapshot too. `relation`
- * is the catalog's: the relation of a WAL change does not hold collations.
- */
-interface BufferedShapeFilter {
-  readonly filter: CompiledWhereFilter;
-  readonly relation: RelationInfo;
-}
-
 class BoundedSnapshotWalBuffer {
   public readonly bufId: number;
   private readonly coordinator: WalBufferCoordinator;
@@ -853,31 +853,17 @@ class BoundedSnapshotWalBuffer {
     return gate;
   }
 
-  /** Whether the change's old or new row can matter; null when every row does. */
-  private rowTest(
-    tableKey: string,
-    c: Exclude<WalChange, { kind: "truncate" }>,
-    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>
-  ): ((side: "old" | "new") => boolean) | null {
-    const shape = this.shape;
-    const gate = shape ? null : this.getRowGate(tableKey, c.relation);
-    if (!shape && !gate) return null;
-    return (side) => {
-      try {
-        const isNew = c.kind === "insert" || (side === "new" && c.kind === "update");
-        if (shape) {
-          const row = isNew ? c.newRow : c.oldRow;
-          return !row || shape.filter.evaluate(row, shape.relation);
-        }
-        const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
-        const row = isNew
-          ? getCoercedNewRow(c, c.relation, cache)
-          : getCoercedOldRow(c, c.relation, cache);
-        return !row || gate!(row);
-      } catch {
-        return true;
-      }
-    };
+  /**
+   * Whether replay may need this row. The SQL gate and a shape's own filter compare some
+   * text differently, and either can be the one that replay uses, so one match is enough.
+   */
+  private rowMayMatter(gate: CompiledRowGate, raw: RowData, coerced: RowData): boolean {
+    try {
+      if (gate(coerced)) return true;
+      return this.shape ? this.shape.filter.evaluate(raw, this.shape.relation) : false;
+    } catch {
+      return true;
+    }
   }
 
   private filterTransaction(
@@ -929,21 +915,27 @@ class BoundedSnapshotWalBuffer {
       const tKey = `${c.relation.schema}.${c.relation.table}`;
       if (!this.relevantTables.has(tKey)) continue;
 
-      const matches = this.rowTest(tKey, c, coercedCache);
-      if (matches) {
+      const gate = this.getRowGate(tKey, c.relation);
+      if (gate !== null) {
         if (c.kind === "insert") {
-          if (!matches("new")) continue;
+          const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
+          if (!this.rowMayMatter(gate, c.newRow, getCoercedNewRow(c, c.relation, cache))) continue;
         } else if (!sawAcceptedOnTable?.has(tKey)) {
           if (c.kind === "delete" && c.oldRow) {
-            if (!matches("old")) continue;
+            const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
+            if (!this.rowMayMatter(gate, c.oldRow, getCoercedOldRow(c, c.relation, cache)!)) continue;
           } else if (
             c.kind === "update" &&
             c.oldRow &&
-            c.unchangedToastColumns.size === 0 &&
-            !matches("old") &&
-            !matches("new")
+            c.unchangedToastColumns.size === 0
           ) {
-            continue;
+            const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
+            if (
+              !this.rowMayMatter(gate, c.oldRow, getCoercedOldRow(c, c.relation, cache)!) &&
+              !this.rowMayMatter(gate, c.newRow, getCoercedNewRow(c, c.relation, cache))
+            ) {
+              continue;
+            }
           }
         }
       }
@@ -1391,8 +1383,7 @@ export class LiveQueryManager {
   ): BoundedSnapshotWalBuffer {
     return this.createInFlightWalBuffer(
       parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
-      // Without its relation a shape's filter cannot decide, so every write is kept.
-      filter ? undefined : pushdowns,
+      pushdowns,
       params,
       true,
       filter && relation && { filter, relation }
