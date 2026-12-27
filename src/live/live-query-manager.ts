@@ -498,12 +498,22 @@ interface SerializedSpillTx {
  * - Enforces per-buffer and manager-wide hard caps (`SnapshotWalBufferOverflowError` -> HTTP 503),
  *   immediately freeing buffered storage if a stalled snapshot falls too far behind replication.
  */
+/**
+ * A shape's own filter, which decides about every write after the snapshot too. `relation`
+ * is the catalog's: the relation of a WAL change does not hold collations.
+ */
+interface BufferedShapeFilter {
+  readonly filter: CompiledWhereFilter;
+  readonly relation: RelationInfo;
+}
+
 class BoundedSnapshotWalBuffer {
   public readonly bufId: number;
   private readonly coordinator: WalBufferCoordinator;
   private readonly relevantTables: Set<string>;
   private readonly pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
   private readonly params: readonly unknown[];
+  private readonly shape?: BufferedShapeFilter;
   private readonly onExcludeTable?: (
     buf: BoundedSnapshotWalBuffer,
     tableKey: string
@@ -534,6 +544,7 @@ class BoundedSnapshotWalBuffer {
     relevantTables: Iterable<string>;
     pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
     params?: readonly unknown[];
+    shape?: BufferedShapeFilter;
     onExcludeTable?: (buf: BoundedSnapshotWalBuffer, tableKey: string) => void;
     onUnregister?: (buf: BoundedSnapshotWalBuffer) => void;
   }) {
@@ -542,6 +553,7 @@ class BoundedSnapshotWalBuffer {
     this.relevantTables = new Set(options.relevantTables);
     this.pushdowns = options.pushdowns;
     this.params = options.params ?? [];
+    this.shape = options.shape;
     this.onExcludeTable = options.onExcludeTable;
     this.onUnregister = options.onUnregister;
   }
@@ -841,12 +853,31 @@ class BoundedSnapshotWalBuffer {
     return gate;
   }
 
-  private safeEvalGate(gate: CompiledRowGate, row: RowData): boolean {
-    try {
-      return gate(row);
-    } catch {
-      return true;
-    }
+  /** Whether the change's old or new row can matter; null when every row does. */
+  private rowTest(
+    tableKey: string,
+    c: Exclude<WalChange, { kind: "truncate" }>,
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>
+  ): ((side: "old" | "new") => boolean) | null {
+    const shape = this.shape;
+    const gate = shape ? null : this.getRowGate(tableKey, c.relation);
+    if (!shape && !gate) return null;
+    return (side) => {
+      try {
+        const isNew = c.kind === "insert" || (side === "new" && c.kind === "update");
+        if (shape) {
+          const row = isNew ? c.newRow : c.oldRow;
+          return !row || shape.filter.evaluate(row, shape.relation);
+        }
+        const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
+        const row = isNew
+          ? getCoercedNewRow(c, c.relation, cache)
+          : getCoercedOldRow(c, c.relation, cache);
+        return !row || gate!(row);
+      } catch {
+        return true;
+      }
+    };
   }
 
   private filterTransaction(
@@ -898,31 +929,21 @@ class BoundedSnapshotWalBuffer {
       const tKey = `${c.relation.schema}.${c.relation.table}`;
       if (!this.relevantTables.has(tKey)) continue;
 
-      const gate = this.getRowGate(tKey, c.relation);
-      if (gate !== null) {
+      const matches = this.rowTest(tKey, c, coercedCache);
+      if (matches) {
         if (c.kind === "insert") {
-          const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
-          const coercedNew = getCoercedNewRow(c, c.relation, cache);
-          if (!this.safeEvalGate(gate, coercedNew)) continue;
+          if (!matches("new")) continue;
         } else if (!sawAcceptedOnTable?.has(tKey)) {
           if (c.kind === "delete" && c.oldRow) {
-            const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
-            const coercedOld = getCoercedOldRow(c, c.relation, cache)!;
-            if (!this.safeEvalGate(gate, coercedOld)) continue;
+            if (!matches("old")) continue;
           } else if (
             c.kind === "update" &&
             c.oldRow &&
-            c.unchangedToastColumns.size === 0
+            c.unchangedToastColumns.size === 0 &&
+            !matches("old") &&
+            !matches("new")
           ) {
-            const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
-            const coercedOld = getCoercedOldRow(c, c.relation, cache)!;
-            const coercedNew = getCoercedNewRow(c, c.relation, cache);
-            if (
-              !this.safeEvalGate(gate, coercedOld) &&
-              !this.safeEvalGate(gate, coercedNew)
-            ) {
-              continue;
-            }
+            continue;
           }
         }
       }
@@ -1360,11 +1381,30 @@ export class LiveQueryManager {
     }
   }
 
+  /** The buffer for the writes that arrive while one query's snapshot loads. */
+  private createQueryWalBuffer(
+    parsed: ParsedLiveSelect,
+    pushdowns: ReadonlyMap<string, TablePushdownPredicate>,
+    params: readonly unknown[],
+    filter: CompiledWhereFilter | undefined,
+    relation: RelationInfo | undefined
+  ): BoundedSnapshotWalBuffer {
+    return this.createInFlightWalBuffer(
+      parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
+      // Without its relation a shape's filter cannot decide, so every write is kept.
+      filter ? undefined : pushdowns,
+      params,
+      true,
+      filter && relation && { filter, relation }
+    );
+  }
+
   private createInFlightWalBuffer(
     relevantTables: Iterable<string>,
     pushdowns?: ReadonlyMap<string, TablePushdownPredicate>,
     params?: readonly unknown[],
-    register = true
+    register = true,
+    shape?: BufferedShapeFilter
   ): BoundedSnapshotWalBuffer {
     const bufId = this.nextWalBufferId++;
     const buf = new BoundedSnapshotWalBuffer({
@@ -1373,6 +1413,7 @@ export class LiveQueryManager {
       relevantTables,
       pushdowns,
       params,
+      shape,
       onExcludeTable: (b, tKey) => this.detachWalBufferFromTable(b, tKey),
       onUnregister: (b) => this.unregisterInFlightWalBuffer(b),
     });
@@ -3077,10 +3118,12 @@ export class LiveQueryManager {
         });
       this.pushdownsByHandle.set(inst.handle, pushdowns);
 
-      const walBuf = this.createInFlightWalBuffer(
-        parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
+      const walBuf = this.createQueryWalBuffer(
+        parsed,
         pushdowns,
-        inst.params
+        inst.params,
+        inst.shapeConfig?.whereFilter,
+        inst.getPrimaryRelation()
       );
       try {
         try {
@@ -3671,6 +3714,7 @@ export class LiveQueryManager {
     // 1. Tables register on `PublicationManager` (`REPLICA IDENTITY FULL`) BEFORE snapshots run, AND
     // 2. Unqualified columns in multi-table joins can resolve unambiguously for `WHERE` pushdown!
     let publishedPreSnapshot: PublishedRelation[] | undefined;
+    let shapeRelation: RelationInfo | undefined;
     if (parsed.baseTables.length > 0 && this.snapshotProvider.getRelationInfo) {
       const preRels: RelationInfo[] = [];
       const validated = shapeConfig && this.validatedRelations.get(shapeConfig);
@@ -3698,6 +3742,7 @@ export class LiveQueryManager {
           }
           this.recordKnownRelation(rel);
           preRels.push(rel);
+          if (shapeConfig) shapeRelation = rel;
         }
       }
       if (
@@ -3737,10 +3782,12 @@ export class LiveQueryManager {
       evalLimits: this.evalLimits,
     });
 
-    const walBuf = this.createInFlightWalBuffer(
-      parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
+    const walBuf = this.createQueryWalBuffer(
+      parsed,
       pushdowns,
-      params
+      params,
+      shapeConfig?.whereFilter,
+      shapeRelation
     );
 
     try {
@@ -5618,10 +5665,12 @@ export class LiveQueryManager {
         // A failed restore may have populated part of the circuit. Reconcile
         // the fallback snapshot with a fresh instance and the same predicates.
         const inst = createInstance();
-        const walBuf = this.createInFlightWalBuffer(
-          parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
+        const walBuf = this.createQueryWalBuffer(
+          parsed,
           pushdowns,
-          params
+          params,
+          shapeConfig?.whereFilter,
+          meta.relation
         );
         try {
           let metas: Map<string, TableSnapshotMeta>;
