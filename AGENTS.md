@@ -28,6 +28,11 @@ Both Ian and Alec run background agents on this repo.
 - **Postgres wire & replication**: `src/pg/wire.ts` speaks raw Postgres v3 TCP + wire-level `SSLRequest`/`node:tls` upgrade. `PublicationManager` upgrades subscribed tables to `REPLICA IDENTITY FULL` under `LOCK TABLE ... IN SHARE MODE`, always with a short `lock_timeout` (a waiting lock request queues the application's own queries on that table): a timeout rolls back, backs the table off and answers `503 Retry-After` (#103).
 - **Silent test skips**: Live Postgres tests (`test/live-postgres.test.ts` and section 4 of `test/production-hardening.test.ts`) automatically skip when Postgres isn't reachable on `127.0.0.1:5432` — check test output so you know whether live PG actually ran. Note also that `test/stress.test.ts` and `scripts/run-upstream-vitest.ts` default to `:memory:` SQLite, so benchmark disk persistence explicitly when touching `src/storage/sqlite.ts`.
 
+## Releases
+- **Merging a new `version` in `package.json` to `main` releases it**: `.github/workflows/publish.yml` publishes `slipstream-ts` to npm and creates the `v…` tag and GitHub release. npm never accepts the same version twice, so change `version` only in a PR meant as a release, and only when Ian or Alec asks for one.
+- Bump with `npm version minor --no-git-tag-version` (every release is a minor version for now, with no alpha suffix). Don't run `npm publish` or create tags or releases by hand.
+- After the merge, check that the workflow passed and that `npm view slipstream-ts dist-tags` shows the new version as `latest`. Setup and re-runs: see `CONTRIBUTING.md`.
+
 ## Verification
 ```bash
 npm run typecheck      # Strict tsc --noEmit
