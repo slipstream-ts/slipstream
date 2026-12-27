@@ -3711,7 +3711,8 @@ export class LiveQueryManager {
       baseTables: parsed.baseTables,
       store: this.store,
       ivmStore: this.ivmStore,
-      enableSharedRightJoin: true,
+      // A query over one table is loaded without a shared copy.
+      enableSharedRightJoin: parsed.baseTables.length > 1,
       parsedSelect: parsed,
       pushdownByTable: pushdowns,
       chunkBytesThreshold: this.chunkBytesThreshold,
@@ -3801,7 +3802,8 @@ export class LiveQueryManager {
     if (this.snapshotProvider.queryTableSnapshotStream) {
       return this.snapshotProvider.queryTableSnapshotStream(def, take, size, relation);
     }
-    const { rows, ...meta } = await this.snapshotProvider.queryTableSnapshot(def);
+    const { rows, relation: read, lsn, pgSnapshot } = await this.snapshotProvider.queryTableSnapshot(def);
+    const meta = { relation: read, lsn, pgSnapshot };
     for (let i = 0; i < rows.length; i += size) await take(rows.slice(i, i + size), meta);
     return meta;
   }
@@ -3823,7 +3825,7 @@ export class LiveQueryManager {
 
   /**
    * Streams initial table snapshots (with pushed-down `where` + `params`) into `inst`
-   * in bounded `snapshotBatchSize` batches so large base tables never materialize in V8 RAM!
+   * in bounded `snapshotBatchSize` batches so a provider that streams never holds a large table in memory.
    */
   private async streamSnapshotsIntoInstance(
     inst: LiveQueryInstance,
@@ -3939,6 +3941,7 @@ export class LiveQueryManager {
     // Several tables: compile the circuit up front, so that a parameter-free shared right
     // join reuses the copy other queries already loaded, without a snapshot of its own.
     await this.ensureRelationsKnown(parsed.baseTables, snapshotDefForTable);
+    preSnapshotWalBuf?.throwIfOverflowed();
     for (const qt of parsed.baseTables) {
       const tKey = `${qt.schema}.${qt.table}`;
       metas.set(tKey, {
@@ -4200,10 +4203,9 @@ export class LiveQueryManager {
 
       const epoch = this.resetEpoch;
       this.ivmStore.clearSharedIndex(desc.sharedHandle);
-      const [schema, table] = desc.tableKey.split(".") as [string, string];
       const def: ShapeDefinition = {
-        schema,
-        table,
+        schema: desc.relation.schema,
+        table: desc.relation.table,
         ...(pushdown?.whereSql ? { where: pushdown.whereSql } : {}),
         replica: "full",
       };
@@ -4249,10 +4251,9 @@ export class LiveQueryManager {
               this.ingestSharedJoinSnapshotBatch(entry, batchRows);
             }
           );
-          takeMeta(finalMeta);
           // Nothing below waits, so from here to `registerSharedJoinEntry` no reset can
           // come in between.
-          this.throwIfSupersededSince(epoch);
+          takeMeta(finalMeta);
         } catch (err) {
           this.ivmStore.clearSharedIndex(desc.sharedHandle);
           throw err;
@@ -5281,7 +5282,8 @@ export class LiveQueryManager {
           baseTables: parsed.baseTables,
           store: this.store,
           ivmStore: this.ivmStore,
-          enableSharedRightJoin: true,
+          // A query over one table is loaded without a shared copy.
+          enableSharedRightJoin: parsed.baseTables.length > 1,
           parsedSelect: parsed,
           pushdownByTable: pushdowns,
           chunkBytesThreshold:
@@ -5375,6 +5377,7 @@ export class LiveQueryManager {
         if (err instanceof RestoreHorizonError) throw err;
         this.pendingPublicationRels.delete(handle);
         this.pushdownsByHandle.delete(handle);
+        this.detachSharedJoinsForHandle(handle);
         this.ivmStore.deleteQueryAll(handle);
         this.store.deleteShape(handle);
         this.onQueryError?.(

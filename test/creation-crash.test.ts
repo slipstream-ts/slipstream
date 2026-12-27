@@ -331,7 +331,7 @@ describe("all queries are dropped while a join's shared table is still loading (
 
     let second: ReturnType<LiveQueryManager["getOrCreateQuery"]> | undefined;
     let secondReadsItems: (() => void) | undefined;
-    let dropped = false;
+    let tenantsReads = 0;
     // The first query waits here between storing its tables and noticing the reset.
     const publication = {
       async addShape() {
@@ -349,8 +349,8 @@ describe("all queries are dropped while a join's shared table is still loading (
       snapshotProvider: {
         async queryTableSnapshot(def) {
           const snap = await full.queryTableSnapshot(def);
-          if (def.table === "tenants" && !dropped) {
-            dropped = true;
+          // The first read of `tenants` only learns its columns.
+          if (def.table === "tenants" && ++tenantsReads === 2) {
             live.resetAllQueries();
             live.applyTransaction(TRANSACTIONS[0]!);
             live.applyTransaction(TRANSACTIONS[1]!);
