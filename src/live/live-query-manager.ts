@@ -1050,6 +1050,20 @@ class LiveQuerySnapshotSupersededError extends Error {
   }
 }
 
+/**
+ * Live query state had a database of its own if asked. The shapes file may hold older state
+ * of the same queries, and nothing says which is right, so such a setup starts over.
+ */
+export function refuseSeparateIvmStore(options: object): void {
+  const { ivmSqlitePath, ivmStore } = options as { ivmSqlitePath?: unknown; ivmStore?: unknown };
+  if (ivmSqlitePath || ivmStore) {
+    throw new Error(
+      `${ivmStore ? "ivmStore" : "ivmSqlitePath"} is gone: live query state is kept in the shapes database. ` +
+        "Remove the setting and start with a new shapes file; clients then sync again."
+    );
+  }
+}
+
 export class LiveQueryManager {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
@@ -1173,6 +1187,7 @@ export class LiveQueryManager {
   private closed = false;
 
   constructor(options: LiveQueryManagerOptions) {
+    refuseSeparateIvmStore(options);
     this.store = options.store;
     if (options.onEvent) this.events = createEventReporter(options.onEvent);
     this.deferPublicationRestore = Boolean(options.deferPublicationRestore);
