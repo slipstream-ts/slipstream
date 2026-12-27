@@ -665,27 +665,15 @@ export class CatalogReader {
   }
 }
 
-/** What `startSchemaWatcher` needs from `ShapeManager`. */
-export interface ShapeSchemaTarget {
-  relationsInUse(): Iterable<RelationInfo>;
-  invalidateShapesForRelations(relations: Iterable<{ oid?: number; schema: string; table: string }>): void;
-  invalidateShapesForChangedColumns(relations: Iterable<{ schema: string; table: string }>): void;
-  invalidateShapesForChangedPartitions(
-    changes: Iterable<{ relation: RelationInfo; removed: Array<{ oid: number; schema: string; table: string }> }>
-  ): void;
-  adoptEmptyPartitions(relation: RelationInfo, added: PartitionRef[]): void;
-}
-
 /** What `startSchemaWatcher` needs from `LiveQueryManager`. */
 export interface LiveQuerySchemaTarget {
   relationsInUse(): Iterable<RelationInfo>;
   invalidateQueriesForRelations(relations: Iterable<{ oid?: number; schema: string; table: string }>): void;
-  handleSchemaChange(evt: { previous: RelationInfo; current: RelationInfo }): void;
-  /** Drops only the queries built on these relation objects; `handleSchemaChange` otherwise. */
-  invalidateQueriesBuiltOn?(relations: Iterable<RelationInfo>): void;
-  adoptEmptyPartitions?(relation: RelationInfo, added: PartitionRef[]): void;
+  /** Drops only the queries built on these relation objects. */
+  invalidateQueriesBuiltOn(relations: Iterable<RelationInfo>): void;
+  adoptEmptyPartitions(relation: RelationInfo, added: PartitionRef[]): void;
   /** Saves relations changed in place (`onColumnsNumbered`). */
-  saveRelations?(relations: Iterable<RelationInfo>): boolean;
+  saveRelations(relations: Iterable<RelationInfo>): boolean;
 }
 
 export interface RunningSchemaWatcher {
@@ -694,14 +682,13 @@ export interface RunningSchemaWatcher {
 }
 
 /**
- * Wires a `SchemaWatcher` to the shape and live query managers, runs the startup check
+ * Wires a `SchemaWatcher` to the live query manager, runs the startup check
  * (a failure is logged, and the periodic check tries again), then starts the timer.
  */
 export async function startSchemaWatcher(options: {
   databaseUrl: string;
   pgStreamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   intervalMs: number;
-  shapes?: ShapeSchemaTarget;
   liveQueries: LiveQuerySchemaTarget;
   /** Verifies the publication on each check, reading through the check's connection. */
   checkPublication?: (
@@ -714,10 +701,7 @@ export async function startSchemaWatcher(options: {
   const watcher = new SchemaWatcher({
     readCatalog: (oids) => reader.read(oids),
     readEmptyPartitions: (oids) => reader.readEmptyPartitions(oids),
-    relationsInUse: function* () {
-      if (options.shapes) yield* options.shapes.relationsInUse();
-      yield* options.liveQueries.relationsInUse();
-    },
+    relationsInUse: () => options.liveQueries.relationsInUse(),
     onStale: (stale) => {
       const gone = stale.filter((s) => s.kind === "gone").map((s) => s.relation);
       // Row-level security on a synced table: the table still exists (its place in a
@@ -725,42 +709,20 @@ export async function startSchemaWatcher(options: {
       // over and their new first sync is refused (#114).
       const secured = stale.filter((s) => s.kind === "row-security").map((s) => s.relation);
       if (secured.length > 0) {
-        options.shapes?.invalidateShapesForChangedColumns(secured);
         options.liveQueries.invalidateQueriesForRelations(secured);
       }
-      const changed = stale.filter((s) => s.kind === "columns").map((s) => s.relation);
-      const regrouped = stale.filter((s) => s.kind === "partitions");
       if (gone.length > 0) {
-        options.shapes?.invalidateShapesForRelations(gone);
         options.liveQueries.invalidateQueriesForRelations(gone);
       }
       // Only what was built on the old form: a query made on the same table after the
       // change holds the new form and stays.
-      const dropBuiltOn = (relations: RelationInfo[]) => {
-        if (options.liveQueries.invalidateQueriesBuiltOn) {
-          options.liveQueries.invalidateQueriesBuiltOn(relations);
-        } else {
-          for (const rel of relations) {
-            options.liveQueries.handleSchemaChange({ previous: rel, current: rel });
-          }
-        }
-      };
-      if (changed.length > 0) {
-        options.shapes?.invalidateShapesForChangedColumns(changed);
-        dropBuiltOn(changed);
-      }
-      if (regrouped.length > 0) {
-        options.shapes?.invalidateShapesForChangedPartitions(
-          regrouped.map((s) => ({ relation: s.relation, removed: s.removedPartitions ?? [] }))
-        );
-        dropBuiltOn(regrouped.map((s) => s.relation));
-      }
+      const changed = stale
+        .filter((s) => s.kind === "columns" || s.kind === "partitions")
+        .map((s) => s.relation);
+      if (changed.length > 0) options.liveQueries.invalidateQueriesBuiltOn(changed);
     },
-    onPartitionsAccepted: (relation, added) => {
-      options.shapes?.adoptEmptyPartitions(relation, added);
-      options.liveQueries.adoptEmptyPartitions?.(relation, added);
-    },
-    onColumnsNumbered: (relations) => options.liveQueries.saveRelations?.(relations),
+    onPartitionsAccepted: (relation, added) => options.liveQueries.adoptEmptyPartitions(relation, added),
+    onColumnsNumbered: (relations) => options.liveQueries.saveRelations(relations),
     checkPublication: options.checkPublication
       ? () => options.checkPublication!((sql) => reader.query(sql))
       : undefined,

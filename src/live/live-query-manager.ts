@@ -65,7 +65,6 @@ import type {
 import type {
   CommittedTransaction,
   PgSnapshot,
-  QualifiedTable,
   RelationInfo,
   RowData,
   ShapeDefinition,
@@ -562,10 +561,6 @@ class BoundedSnapshotWalBuffer {
 
   public isOverflowed(): boolean {
     return this.overflowError !== null;
-  }
-
-  public getInMemoryBytes(): number {
-    return this.inMemoryBytes;
   }
 
   public hasEntries(): boolean {
@@ -1306,12 +1301,6 @@ export class LiveQueryManager {
     return this.ivmStore;
   }
 
-  public getPushdownPredicates(
-    handle: string
-  ): ReadonlyMap<string, TablePushdownPredicate> | undefined {
-    return this.pushdownsByHandle.get(handle);
-  }
-
   public getInFlightWalBufferStats(): {
     activeBuffers: number;
     totalInMemoryBytes: number;
@@ -1628,22 +1617,6 @@ export class LiveQueryManager {
     this.unregisterInstance(inst);
     inst.invalidate();
     return true;
-  }
-
-  /**
-   * Hibernates all queries with `0` active waiters that haven't been accessed within `idleQueryTtlMs`
-   * (or immediately if `idleQueryTtlMs` is omitted / `0` when invoked manually with `nowMs`).
-   */
-  public hibernateIdleQueries(nowMs = Date.now()): number {
-    if (this.closed) return 0;
-    const ttl = this.idleQueryTtlMs ?? 0;
-    let count = 0;
-    for (const inst of this.byHandle.values()) {
-      if (nowMs - inst.getLastAccessedAtMs() >= ttl && this.retireIdleInstance(inst, false)) {
-        count++;
-      }
-    }
-    return count;
   }
 
   /**
@@ -3833,27 +3806,8 @@ export class LiveQueryManager {
       return metas;
     }
 
-    // When `queryTableSnapshotStream` is available (real Postgres / Worker pool) AND we
-    // already know `RelationInfo` for all tables, we can begin streaming immediately with
-    // zero intermediate buffering! Otherwise we collect the first batch/meta per table, call
-    // `beginStreamingInit`, and stream all remaining batches straight through.
-    const canStreamDirect =
-      typeof this.snapshotProvider.queryTableSnapshotStream === "function" &&
-      parsed.baseTables.every((qt) =>
-        this.knownRelationsByName.has(`${qt.schema}.${qt.table}`)
-      );
-
     const seenStatelessKeys = new Set<string>();
     const statelessRehydrateOps: Array<StatelessRehydrateOp> = [];
-
-    if (canStreamDirect && this.snapshotProvider.queryTableSnapshotStream) {
-      // Seed provisional relation metadata; exact LSN / pgSnapshot per table updates as streams run!
-      // Wait: fences need each table's actual snapshot LSN/pgSnapshot BEFORE WAL ingestion starts,
-      // and `inst` isn't registered in `this.byTable` (or is mid-wake) until streaming finishes!
-      // Let's stream table-by-table into staged SQLite / buffered metas? Even cleaner:
-      // capture `(meta, batches)` via streaming cursor if multi-table, OR for single-table (and known relations)
-      // open stream, call `beginStreamingInit` on first `onRowsBatch` callback!
-    }
 
     const shapeDef = inst.getShapeDefinition();
     const snapshotDefForTable = (qt: { schema: string; table: string }): ShapeDefinition => {

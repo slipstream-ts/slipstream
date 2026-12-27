@@ -26,7 +26,7 @@ import {
   PostgresConnectionError,
   PostgresQueryError,
 } from "../pg/wire.ts";
-import type { ControlMessage, ShapeLogMessage, PostgresSnapshotWire } from "../types.ts";
+import type { ControlMessage, PostgresSnapshotWire } from "../types.ts";
 import {
   baseCorsHeaders,
   type CorsConfig,

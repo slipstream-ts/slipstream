@@ -55,8 +55,6 @@ import {
 } from "../live/shape-adapter.ts";
 import {
   isValidShapeOffset,
-  parseConcreteOffset,
-  type ShapeLogOffset,
 } from "../offset.ts";
 import { CommitNotVisibleError } from "../pg/commit-visibility.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
@@ -72,7 +70,6 @@ import type {
   SerializedExpression,
   SerializedOrderByClause,
   ShapeDefinition,
-  ShapeLogMessage,
   SnapshotMetadata,
   SubsetParams,
 } from "../types.ts";
@@ -84,10 +81,8 @@ import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
   buildShapeResponseHeadersRecord,
-  computeNextLiveCursor,
   normalizeCors,
   type CorsConfig,
-  SHAPE_HANDLE_HEADER,
   withContentTypeOptions,
 } from "./headers.ts";
 import {
