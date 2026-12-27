@@ -104,9 +104,8 @@ export interface ShapeLogStore {
   setShapeRelation?(handle: string, relation: RelationInfo): void;
 
   /**
-   * Runs `fn` as one atomic write unit. Stores that support it (SQLite) group every
-   * write made inside `fn` into a single transaction; writes inside still fail and
-   * roll back individually. Stores without it run `fn` directly.
+   * Runs `fn` as one atomic write unit: every write made inside it is one transaction;
+   * writes inside still fail and roll back individually.
    */
   transaction<T>(fn: () => T): T;
 
