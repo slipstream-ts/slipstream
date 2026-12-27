@@ -3810,8 +3810,8 @@ export class LiveQueryManager {
 
   /** A circuit over several tables is compiled before any of them is read. */
   private async ensureRelationsKnown(
-    tables: readonly QualifiedTable[],
-    snapshotDef: (table: QualifiedTable) => ShapeDefinition
+    tables: ParsedLiveSelect["baseTables"],
+    snapshotDef: (table: { schema: string; table: string }) => ShapeDefinition
   ): Promise<void> {
     for (const table of tables) {
       if (this.knownRelationsByName.has(`${table.schema}.${table.table}`)) continue;
