@@ -6,9 +6,8 @@ import { useState } from "react";
 import { SlipstreamMark } from "./slipstream-mark";
 
 const NAV_ITEMS = [
-  { label: "HOW IT WORKS", href: "/#sync-flow" },
   { label: "1-2-3 SETUP", href: "/#setup" },
-  { label: "CAPABILITIES", href: "/#capabilities" },
+  { label: "HOW IT WORKS", href: "/#how-it-works" },
   { label: "DOCS", href: "/docs" },
 ];
 
@@ -43,7 +42,7 @@ export function TopNav() {
           >
             <span>Slipstream</span>
             <span className="hidden border border-white/20 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-normal tracking-wider text-zinc-300 sm:inline-block">
-              v0.1.0
+              v0.1.1
             </span>
           </Link>
 

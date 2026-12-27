@@ -50,3 +50,15 @@ The checkout goes to `/tmp/electric-upstream` (set `UPSTREAM_REPO_DIR` to change
 | `SLIPSTREAM_TEST_REQUIRE_PG` | unset | `1` makes the live suites fail instead of skip when Postgres is unreachable |
 | `SLIPSTREAM_TEST_UNPRIV_DATABASE_URL` | `DATABASE_URL` with `unprivileged:password` | Non-superuser connection for the permission-error tests |
 | `UPSTREAM_REPO_DIR` | `/tmp/electric-upstream` | Where `test:setup -- --upstream` clones the upstream repo |
+
+## Releases
+
+Merging a new `version` in `package.json` to `main` publishes it to npm and creates the matching GitHub release, through [`publish.yml`](.github/workflows/publish.yml). To change the version in `package.json` and `package-lock.json`, run this on a branch:
+
+```bash
+npm version minor --no-git-tag-version
+```
+
+npm never lets a version be published twice, so a bad release needs another version. If the workflow fails for a temporary reason, re-run it from the Actions tab.
+
+npm needs a one-time setup by a package owner, **shortly before the first release that uses the workflow**: npm drops it if nothing is published through it within 2 days. In the package's settings on npmjs.com, add a trusted publisher for GitHub Actions with the organization `slipstream-ts`, the repository `slipstream` and the workflow filename `publish.yml`, and allow direct publishing with `npm publish`.
