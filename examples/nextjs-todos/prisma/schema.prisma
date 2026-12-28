@@ -22,11 +22,13 @@ enum TodoTag {
 
 model Todo {
   id         String       @id @default(uuid())
+  list_id    String       @default("default")
   title      String
   completed  Boolean      @default(false)
   priority   TodoPriority @default(medium)
   tag        TodoTag      @default(Engine)
   created_at DateTime     @default(now()) @db.Timestamptz(6)
 
+  @@index([list_id, created_at])
   @@map("todos")
 }

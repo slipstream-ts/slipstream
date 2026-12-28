@@ -3,18 +3,22 @@
 import * as React from "react";
 import { useLiveQuery } from "@tanstack/react-db";
 import {
+  Check,
   CheckCircle2,
   CircleDot,
   Command,
   Flame,
   Layers,
+  Lock,
   Moon,
   Plus,
   RotateCcw,
+  Share2,
   Sparkles,
   Sun,
   Tag,
   Trash2,
+  X,
   Zap,
 } from "lucide-react";
 import { resetTodosSeedAction } from "@/app/actions/todos";
@@ -49,6 +53,7 @@ import {
   type SyncStatusSnapshot,
   type TodosCollection,
 } from "@/lib/collections";
+import { MAX_TITLE_LENGTH } from "@/lib/rate-limit";
 import { cn } from "@/lib/utils";
 
 const PRIORITIES: {
@@ -106,9 +111,13 @@ function formatRelativeTime(date: Date | string): string {
 
 export function TodosApp({
   initialTodos,
+  listId,
+  listToken,
   slipstreamUrl,
 }: {
   initialTodos: Todo[];
+  listId: string;
+  listToken: string;
   slipstreamUrl: string;
 }) {
   const [collection, setCollection] = React.useState<TodosCollection | null>(
@@ -122,6 +131,8 @@ export function TodosApp({
   React.useEffect(() => {
     const col = createTodosCollection({
       slipstreamUrl,
+      listId,
+      listToken,
       onSyncActivity: (patch) => {
         setSync((prev) => ({
           ...prev,
@@ -134,12 +145,14 @@ export function TodosApp({
     return () => {
       void col.cleanup();
     };
-  }, [slipstreamUrl]);
+  }, [slipstreamUrl, listId, listToken]);
 
   if (!collection) {
     return (
       <TodosSurface
         todos={initialTodos}
+        listId={listId}
+        listToken={listToken}
         sync={sync}
         isInteractive={false}
         onAdd={() => {}}
@@ -156,9 +169,11 @@ export function TodosApp({
 
   return (
     <LiveTodosBridge
-      key={slipstreamUrl}
+      key={`${slipstreamUrl}:${listId}`}
       collection={collection}
       initialTodos={initialTodos}
+      listId={listId}
+      listToken={listToken}
       sync={sync}
       onSyncUpdate={(patch) =>
         setSync((prev) => ({
@@ -174,16 +189,20 @@ export function TodosApp({
 function LiveTodosBridge({
   collection,
   initialTodos,
+  listId,
+  listToken,
   sync,
   onSyncUpdate,
 }: {
   collection: TodosCollection;
   initialTodos: Todo[];
+  listId: string;
+  listToken: string;
   sync: SyncStatusSnapshot;
   onSyncUpdate: (patch: Partial<SyncStatusSnapshot>) => void;
 }) {
   const { data: liveRows, isReady } = useLiveQuery({
-    queryKey: ["todos"],
+    queryKey: ["todos", listId],
     query: (q) => q.from({ todo: collection }),
   });
 
@@ -198,11 +217,14 @@ function LiveTodosBridge({
   return (
     <TodosSurface
       todos={todos}
+      listId={listId}
+      listToken={listToken}
       sync={isReady && sync.status === "connecting" ? { ...sync, status: "live" } : sync}
       isInteractive={isReady}
       onAdd={(input) => {
         collection.insert({
           id: crypto.randomUUID(),
+          list_id: listId,
           title: input.title,
           completed: false,
           priority: input.priority,
@@ -239,7 +261,7 @@ function LiveTodosBridge({
         }
       }}
       onResetSeed={async () => {
-        const result = await resetTodosSeedAction();
+        const result = await resetTodosSeedAction(listToken);
         await collection.utils.awaitTxId(result.txid);
         onSyncUpdate({ status: "live", txid: result.txid });
       }}
@@ -249,6 +271,8 @@ function LiveTodosBridge({
 
 function TodosSurface({
   todos: rawTodos,
+  listId,
+  listToken,
   sync,
   isInteractive,
   onAdd,
@@ -261,6 +285,8 @@ function TodosSurface({
   onResetSeed,
 }: {
   todos: Todo[];
+  listId: string;
+  listToken: string;
   sync: SyncStatusSnapshot;
   isInteractive: boolean;
   onAdd: (input: {
@@ -290,6 +316,9 @@ function TodosSurface({
   const [editingId, setEditingId] = React.useState<string | null>(null);
   const [editingTitle, setEditingTitle] = React.useState("");
   const [isResetting, setIsResetting] = React.useState(false);
+  const [isCreatingList, setIsCreatingList] = React.useState(false);
+  const [copiedInvite, setCopiedInvite] = React.useState(false);
+  const [actionError, setActionError] = React.useState<string | null>(null);
   const [isDark, setIsDark] = React.useState(false);
 
   const inputRef = React.useRef<HTMLInputElement>(null);
@@ -365,10 +394,42 @@ function TodosSurface({
 
   async function handleReset() {
     setIsResetting(true);
+    setActionError(null);
     try {
       await onResetSeed();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to reset list."
+      );
     } finally {
       setIsResetting(false);
+    }
+  }
+
+  async function handleShareInvite() {
+    setActionError(null);
+    const inviteUrl = `${window.location.origin}/api/list?invite=${encodeURIComponent(listToken)}`;
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      setCopiedInvite(true);
+      setTimeout(() => setCopiedInvite(false), 2000);
+    } catch {
+      window.prompt("Copy this invite link to share your private list:", inviteUrl);
+    }
+  }
+
+  async function handleNewList() {
+    setIsCreatingList(true);
+    setActionError(null);
+    try {
+      const res = await fetch("/api/list", { method: "POST" });
+      if (!res.ok) throw new Error("Failed to create a new list.");
+      window.location.reload();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to create a new list."
+      );
+      setIsCreatingList(false);
     }
   }
 
@@ -445,9 +506,42 @@ function TodosSurface({
               type="button"
               variant="outline"
               size="sm"
+              onClick={() => void handleShareInvite()}
+              title="Copy invite link for this private list"
+              data-testid="share-list-button"
+              className="h-7 gap-1.5 rounded-full px-2.5 text-xs"
+            >
+              {copiedInvite ? (
+                <Check className="size-3 text-emerald-500" />
+              ) : (
+                <Share2 className="size-3" />
+              )}
+              <span className="hidden sm:inline">
+                {copiedInvite ? "Copied!" : "Share"}
+              </span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void handleNewList()}
+              disabled={isCreatingList}
+              title="Start a brand-new private list"
+              data-testid="new-list-button"
+              className="h-7 gap-1.5 rounded-full px-2.5 text-xs"
+            >
+              <Plus className="size-3" />
+              <span className="hidden sm:inline">New list</span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
               onClick={() => void handleReset()}
               disabled={isResetting}
-              title="Reset sample tasks"
+              title="Reset sample tasks in your private list"
               className="h-7 gap-1.5 rounded-full px-2.5 text-xs"
             >
               <RotateCcw
@@ -481,15 +575,16 @@ function TodosSurface({
                   Workspace Tasks
                 </CardTitle>
                 <CardDescription className="text-xs sm:text-sm">
-                  Shared{" "}
-                  <code className="bg-muted text-foreground rounded px-1 py-0.5 font-mono text-[11px]">
-                    Prisma.Todo
-                  </code>{" "}
-                  model across{" "}
-                  <code className="bg-muted text-foreground rounded px-1 py-0.5 font-mono text-[11px]">
-                    @tanstack/react-db
-                  </code>{" "}
-                  & Server Actions
+                  <span className="inline-flex items-center gap-1.5">
+                    <Lock className="text-emerald-600 size-3 dark:text-emerald-400" />
+                    <span>
+                      Private list{" "}
+                      <code className="bg-muted text-foreground rounded px-1 py-0.5 font-mono text-[11px]">
+                        {listId.slice(0, 6)}
+                      </code>{" "}
+                      · Share link to sync another tab or device
+                    </span>
+                  </span>
                 </CardDescription>
               </div>
 
@@ -507,6 +602,23 @@ function TodosSurface({
           </CardHeader>
 
           <CardContent className="flex flex-col gap-5 pt-5">
+            {actionError ? (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+              >
+                <span>{actionError}</span>
+                <button
+                  type="button"
+                  onClick={() => setActionError(null)}
+                  aria-label="Dismiss error"
+                  className="cursor-pointer opacity-70 hover:opacity-100"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            ) : null}
+
             <form onSubmit={handleSubmit} className="flex flex-col gap-2.5">
               <div className="flex items-center gap-2">
                 <div className="relative flex-1">
@@ -514,6 +626,7 @@ function TodosSurface({
                   <Input
                     ref={inputRef}
                     value={title}
+                    maxLength={MAX_TITLE_LENGTH}
                     onChange={(e) => setTitle(e.target.value)}
                     placeholder="Add a task and watch it sync live…"
                     className="h-10 pr-14 pl-9 text-sm"
@@ -714,6 +827,7 @@ function TodosSurface({
                           <Input
                             autoFocus
                             value={editingTitle}
+                            maxLength={MAX_TITLE_LENGTH}
                             onChange={(e) => setEditingTitle(e.target.value)}
                             onBlur={() => commitInlineEdit(todo)}
                             onKeyDown={(e) => {
