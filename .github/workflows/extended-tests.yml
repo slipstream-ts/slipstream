@@ -11,6 +11,7 @@ name: Extended tests & benchmarks
 
 on:
   pull_request:
+    paths-ignore: ["website/**", "docs/**", "examples/**", "*.md"]
   schedule:
     - cron: "17 7 * * *" # nightly, ~2-3am US Eastern
   workflow_dispatch:
@@ -82,13 +83,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # A pull request is checked out merged into its base, so the first parent is the base.
+      - name: Skip the comparison when no server or benchmark code changed
+        id: scope
+        run: |
+          run=true
+          if [ "$NIGHTLY" = false ] && git diff --quiet HEAD^1 HEAD -- src bench package.json package-lock.json; then run=false; fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
+        if: steps.scope.outputs.run == 'true'
         with:
           node-version: "24"
       - run: npm install
+        if: steps.scope.outputs.run == 'true'
 
       - name: Start Postgres 17 (wal_level=logical) on a private port
         id: pg
+        if: steps.scope.outputs.run == 'true'
         run: |
           name="electric-pg-${{ github.run_id }}-${{ github.job }}"
           docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
@@ -99,9 +110,10 @@ jobs:
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
       - run: npm run test:setup
+        if: steps.scope.outputs.run == 'true'
 
       - name: A/B benchmark vs base (PR)
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.scope.outputs.run == 'true'
         run: |
           git fetch origin "${{ github.base_ref }}"
           node bench/ab.ts --base "origin/${{ github.base_ref }}" --head HEAD --quick --samples 5 --out-dir bench-results
