@@ -429,6 +429,14 @@ export const SORT_KEY_SUFFIX = ":sort-keys-v1";
 /** A query serves at least this many times as long as its snapshot took before it is started over. */
 const SERVE_PER_SNAPSHOT_TIME = 20;
 
+/** Ends the saved plan signature of a query that reads several tables and shares none of them. */
+const OWN_TABLES = ";own-tables";
+
+/** Whether this saved state reads the shared copies of joined tables. */
+export function readsSharedTables(persisted: PersistedLiveQueryIvmMeta): boolean {
+  return !persisted.planSignature?.includes(OWN_TABLES);
+}
+
 export class LiveQueryInstance {
   private positions?: Map<string, number>;
 
@@ -2937,8 +2945,9 @@ export class LiveQueryInstance {
    * of keeping that state.
    */
   private persistedPlanSignature(planSignature: string): string {
-    if (!this.shapeConfig) return planSignature;
     let signature = planSignature;
+    if (this.baseTables.length > 1 && !this.enableSharedRightJoin) signature += OWN_TABLES;
+    if (!this.shapeConfig) return signature;
     if (
       this.baseTables.length === 1 &&
       this.ensureParsedSelect().physicalRangeVars.length > 1

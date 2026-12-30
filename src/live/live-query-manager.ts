@@ -77,6 +77,7 @@ import {
   getCoercedOldRow,
   LiveQueryInstance,
   SORT_KEY_SUFFIX,
+  readsSharedTables,
   recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
   type LiveQueryRollbackPoint,
@@ -5124,10 +5125,12 @@ export class LiveQueryManager {
 
     await ensurePgParserLoaded();
 
-    // Queries that cannot be restored as stored wait until all others are back: loading a
-    // table that they share replaces its stored copy, which the others' results are built
-    // from. After that, they use that copy too.
+    // Queries that cannot be restored as stored are loaded once all others are back: loading
+    // a table that they share would replace its stored copy, which the others' results are
+    // built from. They do not use that copy either. It lags behind their new snapshots, and
+    // the two together can match rows that never matched at any one time.
     const toLoad = new Set<string>();
+    let hasStoredCopies: boolean | undefined;
     let restoreCount = 0;
     for (const handle of concat(liveHandles, toLoad)) {
       // Never advance the WAL cursor with only part of the store registered.
@@ -5207,6 +5210,7 @@ export class LiveQueryManager {
         // rebuilt below from a new snapshot, under the same handle.
         const persistedIvm =
           this.rehydrateMode === "persisted" &&
+          !toLoad.has(handle) &&
           !this.store.isShapeRebuilding?.(handle)
             ? await this.readRestorableState(handle)
             : null;
@@ -5258,7 +5262,7 @@ export class LiveQueryManager {
         });
         this.pushdownsByHandle.set(handle, pushdowns);
 
-        const createInstance = () => new LiveQueryInstance({
+        const createInstance = (shareTables: boolean) => new LiveQueryInstance({
           handle,
           queryKey: meta.shapeKey,
           sql: parsed.sql,
@@ -5267,8 +5271,7 @@ export class LiveQueryManager {
           baseTables: parsed.baseTables,
           store: this.store,
           ivmStore: this.ivmStore,
-          // A query over one table is loaded without a shared copy.
-          enableSharedRightJoin: parsed.baseTables.length > 1,
+          enableSharedRightJoin: shareTables,
           parsedSelect: parsed,
           pushdownByTable: pushdowns,
           chunkBytesThreshold:
@@ -5280,8 +5283,10 @@ export class LiveQueryManager {
           evalLimits: this.evalLimits,
         });
 
+        // A query over one table is loaded without a shared copy.
+        const mayShare = parsed.baseTables.length > 1;
         if (canRestore) {
-          const inst = createInstance();
+          const inst = createInstance(mayShare && readsSharedTables(persistedIvm));
           if (
             inst.rehydrateFromPersistedIvmState(persistedIvm) &&
             await this.tryRestoreSharedJoinsFromDisk(inst, pushdowns)
@@ -5310,7 +5315,8 @@ export class LiveQueryManager {
 
         // A failed restore may have populated part of the circuit. Reconcile
         // the fallback snapshot with a fresh instance and the same predicates.
-        const inst = createInstance();
+        hasStoredCopies ??= toLoad.size > 0 && this.activeSharedJoins.size > 0;
+        const inst = createInstance(mayShare && !hasStoredCopies);
         const walBuf = this.createInFlightWalBuffer(
           parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
           pushdowns,

@@ -16,10 +16,10 @@ const relation = (oid: number, table: string): RelationInfo => ({
 const relations = ["a", "b", "c", "b.c"].map((table, i) => relation(9001 + i, table));
 const find = (table: string) => relations.find((r) => r.table === table)!;
 
-function provider(rows: Record<string, RowData[]>, streaming: boolean, fails = new Set<string>()): SnapshotProvider {
+function provider(rows: Record<string, RowData[]>, streaming: boolean, fails = new Set<string>(), lsn = 10n): SnapshotProvider {
   const read = async (table: string) => {
     if (fails.has(table)) throw new Error(`cannot read ${table}`);
-    return { relation: find(table), lsn: 10n, rows: rows[table] ?? [] };
+    return { relation: find(table), lsn, rows: rows[table] ?? [] };
   };
   return {
     getRelationInfo: async (_schema, table) => find(table),
@@ -102,14 +102,13 @@ describe("loading a query's tables", () => {
     const stored = await first.getOrCreateQuery({ sql: "SELECT c.id, b.v FROM c JOIN b ON b.id = c.id" });
     store.setShapeRebuilding!(older.instance.handle, true);
 
-    const manager = new LiveQueryManager({
-      store, rehydrateMode: "persisted", snapshotProvider: provider(rows, true, new Set(["b"])),
-    });
+    rows.b = row(20);
+    const manager = new LiveQueryManager({ store, rehydrateMode: "persisted", snapshotProvider: provider(rows, true) });
     try {
       await manager.ensureRehydrated();
-      for (const { instance } of [older, stored]) {
+      for (const [{ instance }, v] of [[older, 20], [stored, 10]] as const) {
         const back = manager.getByHandle(instance.handle);
-        assert.deepEqual(back?.getCurrentOrderedRows().map((r) => Number(r.v)), [10]);
+        assert.deepEqual(back?.getCurrentOrderedRows().map((r) => Number(r.v)), [v]);
       }
     } finally {
       manager.close();
@@ -142,6 +141,64 @@ describe("loading a query's tables", () => {
       store.close();
     }
   });
+
+  for (const reloaded of ["older", "newer"] as const) {
+    it(`a query loaded again at a restart sends no row that never matched (the ${reloaded} of two)`, async () => {
+      const store = new SqliteShapeLogStore(":memory:");
+      const rows: Record<string, RowData[]> = { a: [], b: [{ id: 1, v: 10 }], c: [{ id: 1, v: 0 }] };
+      const first = new LiveQueryManager({ store, snapshotProvider: provider(rows, true) });
+      const sqls = ["SELECT a.id, b.v FROM a JOIN b ON b.id = a.id", "SELECT c.id, b.v FROM c JOIN b ON b.id = c.id"];
+      if (reloaded === "newer") sqls.reverse();
+      const handles: string[] = [];
+      for (const sql of sqls) handles.push((await first.getOrCreateQuery({ sql })).instance.handle);
+      if (reloaded === "newer") handles.reverse();
+      const [ofA, ofC] = handles as [string, string];
+      store.setShapeRebuilding!(ofA, true);
+
+      // While the server is down, one transaction deletes b's row and adds a's.
+      rows.a = [{ id: 1, v: 0 }];
+      rows.b = [];
+      const values = (m: LiveQueryManager, h: string) => m.getByHandle(h)?.getCurrentOrderedRows().map((r) => Number(r.v));
+      const start = () => new LiveQueryManager({ store, rehydrateMode: "persisted", snapshotProvider: provider(rows, true, new Set(), 20n) });
+      let manager = start();
+      try {
+        await manager.ensureRehydrated();
+        manager.applyTransaction({
+          xid: 20, lsn: 20n, commitTimestampUs: 0n,
+          changes: [
+            { kind: "delete", relation: find("b"), keyRow: null, oldRow: { id: 1, v: 10 } },
+            { kind: "insert", relation: find("a"), newRow: { id: 1, v: 0 } },
+          ],
+        });
+        assert.deepEqual([values(manager, ofA), values(manager, ofC)], [[], []]);
+        const log = store.readChunkRaw(ofA, "-1", 100).rawJsonItems;
+        assert.deepEqual(log.filter((m) => m.includes('"operation"')), []);
+
+        // It follows b from then on, and later restarts restore it without reading b again.
+        for (const v of [30, 40]) {
+          const lsn = BigInt(v);
+          manager.applyTransaction({
+            xid: v, lsn, commitTimestampUs: 0n,
+            changes: [
+              v === 30
+                ? { kind: "insert", relation: find("b"), newRow: { id: 1, v } }
+                : {
+                    kind: "update", relation: find("b"), keyRow: null, unchangedToastColumns: new Set(),
+                    oldRow: { id: 1, v: 30 }, newRow: { id: 1, v },
+                  },
+            ],
+          });
+          assert.deepEqual([values(manager, ofA), values(manager, ofC)], [[v], [v]]);
+          manager = start();
+          await manager.ensureRehydrated();
+          assert.deepEqual([values(manager, ofA), values(manager, ofC)], [[v], [v]]);
+        }
+      } finally {
+        manager.close();
+        store.close();
+      }
+    });
+  }
 
   it("restored queries do not expire while others still load", async () => {
     const store = new SqliteShapeLogStore(":memory:");
