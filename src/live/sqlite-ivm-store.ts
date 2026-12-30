@@ -1366,30 +1366,37 @@ export class SqliteIvmStateStore {
     return out;
   }
 
+  /**
+   * Adds `deltaB` to the shared index. With `rewind` it goes, times `sign`, into that
+   * private index instead: what a loading query has to add to the shared index to see it
+   * as of its own snapshot.
+   */
   public commitSharedDeltaMap<K, V>(
     sharedHandle: string,
-    deltaB: ReadonlyMap<string, DeltaBucket<K, V>>
+    deltaB: ReadonlyMap<string, DeltaBucket<K, V>>,
+    rewind?: { handle: string; indexId: number; sign: 1 | -1 }
   ): void {
     if (deltaB.size === 0) return;
+    const { handle, indexId, sign } = rewind ?? { handle: sharedHandle, indexId: 0, sign: 1 };
     this.runInTransaction(() => {
       for (const [idxKey, bucketB] of deltaB) {
         for (const [valHash, entryB] of bucketB.entries) {
           this.addIndexEntryEncoded(
-            sharedHandle,
-            0,
+            handle,
+            indexId,
             idxKey,
             valHash,
             entryB.valJson,
-            entryB.mult,
+            entryB.mult * sign,
             false
           );
         }
         if (bucketB.totalMult !== 0) {
           this.addIndexPresenceDelta(
-            sharedHandle,
-            0,
+            handle,
+            indexId,
             idxKey,
-            bucketB.totalMult
+            bucketB.totalMult * sign
           );
         }
       }
@@ -2902,6 +2909,8 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
   other: IStreamBuilder<KeyValue<K, V2>>,
   mode: "inner" | "left",
   peekExternalDeltaB: () => ReadonlyMap<string, DeltaBucket<K, V2>> | null,
+  /** While the query loads: its private index with what takes B back to its snapshot. */
+  rewindIndexId: () => number | undefined,
   chargeWork?: (units: number) => void
 ): PipedOperator<
   KeyValue<K, V1>,
@@ -2909,6 +2918,28 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
 > {
   const indexAId = opId * 2;
   const EMPTY_DELTA_MAP: ReadonlyMap<string, DeltaBucket<K, V2>> = new Map();
+
+  const sharedEntries = (idxKey: string) => {
+    const live = store.getIndexEntries<V2>(sharedRightHandle, 0, idxKey);
+    const rewind = rewindIndexId();
+    if (rewind === undefined) return live;
+    const changes = store.getIndexEntries<V2>(queryHandle, rewind, idxKey);
+    if (changes.length === 0) return live;
+    const byHash = new Map(live.map((entry) => [entry.valHash, entry]));
+    for (const change of changes) {
+      const mult = (byHash.get(change.valHash)?.mult ?? 0) + change.mult;
+      if (mult === 0) byHash.delete(change.valHash);
+      else byHash.set(change.valHash, { ...change, mult });
+    }
+    return [...byHash.values()];
+  };
+  const sharedMultiplicity = (idxKey: string): number => {
+    const live = store.getIndexConsolidatedMultiplicity(sharedRightHandle, 0, idxKey);
+    const rewind = rewindIndexId();
+    return rewind === undefined
+      ? live
+      : live + store.getIndexConsolidatedMultiplicity(queryHandle, rewind, idxKey);
+  };
 
   return (streamA) => {
     const readerA = streamA.connectReader();
@@ -2956,11 +2987,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
         if (deltaA.size > 0) {
           for (const [idxKey, bucketA] of deltaA) {
             if (bucketA.entries.size === 0) continue;
-            const bOld = store.getIndexEntries<V2>(
-              sharedRightHandle,
-              0,
-              idxKey
-            );
+            const bOld = sharedEntries(idxKey);
             if (bOld.length === 0) continue;
             chargeWork?.(bucketA.entries.size * bOld.length);
             for (const entryA of bucketA.entries.values()) {
@@ -3001,11 +3028,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
         if (mode === "left") {
           for (const [idxKey, bucketA] of deltaA) {
             if (bucketA.entries.size === 0) continue;
-            const bBefore = store.getIndexConsolidatedMultiplicity(
-              sharedRightHandle,
-              0,
-              idxKey
-            );
+            const bBefore = sharedMultiplicity(idxKey);
             const bAfter =
               bBefore + (uncommittedExtOverlay.get(idxKey)?.totalMult ?? 0);
             if (bAfter === 0) {
@@ -3019,11 +3042,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
           }
           for (const [idxKey, bucketB] of deltaB) {
             if (bucketB.totalMult === 0) continue;
-            const bBefore = store.getIndexConsolidatedMultiplicity(
-              sharedRightHandle,
-              0,
-              idxKey
-            );
+            const bBefore = sharedMultiplicity(idxKey);
             const bAfter = bBefore + bucketB.totalMult;
             if ((bBefore === 0) === (bAfter === 0)) continue;
             const aOld = store.getIndexEntries<V1>(

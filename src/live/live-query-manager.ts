@@ -68,6 +68,7 @@ import type {
   RowData,
   ShapeDefinition,
   SnapshotProvider,
+  SnapshotTableRequest,
   TableSnapshot,
   WalChange,
 } from "../types.ts";
@@ -104,7 +105,7 @@ import {
   type CompiledRowGate,
   type TablePushdownPredicate,
 } from "./predicate-pushdown.ts";
-import type { SharedRightTableDescriptor } from "./sql-compiler.ts";
+import type { ExternalSharedDeltaMap, SharedRightTableDescriptor } from "./sql-compiler.ts";
 import {
   canonicalValueKey,
   findColumnIndex,
@@ -259,6 +260,14 @@ export interface LiveQueryManagerOptions {
    * HTTP 503 `Retry-After: 1` (default: `16 * maxConcurrentSnapshots`).
    */
   maxQueuedSnapshots?: number;
+  /**
+   * Set when a replication stream feeds this manager (`applyTransaction` and
+   * `noteReplicatedPosition`): how long a query on shared tables may wait for the stream to
+   * reach the snapshot its own tables are read in. Until then the shared copies lack
+   * commits the snapshot shows. Past the limit the request fails with HTTP 503
+   * `Retry-After: 1`. Default `0`: nothing reports a position, no wait.
+   */
+  replicationCatchUpWaitMs?: number;
   /**
    * Hard global cap on total persisted live query handles in memory and SQLite (`byHandle` + `ShapeLogStore` + `SqliteIvmStateStore`).
    * When full, the least recently used query that is not in use (see `queryInUseGraceMs`) is deleted to make room;
@@ -458,6 +467,28 @@ function getOrCreateCoercedCacheEntry(
   return entry;
 }
 
+/** A query on shared tables, from binding to them until it has caught up with replication. */
+interface InFlightLoad {
+  readonly inst: LiveQueryInstance;
+  readonly walBuf: BoundedSnapshotWalBuffer;
+  error: Error | null;
+  /**
+   * Set once rows are read: the snapshot the query's own tables are read in. From then on
+   * the query sees its shared tables as of that snapshot too (`moveSharedView`).
+   */
+  snapshot?: TableSnapshotMeta;
+  /** Commits buffered before `snapshot` was set; every later one is still to be applied. */
+  bufferedBefore: number;
+}
+
+/** Whether the rows read in `snapshot` lack `tx`. */
+function isMissingFrom(tx: CommittedTransaction, snapshot: TableSnapshotMeta): boolean {
+  if (snapshot.pgSnapshot && tx.xid > 0) {
+    return !isVisibleInSnapshot(tx.xid, snapshot.pgSnapshot, tx.lsn);
+  }
+  return !(snapshot.lsn > 0n && tx.lsn > 0n) || tx.lsn > snapshot.lsn;
+}
+
 interface WalBufferCoordinator {
   readonly ivmStore: SqliteIvmStateStore;
   readonly activeBuffers: Map<number, BoundedSnapshotWalBuffer>;
@@ -480,6 +511,25 @@ interface SerializedSpillTx {
   l: string;
   t: string;
   c: SerializedSpillChange[];
+  /** Per shared handle, per index key: `[valHash, valJson, mult]` of each entry. */
+  s?: Array<[string, Array<[string, Array<[string, string, number]>]>]>;
+}
+
+/** A commit held for a loading query, with what it did to the shared tables the query reads. */
+interface BufferedTransaction extends CommittedTransaction {
+  shared?: ExternalSharedDeltaMap;
+}
+
+function estimateSharedDeltaBytes(shared: ExternalSharedDeltaMap): number {
+  let bytes = 0;
+  for (const delta of shared.values()) {
+    for (const [idxKey, bucket] of delta) {
+      bytes += 128 + idxKey.length * 2;
+      // The encoded value, and the decoded one next to it.
+      for (const { valJson } of bucket.entries.values()) bytes += 160 + valJson.length * 4;
+    }
+  }
+  return bytes;
 }
 
 /**
@@ -508,7 +558,7 @@ class BoundedSnapshotWalBuffer {
     CompiledRowGate | null
   >();
 
-  private inMemory: Array<{ tx: CommittedTransaction; bytes: number }> = [];
+  private inMemory: Array<{ tx: BufferedTransaction; bytes: number }> = [];
   private inMemoryBytes = 0;
   public totalBufferedBytes = 0;
   private bufferedTxCount = 0;
@@ -562,6 +612,10 @@ class BoundedSnapshotWalBuffer {
     return this.bufferedTxCount > 0;
   }
 
+  public get entryCount(): number {
+    return this.bufferedTxCount;
+  }
+
   public excludeTables(tables: Iterable<string>): void {
     for (const t of tables) {
       if (this.relevantTables.delete(t)) {
@@ -589,24 +643,22 @@ class BoundedSnapshotWalBuffer {
 
   public push(
     tx: CommittedTransaction,
-    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>,
+    shared?: ExternalSharedDeltaMap
   ): void {
     if (tx.lsn > this.maxSeenLsn) {
       this.maxSeenLsn = tx.lsn;
     }
-    if (
-      this.overflowError !== null ||
-      this.disposed ||
-      this.relevantTables.size === 0 ||
-      tx.changes.length === 0
-    ) {
-      return;
-    }
+    if (this.overflowError !== null || this.disposed || tx.changes.length === 0) return;
 
-    const filteredTx = this.filterTransaction(tx, coercedCache);
-    if (!filteredTx) return;
+    const own = this.filterTransaction(tx, coercedCache);
+    if (!own && !shared) return;
+    const filteredTx: BufferedTransaction = shared
+      ? { ...(own ?? { ...tx, changes: [] }), shared }
+      : own!;
 
-    const estBytes = estimateFilteredTxBytes(filteredTx);
+    const estBytes =
+      estimateFilteredTxBytes(filteredTx) + (shared ? estimateSharedDeltaBytes(shared) : 0);
     const maxBufferBytes = this.coordinator.maxBufferBytes;
     const maxTotalBytes = this.coordinator.maxTotalBytes;
 
@@ -693,18 +745,20 @@ class BoundedSnapshotWalBuffer {
     this.bufferedTxCount++;
   }
 
-  public forEachTransaction(fn: (tx: CommittedTransaction) => void): void {
+  /** In commit order; `index` counts from the first commit buffered. */
+  public forEachTransaction(fn: (tx: BufferedTransaction, index: number) => void): void {
     this.throwIfOverflowed();
     if (this.bufferedTxCount === 0) return;
 
     if (!this.spilled) {
       for (let i = 0; i < this.inMemory.length; i++) {
-        fn(this.inMemory[i]!.tx);
+        fn(this.inMemory[i]!.tx, i);
       }
       return;
     }
 
     let cursorSeq = 0;
+    let index = 0;
     while (true) {
       const page = this.coordinator.ivmStore.readInflightWalPage(
         this.bufId,
@@ -715,7 +769,7 @@ class BoundedSnapshotWalBuffer {
       for (let i = 0; i < page.length; i++) {
         const row = page[i]!;
         cursorSeq = row.seq;
-        fn(this.decodeTxFromSpill(row.payload));
+        fn(this.decodeTxFromSpill(row.payload), index++);
       }
       if (page.length < INFLIGHT_WAL_REPLAY_PAGE_SIZE) break;
     }
@@ -952,7 +1006,7 @@ class BoundedSnapshotWalBuffer {
     return idx;
   }
 
-  private encodeTxForSpill(tx: CommittedTransaction): string {
+  private encodeTxForSpill(tx: BufferedTransaction): string {
     const encodedChanges: SerializedSpillChange[] = new Array(
       tx.changes.length
     );
@@ -990,11 +1044,22 @@ class BoundedSnapshotWalBuffer {
       l: tx.lsn.toString(10),
       t: tx.commitTimestampUs.toString(10),
       c: encodedChanges,
+      ...(tx.shared
+        ? {
+            s: [...tx.shared].map(([sharedHandle, delta]) => [
+              sharedHandle,
+              [...delta].map(([idxKey, bucket]) => [
+                idxKey,
+                [...bucket.entries].map(([valHash, e]) => [valHash, e.valJson, e.mult]),
+              ]),
+            ]),
+          }
+        : {}),
     };
     return encodeIvmValue(payload);
   }
 
-  private decodeTxFromSpill(json: string): CommittedTransaction {
+  private decodeTxFromSpill(json: string): BufferedTransaction {
     const parsed = decodeIvmValue<SerializedSpillTx>(json);
     const changes: WalChange[] = new Array(parsed.c.length);
     for (let i = 0; i < parsed.c.length; i++) {
@@ -1035,6 +1100,24 @@ class BoundedSnapshotWalBuffer {
       lsn: BigInt(parsed.l),
       commitTimestampUs: BigInt(parsed.t),
       changes,
+      ...(parsed.s
+        ? {
+            shared: new Map(parsed.s.map(([sharedHandle, buckets]) => [
+              sharedHandle,
+              new Map(buckets.map(([idxKey, entries]) => [
+                idxKey,
+                {
+                  rawKey: idxKey.startsWith("s:") ? idxKey.slice(2) : idxKey,
+                  entries: new Map(entries.map(([valHash, valJson, mult]) => [
+                    valHash,
+                    { valJson, value: decodeIvmValue<[string, TupleValues]>(valJson), mult },
+                  ])),
+                  totalMult: entries.reduce((sum, [, , mult]) => sum + mult, 0),
+                },
+              ])),
+            ])),
+          }
+        : {}),
     };
   }
 }
@@ -1124,6 +1207,12 @@ export class LiveQueryManager {
     Promise<LiveQueryInstance>
   >();
   private readonly inflightWakes = new Map<string, Promise<void>>();
+  private readonly replicationCatchUpWaitMs: number;
+  /** Every commit before it has been applied. */
+  private replicatedLsn: bigint;
+  private readonly replicationWaiters = new Set<{ lsn: bigint; resolve: () => void }>();
+  /** Handles of stored queries to load once replication runs. */
+  private readonly asleepSinceRestart: string[] = [];
   /** Table `"schema.table"` -> `O(1)` equality partition router + unpartitioned fallback! */
   private readonly tableRouters = new Map<string, LiveTableRouter>();
   private readonly instanceTableEqBinding = new Map<
@@ -1153,15 +1242,8 @@ export class LiveQueryManager {
     Map<BoundedSnapshotWalBuffer, RelationInfo | undefined>
   >();
   private readonly walBufferCoordinator: WalBufferCoordinator;
-  /**
-   * Queries currently streaming Phase-2 private-table snapshot batches against an already-populated
-   * `SharedRightJoinEntry`. Concurrent WAL commits on the shared right-hand table push `A_partial ⋈ ΔB`
-   * directly into these circuits in `O(1)` without blocking WAL ingestion on snapshot network I/O!
-   */
-  private readonly inFlightPhase2ByHandle = new Map<
-    string,
-    { inst: LiveQueryInstance; error: Error | null }
-  >();
+  /** Queries on shared tables that are loading. */
+  private readonly inFlightLoads = new Map<string, InFlightLoad>();
   private readonly ownerByHandle = new Map<string, string>();
   private readonly handlesByPrincipal = new Map<string, Set<string>>();
   private readonly inflightCreatesByPrincipal = new Map<string, number>();
@@ -1261,6 +1343,8 @@ export class LiveQueryManager {
     };
     recoverInterruptedSnapshotRewrites(this.store);
     this.globalLastSeenLsn = this.store.getLastAppliedLsn();
+    this.replicatedLsn = this.globalLastSeenLsn;
+    this.replicationCatchUpWaitMs = Math.max(0, options.replicationCatchUpWaitMs ?? 0);
 
     const activeTtls = [this.idleQueryTtlMs, this.abandonedQueryTtlMs].filter(
       (t): t is number => t !== undefined && t > 0
@@ -2081,10 +2165,10 @@ export class LiveQueryManager {
     // is sent again, and buffering it twice would replay it twice (#130).
     const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
     const prevSharedEntryLsns = new Map<{ lastAppliedLsn: bigint }, bigint>();
-    const affectedInFlightPhase2 = new Set<{
-      inst: LiveQueryInstance;
-      error: Error | null;
-    }>();
+    const sharedForLoads = new Map<
+      InFlightLoad,
+      Map<string, Map<string, DeltaBucket<string, [string, TupleValues]>>>
+    >();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
     /**
      * Shared joins whose rows this commit could not be evaluated for (a division by zero in
@@ -2171,30 +2255,26 @@ export class LiveQueryManager {
           failedSharedHandles ??= new Set();
           for (const qh of entry.refHandles) {
             failedSharedHandles.add(qh);
-            const inFlightState = this.inFlightPhase2ByHandle.get(qh);
-            if (inFlightState && inFlightState.error === null) {
-              inFlightState.error = error;
-            }
+            const load = this.inFlightLoads.get(qh);
+            if (load) load.error ??= error;
           }
           continue;
         }
         if (deltaB.size > 0) {
           externalSharedDeltas.set(entry.sharedHandle, deltaB);
+          for (const load of this.inFlightLoads.values()) {
+            if (load.error || !entry.refHandles.has(load.inst.handle)) continue;
+            let deltas = sharedForLoads.get(load);
+            if (!deltas) sharedForLoads.set(load, (deltas = new Map()));
+            deltas.set(entry.sharedHandle, deltaB);
+          }
           const subHandles = this.ivmStore.getSharedKeySubscribers(
             entry.sharedHandle,
             deltaB.keys()
           );
           for (const qh of subHandles) {
             if (!entry.refHandles.has(qh)) continue;
-            const inFlightState = this.inFlightPhase2ByHandle.get(qh);
-            if (
-              inFlightState &&
-              inFlightState.error === null &&
-              !inFlightState.inst.isInvalidated()
-            ) {
-              affectedInFlightPhase2.add(inFlightState);
-              continue;
-            }
+            if (this.inFlightLoads.has(qh)) continue;
             const subInst = this.byHandle.get(qh);
             if (
               subInst &&
@@ -2315,20 +2395,6 @@ export class LiveQueryManager {
             });
           }
         }
-        if (sharedDeltasArg && affectedInFlightPhase2.size > 0) {
-          for (const state of affectedInFlightPhase2) {
-            if (state.error !== null || state.inst.isInvalidated()) continue;
-            try {
-              state.inst.applyInFlightSharedJoinDeltas(
-                tx.lsn,
-                sharedDeltasArg
-              );
-            } catch (err) {
-              state.error =
-                err instanceof Error ? err : new Error(String(err));
-            }
-          }
-        }
       }
       {
         // Entries came from a Set. Only a failed filter needs a shorter list.
@@ -2413,12 +2479,6 @@ export class LiveQueryManager {
             );
           }
         }
-        // A query whose snapshot is still loading took this commit's shared-join changes
-        // in memory. Fail that snapshot (503, the client retries) rather than keep them.
-        const storageErr = err instanceof Error ? err : new Error(String(err));
-        for (const state of affectedInFlightPhase2) {
-          if (state.error === null) state.error = storageErr;
-        }
         throw err;
       }
       const error = err instanceof Error ? err : new Error(String(err));
@@ -2442,9 +2502,20 @@ export class LiveQueryManager {
       throw err;
     }
 
+    for (const load of sharedForLoads.keys()) matchingWalBuffers.delete(load.walBuf);
     for (const buf of matchingWalBuffers) {
       buf.push(tx, coercedCache);
     }
+    for (const [load, deltas] of sharedForLoads) {
+      load.walBuf.push(tx, coercedCache, deltas);
+      if (!load.snapshot || load.error || load.walBuf.isOverflowed()) continue;
+      try {
+        this.ivmStore.runInTransaction(() => load.inst.moveSharedView(deltas, -1));
+      } catch (err) {
+        load.error = err instanceof Error ? err : new Error(String(err));
+      }
+    }
+    this.noteReplicatedPosition(tx.lsn);
 
     // The store kept this commit. A query whose history still outgrows its rows after an
     // automatic compaction is started over: its followers get `409 must-refetch` with a new
@@ -2452,6 +2523,78 @@ export class LiveQueryManager {
     // ever left (#155). Done after the commit, so a rolled-back commit starts nothing over.
     for (const inst of affected) {
       this.startOverIfOutgrown(inst);
+    }
+  }
+
+  /**
+   * The replication stream has delivered every commit before `lsn`. Called for each commit,
+   * and by the server for a keepalive, so that an idle database also moves on.
+   */
+  public noteReplicatedPosition(lsn: bigint): void {
+    if (lsn <= this.replicatedLsn) return;
+    this.replicatedLsn = lsn;
+    if (this.asleepSinceRestart.length > 0) void this.wakeRestoredQueries();
+    for (const waiter of this.replicationWaiters) {
+      if (lsn >= waiter.lsn) waiter.resolve();
+    }
+  }
+
+  /**
+   * Loads the queries restored asleep, one after the other, now that replication runs. One
+   * that fails stays asleep until it is asked for.
+   */
+  private async wakeRestoredQueries(): Promise<void> {
+    for (const handle of this.asleepSinceRestart.splice(0)) {
+      const inst = this.byHandle.get(handle);
+      if (this.closed || !inst?.isRestoredAsleep()) continue;
+      await this.wakeHibernatedInstance(inst).catch(() => {});
+    }
+  }
+
+  /** A new slot, or another database history: positions of the old one say nothing. */
+  private resetReplicatedPosition(lsn: bigint): void {
+    this.replicatedLsn = lsn;
+    for (const waiter of this.replicationWaiters) waiter.resolve();
+  }
+
+  /**
+   * Waits until the stream has reached `snapshots`: every commit they show has then been
+   * applied to the shared tables. `check` throws once the load has failed.
+   */
+  private async waitForReplication(
+    snapshots: Iterable<Pick<TableSnapshotMeta, "lsn" | "pgSnapshot">>,
+    check: () => void
+  ): Promise<void> {
+    if (this.replicationCatchUpWaitMs === 0) return;
+    let target = 0n;
+    for (const { lsn, pgSnapshot } of snapshots) {
+      if (lsn > target) target = lsn;
+      // A commit that did not wait for its flush can be visible past the written position.
+      const inserted = pgSnapshot?.walInsertLsn;
+      if (inserted !== undefined && inserted > target) target = inserted;
+    }
+    const epoch = this.resetEpoch;
+    const deadline = performance.now() + this.replicationCatchUpWaitMs;
+    while (this.replicatedLsn < target) {
+      const left = deadline - performance.now();
+      if (left <= 0) {
+        throw new SnapshotWalBufferOverflowError(
+          "Replication has not caught up with the query's snapshot yet; retry shortly"
+        );
+      }
+      await new Promise<void>((done) => {
+        const waiter = { lsn: target, resolve: () => {
+          clearTimeout(timer);
+          this.replicationWaiters.delete(waiter);
+          done();
+        } };
+        // Wakes up now and then to notice a load that has failed.
+        const timer = setTimeout(waiter.resolve, Math.min(left, 250));
+        this.replicationWaiters.add(waiter);
+      });
+      if (this.closed) throw new SnapshotWalBufferOverflowError("Live query manager closed");
+      this.throwIfSupersededSince(epoch);
+      check();
     }
   }
 
@@ -2587,10 +2730,10 @@ export class LiveQueryManager {
     for (const inst of activeShapes) {
       this.hardEvictInstance(inst);
     }
-    for (const state of this.inFlightPhase2ByHandle.values()) {
-      state.error = new LiveQuerySnapshotSupersededError();
+    for (const load of this.inFlightLoads.values()) {
+      load.error = new LiveQuerySnapshotSupersededError();
     }
-    this.inFlightPhase2ByHandle.clear();
+    this.inFlightLoads.clear();
     return activeShapes.length;
   }
 
@@ -2600,6 +2743,7 @@ export class LiveQueryManager {
     if (newBaselineLsn !== undefined) {
       this.globalLastSeenLsn = newBaselineLsn;
     }
+    this.resetReplicatedPosition(newBaselineLsn ?? 0n);
     const activeQueries = [...this.byHandle.values()].filter(
       (inst) => !inst.isInvalidated()
     );
@@ -2607,10 +2751,10 @@ export class LiveQueryManager {
       this.unregisterInstance(inst);
       inst.invalidate();
     }
-    for (const state of this.inFlightPhase2ByHandle.values()) {
-      state.error = new LiveQuerySnapshotSupersededError();
+    for (const load of this.inFlightLoads.values()) {
+      load.error = new LiveQuerySnapshotSupersededError();
     }
-    this.inFlightPhase2ByHandle.clear();
+    this.inFlightLoads.clear();
     for (const buf of [...this.inFlightWalBuffers.values()]) {
       buf.dispose();
     }
@@ -2985,6 +3129,7 @@ export class LiveQueryManager {
     if (handed) this.snapshotSlotsHanded--;
 
     const wakePromise = (async () => {
+      const restoredAsleep = inst.isRestoredAsleep();
       const parsed = await this.parseSubscription(inst.sql, inst.defaultSchema, inst.shapeConfig);
       const pushdowns =
         this.pushdownsByHandle.get(inst.handle) ??
@@ -3008,21 +3153,32 @@ export class LiveQueryManager {
             parsed,
             pushdowns,
             true,
-            walBuf
+            walBuf,
+            () => {
+              if (restoredAsleep) {
+                // Only now is it known which of its tables are shared.
+                this.unrouteInstance(inst);
+                this.routeInstance(inst);
+              }
+            }
           );
-          this.attachSharedJoinsForInstance(inst);
         } catch (err) {
-          if (err instanceof LiveSqlValidationError) {
-            this.isolateQueryError(inst, err);
+          if (inst.isInvalidated()) {
+            // Already dropped, with its followers told. Not what was loaded since.
+            this.detachSharedJoinsForHandle(inst.handle);
+            this.ivmStore.deleteQueryAll(inst.handle);
+          } else if (err instanceof LiveSqlValidationError || !inst.isHibernated()) {
+            // Not hibernated: it failed while publishing, with part of the changes stored.
+            this.isolateQueryError(inst, err instanceof Error ? err : new Error(String(err)));
           } else {
             this.detachSharedJoinsForHandle(inst.handle);
+            inst.releaseFailedWake();
             this.ivmStore.deleteQueryAll(inst.handle);
           }
           throw err;
         } finally {
           this.unregisterInFlightWalBuffer(walBuf);
         }
-        this.replayBufferedWalOnInstance(inst, walBuf);
       } finally {
         walBuf.dispose();
       }
@@ -3670,6 +3826,10 @@ export class LiveQueryManager {
           pushdowns,
           false,
           walBuf,
+          () => {
+            this.throwIfSupersededSince(expectedEpoch);
+            this.registerInstance(inst);
+          },
           async (metas) => {
             if (!this.publicationManager || !parsed.baseTables.length) return;
             if (!publishedPreSnapshot) {
@@ -3685,10 +3845,6 @@ export class LiveQueryManager {
             }
           }
         );
-        this.throwIfSupersededSince(expectedEpoch);
-        this.unregisterInFlightWalBuffer(walBuf);
-        this.replayBufferedWalOnInstance(inst, walBuf);
-        this.throwIfSupersededSince(expectedEpoch);
       } catch (err) {
         if (this.events && expectedEpoch === this.resetEpoch &&
             !(err instanceof LiveQuerySnapshotSupersededError)) {
@@ -3712,7 +3868,6 @@ export class LiveQueryManager {
         }
         throw err;
       }
-      this.registerInstance(inst);
       return inst;
     } finally {
       walBuf.dispose();
@@ -3728,7 +3883,9 @@ export class LiveQueryManager {
     parsed: ParsedLiveSelect,
     pushdowns: ReadonlyMap<string, TablePushdownPredicate>,
     isRehydrate: boolean,
-    preSnapshotWalBuf?: BoundedSnapshotWalBuffer,
+    preSnapshotWalBuf: BoundedSnapshotWalBuffer,
+    /** Runs in the same turn in which the query has caught up, so that no commit comes between. */
+    onReady: () => void,
     beforeComplete?: (
       metas: ReadonlyMap<string, TableSnapshotMeta>
     ) => Promise<void>
@@ -3740,20 +3897,28 @@ export class LiveQueryManager {
     // is not the whole truth: see `ShapeLogStore.setShapeRebuilding`.
     this.store.setShapeRebuilding?.(inst.handle, true);
 
-    if (parsed.baseTables.length === 0) {
-      inst.beginStreamingInit(metas, { isRehydrate });
-      await beforeComplete?.(metas);
-      preSnapshotWalBuf?.throwIfOverflowed();
+    const seenStatelessKeys = new Set<string>();
+    const statelessRehydrateOps: Array<StatelessRehydrateOp> = [];
+    /** Publishes what was read, then applies the commits that came after it. */
+    const complete = (load?: InFlightLoad): void => {
       if (isRehydrate) {
-        inst.completeStreamingRehydrate([], new Set());
+        inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
       } else {
         inst.completeStreamingInit();
       }
+      this.inFlightLoads.delete(inst.handle);
+      this.unregisterInFlightWalBuffer(preSnapshotWalBuf);
+      this.replayBufferedWalOnInstance(inst, preSnapshotWalBuf, load);
+      onReady();
+    };
+
+    if (parsed.baseTables.length === 0) {
+      inst.beginStreamingInit(metas, { isRehydrate });
+      await beforeComplete?.(metas);
+      preSnapshotWalBuf.throwIfOverflowed();
+      complete();
       return metas;
     }
-
-    const seenStatelessKeys = new Set<string>();
-    const statelessRehydrateOps: Array<StatelessRehydrateOp> = [];
 
     const shapeDef = inst.getShapeDefinition();
     const snapshotDefForTable = (qt: { schema: string; table: string }): ShapeDefinition => {
@@ -3803,7 +3968,7 @@ export class LiveQueryManager {
           if (batchCount++ > 0) {
             await yieldToEventLoop();
           }
-          preSnapshotWalBuf?.throwIfOverflowed();
+          preSnapshotWalBuf.throwIfOverflowed();
           this.recordKnownRelation(batchMeta.relation);
           if (batchMeta.lsn > this.globalLastSeenLsn) {
             this.globalLastSeenLsn = batchMeta.lsn;
@@ -3824,7 +3989,7 @@ export class LiveQueryManager {
         this.knownRelationsByName.get(tKey)
       );
 
-      preSnapshotWalBuf?.throwIfOverflowed();
+      preSnapshotWalBuf.throwIfOverflowed();
       this.recordKnownRelation(finalMeta.relation);
       if (finalMeta.lsn > this.globalLastSeenLsn) {
         this.globalLastSeenLsn = finalMeta.lsn;
@@ -3835,313 +4000,170 @@ export class LiveQueryManager {
       }
 
       await beforeComplete?.(metas);
-      preSnapshotWalBuf?.throwIfOverflowed();
-      if (isRehydrate) {
-        inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
-      } else {
-        inst.completeStreamingInit();
-      }
+      preSnapshotWalBuf.throwIfOverflowed();
+      complete();
       return metas;
     }
 
-    // Multi-table query when `knownRelationsByName` already has all `RelationInfo`s:
-    // Compile the circuit up front so any parameter-free `SharedRightJoin` table reuses the
-    // existing cross-query shared SQLite B-tree with ZERO Postgres snapshot queries!
-    if (
-      parsed.baseTables.every((qt) =>
-        this.knownRelationsByName.has(`${qt.schema}.${qt.table}`)
-      )
-    ) {
-      for (const qt of parsed.baseTables) {
-        const tKey = `${qt.schema}.${qt.table}`;
-        metas.set(tKey, {
-          relation: this.knownRelationsByName.get(tKey)!,
-          lsn: 0n,
-        });
-      }
-      inst.beginStreamingInit(metas, { isRehydrate });
-      const sharedDescs = inst.getSharedRightTables();
-      if (sharedDescs.size > 0) {
-        preSnapshotWalBuf?.excludeTables(sharedDescs.keys());
-      }
-
-      // Phase 1: Ensure any shared right-hand equijoin tables are populated FIRST!
-      const boundShared: SharedRightJoinEntry[] = [];
-      for (const [tKey, desc] of sharedDescs) {
-        const sharedEntry = await this.ensureSharedRightJoinPopulated(
-          desc,
-          pushdowns.get(tKey)
+    // The circuit decides which tables are shared, and needs the relations of all of them. A
+    // provider that cannot describe a table does so along with its rows.
+    const loaded = parsed.baseTables.every((qt) =>
+      this.knownRelationsByName.has(`${qt.schema}.${qt.table}`)
+    )
+      ? undefined
+      : new Map(
+          await Promise.all(
+            parsed.baseTables.map(async (qt) => {
+              const snap = await this.snapshotProvider.queryTableSnapshot(snapshotDefForTable(qt));
+              this.recordKnownRelation(snap.relation);
+              return [`${qt.schema}.${qt.table}` as string, snap] as const;
+            })
+          )
         );
-        this.bindHandleToSharedJoin(inst.handle, sharedEntry);
-        boundShared.push(sharedEntry);
-        metas.set(tKey, {
-          relation: sharedEntry.relation,
-          lsn:
-            sharedEntry.lastAppliedLsn > sharedEntry.snapshotLsn
-              ? sharedEntry.lastAppliedLsn
-              : sharedEntry.snapshotLsn,
-          pgSnapshot: sharedEntry.pgSnapshot,
-        });
-      }
-      // Phase 2 registers itself below with no await in between, so from here on a
-      // retired copy reaches this query through `inFlightPhase2ByHandle`.
-      this.checkSharedJoins(boundShared);
-
-      const phase2State =
-        sharedDescs.size > 0
-          ? { inst, error: null as Error | null }
-          : null;
-
-      // Phase 2: Stream ONLY `inst`'s private/partitioned tables (`!sharedDescs.has(tKey)`)!
-      const runPhase2 = async (): Promise<void> => {
-        for (const qt of parsed.baseTables) {
-          if (phase2State?.error) throw phase2State.error;
-          const tKey = `${qt.schema}.${qt.table}`;
-          if (sharedDescs.has(tKey)) continue;
-          const def = snapshotDefForTable(qt);
-
-          if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
-            let batchCount = 0;
-            const tableMeta = await this.snapshotProvider.queryTableSnapshotStream(
-              def,
-              async (batchRows, batchMeta) => {
-                if (batchCount++ > 0) {
-                  await yieldToEventLoop();
-                }
-                if (phase2State?.error) throw phase2State.error;
-                preSnapshotWalBuf?.throwIfOverflowed();
-                metas.set(tKey, batchMeta);
-                const ops = inst.ingestSnapshotRowsBatch(
-                  tKey,
-                  batchRows,
-                  seenStatelessKeys
-                );
-                for (const op of ops) statelessRehydrateOps.push(op);
-              },
-              this.snapshotBatchSize,
-              this.knownRelationsByName.get(tKey)
-            );
-            if (phase2State?.error) throw phase2State.error;
-            preSnapshotWalBuf?.throwIfOverflowed();
-            metas.set(tKey, tableMeta);
-            this.recordKnownRelation(tableMeta.relation);
-            if (tableMeta.lsn > this.globalLastSeenLsn) {
-              this.globalLastSeenLsn = tableMeta.lsn;
-            }
-          } else {
-            const snap = await this.snapshotProvider.queryTableSnapshot(def);
-            if (phase2State?.error) throw phase2State.error;
-            preSnapshotWalBuf?.throwIfOverflowed();
-            this.recordKnownRelation(snap.relation);
-            if (snap.lsn > this.globalLastSeenLsn) {
-              this.globalLastSeenLsn = snap.lsn;
-            }
-            metas.set(tKey, {
-              relation: snap.relation,
-              lsn: snap.lsn,
-              pgSnapshot: snap.pgSnapshot,
-            });
-            for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-              if (i > 0) {
-                await yieldToEventLoop();
-              }
-              if (phase2State?.error) throw phase2State.error;
-              preSnapshotWalBuf?.throwIfOverflowed();
-              const ops = inst.ingestSnapshotRowsBatch(
-                tKey,
-                snap.rows.slice(i, i + this.snapshotBatchSize),
-                seenStatelessKeys
-              );
-              for (const op of ops) statelessRehydrateOps.push(op);
-            }
-          }
-        }
-      };
-
-      if (phase2State) {
-        this.inFlightPhase2ByHandle.set(inst.handle, phase2State);
-        let phase2Completed = false;
-        try {
-          await runPhase2();
-          if (phase2State.error) throw phase2State.error;
-          preSnapshotWalBuf?.throwIfOverflowed();
-          await beforeComplete?.(metas);
-          if (phase2State.error) throw phase2State.error;
-          preSnapshotWalBuf?.throwIfOverflowed();
-          phase2Completed = true;
-        } finally {
-          this.inFlightPhase2ByHandle.delete(inst.handle);
-          if (!phase2Completed) {
-            this.detachSharedJoinsForHandle(inst.handle);
-            this.ivmStore.deleteQueryAll(inst.handle);
-            if (
-              phase2State.error &&
-              this.byHandle.get(inst.handle) === inst
-            ) {
-              this.isolateQueryError(inst, phase2State.error);
-            }
-          }
-        }
-        for (const [tKey, desc] of sharedDescs) {
-          const entry = this.activeSharedJoins.get(desc.sharedHandle);
-          if (entry) {
-            metas.set(tKey, {
-              relation: entry.relation,
-              lsn:
-                entry.lastAppliedLsn > entry.snapshotLsn
-                  ? entry.lastAppliedLsn
-                  : entry.snapshotLsn,
-              pgSnapshot: entry.pgSnapshot,
-            });
-          }
-        }
-      } else {
-        await runPhase2();
-        preSnapshotWalBuf?.throwIfOverflowed();
-        await beforeComplete?.(metas);
-        preSnapshotWalBuf?.throwIfOverflowed();
-      }
-
-      // Refresh exact per-table snapshot fences (`snapshotLsn` & `pgSnapshot`) captured from each stream
-      inst.refreshTableFencesMeta(metas);
-
-      if (isRehydrate) {
-        inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
-      } else {
-        inst.completeStreamingInit();
-      }
-      return metas;
+    preSnapshotWalBuf.throwIfOverflowed();
+    for (const qt of parsed.baseTables) {
+      const tKey = `${qt.schema}.${qt.table}`;
+      metas.set(tKey, loaded?.get(tKey) ?? { relation: this.knownRelationsByName.get(tKey)!, lsn: 0n });
     }
-
-    // Fallback for first-ever query on a custom/mock `SnapshotProvider` without `getRelationInfo`
-    const snapshots = await Promise.all(
-      parsed.baseTables.map(async (qt) => {
-        const tKey = `${qt.schema}.${qt.table}`;
-        const def = snapshotDefForTable(qt);
-        const snap = await this.snapshotProvider.queryTableSnapshot(def);
-        this.recordKnownRelation(snap.relation);
-        if (snap.lsn > this.globalLastSeenLsn) {
-          this.globalLastSeenLsn = snap.lsn;
-        }
-        metas.set(tKey, {
-          relation: snap.relation,
-          lsn: snap.lsn,
-          pgSnapshot: snap.pgSnapshot,
-        });
-        return [tKey, snap] as const;
-      })
-    );
-
-    preSnapshotWalBuf?.throwIfOverflowed();
     inst.beginStreamingInit(metas, { isRehydrate });
-    const sharedDescs = inst.getSharedRightTables();
 
-    // Phase 1: Populate any shared right-hand equijoin tables FIRST
+    // Shared tables first: a copy then shows no commit that the snapshot below lacks and
+    // that this query is not told of.
+    const sharedDescs = inst.getSharedRightTables();
     const boundShared: SharedRightJoinEntry[] = [];
-    for (const [tKey, snap] of snapshots) {
-      const desc = sharedDescs.get(tKey);
-      if (!desc) continue;
-      const sharedEntry = await this.populateSharedRightJoinFromLoadedSnapshot(
-        desc,
-        pushdowns.get(tKey),
-        snap,
-        preSnapshotWalBuf,
-        epoch
-      );
-      this.bindHandleToSharedJoin(inst.handle, sharedEntry);
-      boundShared.push(sharedEntry);
-      metas.set(tKey, {
-        relation: sharedEntry.relation,
-        lsn:
-          sharedEntry.lastAppliedLsn > sharedEntry.snapshotLsn
-            ? sharedEntry.lastAppliedLsn
-            : sharedEntry.snapshotLsn,
-        pgSnapshot: sharedEntry.pgSnapshot,
-      });
-    }
-    if (sharedDescs.size > 0) {
-      preSnapshotWalBuf?.excludeTables(sharedDescs.keys());
+    for (const [tKey, desc] of sharedDescs) {
+      const snap = loaded?.get(tKey);
+      const entry = await (snap
+        ? this.populateSharedRightJoinFromLoadedSnapshot(
+            desc, pushdowns.get(tKey), snap, preSnapshotWalBuf, epoch
+          )
+        : this.ensureSharedRightJoinPopulated(desc, pushdowns.get(tKey)));
+      this.bindHandleToSharedJoin(inst.handle, entry);
+      boundShared.push(entry);
     }
     this.checkSharedJoins(boundShared);
-
-    const fallbackPhase2State =
-      sharedDescs.size > 0
-        ? { inst, error: null as Error | null }
-        : null;
-
-    // Phase 2: Ingest private tables (`!sharedDescs.has(tKey)`)
-    const runFallbackPhase2 = async (): Promise<void> => {
-      for (const [tKey, snap] of snapshots) {
-        if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
-        if (sharedDescs.has(tKey)) continue;
-        for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-          if (i > 0) {
-            await yieldToEventLoop();
-          }
-          if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
-          preSnapshotWalBuf?.throwIfOverflowed();
-          const ops = inst.ingestSnapshotRowsBatch(
-            tKey,
-            snap.rows.slice(i, i + this.snapshotBatchSize),
-            seenStatelessKeys
-          );
-          for (const op of ops) statelessRehydrateOps.push(op);
-        }
+    const load: InFlightLoad = {
+      inst, walBuf: preSnapshotWalBuf, error: null, bufferedBefore: 0,
+    };
+    if (sharedDescs.size > 0) {
+      // No await since the check: from here on commits, and a retired copy, reach the load.
+      this.inFlightLoads.set(inst.handle, load);
+      preSnapshotWalBuf.excludeTables(sharedDescs.keys());
+      if (sharedDescs.size === parsed.baseTables.length) {
+        // No table of its own to go by: it takes the shared ones as they are now.
+        inst.rewindSharedTables();
+        const { relation, lastAppliedLsn: lsn, pgSnapshot } = boundShared[0]!;
+        load.snapshot = { relation, lsn, pgSnapshot };
       }
+    }
+    const check = (): void => {
+      if (load.error) throw load.error;
+      preSnapshotWalBuf.throwIfOverflowed();
     };
 
-    if (fallbackPhase2State) {
-      this.inFlightPhase2ByHandle.set(inst.handle, fallbackPhase2State);
-      let phase2Completed = false;
-      try {
-        await runFallbackPhase2();
-        if (fallbackPhase2State.error) throw fallbackPhase2State.error;
-        preSnapshotWalBuf?.throwIfOverflowed();
-        await beforeComplete?.(metas);
-        if (fallbackPhase2State.error) throw fallbackPhase2State.error;
-        preSnapshotWalBuf?.throwIfOverflowed();
-        phase2Completed = true;
-      } finally {
-        this.inFlightPhase2ByHandle.delete(inst.handle);
-        if (!phase2Completed) {
-          this.detachSharedJoinsForHandle(inst.handle);
-          this.ivmStore.deleteQueryAll(inst.handle);
-          if (
-            fallbackPhase2State.error &&
-            this.byHandle.get(inst.handle) === inst
-          ) {
-            this.isolateQueryError(inst, fallbackPhase2State.error);
-          }
+    try {
+      const own = parsed.baseTables.filter((qt) => !sharedDescs.has(`${qt.schema}.${qt.table}`));
+      let batchCount = 0;
+      const onRows = async (index: number, rows: RowData[], meta: TableSnapshotMeta) => {
+        if (batchCount++ > 0) await yieldToEventLoop();
+        check();
+        if (sharedDescs.size > 0 && !load.snapshot) {
+          await this.viewSharedTablesAsOf(load, meta, boundShared, check);
         }
+        const { schema, table } = own[index]!;
+        const ops = inst.ingestSnapshotRowsBatch(`${schema}.${table}`, rows, seenStatelessKeys);
+        for (const op of ops) statelessRehydrateOps.push(op);
+      };
+      const ownMetas = await this.readTables(
+        own.map((qt) => ({
+          def: snapshotDefForTable(qt),
+          knownRelation: this.knownRelationsByName.get(`${qt.schema}.${qt.table}`),
+        })),
+        onRows,
+        own.map((qt) => loaded?.get(`${qt.schema}.${qt.table}`))
+      );
+      check();
+      if (sharedDescs.size > 0 && !load.snapshot && ownMetas[0]) {
+        await this.viewSharedTablesAsOf(load, ownMetas[0], boundShared, check);
       }
-      for (const [tKey, desc] of sharedDescs) {
-        const entry = this.activeSharedJoins.get(desc.sharedHandle);
-        if (entry) {
-          metas.set(tKey, {
-            relation: entry.relation,
-            lsn:
-              entry.lastAppliedLsn > entry.snapshotLsn
-                ? entry.lastAppliedLsn
-                : entry.snapshotLsn,
-            pgSnapshot: entry.pgSnapshot,
-          });
-        }
+      for (const [index, { schema, table }] of own.entries()) {
+        const { relation, lsn, pgSnapshot } = ownMetas[index]!;
+        metas.set(`${schema}.${table}`, { relation, lsn, pgSnapshot });
+        this.recordKnownRelation(relation);
+        if (lsn > this.globalLastSeenLsn) this.globalLastSeenLsn = lsn;
       }
-    } else {
-      await runFallbackPhase2();
-      preSnapshotWalBuf?.throwIfOverflowed();
+      for (const entry of boundShared) {
+        const { lsn, pgSnapshot } = load.snapshot ?? { lsn: entry.lastAppliedLsn, pgSnapshot: entry.pgSnapshot };
+        metas.set(entry.tableKey, { relation: entry.relation, lsn, pgSnapshot });
+      }
       await beforeComplete?.(metas);
-      preSnapshotWalBuf?.throwIfOverflowed();
-    }
-
-    inst.refreshTableFencesMeta(metas);
-
-    if (isRehydrate) {
-      inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
-    } else {
-      inst.completeStreamingInit();
+      check();
+      inst.refreshTableFencesMeta(metas);
+      complete(load);
+    } catch (err) {
+      this.inFlightLoads.delete(inst.handle);
+      this.detachSharedJoinsForHandle(inst.handle);
+      this.ivmStore.deleteQueryAll(inst.handle);
+      if (load.error && this.byHandle.get(inst.handle) === inst) {
+        this.isolateQueryError(inst, load.error);
+      }
+      throw err;
     }
     return metas;
+  }
+
+  /** Reads `tables` as of one snapshot if the provider can, otherwise one after the other. */
+  private async readTables(
+    tables: readonly SnapshotTableRequest[],
+    onRows: (index: number, rows: RowData[], meta: TableSnapshotMeta) => Promise<void>,
+    loaded: ReadonlyArray<TableSnapshot | undefined>
+  ): Promise<TableSnapshotMeta[]> {
+    const provider = this.snapshotProvider;
+    if (!loaded[0] && provider.queryTablesSnapshotStream && tables.length > 0) {
+      return provider.queryTablesSnapshotStream(tables, onRows, this.snapshotBatchSize);
+    }
+    const metas: TableSnapshotMeta[] = [];
+    for (const [index, { def, knownRelation }] of tables.entries()) {
+      if (!loaded[index] && provider.queryTableSnapshotStream) {
+        metas.push(await provider.queryTableSnapshotStream(
+          def, (rows, meta) => onRows(index, rows, meta), this.snapshotBatchSize, knownRelation
+        ));
+        continue;
+      }
+      const snap = loaded[index] ?? (await provider.queryTableSnapshot(def));
+      metas.push(snap);
+      for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
+        await onRows(index, snap.rows.slice(i, i + this.snapshotBatchSize), snap);
+      }
+    }
+    return metas;
+  }
+
+  /**
+   * From here on `load` sees its shared tables as of `snapshot`, in which its own rows are
+   * read, while the shared copies go on with replication for their other queries. No
+   * operator is ever run on rows of two different moments.
+   */
+  private async viewSharedTablesAsOf(
+    load: InFlightLoad,
+    snapshot: TableSnapshotMeta,
+    entries: readonly SharedRightJoinEntry[],
+    check: () => void
+  ): Promise<void> {
+    // The copies have to hold everything the snapshot shows; taking back the rest is easy.
+    await this.waitForReplication(
+      [snapshot, ...entries.map(({ snapshotLsn: lsn, pgSnapshot }) => ({ lsn, pgSnapshot }))],
+      check
+    );
+    check();
+    this.ivmStore.runInTransaction(() => {
+      load.inst.rewindSharedTables();
+      load.walBuf.forEachTransaction((tx) => {
+        if (tx.shared && isMissingFrom(tx, snapshot)) load.inst.moveSharedView(tx.shared, -1);
+      });
+    });
+    load.bufferedBefore = load.walBuf.entryCount;
+    load.snapshot = snapshot;
   }
 
   // ==========================================================================
@@ -4217,10 +4239,8 @@ export class LiveQueryManager {
       }
     }
     for (const qh of handles) {
-      const inFlightState = this.inFlightPhase2ByHandle.get(qh);
-      if (inFlightState && inFlightState.error === null) {
-        inFlightState.error = error;
-      }
+      const load = this.inFlightLoads.get(qh);
+      if (load) load.error ??= error;
       const inst = this.byHandle.get(qh);
       if (inst && !inst.isInvalidated()) this.isolateQueryError(inst, error);
     }
@@ -4514,37 +4534,31 @@ export class LiveQueryManager {
 
   private replayBufferedWalOnInstance(
     inst: LiveQueryInstance,
-    walBuf: BoundedSnapshotWalBuffer
+    walBuf: BoundedSnapshotWalBuffer,
+    load?: InFlightLoad
   ): void {
     walBuf.throwIfOverflowed();
-    const sharedDescs = inst.getSharedRightTables();
     // The buffered commits are behind the saved replication position, so Postgres will
     // not send them again: what is stored for this query only becomes usable for a
     // restart in the store transaction that also holds them. Until that transaction
     // commits the query keeps its rebuilding mark (issue 297).
     const replay = () => {
-      if (walBuf.hasEntries()) {
+      inst.catchUp(() => {
+        if (!walBuf.hasEntries()) return;
         this.ivmStore.runInLazyBatch(() => {
-          walBuf.forEachTransaction((tx) => {
-            if (sharedDescs.size > 0) {
-              const privateChanges = tx.changes.filter((c) => {
-                if (c.kind === "truncate") {
-                  return c.relations.some(
-                    (r) => !sharedDescs.has(`${r.schema}.${r.table}`)
-                  );
-                }
-                return !sharedDescs.has(
-                  `${c.relation.schema}.${c.relation.table}`
-                );
-              });
-              if (privateChanges.length === 0) return;
-              inst.applyTransaction({ ...tx, changes: privateChanges });
-            } else {
-              inst.applyTransaction(tx);
-            }
+          walBuf.forEachTransaction((tx, index) => {
+            const shared =
+              tx.shared && load?.snapshot &&
+              (index >= load.bufferedBefore || isMissingFrom(tx, load.snapshot))
+                ? tx.shared
+                : undefined;
+            if (!shared && tx.changes.length === 0) return;
+            // As for a live commit: the operators read the shared tables from before it.
+            inst.applyTransaction(tx, undefined, shared);
+            if (shared) inst.moveSharedView(shared, 1);
           });
         });
-      }
+      });
       this.store.setShapeRebuilding?.(inst.handle, false);
     };
     try {
@@ -4663,11 +4677,13 @@ export class LiveQueryManager {
         descriptor: desc,
         refHandles: new Set(),
       };
-      this.registerSharedJoinEntry(entry);
       restoredEntries.push(entry);
     }
 
+    // Only now that all of them are there: a copy that no query is bound to would be
+    // left behind when this query has to be loaded again.
     for (const entry of restoredEntries) {
+      if (!this.activeSharedJoins.has(entry.sharedHandle)) this.registerSharedJoinEntry(entry);
       // One object for the join and every query on it, as when they are new: the join must
       // not be left with a copy that no query holds once the first of them is gone.
       inst.adoptRelation(entry.tableKey, entry.relation);
@@ -5004,7 +5020,10 @@ export class LiveQueryManager {
     this.byHandle.set(inst.handle, inst);
     this.byQueryKey.set(inst.queryKey, inst);
     this.attachSharedJoinsForInstance(inst);
+    this.routeInstance(inst);
+  }
 
+  private routeInstance(inst: LiveQueryInstance): void {
     const sharedTables = inst.getSharedRightTables();
     const pushdowns = this.pushdownsByHandle.get(inst.handle);
     const eqBindingsForHandle = new Map<string, IndexedEqualityEntry>();
@@ -5022,6 +5041,8 @@ export class LiveQueryManager {
         this.tableRouters.set(tKey, router);
       }
       router.all.add(inst);
+      // Loaded again anyway: no commit matters to it until then.
+      if (inst.isRestoredAsleep()) continue;
       if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
         router.cleanHibernated.add(inst);
       }
@@ -5092,7 +5113,13 @@ export class LiveQueryManager {
       this.byQueryKey.delete(inst.queryKey);
     }
     this.detachSharedJoinsForHandle(inst.handle);
+    this.unrouteInstance(inst);
+    if (this.publicationManager && inst.baseTables.length > 0) {
+      void this.publicationManager.removeShape(inst.handle).catch(() => {});
+    }
+  }
 
+  private unrouteInstance(inst: LiveQueryInstance): void {
     const eqBindings = this.instanceTableEqBinding.get(inst.handle);
     this.instanceTableEqBinding.delete(inst.handle);
 
@@ -5112,9 +5139,6 @@ export class LiveQueryManager {
       if (router.all.size === 0) {
         this.tableRouters.delete(tKey);
       }
-    }
-    if (this.publicationManager && inst.baseTables.length > 0) {
-      void this.publicationManager.removeShape(inst.handle).catch(() => {});
     }
   }
 
@@ -5314,6 +5338,38 @@ export class LiveQueryManager {
     }
   }
 
+  private async restoreQueryAsleep(inst: LiveQueryInstance, isLiveSql: boolean): Promise<void> {
+    const relations: RelationInfo[] = [];
+    const provider = this.snapshotProvider;
+    for (const { schema, table } of inst.baseTables) {
+      const push = this.pushdownsByHandle.get(inst.handle)?.get(`${schema}.${table}`);
+      // A provider that cannot describe a table does so along with its rows.
+      const rel = provider.getRelationInfo
+        ? await provider.getRelationInfo(schema, table)
+        : (await provider.queryTableSnapshot({
+            schema, table, replica: "full",
+            ...(push?.whereSql ? { where: push.whereSql } : {}),
+            ...(push?.whereParams ? { params: push.whereParams } : {}),
+          })).relation;
+      if (!rel) throw new Error(`Table "${schema}.${table}" of a stored query is gone`);
+      this.recordKnownRelation(rel);
+      relations.push(rel);
+    }
+    // Nothing stored for it can be used, also not by a restart before it is loaded.
+    this.store.setShapeRebuilding?.(inst.handle, true);
+    this.ivmStore.deleteQueryAll(inst.handle);
+    if (!inst.restoreAsleep(relations)) throw new Error("Stored query has no metadata");
+    inst.awaitingReconnect = true;
+    this.registerInstance(inst);
+    this.asleepSinceRestart.push(inst.handle);
+    if (this.publicationManager) {
+      this.pendingPublicationRels.set(inst.handle, {
+        rels: this.publicationRelsFor(relations, isLiveSql),
+        fromPersistedIvm: false,
+      });
+    }
+  }
+
   private async rehydratePersistedQueries(): Promise<void> {
     await refreshDarwinPressure();
     recoverInterruptedSnapshotRewrites(this.store);
@@ -5337,6 +5393,16 @@ export class LiveQueryManager {
 
     await ensurePgParserLoaded();
 
+    const drop = (handle: string, err: unknown) => {
+      this.pendingPublicationRels.delete(handle);
+      this.pushdownsByHandle.delete(handle);
+      this.ivmStore.deleteQueryAll(handle);
+      this.store.deleteShape(handle);
+      this.onQueryError?.(handle, err instanceof Error ? err : new Error(String(err)));
+    };
+    // Queries to load again. That can replace the stored copy of a shared table, which
+    // the queries restored as they were still go by: take all of those up first.
+    const reloads: Array<{ handle: string; load: () => Promise<void> }> = [];
     let restoreCount = 0;
     for (const handle of liveHandles) {
       // Never advance the WAL cursor with only part of the store registered.
@@ -5511,71 +5577,84 @@ export class LiveQueryManager {
           }
         }
 
-        // A failed restore may have populated part of the circuit. Reconcile
-        // the fallback snapshot with a fresh instance and the same predicates.
-        const inst = createInstance();
-        const walBuf = this.createInFlightWalBuffer(
-          parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
-          pushdowns,
-          params
-        );
-        try {
-          let metas: Map<string, TableSnapshotMeta>;
+        reloads.push({ handle, load: async () => {
+          // A failed restore may have populated part of the circuit. Reconcile
+          // the fallback snapshot with a fresh instance and the same predicates.
+          const inst = createInstance();
+          // Replication starts after this, and shared tables only line up with the query's
+          // own once it has caught up: loaded then (`wakeRestoredQueries`).
+          if (this.replicationCatchUpWaitMs > 0 && parsed.baseTables.length > 1) {
+            await this.restoreQueryAsleep(inst, isLiveSql);
+            return;
+          }
+          const walBuf = this.createInFlightWalBuffer(
+            parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
+            pushdowns,
+            params
+          );
           try {
-            metas = await this.streamSnapshotsIntoInstance(
-              inst,
-              parsed,
-              pushdowns,
-              true,
-              walBuf,
-              async (streamedMetas) => {
-                if (
-                  !this.deferPublicationRestore &&
-                  this.publicationManager &&
-                  parsed.baseTables.length > 0
-                ) {
-                  const snapRels = this.publicationRelsFor(
-                    [...streamedMetas.values()].map((m) => m.relation), isLiveSql
-                  );
-                  await this.publicationManager.addShape(handle, snapRels);
+            let metas: Map<string, TableSnapshotMeta>;
+            try {
+              metas = await this.streamSnapshotsIntoInstance(
+                inst,
+                parsed,
+                pushdowns,
+                true,
+                walBuf,
+                () => {
+                  inst.awaitingReconnect = true;
+                  this.registerInstance(inst);
+                },
+                async (streamedMetas) => {
+                  if (
+                    !this.deferPublicationRestore &&
+                    this.publicationManager &&
+                    parsed.baseTables.length > 0
+                  ) {
+                    const snapRels = this.publicationRelsFor(
+                      [...streamedMetas.values()].map((m) => m.relation), isLiveSql
+                    );
+                    await this.publicationManager.addShape(handle, snapRels);
+                  }
                 }
-              }
-            );
+              );
+            } finally {
+              this.unregisterInFlightWalBuffer(walBuf);
+            }
+            const instLsn = inst.getGlobalLastSeenLsn();
+            if (instLsn > this.globalLastSeenLsn) {
+              this.globalLastSeenLsn = instLsn;
+            }
+            if (
+              this.deferPublicationRestore &&
+              this.publicationManager &&
+              parsed.baseTables.length > 0
+            ) {
+              const snapRels = this.publicationRelsFor([...metas.values()].map((m) => m.relation), !shapeConfig);
+              this.pendingPublicationRels.set(handle, {
+                rels: snapRels,
+                fromPersistedIvm: false,
+              });
+            }
           } finally {
-            this.unregisterInFlightWalBuffer(walBuf);
+            walBuf.dispose();
           }
-          this.replayBufferedWalOnInstance(inst, walBuf);
-          inst.awaitingReconnect = true;
-          this.registerInstance(inst);
-          const instLsn = inst.getGlobalLastSeenLsn();
-          if (instLsn > this.globalLastSeenLsn) {
-            this.globalLastSeenLsn = instLsn;
-          }
-          if (
-            this.deferPublicationRestore &&
-            this.publicationManager &&
-            parsed.baseTables.length > 0
-          ) {
-            const snapRels = this.publicationRelsFor([...metas.values()].map((m) => m.relation), !shapeConfig);
-            this.pendingPublicationRels.set(handle, {
-              rels: snapRels,
-              fromPersistedIvm: false,
-            });
-          }
-        } finally {
-          walBuf.dispose();
-        }
+        } });
       } catch (err) {
         // A failed upgrade probe is retryable. Never discard the stored shape.
         if (err instanceof RestoreHorizonError) throw err;
-        this.pendingPublicationRels.delete(handle);
-        this.pushdownsByHandle.delete(handle);
-        this.ivmStore.deleteQueryAll(handle);
-        this.store.deleteShape(handle);
-        this.onQueryError?.(
-          handle,
-          err instanceof Error ? err : new Error(String(err))
-        );
+        drop(handle, err);
+      }
+    }
+
+    for (const { handle, load } of reloads) {
+      if (restoreCount++ % 16 === 0 && memorySample().level === "critical") {
+        throw new Error("Insufficient memory to restore live queries safely");
+      }
+      try {
+        await load();
+      } catch (err) {
+        drop(handle, err);
       }
     }
 

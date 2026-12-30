@@ -1,0 +1,484 @@
+/** A query must never send a row that matched at no point in time, whatever its tables' snapshots saw. */
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { LiveQueryManager } from "../src/live/live-query-manager.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+import type { CommittedTransaction, RelationInfo, RowData, SnapshotProvider } from "../src/types.ts";
+
+const relation = (oid: number, table: string): RelationInfo => ({
+  oid, schema: "public", table, replicaIdentity: "f",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "v", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false, notNull: false },
+  ],
+});
+const relations = { a: relation(9001, "a"), b: relation(9002, "b"), c: relation(9003, "c") };
+type Table = keyof typeof relations;
+
+/** The database: `rows` as of `lsn`. */
+const provider = (db: { lsn: bigint; rows: Record<Table, RowData[]> }): SnapshotProvider => ({
+  getRelationInfo: async (_schema, table) => relations[table as Table],
+  queryTableSnapshot: async ({ table }) => ({ relation: relations[table as Table], lsn: db.lsn, rows: db.rows[table as Table] }),
+});
+
+/** One transaction that deletes b's row and adds a's: `a JOIN b` is empty before and after it. */
+const swap: CommittedTransaction = {
+  xid: 20, lsn: 20n, commitTimestampUs: 0n,
+  changes: [
+    { kind: "delete", relation: relations.b, keyRow: null, oldRow: { id: 1, v: 10 } },
+    { kind: "insert", relation: relations.a, newRow: { id: 1, v: 0 } },
+  ],
+};
+const before = () => ({ lsn: 10n, rows: { a: [], b: [{ id: 1, v: 10 }], c: [{ id: 1, v: 0 }] } as Record<Table, RowData[]> });
+const after = { lsn: 20n, rows: { a: [{ id: 1, v: 0 }], b: [], c: [{ id: 1, v: 0 }] } as Record<Table, RowData[]> };
+const ofA = "SELECT a.id, b.v FROM a JOIN b ON b.id = a.id";
+const ofC = "SELECT c.id, b.v FROM c JOIN b ON b.id = c.id";
+
+/** Every operation a client that reads from the start is sent. */
+function sent(store: SqliteShapeLogStore, handle: string): string[] {
+  const out: string[] = [];
+  let offset = "-1";
+  for (let i = 0; i < 20; i++) {
+    const chunk = store.readChunkRaw(handle, offset, 100);
+    for (const raw of chunk.rawJsonItems) {
+      const op = JSON.parse(raw).headers.operation;
+      if (op) out.push(op);
+    }
+    if (chunk.nextOffset === offset) break;
+    offset = chunk.nextOffset;
+  }
+  return out;
+}
+
+const waits = { replicationCatchUpWaitMs: 5_000 };
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+/** Asks for `sql`, and applies `txs` once the query has taken its snapshots. */
+async function askWhile(manager: LiveQueryManager, sql: string, act: () => void, handle?: string) {
+  let answered = false;
+  const asked = manager.getOrCreateQuery({ sql, ...(handle ? { handle } : {}) }).finally(() => { answered = true; });
+  await settle();
+  assert.equal(answered, false, "answered before its tables were at one point in time");
+  act();
+  return (await asked).instance;
+}
+
+describe("a query whose tables were read at different points in time", () => {
+  for (const order of [[ofA, ofC], [ofC, ofA]]) {
+    const which = order[0] === ofA ? "older" : "newer";
+    /** `ofC` can be restored as it was; `ofA` was still loading when the server stopped. */
+    const restart = async (options: object) => {
+      const store = new SqliteShapeLogStore(":memory:");
+      const first = new LiveQueryManager({ store, snapshotProvider: provider(before()) });
+      const handles = new Map<string, string>();
+      for (const sql of order) handles.set(sql, (await first.getOrCreateQuery({ sql })).instance.handle);
+      store.setShapeRebuilding!(handles.get(ofA)!, true);
+      const manager = new LiveQueryManager({ store, rehydrateMode: "persisted", snapshotProvider: provider(after), ...options });
+      await manager.ensureRehydrated();
+      return { store, manager, handles };
+    };
+
+    it(`loaded again after a restart (${which} of two)`, async () => {
+      const { store, manager, handles } = await restart(waits);
+      const again = await askWhile(manager, ofA, () => manager.applyTransaction(swap), handles.get(ofA));
+      assert.equal(again.handle, handles.get(ofA));
+      for (const sql of order) {
+        assert.deepEqual(manager.getByHandle(handles.get(sql)!)?.getCurrentOrderedRows(), [], sql);
+      }
+      assert.deepEqual(sent(store, again.handle), []);
+      assert.equal(store.isShapeRebuilding!(again.handle), false);
+      manager.close();
+    });
+
+    it(`does not replace the copy a restored query uses (${which} of two, no stream)`, async () => {
+      const { manager, handles } = await restart({});
+      manager.applyTransaction(swap);
+      for (const sql of order) {
+        assert.deepEqual(manager.getByHandle(handles.get(sql)!)?.getCurrentOrderedRows(), [], sql);
+      }
+      manager.close();
+    });
+  }
+
+  for (const how of ["new", "waking"] as const) {
+    it(`${how}, shared copy behind`, async () => {
+      const store = new SqliteShapeLogStore(":memory:");
+      const db = before();
+      const manager = new LiveQueryManager({ store, snapshotProvider: provider(db), ...waits });
+      manager.noteReplicatedPosition(10n);
+      await manager.getOrCreateQuery({ sql: ofC });
+      if (how === "waking") manager.hibernateQuery((await manager.getOrCreateQuery({ sql: ofA })).instance.handle);
+      Object.assign(db, after); // Committed in Postgres, not replicated yet.
+      const instance = await askWhile(manager, ofA, () => manager.applyTransaction(swap));
+      assert.deepEqual(instance.getCurrentOrderedRows(), []);
+      assert.deepEqual(sent(store, instance.handle), []);
+      // And it goes on from there.
+      manager.applyTransaction({
+        xid: 21, lsn: 21n, commitTimestampUs: 0n,
+        changes: [{ kind: "insert", relation: relations.b, newRow: { id: 1, v: 11 } }],
+      });
+      assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 11 }]);
+      assert.deepEqual(sent(store, instance.handle), ["insert"]);
+      manager.close();
+    });
+  }
+
+  // The other way round: a is read before the commit, and b's copy takes it while a loads.
+  it("shared copy ahead", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    let manager!: LiveQueryManager;
+    const base = provider({ lsn: 10n, rows: { a: [{ id: 1, v: 0 }], b: [], c: [] } });
+    let done = false;
+    manager = new LiveQueryManager({ store, ...waits, snapshotProvider: {
+      ...base,
+      queryTableSnapshot: async (def) => {
+        const snap = await base.queryTableSnapshot(def);
+        if (def.table === "a" && !done) {
+          done = true;
+          manager.applyTransaction({
+            xid: 20, lsn: 20n, commitTimestampUs: 0n,
+            changes: [
+              { kind: "delete", relation: relations.a, keyRow: null, oldRow: { id: 1, v: 0 } },
+              { kind: "insert", relation: relations.b, newRow: { id: 1, v: 10 } },
+            ],
+          });
+        }
+        return snap;
+      },
+    } });
+    manager.noteReplicatedPosition(10n);
+    const { instance } = await manager.getOrCreateQuery({ sql: ofA });
+    assert.deepEqual(instance.getCurrentOrderedRows(), []);
+    assert.deepEqual(sent(store, instance.handle), []);
+    manager.close();
+  });
+
+  it("reads tables that are not shared in one snapshot, and does not wait for replication", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const db = before();
+    db.lsn = 20n;
+    const asked: string[][] = [];
+    const manager = new LiveQueryManager({ store, ...waits, snapshotProvider: {
+      ...provider(db),
+      queryTableSnapshot: async () => assert.fail("read on its own"),
+      queryTablesSnapshotStream: async (tables, onRows) => {
+        asked.push(tables.map(({ def }) => def.table));
+        const metas = tables.map(({ def }) => ({ relation: relations[def.table as Table], lsn: 20n }));
+        for (const [i, { def }] of tables.entries()) await onRows(i, db.rows[def.table as Table], metas[i]!);
+        return metas;
+      },
+    } });
+    const { instance } = await manager.getOrCreateQuery({ sql: "SELECT c.id, b.v FROM c JOIN b ON b.v > c.v" });
+    assert.deepEqual(asked, [["c", "b"]]);
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 10 }]);
+    manager.close();
+  });
+
+  it("is answered on an idle database, once a keepalive reaches its snapshots", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({ store, snapshotProvider: provider(before()), ...waits });
+    const instance = await askWhile(manager, ofC, () => manager.noteReplicatedPosition(10n));
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 10 }]);
+    manager.close();
+  });
+
+  it("fails with a retryable error when replication does not catch up, and leaves nothing", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({ store, snapshotProvider: provider(before()), replicationCatchUpWaitMs: 30 });
+    await assert.rejects(manager.getOrCreateQuery({ sql: ofC }), (err: { statusCode?: number }) => err.statusCode === 503);
+    assert.deepEqual(store.listHandles(), []);
+    assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 0);
+    manager.noteReplicatedPosition(10n);
+    assert.equal((await manager.getOrCreateQuery({ sql: ofC })).instance.getCurrentOrderedRows().length, 1);
+    manager.close();
+  });
+
+  it("a query on one table does not wait", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({ store, snapshotProvider: provider(before()), replicationCatchUpWaitMs: 30 });
+    assert.equal((await manager.getOrCreateQuery({ sql: "SELECT id, v FROM b" })).instance.getCurrentOrderedRows().length, 1);
+    manager.close();
+  });
+
+  it("survives a stop while it waits", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const db = before();
+    const first = new LiveQueryManager({ store, snapshotProvider: provider(db), ...waits });
+    first.noteReplicatedPosition(10n);
+    const { handle } = (await first.getOrCreateQuery({ sql: ofA })).instance;
+    first.hibernateQuery(handle);
+    Object.assign(db, after);
+    const cut = assert.rejects(first.getOrCreateQuery({ sql: ofA }));
+    await settle();
+    assert.equal(store.isShapeRebuilding!(handle), true);
+    first.close();
+    await cut;
+    const second = new LiveQueryManager({ store, rehydrateMode: "persisted", snapshotProvider: provider(after), ...waits });
+    await second.ensureRehydrated();
+    const instance = await askWhile(second, ofA, () => second.applyTransaction(swap), handle);
+    assert.equal(instance.handle, handle);
+    assert.deepEqual(sent(store, handle), []);
+    second.close();
+  });
+
+  /** What clients read of the log, control messages included. */
+  const headers = (store: SqliteShapeLogStore, handle: string) => {
+    const out: Array<Record<string, unknown>> = [];
+    for (let offset = "-1", i = 0; i < 200; i++) {
+      const chunk = store.readChunkRaw(handle, offset, 100);
+      out.push(...chunk.rawJsonItems.map((raw) => JSON.parse(raw).headers));
+      if (chunk.nextOffset === offset) break;
+      offset = chunk.nextOffset;
+    }
+    return out;
+  };
+  const insert = (table: Table, id: number, lsn: bigint): CommittedTransaction => ({
+    xid: Number(lsn), lsn, commitTimestampUs: 0n,
+    changes: [{ kind: "insert", relation: relations[table], newRow: { id, v: 5 } }],
+  });
+
+  for (const how of ["new", "waking"] as const) {
+    it(`gives a commit from after the snapshot an entry of its own (${how} query)`, async () => {
+      const store = new SqliteShapeLogStore(":memory:");
+      const db = before();
+      db.rows.b = [];
+      const manager = new LiveQueryManager({ store, snapshotProvider: provider(db), ...waits });
+      manager.noteReplicatedPosition(10n);
+      const wake = how === "waking" ? (await manager.getOrCreateQuery({ sql: ofC })).instance.handle : undefined;
+      if (wake) manager.hibernateQuery(wake);
+      db.lsn = 30n; // c is read here; the insert into b arrives after b was read.
+      const instance = await askWhile(manager, ofC, () => {
+        manager.applyTransaction({ ...insert("b", 1, 31n) });
+      }, wake);
+      assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 5 }]);
+      const named = headers(store, instance.handle).filter((h) => h.txids);
+      assert.deepEqual(named.map((h) => [h.operation, h.lsn, h.txids]), [["insert", "31", [31]]]);
+      manager.close();
+    });
+  }
+
+  /** A server that stops with `sql` asleep, and the one that follows it. */
+  const restartAsleep = async (sql: string, snapshotProvider: SnapshotProvider, shape = false) => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const first = new LiveQueryManager({ store, snapshotProvider });
+    const { instance } = shape
+      ? { instance: await first.getOrCreateShape({ schema: "public", table: "c", where: sql, replica: "default" }).then((r) => ("instance" in r ? r.instance : r)) }
+      : await first.getOrCreateQuery({ sql });
+    const { handle } = instance;
+    assert.equal(first.hibernateQuery(handle), true);
+    first.close();
+    store.setLastAppliedLsn(10n);
+    const manager = new LiveQueryManager({ store, rehydrateMode: "persisted", snapshotProvider, replicationCatchUpWaitMs: 200 });
+    await manager.ensureRehydrated();
+    return { store, manager, handle };
+  };
+
+  it("keeps a stored query when the provider cannot describe tables, and waits for it all the same", async () => {
+    const db = before();
+    const { getRelationInfo: _, ...bare } = provider(db);
+    const { manager, handle } = await restartAsleep(ofC, bare);
+    db.lsn = 50n;
+    await assert.rejects(manager.getOrCreateQuery({ sql: ofC, handle }), (err: { statusCode?: number }) => err.statusCode === 503);
+    manager.noteReplicatedPosition(50n);
+    const { instance } = await manager.getOrCreateQuery({ sql: ofC, handle });
+    assert.equal(instance.handle, handle);
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 10 }]);
+    manager.close();
+  });
+
+  it("gives such a commit to clients that skip the snapshot, and to shapes without snapshot details", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const db = before();
+    db.rows.b = [];
+    const manager = new LiveQueryManager({ store, snapshotProvider: provider(db), ...waits });
+    const asked = manager.getOrCreateShape({ schema: "public", table: "c", where: "id IN (SELECT id FROM b)", replica: "default" });
+    await settle();
+    manager.applyTransaction(insert("b", 1, 31n));
+    const got = await asked;
+    const instance = "instance" in got ? got.instance : got;
+    assert.equal(instance.getCurrentOrderedRows().length, 1);
+    const rest = store.readChunkRaw(instance.handle, instance.getInitialSnapshotEndOffset(), 100);
+    assert.deepEqual(rest.rawJsonItems.map((raw) => JSON.parse(raw).headers.txids), [[31]]);
+    manager.close();
+  });
+
+  it("does not bring back a query that is deleted while it wakes", async () => {
+    const db = before();
+    const { store, manager, handle } = await restartAsleep(ofC, provider(db));
+    db.lsn = 50n;
+    const asked = manager.getOrCreateQuery({ sql: ofC, handle }).catch((err) => err);
+    await settle();
+    manager.deleteQuery(handle);
+    manager.noteReplicatedPosition(50n);
+    await asked;
+    assert.equal(manager.getByHandle(handle), undefined);
+    assert.equal(store.getShapeMeta(handle), null);
+    manager.close();
+  });
+
+  it("does not hand writes to queries restored asleep", async () => {
+    const { manager, handle } = await restartAsleep(ofC, provider(before()));
+    const instance = manager.getByHandle(handle)!;
+    let calls = 0;
+    instance.applyTransaction = () => { calls++; };
+    manager.applyTransaction(insert("b", 99, 20n));
+    manager.applyTransaction(insert("c", 99, 21n));
+    assert.equal(calls, 0);
+    manager.close();
+  });
+
+  it("gives up on a load whose writes outgrow the buffer, and answers 503", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const db = before();
+    const manager = new LiveQueryManager({ store, snapshotProvider: provider(db), ...waits, maxSnapshotWalBufferBytes: 1024 });
+    manager.noteReplicatedPosition(10n);
+    await manager.getOrCreateQuery({ sql: ofC });
+    db.lsn = 900n;
+    const asked = assert.rejects(manager.getOrCreateQuery({ sql: ofA }), (err: { statusCode?: number }) => err.statusCode === 503);
+    await settle();
+    for (let i = 0; i < 100; i++) manager.applyTransaction(insert("b", 100 + i, BigInt(100 + i)));
+    await asked;
+    assert.equal(manager.getInFlightWalBufferStats().totalBufferedBytes, 0);
+    manager.close();
+  });
+
+  it("keeps a stored query on one shared table, which is loaded before replication starts", async () => {
+    const db = before();
+    const sql = "SELECT b.id FROM (SELECT 1 AS i) x JOIN b ON b.id = x.i";
+    const base = provider(db);
+    const { manager, handle } = await restartAsleep(sql, {
+      ...base,
+      queryTableSnapshot: async (def) => ({ ...(await base.queryTableSnapshot(def)), lsn: 20n }),
+    });
+    assert.ok(manager.getByHandle(handle));
+    manager.close();
+  });
+
+  it("does not hand a query that was restored asleep every write to its shared table", async () => {
+    const { manager, handle } = await restartAsleep(ofC, provider(before()));
+    const { instance } = await manager.getOrCreateQuery({ sql: ofC, handle });
+    assert.equal(instance.handle, handle);
+    let calls = 0;
+    const apply = instance.applyTransaction.bind(instance);
+    instance.applyTransaction = (...args) => { calls++; apply(...args); };
+    manager.applyTransaction(insert("b", 99, 20n));
+    assert.equal(calls, 0);
+    manager.applyTransaction(insert("c", 99, 21n));
+    assert.equal(calls, 1);
+    assert.equal(instance.getCurrentOrderedRows().length, 2);
+    manager.close();
+  });
+
+  it("keeps a shape restored asleep when an old truncate is sent again", async () => {
+    const { manager, handle } = await restartAsleep("id IN (SELECT id FROM b)", provider(before()), true);
+    manager.applyTransaction({
+      xid: 11, lsn: 11n, commitTimestampUs: 0n, changes: [{ kind: "truncate", relations: [relations.b], cascade: false, restartIdentity: false }],
+    });
+    assert.ok(manager.getByHandle(handle));
+    manager.close();
+  });
+
+  it("holds nothing after a wake that failed", async () => {
+    const db = before();
+    const { manager, handle } = await restartAsleep(ofC, provider(db));
+    db.lsn = 50n;
+    await assert.rejects(manager.getOrCreateQuery({ sql: ofC, handle }), (err: { statusCode?: number }) => err.statusCode === 503);
+    const inst = manager.getByHandle(handle)!;
+    assert.equal(inst.isHibernated(), true);
+    assert.equal(inst.getSharedRightTables().size, 0);
+    manager.noteReplicatedPosition(50n);
+    assert.equal((await manager.getOrCreateQuery({ sql: ofC, handle })).instance.getCurrentOrderedRows().length, 1);
+    manager.close();
+  });
+
+  /** Opens `sql`, with `act` run after its own table was read and before its rows are taken in. */
+  const loadWhile = async (sql: string, options: object, act: (manager: LiveQueryManager) => void) => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const db = before();
+    let manager!: LiveQueryManager;
+    let armed = false;
+    const base = provider(db);
+    manager = new LiveQueryManager({ store, ...waits, ...options, snapshotProvider: {
+      ...base,
+      queryTableSnapshot: async (def) => {
+        const snap = await base.queryTableSnapshot(def);
+        if (armed && def.table === "c") act(manager);
+        return snap;
+      },
+    } });
+    manager.noteReplicatedPosition(10n);
+    await manager.getOrCreateQuery({ sql: "SELECT a.id, b.v FROM a JOIN b ON b.id = a.id" });
+    armed = true;
+    return { store, manager, asked: manager.getOrCreateQuery({ sql }) };
+  };
+  const update = (v: number, lsn: bigint, old: number): CommittedTransaction => ({
+    xid: Number(lsn), lsn, commitTimestampUs: 0n,
+    changes: [{
+      kind: "update", relation: relations.b, keyRow: null, oldRow: { id: 1, v: old }, newRow: { id: 1, v },
+      unchangedToastColumns: new Set(),
+    }],
+  });
+
+  it("never runs an operator on a value from after the snapshot", async () => {
+    // Added and taken off again, 1e16 takes the 0.5 along.
+    const { store, manager, asked } = await loadWhile(
+      "SELECT c.id, SUM(b.v::float8 / 20) AS s, SUM(100 / b.v) AS q FROM c JOIN b ON b.id = c.id GROUP BY c.id", {},
+      (m) => { m.applyTransaction(update(0, 20n, 10)); m.applyTransaction(update(5, 21n, 0)); }
+    );
+    // The commit in between divides by zero: the query fails for that, not its load for a mix.
+    await asked.then(() => assert.fail("divided by zero"), (err) => assert.match(String(err), /division by zero/));
+    assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 0);
+    // The shared copy is not affected.
+    const { instance } = await manager.getOrCreateQuery({ sql: "SELECT a.id, b.v FROM a JOIN b ON b.id = a.id" });
+    manager.applyTransaction({ xid: 22, lsn: 22n, commitTimestampUs: 0n, changes: [{ kind: "insert", relation: relations.a, newRow: { id: 1, v: 0 } }] });
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 5 }]);
+    assert.ok(store.listHandles().length === 1);
+    manager.close();
+  });
+
+  it("keeps a sum exact when a large value comes in while it loads", async () => {
+    const { store, manager, asked } = await loadWhile(
+      "SELECT c.id, SUM(CASE WHEN b.v = 11 THEN 1e16::float8 ELSE 0.5::float8 END) AS s FROM c JOIN b ON b.id = c.id GROUP BY c.id", {},
+      (m) => m.applyTransaction(update(11, 20n, 10))
+    );
+    const { handle } = (await asked).instance;
+    const values = store.readChunkRaw(handle, "-1", 100).rawJsonItems.map((raw) => JSON.parse(raw).value).filter(Boolean);
+    assert.equal(Number(values[0].s), 0.5);
+    manager.close();
+  });
+
+  for (const spill of [false, true]) {
+    it(`gives each of 2,000 commits its entry, more than the log keeps otherwise (${spill ? "on disk" : "in memory"})`, async () => {
+      const { store, manager, asked } = await loadWhile(
+        ofC, { autoCompactThreshold: 100, ...(spill ? { snapshotWalSpillThresholdBytes: 1 } : {}) },
+        (m) => { for (let i = 0; i < 2000; i++) m.applyTransaction(update(11 + i, BigInt(20 + i), 10 + i)); }
+      );
+      const { instance } = await asked;
+      const ids = headers(store, instance.handle).flatMap((h) => (h.txids as number[] | undefined) ?? []);
+      assert.deepEqual([...new Set(ids)], Array.from({ length: 2000 }, (_, i) => 20 + i));
+      assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 2010 }]);
+      manager.close();
+    });
+  }
+
+  it("takes a truncate of the shared table while it loads", async () => {
+    const { manager, asked } = await loadWhile(ofC, {}, (m) => m.applyTransaction({
+      xid: 20, lsn: 20n, commitTimestampUs: 0n,
+      changes: [
+        { kind: "truncate", relations: [relations.b], cascade: false, restartIdentity: false },
+        { kind: "insert", relation: relations.b, newRow: { id: 1, v: 77 } },
+      ],
+    }));
+    assert.deepEqual((await asked).instance.getCurrentOrderedRows(), [{ id: 1, v: 77 }]);
+    manager.close();
+  });
+
+  it("leaves nothing in the private index once it has caught up", async () => {
+    const { store, manager, asked } = await loadWhile(ofC, {}, (m) => m.applyTransaction(update(11, 20n, 10)));
+    const { handle } = (await asked).instance;
+    const db = (store as unknown as { db: { prepare(sql: string): { get(...a: unknown[]): { n: number } } } }).db;
+    assert.equal(db.prepare("SELECT count(*) AS n FROM ivm_index_entries WHERE handle = ? AND index_id < 0").get(handle).n, 0);
+    manager.close();
+  });
+});

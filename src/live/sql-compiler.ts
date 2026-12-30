@@ -143,6 +143,8 @@ export interface SqliteCircuitStateBinding {
    * across all tenant queries!
    */
   readonly enableSharedRightJoin?: boolean;
+  /** Set while the query loads, see `LiveQueryInstance.rewindSharedTables`. */
+  readonly rewindIndexId?: (sharedHandle: string) => number | undefined;
   /** Optional pushed-down base-table predicates so shared join handles incorporate static `WHERE` gates. */
   readonly pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
 }
@@ -572,6 +574,7 @@ function createSqliteOperatorBackend(
         other,
         mode,
         () => getActiveExternalSharedDeltas()?.get(sharedRightHandle) ?? null,
+        () => binding.rewindIndexId?.(sharedRightHandle),
         chargeWork
       );
     },
