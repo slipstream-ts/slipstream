@@ -245,9 +245,3 @@ export function buildShapeResponseHeadersRecord(
 
   return headers;
 }
-
-export function buildShapeResponseHeaders(
-  options: ShapeResponseHeaderOptions
-): Headers {
-  return new Headers(buildShapeResponseHeadersRecord(options));
-}

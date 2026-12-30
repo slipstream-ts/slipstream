@@ -2367,20 +2367,6 @@ export const AGGREGATE_FUNCTION_NAMES = new Set([
   "bit_xor",
 ]);
 
-export const WINDOW_ONLY_FUNCTION_NAMES = new Set([
-  "row_number",
-  "rank",
-  "dense_rank",
-  "percent_rank",
-  "cume_dist",
-  "ntile",
-  "lag",
-  "lead",
-  "first_value",
-  "last_value",
-  "nth_value",
-]);
-
 export function isAggregateFuncCall(fc: FuncCall): boolean {
   if (fc.over) return false;
   const name = extractQualifiedNameLast(fc.funcname).toLowerCase();

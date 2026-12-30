@@ -53,14 +53,6 @@ export function serializeStoredEntryJson(entry: StoredLogEntry): string {
   return json;
 }
 
-export function estimateEntryByteSize(entry: StoredLogEntry): number {
-  if (entry.byteSize !== undefined) return entry.byteSize;
-  const raw = serializeStoredEntryJson(entry);
-  const bytes = Buffer.byteLength(raw, "utf8") + 1;
-  entry.byteSize = bytes;
-  return bytes;
-}
-
 export function pushUniqueCheckpoint(
   checkpoints: ShapeLogOffset[],
   offset: ShapeLogOffset
