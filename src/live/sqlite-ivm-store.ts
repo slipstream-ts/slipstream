@@ -52,8 +52,6 @@ import {
   EMPTY_EXISTS_SUBLINK,
   evalSqlExpr,
   evalSqlPredicate,
-  looksLikeTimestamp,
-  normalizePgTimestamp,
   parsePgTimestampMicros,
   RowLayout,
   SqlRowTuple,

@@ -123,16 +123,6 @@ export function resolvePgTypeOid(
   return { typeName: "text", dimensions: 0, isBuiltin: true };
 }
 
-export function getOidForTypeName(typeName: string, isArray = false): number {
-  const normalized = typeName.toLowerCase();
-  for (const entry of SCALAR_TYPES) {
-    if (entry.name === normalized) {
-      return isArray ? entry.arrayOid : entry.oid;
-    }
-  }
-  return isArray ? 1009 : 25;
-}
-
 const INTERVAL_FIELD_MASKS: Array<{ unit: string; mask: number }> = [
   { unit: "YEAR", mask: 1 << 2 },
   { unit: "MONTH", mask: 1 << 1 },

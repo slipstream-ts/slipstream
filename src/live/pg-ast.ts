@@ -80,10 +80,6 @@ export async function ensurePgParserLoaded(): Promise<void> {
   await wasmLoadPromise;
 }
 
-export function isPgParserLoaded(): boolean {
-  return wasmLoaded;
-}
-
 /**
  * Normalizes a SQL string into a comment- & whitespace-invariant canonical token representation
  * using PostgreSQL's C lexer (`scanSync`) when loaded, so inert comment/whitespace variants
