@@ -4,89 +4,108 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
+env:
+  # The test runner starts one throwaway server from this image for each worker.
+  SLIPSTREAM_TEST_PG_IMAGE: postgres:17
+
 jobs:
-  test:
-    name: Typecheck & Test (Node 24 + Bun + Postgres 17)
+  changes:
+    name: Find what changed
     runs-on: ubuntu-24.04
-    env:
-      SLIPSTREAM_TEST_REQUIRE_PG: "1"
-      # `npm test` and `npm run test:bun` start their own servers from this image.
-      SLIPSTREAM_TEST_PG_IMAGE: postgres:17
-
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # A pull request is checked out merged into its base, so the first parent is the base.
+      # Anything not listed here counts as code. Pushes and merge groups always run it all.
+      - id: diff
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only HEAD^1 HEAD)
+            if [ -n "$files" ] && ! grep -qvE '^(website|docs|examples)/|^[^/]+\.md$|^\.github/[^/]+\.(svg|png)$' <<< "$files"; then
+              code=false
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+  static:
+    name: Types, package and smoke test
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: "24"
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install devDependencies
-        run: npm install
-
-      - name: Start PostgreSQL 17 (wal_level=logical)
-        run: |
-          docker run -d --name electric-pg \
-            -e POSTGRES_USER=postgres \
-            -e POSTGRES_PASSWORD=password \
-            -e POSTGRES_DB=electric \
-            -p 127.0.0.1:5432:5432 \
-            postgres:17 \
-            -c wal_level=logical \
-            -c max_replication_slots=20 \
-            -c max_wal_senders=20
-
-          for i in $(seq 1 30); do
-            if docker exec electric-pg pg_isready -U postgres -d electric >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          docker exec electric-pg pg_isready -U postgres -d electric
-
-          docker exec electric-pg psql -U postgres -d electric -c \
-            "CREATE ROLE unprivileged WITH LOGIN PASSWORD 'password'; GRANT CONNECT ON DATABASE electric TO unprivileged;"
-
+      - run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
       - name: Verify dashboard bundle is up to date
-        run: |
-          npm run build:dashboard
-          git diff --exit-code src/http/dashboard-assets.generated.ts
-
+        run: node scripts/build-dashboard.ts --check
       - name: Verify Slipstream package entry points
         run: |
           npm run build:package
           node scripts/check-package.mjs
+      - name: Real server, end to end
+        run: npm run smoke
 
-      - name: Typecheck
-        run: npm run typecheck
+  node:
+    name: Node 24 tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci
+      - run: npm test -- --no-skips
 
-      - name: Run Node 24 test suite (with live Postgres 17)
-        env:
-          DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
-        run: npm test
+  bun:
+    name: Bun tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+      - run: npm ci
+      - run: npm run test:bun
 
-      - name: Run Bun test suite (with live Postgres 17)
-        env:
-          DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
-        run: npm run test:bun
-
-      # This test changes a cluster-wide setting. Run alone after the regular
-      # suites have finished on this job's disposable Postgres container.
-      - name: Verify recovery after WAL retention invalidates a slot
-        env:
-          DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
-          SLIPSTREAM_TEST_ALTER_SYSTEM: "1"
-        run: node --test --test-name-pattern='max_slot_wal_keep_size' test/replication-slot-loss.test.ts
-
-      - name: Stop PostgreSQL 17
-        if: always()
-        run: docker rm -f electric-pg || true
+  # The check that `main` requires, under the name its branch protection knows. It fails
+  # unless every job above passed, or was skipped because no code changed.
+  test:
+    name: Typecheck & Test (Node 24 + Bun + Postgres 17)
+    needs: [changes, static, node, bun]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          CODE: ${{ needs.changes.outputs.code }}
+          CHANGES: ${{ needs.changes.result }}
+          RESULTS: ${{ needs.static.result }} ${{ needs.node.result }} ${{ needs.bun.result }}
+        run: |
+          echo "changes: $CHANGES, code: $CODE, jobs: $RESULTS"
+          [ "$CHANGES" = success ] || exit 1
+          if [ "$CODE" = false ]; then [ "$RESULTS" = "skipped skipped skipped" ]
+          else [ "$RESULTS" = "success success success" ]; fi
