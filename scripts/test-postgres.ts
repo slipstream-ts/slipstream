@@ -115,6 +115,30 @@ function dataRoot(): string {
   return os.tmpdir();
 }
 
+/** Offers TLS like a hosted Postgres does, so that tests of TLS outages run too. */
+function tlsArgs(cert: string, key: string): string[] {
+  return ["-c", "ssl=on", "-c", `ssl_cert_file=${cert}`, "-c", `ssl_key_file=${key}`];
+}
+
+/** Makes a self-signed certificate, or returns no arguments when openssl is missing. */
+function localTls(root: string, account: { uid?: number; gid?: number }): string[] {
+  const [cert, key] = [path.join(root, "server.crt"), path.join(root, "server.key")];
+  try {
+    execFileSync(
+      "openssl",
+      ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=localhost", "-keyout", key, "-out", cert],
+      { ...account, cwd: root, stdio: "ignore" }
+    );
+    fs.chmodSync(key, 0o600);
+  } catch {
+    return [];
+  }
+  return tlsArgs(cert, key);
+}
+
+/** The self-signed certificate that the Debian-based official images ship with. */
+const DOCKER_TLS = tlsArgs("/etc/ssl/certs/ssl-cert-snakeoil.pem", "/etc/ssl/private/ssl-cert-snakeoil.key");
+
 async function startLocal(bin: string, count: number): Promise<TestPostgres> {
   const account = serverAccount();
   const root = fs.mkdtempSync(path.join(dataRoot(), "slipstream-test-pg-"));
@@ -137,6 +161,7 @@ async function startLocal(bin: string, count: number): Promise<TestPostgres> {
       ["-D", template, "-U", "postgres", `--pwfile=${password}`, "-A", "scram-sha-256", "-E", "UTF8", "--locale=C", "--no-sync"],
       { ...account, cwd: root, stdio: ["ignore", "ignore", "pipe"] }
     );
+    const tls = localTls(root, account);
     const urls = await Promise.all(
       Array.from({ length: count }, async (_, index) => {
         const data = path.join(root, String(index + 1));
@@ -145,7 +170,7 @@ async function startLocal(bin: string, count: number): Promise<TestPostgres> {
         let output = "";
         const server = spawn(
           path.join(bin, "postgres"),
-          ["-D", data, "-p", String(port), "-c", "listen_addresses=127.0.0.1", "-c", "unix_socket_directories=", ...SETTING_ARGS],
+          ["-D", data, "-p", String(port), "-c", "listen_addresses=127.0.0.1", "-c", "unix_socket_directories=", ...SETTING_ARGS, ...tls],
           { ...account, cwd: root, stdio: ["ignore", "ignore", "pipe"] }
         );
         servers.push(server);
@@ -177,7 +202,7 @@ async function startDocker(image: string, count: number): Promise<TestPostgres> 
           "docker",
           [
             "run", "-d", "--name", name, "-e", "POSTGRES_PASSWORD=password",
-            "--tmpfs", "/var/lib/postgresql/data", "-p", `127.0.0.1:${port}:5432`, image, ...SETTING_ARGS,
+            "--tmpfs", "/var/lib/postgresql/data", "-p", `127.0.0.1:${port}:5432`, image, ...SETTING_ARGS, ...DOCKER_TLS,
           ],
           { stdio: ["ignore", "ignore", "inherit"] }
         );

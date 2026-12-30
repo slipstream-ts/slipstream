@@ -48,6 +48,7 @@
     "deploy:vps": "node scripts/deploy.ts vps",
     "test:setup": "node scripts/setup-test-env.ts",
     "check": "node scripts/check.ts",
+    "mutate": "node scripts/mutate.ts",
     "smoke": "node scripts/smoke.ts",
     "test": "node scripts/test.ts",
     "test:fast": "node scripts/test.ts --fast",

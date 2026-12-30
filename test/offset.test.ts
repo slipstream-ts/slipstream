@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  compareNumericOffsets,
   compareOffsets,
   formatLsn,
   formatOffset,
+  incrementOffset,
   isValidShapeOffset,
   parseConcreteOffset,
   parseLsn,
@@ -52,6 +54,30 @@ describe("Offsets and LSN utilities", () => {
     assert.equal(parseLsn(formatted), lsn);
     assert.equal(parseLsn(lsn.toString(10)), lsn);
     assert.equal(formatLsn(0n), "0/0");
+  });
+
+  it("rejects offsets and LSNs with a missing or oversized part", () => {
+    for (const offset of ["_1", "1_", "_", "1__2", "1_9007199254740992"]) {
+      assert.equal(parseConcreteOffset(offset), null, offset);
+    }
+    assert.equal(parseLsn("FFFFFFFF/FFFFFFFF"), 0xffffffff_ffffffffn);
+    for (const lsn of ["", "/1", "1/", "1/2/3", "100000000/0", "0/100000000"]) {
+      assert.throws(() => parseLsn(lsn), Error, lsn);
+    }
+  });
+
+  it("moves an offset to the next position in log order", () => {
+    assert.equal(incrementOffset("5_3"), "5_4");
+    assert.equal(incrementOffset("5_3", 4), "5_7");
+    assert.equal(incrementOffset("0_inf"), "1_0");
+    assert.equal(incrementOffset("41_inf"), "42_0");
+    assert.equal(incrementOffset("41_inf", 3), "42_2");
+    assert.equal(incrementOffset("-1"), "0_0");
+    assert.equal(compareOffsets("5_inf", "5_9"), 1);
+    assert.equal(compareOffsets("5_1", "5_1"), 0);
+    assert.equal(compareNumericOffsets(5n, 2, 5n, 1), 1);
+    assert.equal(compareNumericOffsets(5n, 1, 5n, 2), -1);
+    assert.equal(compareNumericOffsets(5n, 1, 5n, 1), 0);
   });
 
   it("converts between Unix ms and PostgreSQL 2000-01-01 timestamps", () => {

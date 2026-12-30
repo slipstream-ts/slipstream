@@ -39,6 +39,7 @@ npm run typecheck      # Strict tsc --noEmit
 npm run test:fast      # The quick test files, in seconds: after every edit
 npm test -- where auth # Files whose name contains a word (add --repeat=20 to look for flakiness)
 npm run smoke          # Real server and client end to end, in about 2 s (--keep leaves it running)
+npm run mutate         # Plants small bugs in your changed src/ lines and lists those no quick test notices (about 1 min)
 npm run check          # Before pushing, the same checks as CI: types, dashboard bundle, smoke, Node and Bun suites (3-4 min)
 npm run test:upstream  # Upstream client suite. Requires local Postgres 17 + UPSTREAM_CLIENT_DIR
 ```

@@ -20,6 +20,7 @@ npm install
 npm run typecheck     # Strict tsc --noEmit
 npm run test:fast     # The quick test files, in seconds
 npm run smoke         # Real server and client end to end, in about 2 seconds
+npm run mutate        # Plants small bugs in your changed lines and lists those no quick test notices
 npm test              # Every test on Node 24
 npm run test:bun      # Every test on Bun
 npm run check         # All of the above except test:fast, as CI does
