@@ -46,7 +46,7 @@ import {
   evaluateSubsetInMemory,
   normalizeAndValidateSubset,
 } from "../where/subset.ts";
-import { isVisibleInSnapshot } from "../pg/xid.ts";
+import { isMissingFrom } from "../pg/xid.ts";
 import type {
   PgOutputTransactionAssembler,
   SchemaChangeEvent,
@@ -325,6 +325,11 @@ const DEFAULT_SNAPSHOT_BATCH_SIZE = 2000;
 const DEFAULT_LIVE_AUTO_COMPACT_THRESHOLD = 5000;
 const DEFAULT_LIVE_AUTO_COMPACT_KEEP_TAIL = 1000;
 const DEFAULT_SNAPSHOT_WAL_SPILL_BYTES = 64 * 1024;
+/**
+ * Log entries that the commits from while a query loaded may add in one go. A small write to
+ * a table that many rows join with adds many, and nothing else runs meanwhile.
+ */
+const MAX_REPLAYED_ENTRIES = 200_000;
 const GLOBAL_IN_MEMORY_WAL_SPILL_CAP_BYTES = 2 * 1024 * 1024;
 const DEFAULT_DISK_MAX_SNAPSHOT_WAL_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MEM_MAX_SNAPSHOT_WAL_BYTES = 8 * 1024 * 1024;
@@ -477,16 +482,10 @@ interface InFlightLoad {
    * the query sees its shared tables as of that snapshot too (`moveSharedView`).
    */
   snapshot?: TableSnapshotMeta;
-  /** Commits buffered before `snapshot` was set; every later one is still to be applied. */
-  bufferedBefore: number;
-}
-
-/** Whether the rows read in `snapshot` lack `tx`. */
-function isMissingFrom(tx: CommittedTransaction, snapshot: TableSnapshotMeta): boolean {
-  if (snapshot.pgSnapshot && tx.xid > 0) {
-    return !isVisibleInSnapshot(tx.xid, snapshot.pgSnapshot, tx.lsn);
-  }
-  return !(snapshot.lsn > 0n && tx.lsn > 0n) || tx.lsn > snapshot.lsn;
+  /** Index of the first buffered commit that came after `snapshot` was set. */
+  since: number;
+  /** One of those is in `snapshot`: without a wait for replication that can happen. */
+  late: boolean;
 }
 
 interface WalBufferCoordinator {
@@ -612,7 +611,7 @@ class BoundedSnapshotWalBuffer {
     return this.bufferedTxCount > 0;
   }
 
-  public get entryCount(): number {
+  public get size(): number {
     return this.bufferedTxCount;
   }
 
@@ -624,10 +623,13 @@ class BoundedSnapshotWalBuffer {
     }
   }
 
+  /** Throws once the load this buffer was for cannot go on. */
   public throwIfOverflowed(): void {
     if (this.overflowError) {
       throw this.overflowError;
     }
+    // A worker that died can leave a batch behind that is only taken in after the retry began.
+    if (this.disposed) throw new LiveQuerySnapshotSupersededError();
   }
 
   public seedFrom(source: BoundedSnapshotWalBuffer): void {
@@ -2509,6 +2511,7 @@ export class LiveQueryManager {
     for (const [load, deltas] of sharedForLoads) {
       load.walBuf.push(tx, coercedCache, deltas);
       if (!load.snapshot || load.error || load.walBuf.isOverflowed()) continue;
+      load.late ||= !isMissingFrom(tx, load.snapshot);
       try {
         this.ivmStore.runInTransaction(() => load.inst.moveSharedView(deltas, -1));
       } catch (err) {
@@ -2531,9 +2534,9 @@ export class LiveQueryManager {
    * and by the server for a keepalive, so that an idle database also moves on.
    */
   public noteReplicatedPosition(lsn: bigint): void {
+    if (this.asleepSinceRestart.length > 0) void this.wakeRestoredQueries();
     if (lsn <= this.replicatedLsn) return;
     this.replicatedLsn = lsn;
-    if (this.asleepSinceRestart.length > 0) void this.wakeRestoredQueries();
     for (const waiter of this.replicationWaiters) {
       if (lsn >= waiter.lsn) waiter.resolve();
     }
@@ -3131,6 +3134,7 @@ export class LiveQueryManager {
     const wakePromise = (async () => {
       const restoredAsleep = inst.isRestoredAsleep();
       const parsed = await this.parseSubscription(inst.sql, inst.defaultSchema, inst.shapeConfig);
+      if (inst.isInvalidated()) throw new LiveQuerySnapshotSupersededError();
       const pushdowns =
         this.pushdownsByHandle.get(inst.handle) ??
         extractTablePushdownPredicates({
@@ -3164,16 +3168,14 @@ export class LiveQueryManager {
           );
         } catch (err) {
           if (inst.isInvalidated()) {
-            // Already dropped, with its followers told. Not what was loaded since.
-            this.detachSharedJoinsForHandle(inst.handle);
-            this.ivmStore.deleteQueryAll(inst.handle);
+            // Already dropped, with its followers told.
+            this.discardLoad(inst);
           } else if (err instanceof LiveSqlValidationError || !inst.isHibernated()) {
             // Not hibernated: it failed while publishing, with part of the changes stored.
             this.isolateQueryError(inst, err instanceof Error ? err : new Error(String(err)));
           } else {
-            this.detachSharedJoinsForHandle(inst.handle);
+            this.discardLoad(inst);
             inst.releaseFailedWake();
-            this.ivmStore.deleteQueryAll(inst.handle);
           }
           throw err;
         } finally {
@@ -3189,6 +3191,13 @@ export class LiveQueryManager {
 
     this.inflightWakes.set(inst.handle, wakePromise);
     await wakePromise;
+  }
+
+  /** Removes what a failed load of `inst` stored, but not what a newer query on its handle did. */
+  private discardLoad(inst: LiveQueryInstance): void {
+    if ((this.byHandle.get(inst.handle) ?? inst) !== inst) return;
+    this.detachSharedJoinsForHandle(inst.handle);
+    this.ivmStore.deleteQueryAll(inst.handle);
   }
 
   private isolateQueryError(inst: LiveQueryInstance, error: Error): void {
@@ -3897,10 +3906,28 @@ export class LiveQueryManager {
     // is not the whole truth: see `ShapeLogStore.setShapeRebuilding`.
     this.store.setShapeRebuilding?.(inst.handle, true);
 
+    const load: InFlightLoad = {
+      inst, walBuf: preSnapshotWalBuf, error: null, since: 0, late: false,
+    };
+    /** After every wait: whether this load may go on. */
+    const check = (): void => {
+      if (load.error) throw load.error;
+      preSnapshotWalBuf.throwIfOverflowed();
+      this.throwIfSupersededSince(epoch);
+      if (inst.isInvalidated()) throw new LiveQuerySnapshotSupersededError();
+    };
     const seenStatelessKeys = new Set<string>();
     const statelessRehydrateOps: Array<StatelessRehydrateOp> = [];
     /** Publishes what was read, then applies the commits that came after it. */
-    const complete = (load?: InFlightLoad): void => {
+    const complete = (): void => {
+      check();
+      if (load.late) {
+        preSnapshotWalBuf.forEachTransaction((tx, index) => {
+          if (tx.shared && index >= load.since && !isMissingFrom(tx, load.snapshot!)) {
+            inst.foldSharedChanges(tx.shared);
+          }
+        });
+      }
       if (isRehydrate) {
         inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
       } else {
@@ -3915,7 +3942,6 @@ export class LiveQueryManager {
     if (parsed.baseTables.length === 0) {
       inst.beginStreamingInit(metas, { isRehydrate });
       await beforeComplete?.(metas);
-      preSnapshotWalBuf.throwIfOverflowed();
       complete();
       return metas;
     }
@@ -3968,7 +3994,7 @@ export class LiveQueryManager {
           if (batchCount++ > 0) {
             await yieldToEventLoop();
           }
-          preSnapshotWalBuf.throwIfOverflowed();
+          check();
           this.recordKnownRelation(batchMeta.relation);
           if (batchMeta.lsn > this.globalLastSeenLsn) {
             this.globalLastSeenLsn = batchMeta.lsn;
@@ -3989,7 +4015,7 @@ export class LiveQueryManager {
         this.knownRelationsByName.get(tKey)
       );
 
-      preSnapshotWalBuf.throwIfOverflowed();
+      check();
       this.recordKnownRelation(finalMeta.relation);
       if (finalMeta.lsn > this.globalLastSeenLsn) {
         this.globalLastSeenLsn = finalMeta.lsn;
@@ -4000,7 +4026,6 @@ export class LiveQueryManager {
       }
 
       await beforeComplete?.(metas);
-      preSnapshotWalBuf.throwIfOverflowed();
       complete();
       return metas;
     }
@@ -4020,7 +4045,7 @@ export class LiveQueryManager {
             })
           )
         );
-    preSnapshotWalBuf.throwIfOverflowed();
+    check();
     for (const qt of parsed.baseTables) {
       const tKey = `${qt.schema}.${qt.table}`;
       metas.set(tKey, loaded?.get(tKey) ?? { relation: this.knownRelationsByName.get(tKey)!, lsn: 0n });
@@ -4030,6 +4055,7 @@ export class LiveQueryManager {
     // Shared tables first: a copy then shows no commit that the snapshot below lacks and
     // that this query is not told of.
     const sharedDescs = inst.getSharedRightTables();
+    if (!loaded) preSnapshotWalBuf.excludeTables(sharedDescs.keys());
     const boundShared: SharedRightJoinEntry[] = [];
     for (const [tKey, desc] of sharedDescs) {
       const snap = loaded?.get(tKey);
@@ -4042,25 +4068,17 @@ export class LiveQueryManager {
       boundShared.push(entry);
     }
     this.checkSharedJoins(boundShared);
-    const load: InFlightLoad = {
-      inst, walBuf: preSnapshotWalBuf, error: null, bufferedBefore: 0,
-    };
     if (sharedDescs.size > 0) {
       // No await since the check: from here on commits, and a retired copy, reach the load.
       this.inFlightLoads.set(inst.handle, load);
       preSnapshotWalBuf.excludeTables(sharedDescs.keys());
       if (sharedDescs.size === parsed.baseTables.length) {
         // No table of its own to go by: it takes the shared ones as they are now.
-        inst.rewindSharedTables();
+        inst.startOnSharedTables();
         const { relation, lastAppliedLsn: lsn, pgSnapshot } = boundShared[0]!;
         load.snapshot = { relation, lsn, pgSnapshot };
       }
     }
-    const check = (): void => {
-      if (load.error) throw load.error;
-      preSnapshotWalBuf.throwIfOverflowed();
-    };
-
     try {
       const own = parsed.baseTables.filter((qt) => !sharedDescs.has(`${qt.schema}.${qt.table}`));
       let batchCount = 0;
@@ -4099,13 +4117,14 @@ export class LiveQueryManager {
       await beforeComplete?.(metas);
       check();
       inst.refreshTableFencesMeta(metas);
-      complete(load);
+      complete();
     } catch (err) {
-      this.inFlightLoads.delete(inst.handle);
-      this.detachSharedJoinsForHandle(inst.handle);
-      this.ivmStore.deleteQueryAll(inst.handle);
-      if (load.error && this.byHandle.get(inst.handle) === inst) {
-        this.isolateQueryError(inst, load.error);
+      const failed = load.error;
+      load.error ??= err instanceof Error ? err : new Error(String(err));
+      if (this.inFlightLoads.get(inst.handle) === load) this.inFlightLoads.delete(inst.handle);
+      this.discardLoad(inst);
+      if (failed && this.byHandle.get(inst.handle) === inst) {
+        this.isolateQueryError(inst, failed);
       }
       throw err;
     }
@@ -4157,12 +4176,13 @@ export class LiveQueryManager {
     );
     check();
     this.ivmStore.runInTransaction(() => {
-      load.inst.rewindSharedTables();
-      load.walBuf.forEachTransaction((tx) => {
-        if (tx.shared && isMissingFrom(tx, snapshot)) load.inst.moveSharedView(tx.shared, -1);
+      load.inst.startOnSharedTables(() => {
+        load.walBuf.forEachTransaction((tx) => {
+          if (tx.shared && isMissingFrom(tx, snapshot)) load.inst.moveSharedView(tx.shared, -1);
+        });
       });
     });
-    load.bufferedBefore = load.walBuf.entryCount;
+    load.since = load.walBuf.size;
     load.snapshot = snapshot;
   }
 
@@ -4535,7 +4555,7 @@ export class LiveQueryManager {
   private replayBufferedWalOnInstance(
     inst: LiveQueryInstance,
     walBuf: BoundedSnapshotWalBuffer,
-    load?: InFlightLoad
+    load: InFlightLoad
   ): void {
     walBuf.throwIfOverflowed();
     // The buffered commits are behind the saved replication position, so Postgres will
@@ -4546,12 +4566,15 @@ export class LiveQueryManager {
       inst.catchUp(() => {
         if (!walBuf.hasEntries()) return;
         this.ivmStore.runInLazyBatch(() => {
-          walBuf.forEachTransaction((tx, index) => {
+          const before = this.store.getEntryCount(inst.handle);
+          walBuf.forEachTransaction((tx) => {
+            if (this.store.getEntryCount(inst.handle) - before > MAX_REPLAYED_ENTRIES) {
+              throw new SnapshotWalBufferOverflowError(
+                "Too many changes to the query's result while it loaded; retry shortly"
+              );
+            }
             const shared =
-              tx.shared && load?.snapshot &&
-              (index >= load.bufferedBefore || isMissingFrom(tx, load.snapshot))
-                ? tx.shared
-                : undefined;
+              load.snapshot && isMissingFrom(tx, load.snapshot) ? tx.shared : undefined;
             if (!shared && tx.changes.length === 0) return;
             // As for a live commit: the operators read the shared tables from before it.
             inst.applyTransaction(tx, undefined, shared);
@@ -4694,19 +4717,10 @@ export class LiveQueryManager {
 
   private shouldApplyTxToSharedEntry(
     tx: CommittedTransaction,
-    entry: SharedRightJoinEntry
+    { snapshotLsn, lastAppliedLsn, pgSnapshot }: SharedRightJoinEntry
   ): boolean {
-    if (entry.pgSnapshot && tx.xid > 0) {
-      return !isVisibleInSnapshot(tx.xid, entry.pgSnapshot, tx.lsn);
-    }
-    const fenceLsn =
-      entry.lastAppliedLsn > entry.snapshotLsn
-        ? entry.lastAppliedLsn
-        : entry.snapshotLsn;
-    if (fenceLsn > 0n && tx.lsn > 0n) {
-      return tx.lsn > fenceLsn;
-    }
-    return true;
+    const lsn = lastAppliedLsn > snapshotLsn ? lastAppliedLsn : snapshotLsn;
+    return isMissingFrom(tx, { lsn, pgSnapshot });
   }
 
   private computeSharedBaseRowIdentity(

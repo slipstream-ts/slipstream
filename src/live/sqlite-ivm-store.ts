@@ -2909,9 +2909,9 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
   other: IStreamBuilder<KeyValue<K, V2>>,
   mode: "inner" | "left",
   peekExternalDeltaB: () => ReadonlyMap<string, DeltaBucket<K, V2>> | null,
+  chargeWork?: (units: number) => void,
   /** While the query loads: its private index with what takes B back to its snapshot. */
-  rewindIndexId: () => number | undefined,
-  chargeWork?: (units: number) => void
+  rewindIndexId: () => number | undefined = () => undefined
 ): PipedOperator<
   KeyValue<K, V1>,
   KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
@@ -2947,8 +2947,8 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
     const outStream = streamA.graph.newInput<
       KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
     >();
-    let lastAppliedExternalRef: ReadonlyMap<string, DeltaBucket<K, V2>> | null =
-      null;
+    // Weak: a commit's changes are not to stay in memory with every query that saw them.
+    let lastAppliedExternal: WeakRef<ReadonlyMap<string, DeltaBucket<K, V2>>> | undefined;
 
     const operator = {
       hasPendingWork(): boolean {
@@ -2956,7 +2956,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
         return (
           !readerA.isEmpty() ||
           !readerB.isEmpty() ||
-          (ext !== null && ext !== lastAppliedExternalRef)
+          (ext !== null && ext !== lastAppliedExternal?.deref())
         );
       },
       run(): void {
@@ -2964,9 +2964,9 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
         const rawBMessages = readerB.drain();
         const externalB = peekExternalDeltaB();
         const isFirstExtPass =
-          externalB !== null && externalB !== lastAppliedExternalRef;
+          externalB !== null && externalB !== lastAppliedExternal?.deref();
         if (isFirstExtPass) {
-          lastAppliedExternalRef = externalB;
+          lastAppliedExternal = new WeakRef(externalB);
         }
         const deltaB: ReadonlyMap<string, DeltaBucket<K, V2>> = externalB
           ? isFirstExtPass

@@ -143,6 +143,8 @@ export interface SqliteCircuitStateBinding {
    * across all tenant queries!
    */
   readonly enableSharedRightJoin?: boolean;
+  /** The caller runs `start()` itself, before it pushes any rows. */
+  readonly startLater?: boolean;
   /** Set while the query loads, see `LiveQueryInstance.rewindSharedTables`. */
   readonly rewindIndexId?: (sharedHandle: string) => number | undefined;
   /** Optional pushed-down base-table predicates so shared join handles incorporate static `WHERE` gates. */
@@ -208,6 +210,8 @@ export interface CompiledLiveSqlCircuit {
   readonly usesTopK: boolean;
   /** Parameter-free right-hand equijoin tables managed via cross-query shared SQLite B-trees. */
   readonly sharedRightTables: ReadonlyMap<string, SharedRightTableDescriptor>;
+  /** Brings in constant rows. They join at once, so shared tables have to be in place. */
+  start(): void;
   /** Work-budget totals that SQLite does not hold, saved before a WAL apply. */
   saveAccounting(): LiveCircuitAccounting;
   /** Puts saved totals back after the store transaction of an apply rolled back (#130). */
@@ -574,8 +578,8 @@ function createSqliteOperatorBackend(
         other,
         mode,
         () => getActiveExternalSharedDeltas()?.get(sharedRightHandle) ?? null,
-        () => binding.rewindIndexId?.(sharedRightHandle),
-        chargeWork
+        chargeWork,
+        () => binding.rewindIndexId?.(sharedRightHandle)
       );
     },
   };
@@ -799,18 +803,17 @@ export function compileLiveSqlCircuit(options: {
   // Seed the 1-row unit stream `["0", []]` once on initial creation!
   // On zero-resnapshot restart rehydration (`rehydrateExistingState: true`), SQLite operators
   // already contain the seeded unit state and base-table B-trees!
-  if (!ivmState?.rehydrateExistingState) {
-    if (ivmState) {
-      ivmState.store.runInTransaction(() => {
-        unitInput.sendData(new MultiSet([[["0", [] as TupleValues], 1]]));
-        graph.run();
-      });
-    } else {
+  const start = (): void => {
+    if (ivmState?.rehydrateExistingState) return;
+    const seed = () => {
       unitInput.sendData(new MultiSet([[["0", [] as TupleValues], 1]]));
       graph.run();
-    }
-  }
-  lastTickTouched.clear();
+    };
+    if (ivmState) ivmState.store.runInTransaction(seed);
+    else seed();
+    lastTickTouched.clear();
+  };
+  if (!ivmState?.startLater) start();
 
   const colNames = columns.map((c) => c.name);
   const colIsScalarJson = columns.map(
@@ -1039,6 +1042,7 @@ export function compileLiveSqlCircuit(options: {
       }
     },
 
+    start,
     saveAccounting() {
       return {
         outputRows: totalMaterializedOutputRows,

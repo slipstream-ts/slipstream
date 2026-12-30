@@ -65,6 +65,8 @@ export const PG_DISPLAY_SETTINGS = [
   "SET IntervalStyle = 'iso_8601'",
 ];
 
+const MULTI_TABLE_LOCK_WAIT_MS = 400;
+
 /**
  * Lifts the role's or database's own timeouts for the rest of the transaction. A table's
  * first read takes as long as the table is big: cancelled once, it is cancelled on every
@@ -1711,6 +1713,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     this.closed = true;
     const pool = this.pool;
     this.pool = null;
+    await this.lookups?.close();
     if (pool) {
       await pool.end().catch(() => {});
     }
@@ -1984,7 +1987,19 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     );
   }
 
+  /**
+   * On a connection of its own. Replication asks while it applies a commit, and every other
+   * connection may belong to a snapshot that waits for that commit.
+   */
   async getRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
+    if (this.closed) return this.readRelationInfoByOid(oid);
+    this.lookups ??= new PostgresSnapshotProvider(this.databaseUrl, this.streamFactory, 1);
+    return this.lookups.readRelationInfoByOid(oid);
+  }
+
+  private lookups?: PostgresSnapshotProvider;
+
+  private async readRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
     return this.withClient(async (client) => {
       const relSql = `
         SELECT c.oid, n.nspname AS schema_name, c.relname AS rel_name, c.relreplident, c.relkind
@@ -2064,18 +2079,29 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     // Without a limit a request on a table that is already published waits for as long as another
     // session keeps it locked, and holds a connection. 55P03 is answered 503 with Retry-After.
-    const begin = `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '${this.snapshotLockTimeoutMs}ms'`;
-    // In one order for everybody, so that two readers and a writer cannot wait in a circle.
+    // With several tables, a migration can wait for one while this waits for another. Let go
+    // well before Postgres looks for a deadlock (after 1 s) and may abort the migration.
+    const lockWaitMs = tables.length > 1
+      ? Math.min(MULTI_TABLE_LOCK_WAIT_MS, this.snapshotLockTimeoutMs)
+      : this.snapshotLockTimeoutMs;
+    const deadline = performance.now() + this.snapshotLockTimeoutMs;
+    const begin = `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '${lockWaitMs}ms'`;
     const names = tables.map((t) => `${quoteIdent(t.schema)}.${quoteIdent(t.table)}`).sort();
     // Not in one query string with LOCK: when that failed, the pool would not see that a
     // transaction is open and hand the connection out again without rolling it back.
-    await client.query(begin);
-    try {
-      await client.query(`LOCK TABLE ${names.join(", ")} IN ACCESS SHARE MODE`);
-      return await this.captureSnapshotContext(client);
-    } catch (err) {
-      // A role that may read columns but not the table (`GRANT SELECT (a, b)`) cannot lock it.
-      if (!(err instanceof PostgresQueryError) || err.code !== "42501") throw err;
+    for (;;) {
+      await client.query(begin);
+      try {
+        await client.query(`LOCK TABLE ${names.join(", ")} IN ACCESS SHARE MODE`);
+        return await this.captureSnapshotContext(client);
+      } catch (err) {
+        if (!(err instanceof PostgresQueryError)) throw err;
+        // A role that may read columns but not the table (`GRANT SELECT (a, b)`) cannot lock it.
+        if (err.code === "42501") break;
+        if (err.code !== "55P03" || performance.now() + lockWaitMs > deadline) throw err;
+        await client.query("ROLLBACK");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
     }
 
     // Then only a statement that already has a snapshot takes the lock. Under the lock, compare

@@ -91,23 +91,37 @@ describe(
         await admin.query(`CREATE TABLE ${name(from)} (id int PRIMARY KEY); CREATE TABLE ${name(to)} (id int PRIMARY KEY)`);
         await admin.query(`INSERT INTO ${name(from)} SELECT generate_series(1, 50)`);
         const provider = open();
-        const tables = [to, from].map((table) => ({ def: { schema: schemaName, table, replica: "full" as const } }));
+        const tables = [from, to].map((table) => ({ def: { schema: schemaName, table, replica: "full" as const } }));
         try {
           const rows: string[][] = [[], []];
           const seen = new Set<unknown>();
-          // Every row is in one of the two tables; it moves between their reads.
+          // Every row is in one of the two tables, and some move over while the first is read.
           const metas = await provider.queryTablesSnapshotStream(tables, async (index, batch, meta) => {
-            if (rows[1]!.length === 0) {
+            if (index === 0) {
               await admin.query(`WITH d AS (DELETE FROM ${name(from)} WHERE id = (SELECT min(id) FROM ${name(from)}) RETURNING id) INSERT INTO ${name(to)} SELECT id FROM d`);
             }
             for (const row of batch) rows[index]!.push(String(row.id));
             seen.add(`${meta.relation.table} ${meta.lsn}`);
           }, 5);
           assert.equal(rows[0]!.length + rows[1]!.length, 50);
-          assert.deepEqual(metas.map((m) => m.relation.table), [to, from]);
+          assert.deepEqual(metas.map((m) => m.relation.table), [from, to]);
+          assert.equal(rows[0]!.length, 50);
           assert.ok(metas[0]!.pgSnapshot);
           assert.deepEqual(metas[0]!.pgSnapshot, metas[1]!.pgSnapshot);
           for (const s of seen) assert.ok(metas.some((m) => s === `${m.relation.table} ${m.lsn}`));
+          // A migration that holds one table and then wants the other is not aborted for this.
+          const migration = PostgresWireClient.fromUrl(PG_SUPER_URL, false);
+          await migration.connect();
+          try {
+            await migration.query(`BEGIN; LOCK TABLE ${name(to)} IN ACCESS EXCLUSIVE MODE`);
+            const read = provider.queryTablesSnapshotStream(tables, () => {});
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            await migration.query(`LOCK TABLE ${name(from)} IN ACCESS EXCLUSIVE MODE`);
+            await migration.query("COMMIT");
+            await read;
+          } finally {
+            await migration.close();
+          }
           // With every table empty, the position still comes back.
           await admin.query(`TRUNCATE ${name(from)}, ${name(to)}`);
           const empty = await provider.queryTablesSnapshotStream(tables, () => assert.fail("no rows"));

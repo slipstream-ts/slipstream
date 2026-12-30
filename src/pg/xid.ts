@@ -143,3 +143,14 @@ export function compareSnapshots(a: PgSnapshot, b: PgSnapshot): -1 | 0 | 1 {
   if (xmaxCmp !== 0) return xmaxCmp;
   return compareXid(a.xmin, b.xmin);
 }
+
+/** Whether rows read at `snapshot` lack the commit `tx`. */
+export function isMissingFrom(
+  tx: { xid: number; lsn: bigint },
+  snapshot: { lsn: bigint; pgSnapshot?: PgSnapshot }
+): boolean {
+  if (snapshot.pgSnapshot && tx.xid > 0) {
+    return !isVisibleInSnapshot(tx.xid, snapshot.pgSnapshot, tx.lsn);
+  }
+  return !(snapshot.lsn > 0n && tx.lsn > 0n) || tx.lsn > snapshot.lsn;
+}

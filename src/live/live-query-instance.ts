@@ -27,7 +27,7 @@ import {
 } from "../offset.ts";
 import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
 import { getOwn, hasOwn, setOwn } from "../own-keys.ts";
-import { formatPgSnapshotWire, isVisibleInSnapshot } from "../pg/xid.ts";
+import { formatPgSnapshotWire, isMissingFrom } from "../pg/xid.ts";
 import type {
   CompactionOptions,
   CompactionStats,
@@ -628,7 +628,8 @@ export class LiveQueryInstance {
   }
 
   public shouldInvalidateOnTruncate(tx: CommittedTransaction): boolean {
-    // Not loaded since the restart: the snapshot it is going to take shows the truncate.
+    // Not loaded since the restart: its snapshot shows the truncate, or it is replayed after
+    // it. Either way the difference is sent as deletes, as for any write while it was down.
     if (!this.shapeConfig || this.restoredAsleep) return false;
     for (const change of tx.changes) {
       if (change.kind !== "truncate") continue;
@@ -817,11 +818,25 @@ export class LiveQueryInstance {
    */
   private readonly rewindIndexes = new Map<string, number>();
 
-  public rewindSharedTables(): void {
+  /** Fixes that view, after `goBack` has moved it with `moveSharedView`, and starts the operators. */
+  public startOnSharedTables(goBack?: () => void): void {
     for (const { sharedHandle } of this.getSharedRightTables().values()) {
       // Operators count their indexes up from zero.
       this.rewindIndexes.set(sharedHandle, -1 - this.rewindIndexes.size);
     }
+    goBack?.();
+    withAmbientLiveEvalLimits(this.evalLimits, () => this.circuit?.start());
+  }
+
+  /**
+   * Takes shared changes into the state of a query that has not published yet. Only for a
+   * commit that the snapshot shows but replication had not delivered when the view was fixed.
+   */
+  public foldSharedChanges(deltas: ExternalSharedDeltaMap): void {
+    withAmbientLiveEvalLimits(this.evalLimits, () =>
+      this.circuit?.pushTableDeltas(new Map(), deltas)
+    );
+    this.moveSharedView(deltas, 1);
   }
 
   /** Moves this query's view of its shared tables by `deltas`, forwards or back. */
@@ -1371,10 +1386,12 @@ export class LiveQueryInstance {
           handle: this.handle,
           rehydrateExistingState: false,
           enableSharedRightJoin: this.enableSharedRightJoin,
+          startLater: true,
           rewindIndexId: (sharedHandle) => this.rewindIndexes.get(sharedHandle),
           pushdowns: this.pushdownByTable,
         },
       });
+      if (this.circuit.sharedRightTables.size === 0) this.circuit.start();
       this.columns = this.circuit.columns;
     }
 
@@ -1965,10 +1982,8 @@ export class LiveQueryInstance {
     seenStatelessKeys: ReadonlySet<string>
   ): void {
     const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) {
-      this.completeStreamingInit();
-      return;
-    }
+    // Deleted while it loaded. Publishing would store it again.
+    if (!meta) throw new Error("The stored query is gone");
 
     const maxSnapLsn =
       this.streamingMaxSnapLsn > meta.snapshotLsn
@@ -3141,17 +3156,8 @@ export class LiveQueryInstance {
     return { row: coercedPartial, wasStored: false };
   }
 
-  private shouldApplyTxToFence(
-    tx: CommittedTransaction,
-    fence: TableFence
-  ): boolean {
-    if (fence.pgSnapshot && tx.xid > 0) {
-      return !isVisibleInSnapshot(tx.xid, fence.pgSnapshot, tx.lsn);
-    }
-    if (fence.snapshotLsn > 0n && tx.lsn > 0n) {
-      return tx.lsn > fence.snapshotLsn;
-    }
-    return true;
+  private shouldApplyTxToFence(tx: CommittedTransaction, fence: TableFence): boolean {
+    return isMissingFrom(tx, { lsn: fence.snapshotLsn, pgSnapshot: fence.pgSnapshot });
   }
 
   private buildOutputSchema(): void {

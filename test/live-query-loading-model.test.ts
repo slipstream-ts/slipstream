@@ -55,7 +55,10 @@ const copy = (s: State): State => ({ a: new Map(s.a), b: new Map(s.b) });
 
 async function run(seed: number, options: { pg: boolean; together: boolean; spill?: boolean }) {
   const rnd = random(seed);
-  // history[i] is the database after the commit with xid 100 + i and lsn 10 * i.
+  // history[i] is the database after the commit with lsn 10 * i. Up to three transactions
+  // are open at a time, so commits are not in the order of their ids.
+  const running = [101n, 102n, 103n];
+  let nextXid = 104n;
   const history: State[] = [{ a: new Map(), b: new Map() }];
   const wal: CommittedTransaction[] = [];
   const store = new SqliteShapeLogStore(":memory:");
@@ -85,7 +88,8 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
       }
     }
     history.push(next);
-    wal.push({ xid: 100 + wal.length + 1, lsn: BigInt(10 * (wal.length + 1)), commitTimestampUs: 0n, changes });
+    const [xid] = running.splice(rnd(running.length), 1, nextXid++);
+    wal.push({ xid: Number(xid), lsn: BigInt(10 * (wal.length + 1)), commitTimestampUs: 0n, changes });
   };
 
   let applied = 0;
@@ -97,8 +101,11 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
   };
   const at = () => {
     const i = history.length - 1;
-    const pgSnapshot: PgSnapshot = { xmin: BigInt(101 + i), xmax: BigInt(101 + i), xipList: [] } as PgSnapshot;
-    return { i, lsn: BigInt(10 * i), ...(options.pg ? { pgSnapshot } : {}) };
+    const xipList = [...running].sort((a, b) => Number(a - b));
+    const pgSnapshot: PgSnapshot = { xmin: xipList[0]!, xmax: nextXid, xipList, walInsertLsn: BigInt(10 * i) };
+    // The last commit may be visible before it is written out.
+    const lsn = BigInt(Math.max(0, 10 * i - (options.pg ? rnd(12) : 0)));
+    return { i, lsn, ...(options.pg ? { pgSnapshot } : {}) };
   };
   const base: SnapshotProvider = {
     getRelationInfo: async (_schema, table) => relations[table as Table],
@@ -171,11 +178,12 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
       return v === null || v === undefined ? null : Number(v);
     }))).join();
     let group: string | undefined;
-    let seen = 0;
+    let named = false;
+    let last = 0;
     const check = (what: string) => {
-      const i = truth.indexOf(now(), 0);
-      assert.ok(i >= 0, `seed ${seed}: ${sql}\n${what}: at no point in time: ${now()}`);
-      seen++;
+      const i = named ? Number(group) / 10 : truth.indexOf(now(), last);
+      assert.ok(i >= last && truth[i] === now(), `seed ${seed}: ${sql}\n${what}: not the result then: ${now()}`);
+      last = i;
     };
     const messages: Array<{ key: string; value: Record<string, unknown>; headers: Record<string, unknown> }> = [];
     for (let offset = "-1"; ;) {
@@ -189,6 +197,7 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
       const id = String(m.headers.lsn ?? "snapshot");
       if (group !== undefined && id !== group) check(`before ${id}`);
       group = id;
+      named = Boolean(m.headers.txids);
       if (m.headers.operation === "delete") rows.delete(m.key);
       else rows.set(m.key, { ...rows.get(m.key), ...m.value });
       if (m.headers.txids && options.together) {
@@ -197,7 +206,6 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
     }
     check("at the end");
     assert.equal(now(), truth.at(-1), `seed ${seed}: ${sql}: final result`);
-    assert.ok(seen > 0);
   }
   assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 0);
   manager.close();
