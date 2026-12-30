@@ -1167,6 +1167,8 @@ export class LiveQueryManager {
   private resetEpoch = 0;
   private draining = false;
   private rehydratedPromise: Promise<void> | null = null;
+  /** No query is idle yet: clients cannot reconnect before all are restored. */
+  private restoring = false;
   private idleSweepPending = false;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
@@ -1404,11 +1406,15 @@ export class LiveQueryManager {
    */
   public async ensureRehydrated(): Promise<void> {
     if (!this.rehydratedPromise) {
+      this.restoring = true;
       this.rehydratedPromise = this.rehydratePersistedQueries().then(
         () => this.sweepOrphanedIvmState()
       ).catch((err) => {
         this.rehydratedPromise = null;
         throw err;
+      }).finally(() => {
+        this.restoring = false;
+        for (const inst of this.byHandle.values()) inst.restartIdleClock();
       });
     }
     await this.rehydratedPromise;
@@ -1567,7 +1573,7 @@ export class LiveQueryManager {
   // stream of new handles cannot extend it forever. Each SQLite operation
   // is synchronous, so the time budget is checked between handles.
   private scheduleIdleSweep(): void {
-    if (this.idleSweepPending || this.closed || this.draining) return;
+    if (this.idleSweepPending || this.closed || this.draining || this.restoring) return;
     this.idleSweepPending = true;
     const now = Date.now();
     const expire = (this.abandonedQueryTtlMs ?? 0) > 0 ? this.abandonedQueryTtlMs! : Infinity;
@@ -5145,17 +5151,12 @@ export class LiveQueryManager {
 
     await ensurePgParserLoaded();
 
-    // Stored queries first: loading a table that they share replaces its stored copy, which
-    // their results were built from. Once they are back, the others use that copy.
-    if (this.rehydrateMode === "persisted") {
-      const toLoad = new Set(
-        liveHandles.filter((h) => this.store.isShapeRebuilding?.(h) || !this.ivmStore.getQueryState(h))
-      );
-      liveHandles = [...liveHandles.filter((h) => !toLoad.has(h)), ...toLoad];
-    }
-
+    // Queries that cannot be restored as stored wait until all others are back: loading a
+    // table that they share replaces its stored copy, which the others' results are built
+    // from. After that, they use that copy too.
+    const toLoad = new Set<string>();
     let restoreCount = 0;
-    for (const handle of liveHandles) {
+    for (const handle of concat(liveHandles, toLoad)) {
       // Never advance the WAL cursor with only part of the store registered.
       // Fail before the per-query catch so a transient shortage deletes nothing.
       if (restoreCount++ % 16 === 0 && memorySample().level === "critical") {
@@ -5329,6 +5330,11 @@ export class LiveQueryManager {
           }
         }
 
+        if (this.rehydrateMode === "persisted" && !toLoad.has(handle)) {
+          toLoad.add(handle);
+          continue;
+        }
+
         // A failed restore may have populated part of the circuit. Reconcile
         // the fallback snapshot with a fresh instance and the same predicates.
         const inst = createInstance();
@@ -5402,6 +5408,12 @@ export class LiveQueryManager {
       await this.restorePublication();
     }
   }
+}
+
+/** Both in turn, with what is added to `second` on the way. */
+function* concat<T>(first: Iterable<T>, second: Iterable<T>): Generator<T> {
+  yield* first;
+  yield* second;
 }
 
 function decodeParamsRecord(

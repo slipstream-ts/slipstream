@@ -920,6 +920,11 @@ export class LiveQueryInstance {
   /** Restored handles get a short reconnect window until their first request. */
   public awaitingReconnect = false;
 
+  /** Counts idle time from now, for a query whose clients could not reach it until now. */
+  public restartIdleClock(): void {
+    this.lastAccessedAtMs = Date.now();
+  }
+
   public touch(nowMs = Date.now()): void {
     this.awaitingReconnect = false;
     this.lastAccessedAtMs = nowMs;

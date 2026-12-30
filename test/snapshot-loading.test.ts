@@ -116,4 +116,58 @@ describe("loading a query's tables", () => {
       store.close();
     }
   });
+
+  it("a stored query that cannot be restored leaves the shared copies of the others", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const row = (v: number) => [{ id: 1, v }];
+    const rows: Record<string, RowData[]> = { a: row(0), b: row(10), c: row(0), "b.c": row(0) };
+    const first = new LiveQueryManager({ store, snapshotProvider: provider(rows, true) });
+    const broken = await first.getOrCreateQuery({
+      sql: "SELECT a.id, b.v, c.v AS cv FROM a JOIN b ON b.id = a.id JOIN c ON c.id = a.id",
+    });
+    const healthy = await first.getOrCreateQuery({ sql: 'SELECT d.id, b.v FROM "b.c" d JOIN b ON b.id = d.id' });
+    const ofC = broken.instance.getSharedRightTables().get("public.c")!;
+    first.getIvmStore().deleteQueryAll(ofC.sharedHandle); // As a crash during its removal leaves it.
+
+    const manager = new LiveQueryManager({
+      store, rehydrateMode: "persisted", snapshotProvider: provider(rows, true, new Set(["b", "c"])),
+    });
+    try {
+      await manager.ensureRehydrated();
+      assert.equal(manager.getByHandle(broken.instance.handle), undefined);
+      const back = manager.getByHandle(healthy.instance.handle);
+      assert.deepEqual(back?.getCurrentOrderedRows().map((r) => Number(r.v)), [10]);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+
+  it("restored queries do not expire while others still load", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const rows: Record<string, RowData[]> = { a: [{ id: 1, v: 1 }], b: [{ id: 1, v: 2 }] };
+    const first = new LiveQueryManager({ store, snapshotProvider: provider(rows, true) });
+    const slow = await first.getOrCreateQuery({ sql: "SELECT id, v FROM a" });
+    const stored = await first.getOrCreateQuery({ sql: "SELECT id, v FROM b" });
+    store.setShapeRebuilding!(slow.instance.handle, true);
+
+    const { queryTableSnapshotStream: read, ...rest } = provider(rows, true);
+    const manager = new LiveQueryManager({
+      store, rehydrateMode: "persisted", abandonedQueryTtlMs: 200,
+      snapshotProvider: {
+        ...rest,
+        async queryTableSnapshotStream(...args) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          return read!(...args);
+        },
+      },
+    });
+    try {
+      await manager.ensureRehydrated();
+      for (const { instance } of [slow, stored]) assert.ok(manager.getByHandle(instance.handle));
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
 });
