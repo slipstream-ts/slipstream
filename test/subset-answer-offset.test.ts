@@ -338,4 +338,24 @@ describe("SubsetAnswerOffsets", () => {
     now = 1101;
     assert.equal(offsets.begin("h", "now", "99999_0").offset, "99999_0", "older entries expired");
   });
+
+  it("sweeps expired shapes at most once a second, not on every request", () => {
+    let now = 0;
+    const offsets = new SubsetAnswerOffsets({ windowMs: 1000, now: () => now });
+    const internals = offsets as unknown as { sweep(now: number): void };
+    const sweep = internals.sweep.bind(offsets);
+    let sweeps = 0;
+    internals.sweep = (at) => {
+      sweeps++;
+      sweep(at);
+    };
+    for (let i = 0; i < 2000; i++) offsets.begin(`h${i}`, "now", "1_0").end();
+    assert.equal(sweeps, 1);
+    assert.equal(offsets.trackedShapes, 2000);
+
+    now = 5000;
+    offsets.begin("later", "now", "1_0").end();
+    assert.equal(sweeps, 2);
+    assert.equal(offsets.trackedShapes, 1, "expired shapes are gone");
+  });
 });

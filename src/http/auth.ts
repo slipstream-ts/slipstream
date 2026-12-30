@@ -10,7 +10,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { scanSync } from "libpg-query";
 import {
   parseTableIdentifier,
@@ -19,6 +18,7 @@ import {
 import type { ReplicaMode, ShapeDefinition, SubsetParams } from "../types.ts";
 import { compileWhereClause } from "../where/evaluator.ts";
 import { setOwn } from "../own-keys.ts";
+import { importConfigFile } from "./config-import.ts";
 import {
   SqlSyntaxError,
   tokenizeWhereClause,
@@ -75,6 +75,11 @@ export interface SlipstreamDeleteAuthContext {
   readonly request: Request;
   readonly url: URL;
   readonly handle?: string;
+  /**
+   * The shape that would be deleted. With a known `handle` this is the definition stored
+   * for it, including any `where` the `shape` hook added, whatever else the request says.
+   * Otherwise it is the definition in the request.
+   */
   readonly shape?: Readonly<ShapeDefinition>;
   readonly hasValidSecret: boolean;
 }
@@ -2527,10 +2532,7 @@ export async function loadSlipstreamConfigFile(
     throw new Error(`Slipstream config file not found at: ${resolved}`);
   }
 
-  const mod = (await import(pathToFileURL(resolved).href)) as Record<
-    string,
-    unknown
-  >;
+  const mod = await importConfigFile(resolved);
 
   const candidate =
     mod.default ??

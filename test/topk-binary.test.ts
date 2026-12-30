@@ -1,3 +1,4 @@
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,7 +38,8 @@ it("keeps sort order and work charges across ties, escapes and UTF-16 boundaries
 it("orders binary keys after reopening SQLite and retracts a tied row", () => {
   const dir = mkdtempSync(join(tmpdir(), "topk-keys-"));
   const file = join(dir, "state.sqlite");
-  let store = new SqliteIvmStateStore(file);
+  let log = new SqliteShapeLogStore(file);
+  let store = new SqliteIvmStateStore(log.getSharedSqliteHandle());
   const change = (tie: string, delta: number) => {
     const { key } = encodeTopKKey([], [], { layout, params: [] }, tie);
     store.addTopKEntryEncoded("h", 1, "", key, JSON.stringify(tie), JSON.stringify([tie]), delta);
@@ -46,13 +48,14 @@ it("orders binary keys after reopening SQLite and retracts a tied row", () => {
   try {
     const ties = ["\ue000", "😀", "a\0", "a", "b", "a\0z"];
     for (const tie of ties) change(tie, 1);
-    store.close();
-    store = new SqliteIvmStateStore(file);
+    log.close();
+    log = new SqliteShapeLogStore(file);
+    store = new SqliteIvmStateStore(log.getSharedSqliteHandle());
     assert.deepEqual(read(), [...ties].sort());
     change("a\0", -1);
     assert.deepEqual(read(), ties.filter((t) => t !== "a\0").sort());
   } finally {
-    store.close();
+    log.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

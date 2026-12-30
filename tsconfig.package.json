@@ -4,6 +4,7 @@
     "noEmit": false,
     "noEmitOnError": true,
     "declaration": true,
+    "stripInternal": true,
     "rewriteRelativeImportExtensions": true,
     "rootDir": "src",
     "outDir": "dist"

@@ -66,9 +66,9 @@ No workflow publishes numbers to the website.
 
 ## Jog measurements · 2026-12-11
 
-The [first run](https://github.com/WattsBros/slipstream-ts/actions/runs/48897713708) (a28135f),
-[extended run](https://github.com/WattsBros/slipstream-ts/actions/runs/48898362681) (99a4f7b)
-and [weekly rehearsal](https://github.com/WattsBros/slipstream-ts/actions/runs/48898760577) (42b6975)
+The [first run](https://github.com/slipstream-ts/slipstream/actions/runs/48897713708) (a28135f),
+[extended run](https://github.com/slipstream-ts/slipstream/actions/runs/48898362681) (99a4f7b)
+and [weekly rehearsal](https://github.com/slipstream-ts/slipstream/actions/runs/48898760577) (42b6975)
 used server code from 1bb59e6. The runner and database shared the host with the capped
 container. The table retains selected 30-second steps from the workload above.
 All rows shown converged with zero recorded anomalies. The measurements describe

@@ -107,6 +107,11 @@ export default defineConfig({
               "Overrides `Cache-Control` visibility (`private` by default on authenticated tables).",
             ],
             [
+              "`replica`",
+              "`\"default\" | \"full\"`",
+              "Overrides the replica mode for this table.",
+            ],
+            [
               "`headers`",
               "`Record<string, string> | (user, ctx) => ...`",
               "Attaches extra response headers.",
@@ -173,6 +178,10 @@ export default defineConfig({
     todos: { where: (u) => ({ user_id: u.id }) },
   },
 });`,
+        },
+        {
+          type: "paragraph",
+          text: "Clients cannot call `DELETE /v1/shape` without `SLIPSTREAM_SECRET` unless `onDelete` returns `true`. If a hook throws, the client gets a generic `500` and the log names the hook with the error's type and code. The message is left out because it can hold credentials or request data.",
         },
         {
           type: "heading",

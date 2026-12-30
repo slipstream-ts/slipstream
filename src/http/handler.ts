@@ -20,6 +20,7 @@ import {
   PayloadTooLargeError,
   rawJsonArrayExceedsChars,
   retryableUnavailablePlan,
+  logAuthHookError,
   runOnRequestHook,
   serveSyncStreamPlan,
   STREAMING_JSON_SLICE_TARGET_CHARS,
@@ -52,11 +53,8 @@ import {
   type ShapeBackend,
   type ShapeHandleView,
 } from "../live/shape-adapter.ts";
-import {
-  isValidShapeOffset,
-  parseConcreteOffset,
-  type ShapeLogOffset,
-} from "../offset.ts";
+import { isValidShapeOffset } from "../offset.ts";
+import { CommitNotVisibleError } from "../pg/commit-visibility.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import { rowSecurityRefusalMessage } from "../pg/row-security.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
@@ -70,7 +68,6 @@ import type {
   SerializedExpression,
   SerializedOrderByClause,
   ShapeDefinition,
-  ShapeLogMessage,
   SnapshotMetadata,
   SubsetParams,
 } from "../types.ts";
@@ -82,10 +79,8 @@ import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
   buildShapeResponseHeadersRecord,
-  computeNextLiveCursor,
   normalizeCors,
   type CorsConfig,
-  SHAPE_HANDLE_HEADER,
   withContentTypeOptions,
 } from "./headers.ts";
 import {
@@ -124,6 +119,13 @@ export interface SlipstreamHttpHandlerOptions {
   isReady?: () => boolean;
   auth?: SlipstreamAuthConfig | NormalizedSlipstreamAuth;
   cors?: CorsConfig;
+  /**
+   * Responses are `Cache-Control: private` with this set, unless `sendCacheHeaders` is true
+   * or `auth` marks the answer public (`cache: "public"`, or a table with `public: true`).
+   *
+   * Decides reads only and is not called for `DELETE /v1/shape`, which then needs `secret`
+   * or an `onDelete` hook in `auth`: permission to read a shape is not permission to drop it.
+   */
   authorizeRequest?: (
     req: Request,
     def: ShapeDefinition
@@ -155,7 +157,9 @@ export function createSlipstreamCoreHandler(
     ? normalizeSlipstreamAuth(options.auth as SlipstreamAuthConfig)
     : undefined;
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
-  const defaultSendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
+  // A URL does not say who asked, so answers that a hook allowed must not be shared.
+  const defaultSendCacheHeaders =
+    options.sendCacheHeaders ?? !(normalizedAuth || options.authorizeRequest);
   const cors = normalizeCors(options.cors ?? normalizedAuth?.cors);
   const subsetAnswerOffsets = new SubsetAnswerOffsets();
   const shapeManager: ShapeBackend = options.liveQueryManager
@@ -188,11 +192,18 @@ export function createSlipstreamCoreHandler(
     getGlobalLastSeenLsnString() {
       return shapeManager.getGlobalLastSeenLsnString(this.shape.lastSeenLsn);
     }
+    getAppliedLsnString() { return shapeManager.getAppliedLsnString(); }
     readChunkRaw(afterOffset: string, limit: number) {
       return this.shape.readChunkRaw(afterOffset, limit);
     }
     waitForChanges(afterOffset: string, timeoutMs: number, signal?: AbortSignal) {
       return this.shape.waitForChanges(afterOffset, timeoutMs, signal);
+    }
+    isOffsetBelowPurgedWatermark(offset: string) {
+      return this.shape.isOffsetBelowPurgedWatermark?.(offset) ?? false;
+    }
+    startOverBehindPurge(offset: string) {
+      this.shape.startOverIfBehindPurge?.(offset);
     }
     async recreateOnInvalidation() {
       return (await shapeManager.getOrCreateShape(this.definition)).handle;
@@ -286,9 +297,9 @@ export function createSlipstreamCoreHandler(
     }
 
     if (method === "DELETE") {
-      if (normalizedAuth) {
+      if (normalizedAuth || options.authorizeRequest) {
         if (!hasValidSecret) {
-          if (!normalizedAuth.onDelete) {
+          if (!normalizedAuth?.onDelete) {
             return jsonErrorPlan(
               "Forbidden: shape deletion requires SLIPSTREAM_SECRET or an onDelete auth hook",
               403,
@@ -328,6 +339,21 @@ export function createSlipstreamCoreHandler(
               return jsonErrorPlan("Invalid request", 400, sendCacheHeaders);
             }
           }
+          // The handle decides what is deleted, so the hook must judge that shape, not
+          // the one the caller describes next to it.
+          const stored = delHandle && shapeManager.getShapeByHandle(delHandle)?.definition;
+          if (stored) {
+            const { schema, table, where, params, columns, replica } = stored;
+            // Copies: a hook that changes them must not change the live shape.
+            delShape = {
+              schema,
+              table,
+              where,
+              params: params && { ...params },
+              columns: columns && [...columns],
+              replica,
+            };
+          }
           let delDecision: unknown;
           try {
             delDecision = await normalizedAuth.onDelete({
@@ -338,13 +364,7 @@ export function createSlipstreamCoreHandler(
               hasValidSecret,
             });
           } catch (err) {
-            console.error(
-              JSON.stringify({
-                level: "error",
-                msg: "auth onDelete hook threw an exception",
-                error: err instanceof Error ? err.message : String(err),
-              })
-            );
+            logAuthHookError("onDelete", err);
             return jsonErrorPlan(
               "Internal authentication error",
               500,
@@ -441,13 +461,7 @@ export function createSlipstreamCoreHandler(
         if (err instanceof SqlSyntaxError) {
           return validationErrorPlan("where", [err.message], sendCacheHeaders);
         }
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth shape hook threw an exception",
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+        logAuthHookError("shape", err);
         return jsonErrorPlan(
           "Internal authentication error",
           500,
@@ -1543,5 +1557,9 @@ function serviceUnavailablePlanFor(
     return storageUnavailablePlan(err, sendCacheHeaders, onStorageWriteError);
   }
   if (isTransientDatabaseError(err)) return transientDatabaseErrorPlan(sendCacheHeaders);
+  // A replicated commit is not visible to queries yet (#126): nothing is wrong with the request.
+  if (err instanceof CommitNotVisibleError) {
+    return retryableUnavailablePlan(err.message, sendCacheHeaders);
+  }
   return null;
 }

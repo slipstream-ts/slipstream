@@ -265,6 +265,85 @@ describe("idle position: keepalives move the slot only when it is safe", () => {
   });
 });
 
+describe("confirming commits", () => {
+  const lsnOf = (i: number) => 0x10000n + BigInt(i) * 0x100n;
+  const burst = (h: Harness, from: number, to: number) => {
+    for (let i = from; i <= to; i++) {
+      h.pg.broadcastPgOutputTransaction(1000 + i, lsnOf(i), [relationMsg, insertMsg(i)]);
+    }
+  };
+  /** No position may be confirmed before the transaction that ends there is applied. */
+  const assertNeverAhead = (h: Harness) => {
+    let applied = 0x1000n;
+    for (const e of h.events) {
+      const lsn = parseLsn(e.split(" ")[1]!);
+      if (e.startsWith("apply-end")) applied = lsn;
+      if (e.startsWith("ack")) assert.ok(lsn <= applied, `${e} while at ${formatLsn(applied)}`);
+    }
+  };
+
+  it("covers a burst with few status updates, and confirms its end at once", async () => {
+    const h = await startStream({ idle: false });
+    try {
+      burst(h, 1, 2000);
+      await waitFor(() => h.maxFlushAcked() === lsnOf(2000), 5000, "last commit");
+      assert.ok(h.pg.statusAcks.length < 200, `${h.pg.statusAcks.length} status updates`);
+      await sleep(10);
+      assertNeverAhead(h);
+      burst(h, 2001, 2001);
+      const at = performance.now();
+      await waitFor(() => h.maxFlushAcked() === lsnOf(2001), 3000, "a single commit");
+      assert.ok(performance.now() - at < 90, "a commit on its own must not wait");
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("keeps confirming during a long burst, and answers keepalives in it", async () => {
+    const h = await startStream({ idle: false, applyDelayMs: 10 });
+    try {
+      burst(h, 1, 30);
+      h.pg.sendKeepalive(true, lsnOf(30));
+      burst(h, 31, 60);
+      await waitFor(() => h.maxFlushAcked() === lsnOf(60), 5000, "last commit");
+      const acked = h.pg.statusAcks.map((a) => a.flushLsn);
+      // The first commit is always confirmed at once, so it does not count.
+      assert.ok(acked.some((lsn) => lsn > lsnOf(1) && lsn < lsnOf(30)), "nothing before the end");
+      assert.ok(acked.includes(lsnOf(30)), "the keepalive was not answered in turn");
+      await sleep(10);
+      assertNeverAhead(h);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("confirms a commit while the next transaction is still arriving", async () => {
+    const h = await startStream({ idle: false });
+    try {
+      burst(h, 1, 3);
+      h.pg.sendPgOutputMessages(lsnOf(4), [
+        { tag: "begin", finalLsn: lsnOf(4), commitTimestampUs: 0n, xid: 2000 },
+        insertMsg(4),
+      ]);
+      await waitFor(() => h.maxFlushAcked() === lsnOf(3), 1000, "the finished commits");
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("confirms what was applied when it is stopped in a burst", async () => {
+    const h = await startStream({ idle: false, applyDelayMs: 5 });
+    burst(h, 1, 200);
+    await waitFor(() => h.events.includes(`apply-end ${formatLsn(lsnOf(3))}`), 3000, "a start");
+    // Stopping confirms at least everything applied by then. What Postgres had already
+    // sent is applied too, but can no longer be confirmed: the next start gets it again.
+    const applied = h.events.filter((e) => e.startsWith("apply-end")).at(-1)!.split(" ")[1]!;
+    await h.stop();
+    assert.ok(h.maxFlushAcked() >= parseLsn(applied), formatLsn(h.maxFlushAcked()));
+    assertNeverAhead(h);
+  });
+});
+
 const pgAvailable = await probeLivePostgres();
 
 describe("idle position on a real Postgres", { skip: !pgAvailable }, () => {

@@ -14,7 +14,10 @@
  * - `'M'` LogicalDecodingMessage
  */
 
-const textDecoder = new TextDecoder("utf-8");
+// `ignoreBOM: true` keeps a leading U+FEFF: it is part of the value (or name), and the
+// snapshot path keeps it too. The default removes it, so a replicated row would differ
+// from the same row in a snapshot, and a key starting with it would never match.
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const textEncoder = new TextEncoder();
 
 export type TupleColumnValue =

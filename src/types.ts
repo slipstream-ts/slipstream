@@ -139,6 +139,12 @@ export interface RelationColumn {
   enumLabels?: string[];
   /** Effective collation of a collatable (text-like) column, from the catalog. */
   collation?: PgCollationInfo;
+  /**
+   * The column's number in the table (`pg_attribute.attnum`), never reused: a column dropped
+   * and added back gets a new one. Absent when unknown: metadata stored before the field
+   * existed, or read from a replication `Relation` message, which does not carry it.
+   */
+  attnum?: number;
 }
 
 /**
@@ -168,7 +174,11 @@ export interface RelationInfo {
   table: string;
   replicaIdentity: "d" | "n" | "f" | "i";
   relkind?: "r" | "p";
+  /** The topmost table this one is a partition of. */
   parent?: QualifiedTable;
+  /** Every table this one is a partition of, from the nearest to `parent`. */
+  ancestors?: QualifiedTable[];
+  /** Every partition below this table, at any depth. */
   children?: QualifiedTable[];
   columns: RelationColumn[];
   /** The database's default collation (used for text literals compared to each other). */
@@ -406,5 +416,13 @@ export interface SnapshotProvider {
     where?: string,
     params?: unknown[]
   ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot: PgSnapshot; rows: RowData[] }>;
+  /**
+   * Called for every commit replication delivers, before anything applies it. A commit
+   * can arrive before Postgres makes it visible to queries; a provider that implements
+   * this waits with each later snapshot until the snapshot shows the commit.
+   */
+  noteReplicatedCommit?(xid: number): void;
+  /** Called once replication starts over from a new slot: no earlier commit needs waiting for. */
+  forgetReplicatedCommits?(): void;
   close?(): Promise<void> | void;
 }

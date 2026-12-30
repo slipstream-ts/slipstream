@@ -40,7 +40,7 @@ const DEPLOY_OPTIONS = [
     name: "LINUX VPS",
     meta: "~$4/mo",
     note: "Bare-metal Hetzner / DigitalOcean systemd service.",
-    code: `sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/slipstream-ts
+    code: `sudo git clone https://github.com/slipstream-ts/slipstream.git /opt/slipstream-ts
 sudo cp /opt/slipstream-ts/deploy/slipstream-ts.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now slipstream-ts`,
   },

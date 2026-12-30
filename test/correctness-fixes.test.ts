@@ -73,7 +73,7 @@ describe("Correctness fixes", () => {
     }
   });
 
-  it("SQLite compaction emits insert (not update) for delete -> insert -> update", () => {
+  it("SQLite compaction keeps a re-created row's insert ahead of its update", () => {
     const key = `"public"."items"/"1"`;
     const entries = [
       {
@@ -127,9 +127,13 @@ describe("Correctness fixes", () => {
       store.appendBatch(handle, entries, [], "3_0");
       store.compact(handle);
       const compacted = store.readAfter(handle, "-1", 10).entries;
-      assert.equal(compacted.length, 1);
-      assert.equal(compacted[0]!.headers.operation, "insert");
-      assert.deepEqual(compacted[0]!.value, { id: "1", v: "updated", retained: "yes" });
+      assert.deepEqual(
+        compacted.map((e) => [e.headers.operation, e.value]),
+        [
+          ["insert", { id: "1", v: "recreated", retained: "yes" }],
+          ["update", { id: "1", v: "updated" }],
+        ]
+      );
     } finally {
       store.close();
     }

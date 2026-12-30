@@ -118,6 +118,7 @@ export const GETTING_STARTED_GROUP: DocGroup = {
             "**`wal_level = logical`** — Required for `pgoutput` logical replication.",
             "**Direct (non-pooled) connection string** — Replication connections cannot go through transaction poolers like PgBouncer. Always use the direct Postgres host.",
             "**Role permissions** — The database user needs `REPLICATION` privilege, `SELECT` on synced tables, and permission to create/update the publication and set `REPLICA IDENTITY FULL` on subscribed tables.",
+            "**Row-level security** — Postgres does not apply it to logical replication, so Slipstream refuses a table whose policies apply to this role. Use a superuser, a role with `BYPASSRLS`, or the table owner without `FORCE ROW LEVEL SECURITY`, then limit rows per user with [table policies](/docs/integrated-auth#table-policies). See [the database role](https://github.com/slipstream-ts/slipstream/blob/main/docs/deploy-tuning.md#the-database-role).",
           ],
         },
         {
@@ -209,6 +210,12 @@ npx slipstream-ts`,
         },
         {
           type: "callout",
+          variant: "tip",
+          title: "Install a fixed version in production",
+          text: "`npx slipstream-ts` is meant for trying Slipstream and for local development: it can pick a newer version when it restarts, and it may need the npm registry to start. On a server, run `npm install --save-exact slipstream-ts`, commit the lockfile and set the start script to `slipstream-ts`.",
+        },
+        {
+          type: "callout",
           variant: "warning",
           title: "Production: always deploy 1 always-on replica with persistent storage",
           text: "PostgreSQL logical replication slots allow one active consumer at a time. Run **1 always-on instance** (no scale-to-zero, no multi-replica horizontal scaling on the same slot) with a small persistent volume mounted at `/data` for `shapes.sqlite`, colocated in the **same region as your Postgres database**.",
@@ -293,7 +300,7 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railw
           type: "code",
           language: "bash",
           filename: "terminal",
-          code: `sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/slipstream-ts
+          code: `sudo git clone https://github.com/slipstream-ts/slipstream.git /opt/slipstream-ts
 sudo mkdir -p /var/lib/slipstream-ts
 sudo tee /etc/slipstream-ts.env >/dev/null <<EOF
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require"

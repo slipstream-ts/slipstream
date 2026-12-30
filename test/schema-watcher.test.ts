@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, it } from "node:test";
 import { startServer, type RunningSlipstreamServer } from "../src/http/server.ts";
 import {
@@ -87,6 +88,51 @@ describe("compareWithCatalog", () => {
     for (const columns of cases) {
       assert.equal(compareWithCatalog(rel(base), cat(columns))?.kind, "columns", JSON.stringify(columns));
     }
+  });
+
+  it("reports a column dropped and added back the same, by its number, unless a number is unknown", () => {
+    const numbered = (n?: number) => (n === undefined ? {} : { attnum: n });
+    const rel = (n?: number): RelationInfo => ({
+      oid: 5, schema: "public", table: "t", replicaIdentity: "f",
+      columns: [{ name: "extra", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, ...numbered(n) }],
+    });
+    const cat = (n?: number): CatalogRelation => ({
+      oid: 5, schema: "public", table: "t",
+      columns: [{ name: "extra", typeOid: 25, typeMod: -1, ...numbered(n) }],
+    });
+    assert.equal(compareWithCatalog(rel(3), cat(3)), null);
+    assert.equal(compareWithCatalog(rel(3), cat(4))?.kind, "columns");
+    assert.equal(compareWithCatalog(rel(), cat(4)), null);
+    assert.equal(compareWithCatalog(rel(3), cat()), null);
+  });
+
+  it("numbers columns that relations share for each of them, without changing the shared ones", async () => {
+    const first = rel(base);
+    const second = { ...rel(base), columns: first.columns };
+    const shared = first.columns;
+    const catalog = cat(base);
+    catalog.columns.forEach((c, i) => (c.attnum = i + 1));
+    const saved: RelationInfo[] = [];
+    let failures = 1;
+    const watcher = new SchemaWatcher({
+      readCatalog: async () => new Map([[4242, catalog]]),
+      relationsInUse: () => [first, second],
+      onStale: () => assert.fail("nothing is stale"),
+      onColumnsNumbered: (relations) => {
+        if (failures-- > 0) return false;
+        saved.push(...relations);
+      },
+      intervalMs: 0,
+    });
+    await watcher.check();
+    assert.deepEqual(saved, [], "the disk was full");
+    await watcher.check();
+    assert.deepEqual(saved, [first, second]);
+    assert.deepEqual(first.columns.map((c) => c.attnum), [1, 2, 3]);
+    assert.equal(second.columns, first.columns, "still shared");
+    assert.ok(shared.every((c) => c.attnum === undefined));
+    await watcher.check();
+    assert.equal(saved.length, 2, "saved once");
   });
 
   it("parses the catalog query's rows", () => {
@@ -407,7 +453,6 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
       slotName,
       publicationName: pubName,
       sqlitePath: path.join(dir, "shapes.sqlite"),
-      ivmSqlitePath: path.join(dir, "ivm.sqlite"),
       livePollTimeoutMs: 300,
       schemaCheckIntervalMs,
     });
@@ -620,7 +665,117 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     const fresh = await get(base, `${shape("quiet")}&offset=-1`);
     assert.match(JSON.stringify(fresh.body), /"val":"V1"/);
   });
+
+  it("drops what was built on a column that was dropped and added back the same", async () => {
+    const base = server!.url;
+    await q(`CREATE TABLE readd (id int PRIMARY KEY, val text, extra text)`);
+    await q(`INSERT INTO readd VALUES (1, 'a', 'old'), (2, 'b', 'old')`);
+    const s = await follow(base, shape("readd"));
+    const l = await follow(base, live(`SELECT * FROM "${schema}".readd`));
+    const j = await follow(base, live(`SELECT p.id, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`));
+    const keep = await follow(base, shape("plain"));
+    await sleep(CHECK_MS * 5);
+    for (const f of [s, l, j]) assert.equal(await statusOf(base, f), 200, f.path);
+    await q(`BEGIN; ALTER TABLE readd DROP COLUMN extra; ALTER TABLE readd ADD COLUMN extra text DEFAULT 'new'; COMMIT`);
+    await sleep(CHECK_MS * 5);
+    for (const f of [s, l, j]) assert.equal(await statusOf(base, f), 409, f.path);
+    assert.equal(await statusOf(base, keep), 200);
+    // Replacements hold the new values and the new column number, so later checks keep them.
+    for (const f of [s, l, j]) {
+      const fresh = await get(base, `${f.path}&offset=-1`);
+      assert.match(JSON.stringify(fresh.body), /"extra":"new"/);
+      assert.doesNotMatch(JSON.stringify(fresh.body), /"extra":"old"/);
+      const after = await follow(base, f.path);
+      await sleep(CHECK_MS * 4);
+      assert.equal(await statusOf(base, after), 200, `${f.path} was dropped again`);
+    }
+  });
+
+  it("drops a stored shape and live query at startup when a column was replaced while down", async () => {
+    let base = server!.url;
+    const s = await follow(base, shape("readd"));
+    const l = await follow(base, live(`SELECT * FROM "${schema}".readd`));
+    const keep = await follow(base, shape("plain"));
+    await server!.stop();
+    await q(`ALTER TABLE readd DROP COLUMN extra; ALTER TABLE readd ADD COLUMN extra text DEFAULT 'newer'`);
+    base = await start();
+    for (const f of [s, l]) assert.equal(await statusOf(base, f), 409, f.path);
+    assert.equal(await statusOf(base, keep), 200);
+    assert.match(JSON.stringify((await get(base, `${s.path}&offset=-1`)).body), /"extra":"newer"/);
+  });
+
+  it("keeps stored relations without column numbers, and records the numbers for the next start", async () => {
+    let base = server!.url;
+    const paths = [shape("readd"), shape("parts"), live(`SELECT id, extra FROM "${schema}".readd`),
+      live(`SELECT p.id, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`),
+      live(`SELECT p.id AS pid, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`)];
+    const followers = await Promise.all(paths.map((p) => follow(base, p)));
+    await server!.stop();
+    // What a server from before the column numbers left behind.
+    let stripped = 0;
+    for (const [table, column] of [["shapes", "relation_json"], ["ivm_query_state", "fences_json"]]) {
+      const db = new DatabaseSync(path.join(dir, "shapes.sqlite"));
+      // Only `exec` writes: on Bun a prepared statement keeps the file locked after `close`
+      // until it is collected. Bun has no `db.function` either.
+      try {
+        db.exec(`
+          UPDATE ${table} SET ${column} = replace(${column}, ',"attnum":', ',"was_attnum":')
+          WHERE ${column} LIKE '%"attnum":%'
+        `);
+        stripped++;
+      } catch (err) {
+        if (!/no such table/.test(String(err))) throw err;
+      }
+      db.close();
+    }
+    assert.ok(stripped >= 2, `stripped ${stripped}`);
+    base = await start();
+    await sleep(CHECK_MS * 5);
+    for (const f of followers) assert.equal(await statusOf(base, f), 200, f.path);
+    // The two joins hold one object, the one of the rows they share.
+    const readd = server!.liveQueryManager.relationsInUse().filter((r) => r.table === "readd");
+    assert.equal(new Set(readd).size, readd.length - 1);
+    // Joins the same table the same way, so it reads the rows stored for the first join.
+    followers.push(await follow(base, live(`SELECT p.id, p.val, r.extra FROM "${schema}".plain p JOIN "${schema}".readd r ON r.id = p.id`)));
+    await server!.stop();
+    const fences = storedFences(path.join(dir, "shapes.sqlite"));
+    assert.ok(fences.some((f) => f.handle.startsWith("__sjoin__")));
+    for (const f of fences) assert.match(f.fences_json, /"attnum":/, f.handle);
+    await q(`ALTER TABLE readd DROP COLUMN extra; ALTER TABLE readd ADD COLUMN extra text DEFAULT 'last'`);
+    base = await start();
+    for (const f of [followers[0]!, followers[2]!, followers[3]!, followers[4]!, followers[5]!]) assert.equal(await statusOf(base, f), 409, f.path);
+    assert.equal(await statusOf(base, followers[1]!), 200);
+  });
+
+  it("keeps shapes on a partitioned table whose partitions number their columns differently", async () => {
+    let base = server!.url;
+    await q(`CREATE TABLE uneven (id int PRIMARY KEY, val text) PARTITION BY RANGE (id)`);
+    await q(`CREATE TABLE uneven_1 (junk int, val text, id int NOT NULL, junk2 int)`);
+    await q(`ALTER TABLE uneven_1 DROP COLUMN junk, DROP COLUMN junk2`);
+    await q(`ALTER TABLE uneven ATTACH PARTITION uneven_1 FOR VALUES FROM (0) TO (100)`);
+    await q(`INSERT INTO uneven VALUES (1, 'a')`);
+    const f = await follow(base, shape("uneven"));
+    const child = await follow(base, shape("uneven_1"));
+    await q(`UPDATE uneven SET val = 'b'`);
+    await sleep(CHECK_MS * 5);
+    for (const x of [f, child]) assert.equal(await statusOf(base, x), 200, x.path);
+    await server!.stop();
+    base = await start();
+    await sleep(CHECK_MS * 5);
+    for (const x of [f, child]) assert.equal(await statusOf(base, x), 200, x.path);
+  });
 });
+
+function storedFences(file: string): Array<{ handle: string; fences_json: string }> {
+  const db = new DatabaseSync(file);
+  try {
+    return db.prepare("SELECT handle, fences_json FROM ivm_query_state").all() as ReturnType<typeof storedFences>;
+  } finally {
+    db.close();
+    // Bun closes a database only once its statements are collected; until then it stays locked.
+    (globalThis as { Bun?: { gc(sync: boolean): void } }).Bun?.gc(true);
+  }
+}
 
 /** What a new client of this shape ends up with: the `id` of every row. */
 async function idsOf(base: string, p: string): Promise<number[]> {
@@ -658,7 +813,6 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
       slotName,
       publicationName: pubName,
       sqlitePath: path.join(dir, "shapes.sqlite"),
-      ivmSqlitePath: path.join(dir, "ivm.sqlite"),
       livePollTimeoutMs: 300,
       schemaCheckIntervalMs: CHECK_MS,
     });
@@ -706,6 +860,10 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
     await q(`CREATE TABLE grid_as PARTITION OF grid FOR VALUES IN ('as')`);
     await sleep(CHECK_MS * 5);
     assert.equal(await statusOf(base, r), 200, "an empty new partition dropped the shape on the parent");
+    // A live query needs a row deleted or updated in the partition whole, which only its
+    // own registration on the publication gives (#118): it starts over, once.
+    assert.equal(await statusOf(base, l), 409, "a live query kept a partition it never registered");
+
     await q(`INSERT INTO grid VALUES (4, 'as', 'd')`);
     await sleep(CHECK_MS * 5);
     assert.equal(await statusOf(base, r), 200, "the accepted partition was reported once it had rows");
@@ -715,8 +873,12 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
     await server!.stop();
     const again = await start();
     assert.equal(await statusOf(again, r), 200, "the accepted partition was reported after a restart");
-    assert.equal(await statusOf(again, l), 200, "the accepted partition dropped the live query after a restart");
-    eu = await follow(again, shape("grid_eu"));
+    // Only now let a live SQL query register the new child explicitly.
+    const l2 = await follow(again, l.path);
+    await server!.stop();
+    const resumed = await start();
+    assert.equal(await statusOf(resumed, l2), 200, "the live query did not survive restart");
+    eu = await follow(resumed, shape("grid_eu"));
   });
 
   it("drops shapes on the parent when a table with rows is attached, at any level", async () => {

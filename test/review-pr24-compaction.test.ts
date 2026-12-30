@@ -205,7 +205,7 @@ it("updates a survivor in place without rewriting equal-offset peers or the tail
   try {
     initStore(store);
     store.appendBatch(HANDLE, [
-      change(0n, 0, "1", "insert", { id: "1", v: "old" }),
+      change(0n, 0, "1", "update", { id: "1", v: "old" }),
       change(0n, 1, "1", "update", { v: "new" }),
       change(0n, 1, "2", "insert", { id: "2" }),
       snapshotEnd(1),
@@ -219,7 +219,7 @@ it("updates a survivor in place without rewriting equal-offset peers or the tail
       const [first] = store.readChunk(HANDLE, "-1", 100).entries;
       assert.ok(first && "value" in first);
       assert.deepEqual(first.value, { id: "1", v: "new" });
-      assert.equal(first.headers.operation, "insert");
+      assert.equal(first.headers.operation, "update");
     }
   } finally {
     store.close();
@@ -238,7 +238,7 @@ for (const offset of ["-1", "0_0"]) {
       original.rawJsonItems.length = 0;
       read().rawJsonItems.push("mutated");
       assert.deepEqual(read(), expected);
-      const update = change(2n, 0, "1", "update", { v: "b" });
+      const update = change(2n, 0, "1", "delete", { id: "1" });
       assert.throws(() => store.transaction(() => {
         store.appendBatch(HANDLE, [update], [], "2_0");
         assert.equal(read().rawJsonItems.length, 2);
@@ -250,7 +250,8 @@ for (const offset of ["-1", "0_0"]) {
       assert.equal(read(1).hasMore, true);
       assert.equal(read().rawJsonItems.length, 2);
       store.compact(HANDLE, { keepTailCount: 0 });
-      assert.equal(read().rawJsonItems.length, 1);
+      // The insert is gone; a first read also skips the delete that is left.
+      assert.equal(read().rawJsonItems.length, offset === "-1" ? 0 : 1);
       store.deleteShape(HANDLE);
       initStore(store);
       assert.deepEqual(read().rawJsonItems, []);
@@ -345,14 +346,51 @@ it("folds sparse escaped keys and rebuilds chunks by UTF-8 bytes", () => {
       return change(1n, i, id, "insert", { id, v: "界".repeat(40) });
     });
     store.appendBatch(HANDLE, rows, [], "1_31");
-    store.appendBatch(HANDLE, [change(2n, 0, key, "update", { v: "🌊" })], [], "2_0");
-    assert.deepEqual(store.compact(HANDLE), { removedEntries: 1, remainingEntries: 32 });
+    store.appendBatch(HANDLE, [
+      change(2n, 0, key, "update", { id: key, v: "old" }),
+      change(2n, 1, key, "update", { v: "🌊" }),
+    ], [], "2_1");
+    assert.deepEqual(store.compact(HANDLE), { removedEntries: 1, remainingEntries: 33 });
     const last = store.readChunk(HANDLE, "1_31", 1).entries[0]!;
     assert.deepEqual("value" in last && last.value, { id: key, v: "🌊" });
     const first = store.readChunkRaw(HANDLE, "-1", 100);
     const bytes = first.rawJsonItems.reduce((n, json) => n + Buffer.byteLength(json) + 1, 0);
     assert.ok(first.hasMore && bytes >= 4096);
     assert.ok(bytes - Buffer.byteLength(first.rawJsonItems.at(-1)!) - 1 < 4096);
+  } finally {
+    store.close();
+  }
+});
+
+it("keeps a constantly changing row to its last delete, insert and merged update", () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  try {
+    initStore(store);
+    const { db } = store.getSharedSqliteHandle();
+    const log = db.prepare("SELECT operation, offset_str FROM shape_log ORDER BY seq");
+    for (let round = 0; round < 20; round++) {
+      const tx = BigInt(round + 1);
+      store.appendBatch(HANDLE, [
+        change(tx, 0, "1", "insert", { id: "1", v: `new${round}`, w: "w" }),
+        change(tx, 1, "1", "update", { v: `a${round}` }),
+        change(tx, 2, "1", "update", { v: `b${round}` }),
+        ...(round < 19 ? [change(tx, 3, "1", "delete", { id: "1" })] : []),
+      ], [], round < 19 ? `${tx}_3` : `${tx}_2`);
+      store.compact(HANDLE);
+      if (round < 19) {
+        assert.deepEqual(log.all().map((r) => r.operation), ["delete"]);
+      }
+    }
+    assert.deepEqual(log.all().map((r) => ({ ...r })), [
+      { operation: "delete", offset_str: "19_3" },
+      { operation: "insert", offset_str: "20_0" },
+      { operation: "update", offset_str: "20_2" },
+    ]);
+    // A purge makes earlier offsets refetch, so it still leaves a single insert.
+    store.compact(HANDLE, { purgeTombstones: true });
+    assert.deepEqual(log.all().map((r) => r.operation), ["insert"]);
+    const [row] = store.readChunk(HANDLE, "-1", 10).entries;
+    assert.deepEqual(row && "value" in row && row.value, { id: "1", v: "b19", w: "w" });
   } finally {
     store.close();
   }

@@ -21,11 +21,6 @@ export interface ParsedOffset {
   opOffset: number; // non-negative safe integer or Number.POSITIVE_INFINITY for "_inf"
 }
 
-const OFFSET_REGEX = /^(\d+)_(\d+|inf)$/;
-
-export const INITIAL_OFFSET: ShapeOffset = "-1";
-export const NOW_OFFSET: ShapeOffset = "now";
-export const ZERO_OFFSET: `${string}_${number}` = "0_0";
 export const LAST_SNAPSHOT_OFFSET: `${string}_inf` = "0_inf";
 
 export function isValidShapeOffset(raw: string): raw is ShapeOffset {

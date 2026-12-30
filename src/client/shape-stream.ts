@@ -576,6 +576,8 @@ function createReadyPromise<T>() {
 export class Shape<T extends RowData = RowData> {
   public readonly stream: ShapeStream;
   private readonly data = new Map<string, T>();
+  /** Goes up whenever `data` may have changed. @internal */
+  public dataVersion = 0;
   private readonly rowTags = new Map<string, Set<string>>();
   private readonly subscribers = new Set<ShapeSubscriber<T>>();
   private readonly stateListeners = new Set<() => void>();
@@ -588,12 +590,16 @@ export class Shape<T extends RowData = RowData> {
 
   constructor(stream: ShapeStream) {
     this.stream = stream;
+    // The log then also has changes to rows this client never loaded. An update holds only the
+    // changed columns, so as in @electric-sql/client it applies to rows held here and to no others.
+    const onlyHeldRows = stream.options.params.log === "changes_only";
     this.unsubscribeClose = this.stream.onClose(() => {
       this.closed = true;
       this.ready?.reject(new Error("Shape stream closed before initial sync completed"));
       this.notifyStateListeners();
     });
     this.unsubscribeReset = this.stream.onReset(() => {
+      this.dataVersion++;
       this.data.clear();
       this.rowTags.clear();
       this.notifyStateListeners();
@@ -609,6 +615,7 @@ export class Shape<T extends RowData = RowData> {
       for (const msg of messages) {
         if (isControlMessage(msg)) {
           if (msg.headers.control === "must-refetch") {
+            this.dataVersion++;
             this.data.clear();
             this.rowTags.clear();
           } else if (msg.headers.control === "up-to-date") {
@@ -617,6 +624,7 @@ export class Shape<T extends RowData = RowData> {
           continue;
         }
 
+        this.dataVersion++;
         if (isEventMessage(msg)) {
           if (msg.headers.event === "move-out") {
             const { patterns } = msg.headers;
@@ -646,6 +654,7 @@ export class Shape<T extends RowData = RowData> {
           }
         } else if (op === "update") {
           const prev = this.data.get(msg.key);
+          if (!prev && onlyHeldRows) continue;
           this.data.set(msg.key, {
             ...(prev ?? ({} as T)),
             ...(msg.value as T),

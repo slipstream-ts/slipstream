@@ -29,8 +29,10 @@ import { compareOffsets, parseConcreteOffset, type ShapeLogOffset } from "../off
 /** How long a position-less query's tip still lowers other answers on its shape. */
 export const SUBSET_ANSWER_WINDOW_MS = 10_000;
 
-/** Above this many shapes with entries, every call sweeps out expired ones. */
+/** Above this many shapes with entries, expired ones are swept out. */
 const SWEEP_ABOVE_SHAPES = 256;
+/** A sweep visits every shape, so requests must not each pay for one. */
+const SWEEP_INTERVAL_MS = 1_000;
 
 interface ShapeEntries {
   running: Map<number, ShapeLogOffset>;
@@ -49,6 +51,7 @@ function minOffset(a: ShapeLogOffset, b: ShapeLogOffset): ShapeLogOffset {
 export class SubsetAnswerOffsets {
   private readonly byHandle = new Map<string, ShapeEntries>();
   private nextId = 1;
+  private sweptAt = -Infinity;
   private readonly windowMs: number;
   private readonly now: () => number;
 
@@ -80,7 +83,14 @@ export class SubsetAnswerOffsets {
 
     // Rule 3.
     const now = this.now();
-    if (this.byHandle.size > SWEEP_ABOVE_SHAPES) this.sweep(now);
+    // A clock set back must not stop sweeping until it catches up.
+    if (
+      this.byHandle.size > SWEEP_ABOVE_SHAPES &&
+      Math.abs(now - this.sweptAt) >= SWEEP_INTERVAL_MS
+    ) {
+      this.sweptAt = now;
+      this.sweep(now);
+    }
     let entries = this.byHandle.get(handle);
     if (!entries) {
       entries = { running: new Map(), ended: [] };

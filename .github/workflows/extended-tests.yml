@@ -1,8 +1,7 @@
 name: Extended tests & benchmarks
 
-# Fuzz, fault-injection, load/soak and benchmark suites on the ephemeral single-use
-# isolated `jog` microVM runner (fresh VM provisioned per job and destroyed on exit;
-# fork PRs are additionally excluded via job-level `if` guards below).
+# Fuzz, fault-injection, load/soak and benchmark suites on GitHub's own runners, which are
+# free for public repositories. Fork PRs are excluded via job-level `if` guards below.
 # The fast suites (typecheck, npm test, bun test) live in ci.yml.
 #
 # - pull_request: quick fuzz + fault suites, and an A/B benchmark of the PR against its base
@@ -38,7 +37,7 @@ jobs:
   robustness:
     name: Fuzz + fault injection
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: jog
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -77,7 +76,7 @@ jobs:
   bench:
     name: Benchmarks
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: jog
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

@@ -373,6 +373,10 @@ export interface ShapeHandleView {
     signal?: AbortSignal
   ): Promise<WaitResult>;
   compact(options?: CompactionOptions): import("../storage/interface.ts").CompactionStats;
+  /** True when a purge (`compact` with `purgeTombstones`) has passed `offset`. */
+  isOffsetBelowPurgedWatermark?(offset: string): boolean;
+  /** Starts the shape over when `offset` is behind a purge (#157). */
+  startOverIfBehindPurge?(offset: string): void;
   projectExternalRow(row: RowData): RowData;
 }
 
@@ -389,6 +393,8 @@ export interface ShapeBackend {
   ): Promise<{ result: SubsetSnapshotResult; subset: SubsetParams }>;
   deleteShape(opts: { handle?: string; definition?: ShapeDefinition }): boolean;
   getGlobalLastSeenLsnString(minLsn?: bigint): string;
+  /** See `LiveQueryManager.getAppliedLsn`. */
+  getAppliedLsnString(): string;
 }
 
 /**
@@ -482,6 +488,10 @@ export function createLiveQueryShapeBackend(
       waitForChanges: (afterOffset, timeoutMs, signal) =>
         inst.waitForChanges(afterOffset, timeoutMs, signal),
       compact: (options) => inst.compact(options),
+      isOffsetBelowPurgedWatermark: (offset) =>
+        inst.isOffsetBelowPurgedWatermark(offset),
+      startOverIfBehindPurge: (offset) =>
+        liveQueryManager.startOverIfBehindPurge(inst, offset),
       projectExternalRow: (row) =>
         projectWireRow(
           row,
@@ -544,6 +554,7 @@ export function createLiveQueryShapeBackend(
       const eff = minLsn && minLsn > g ? minLsn : g;
       return String(eff);
     },
+    getAppliedLsnString: () => String(liveQueryManager.getAppliedLsn()),
     applyTransaction: (tx) => liveQueryManager.applyTransaction(tx),
     drainLiveRequests: () => liveQueryManager.drainLiveRequests(),
     resetAllShapes: (newBaselineLsn) =>

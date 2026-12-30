@@ -73,7 +73,11 @@ type Execve = (file: string, args?: readonly string[], env?: Record<string, stri
  * Re-executes the current process with `--liftoff-only` when needed. Returns only when the
  * process keeps running as it is (flag already set, opted out, Bun, or re-exec unavailable).
  */
-export function ensureLiftoffOnly(log: (line: string) => void = (line) => console.error(line)): void {
+export function ensureLiftoffOnly(
+  log: (line: string) => void = (line) => console.error(line),
+  /** More environment for the re-executed process, asked for only when there is one. */
+  relaunchEnv: () => Record<string, string> = () => ({})
+): void {
   const execve = (process as unknown as { execve?: Execve }).execve;
   const plan = planLiftoff({
     execPath: process.execPath,
@@ -89,7 +93,7 @@ export function ensureLiftoffOnly(log: (line: string) => void = (line) => consol
   }
   if (plan.action !== "relaunch") return;
   try {
-    execve!.call(process, plan.file, plan.args, plan.env);
+    execve!.call(process, plan.file, plan.args, { ...plan.env, ...relaunchEnv() });
   } catch (err) {
     log(
       JSON.stringify({

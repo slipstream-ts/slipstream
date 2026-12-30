@@ -63,7 +63,7 @@ export function probeLivePostgres(): Promise<boolean> {
     const howToFix =
       `Start Postgres with wal_level=logical, set DATABASE_URL if it is not ` +
       `${DEFAULT_TEST_DATABASE_URL}, and run \`npm run test:setup\`. ` +
-      `See "Tests" in the README.`;
+      `See "Tests" in CONTRIBUTING.md.`;
     if (isTruthy(process.env.SLIPSTREAM_TEST_REQUIRE_PG)) {
       throw new Error(
         `${unreachable}, and SLIPSTREAM_TEST_REQUIRE_PG is set, so the live ` +

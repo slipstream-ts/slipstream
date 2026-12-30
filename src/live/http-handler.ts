@@ -25,6 +25,7 @@ import {
   invalidPlainObjectReason,
   mustRefetchPlan,
   retryableUnavailablePlan,
+  logAuthHookError,
   runOnRequestHook,
   serveSyncStreamPlan,
   type SyncStreamSource,
@@ -36,6 +37,7 @@ import { webHandlerFromCore, type SlipstreamRequestView } from "../http/handler.
 import { isStorageWriteError } from "../storage/errors.ts";
 import { isValidShapeOffset } from "../offset.ts";
 import { getOwn } from "../own-keys.ts";
+import { CommitNotVisibleError } from "../pg/commit-visibility.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import {
   isInsufficientPrivilegeError,
@@ -1066,13 +1068,7 @@ export function createLiveQueryCoreHandler(
           hasValidSecret,
         });
       } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth query hook threw an exception",
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+        logAuthHookError("query", err);
         return attachExtraHeaders(
           jsonResponse(
             { message: "Internal authentication error" },
@@ -1285,7 +1281,7 @@ export function createLiveQueryCoreHandler(
       return mapQueryErrorToResponse(err, effectiveSendCache, options.onStorageWriteError);
     }
 
-    if (handleStale || instance.isOffsetBelowPurgedWatermark(rawOffset)) {
+    if (handleStale) {
       return attachExtraHeaders(
         mustRefetchPlan(instance.handle, effectiveSendCache),
         extraAuthHeaders,
@@ -1322,12 +1318,16 @@ export function createLiveQueryCoreHandler(
           liveQueryManager.getGlobalLastSeenLsn() ||
             instance.getGlobalLastSeenLsn()
         ),
+      getAppliedLsnString: () => String(liveQueryManager.getAppliedLsn()),
       readChunkRaw: (afterOffset, limit) => instance.readChunkRaw(afterOffset, limit),
       waitForChanges: (afterOffset, timeoutMs, signal) =>
         instance.waitForChanges(afterOffset, timeoutMs, signal),
       holdForBacklog: () => liveQueryManager.holdForBacklog(),
       isOffsetBelowPurgedWatermark: (offset) =>
         instance.isOffsetBelowPurgedWatermark(offset),
+      startOverBehindPurge: (offset) => {
+        liveQueryManager.startOverIfBehindPurge(instance, offset);
+      },
       recreateOnInvalidation: async () => {
         const fresh = await liveQueryManager.getOrCreateQuery({
           sortKeys,
@@ -1404,13 +1404,7 @@ async function handleDeleteLiveQuery(
         hasValidSecret,
       });
     } catch (err) {
-      console.error(
-        JSON.stringify({
-          level: "error",
-          msg: "auth onDeleteQuery hook threw an exception",
-          error: err instanceof Error ? err.message : String(err),
-        })
-      );
+      logAuthHookError("onDeleteQuery", err);
       return jsonResponse(
         { message: "Internal authentication error" },
         500,
@@ -1506,7 +1500,7 @@ function mapQueryErrorToResponse(
   ) {
     return jsonResponse({ message: err.message }, err.statusCode, sendCacheHeaders);
   }
-  if (err instanceof LiveQueryQuotaExceededError) {
+  if (err instanceof CommitNotVisibleError || err instanceof LiveQueryQuotaExceededError) {
     const res = jsonResponse({ message: err.message }, err.statusCode, false);
     res.headers["retry-after"] = "1";
     return res;

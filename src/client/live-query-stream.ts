@@ -119,6 +119,8 @@ export class LiveQueryStream<T extends RowData = RowData> {
    * sort keys.
    */
   private ordered: RowEntry<T>[] | null = null;
+  /** Goes up whenever `rows` may have changed. @internal */
+  public rowsVersion = 0;
   private upToDateWaiters: Array<{
     resolve: () => void;
     reject: (err: Error) => void;
@@ -148,6 +150,7 @@ export class LiveQueryStream<T extends RowData = RowData> {
       onValidatedBatch: (messages, sawUpToDate) =>
         this.applyValidatedBatch(messages, sawUpToDate),
       onReset: () => {
+        if (this.rowsByKey.size > 0) this.rowsVersion++;
         this.rowsByKey.clear();
         this.ordered = null;
         this.notifyStateListeners();
@@ -433,6 +436,7 @@ export class LiveQueryStream<T extends RowData = RowData> {
 
     for (const msg of messages) {
       if (!isChangeMessage(msg)) continue;
+      this.rowsVersion++;
       const op = msg.headers.operation;
       const sortKey = msg.headers.sort_key;
       const rank = msg.headers.op_position;
@@ -464,13 +468,36 @@ export class LiveQueryStream<T extends RowData = RowData> {
       }
     }
 
+    // The rows are applied and the offset has moved on: every observer gets the batch before the
+    // first failure goes to the error handler.
+    let failure: { error: unknown } | undefined;
     if (messages.length > 0 && this.subscribers.size > 0) {
       const snap = this.rows;
-      for (const sub of this.subscribers) {
-        void sub(snap, messages);
+      for (const sub of Array.from(this.subscribers)) {
+        try {
+          // Not awaited: a slow subscriber does not hold the stream back.
+          const result: unknown = sub(snap, messages);
+          if (result instanceof Promise) {
+            result.catch((error) => this.reportSubscriberRejection(error));
+          }
+        } catch (error) {
+          failure ??= { error };
+        }
       }
     }
     this.notifyStateListeners();
+    if (failure) throw failure.error;
+  }
+
+  private reportSubscriberRejection(error: unknown): void {
+    const err = error instanceof Error ? error : new Error(String(error));
+    const { onError } = this.options;
+    if (!onError) {
+      console.error("LiveQuery subscriber failed", err);
+      return;
+    }
+    // The stream itself is fine, so a retry directive has nothing to act on.
+    void (async () => onError(err))().catch(() => {});
   }
 }
 
@@ -494,6 +521,7 @@ export interface LiveQuerySnapshot<T extends RowData = RowData> {
 export class LiveQuery<T extends RowData = RowData> {
   public readonly stream: LiveQueryStream<T>;
   private cachedSnapshot: LiveQuerySnapshot<T>;
+  private snapshotRowsVersion = -1;
   private readonly storeListeners = new Set<() => void>();
   private readonly unsubState: () => void;
 
@@ -588,8 +616,14 @@ export class LiveQuery<T extends RowData = RowData> {
   private computeSnapshot(): LiveQuerySnapshot<T> {
     const isUpToDate = this.stream.isUpToDate;
     const error = this.stream.error;
+    // Keep the array while the result is the same, so that nothing that depends on it runs again.
+    const { rowsVersion } = this.stream;
+    const rows = rowsVersion === this.snapshotRowsVersion
+      ? this.cachedSnapshot.rows
+      : this.stream.rows;
+    this.snapshotRowsVersion = rowsVersion;
     return {
-      rows: this.stream.rows,
+      rows,
       isLoading: !isUpToDate && error === null,
       isUpToDate,
       isError: error !== null,

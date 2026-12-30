@@ -26,7 +26,7 @@ import {
   PostgresConnectionError,
   PostgresQueryError,
 } from "../pg/wire.ts";
-import type { ControlMessage, ShapeLogMessage, PostgresSnapshotWire } from "../types.ts";
+import type { ControlMessage, PostgresSnapshotWire } from "../types.ts";
 import {
   baseCorsHeaders,
   type CorsConfig,
@@ -179,6 +179,8 @@ export interface SyncStreamSource {
   getLatestOffset(): ShapeLogOffset;
   getSchemaJson(): string;
   getGlobalLastSeenLsnString(): string;
+  /** Every commit up to this position is in the log. Safe to resume from, unlike the above. */
+  getAppliedLsnString(): string;
   readChunkRaw(afterOffset: string, limit: number): ReadRawChunkResult | null;
   waitForChanges(
     afterOffset: string,
@@ -186,6 +188,11 @@ export interface SyncStreamSource {
     signal?: AbortSignal
   ): Promise<WaitResult>;
   isOffsetBelowPurgedWatermark?(offset: string): boolean;
+  /**
+   * Starts the source over when `offset` is behind a purge, so that the 409 can name a new
+   * handle (#157). Afterwards `isInvalidated` is true.
+   */
+  startOverBehindPurge?(offset: string): void;
   recreateOnInvalidation?(): Promise<string | null>;
   beginActiveStream?(): void;
   endActiveStream?(): void;
@@ -198,6 +205,43 @@ export function constantTimeSecretEqual(a: string | null, b: string): boolean {
   const da = createHash("sha256").update(a, "utf8").digest();
   const db = createHash("sha256").update(b, "utf8").digest();
   return timingSafeEqual(da, db);
+}
+
+/** Names and codes come from application code too, so only identifier-like ones are logged. */
+function identifierOf(read: () => unknown, pattern: RegExp): string | undefined {
+  try {
+    const value = read();
+    return typeof value === "string" && pattern.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Logs that an auth hook threw. The message is left out, because application errors can
+ * carry credentials, tokens or request data. The error's class and code (`TypeError`,
+ * `ECONNREFUSED`) say what kind of failure it was; a hook that wants more in the log
+ * can catch the error and log it itself.
+ */
+export function logAuthHookError(
+  hook: "shape" | "query" | "onRequest" | "onDelete" | "onDeleteQuery",
+  err: unknown
+): void {
+  const errorType =
+    identifierOf(() => (err instanceof Error ? err.name : undefined), /^[A-Za-z]\w{0,63}$/) ??
+    (err instanceof Error ? "Error" : typeof err);
+  const errorCode = identifierOf(
+    () => (err as { code?: unknown } | null | undefined)?.code,
+    /^[A-Z0-9_]{1,64}$/
+  );
+  console.error(
+    JSON.stringify({
+      level: "error",
+      msg: `auth ${hook} hook threw an exception`,
+      errorType,
+      ...(errorCode ? { errorCode } : {}),
+    })
+  );
 }
 
 /** Header-only credentials cannot authorize a shared cache entry keyed by URL (#73). */
@@ -288,13 +332,7 @@ export async function runOnRequestHook(
   try {
     intercepted = await onRequest(getWebRequest());
   } catch (err) {
-    console.error(
-      JSON.stringify({
-        level: "error",
-        msg: "auth onRequest hook threw an exception",
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
+    logAuthHookError("onRequest", err);
     return jsonErrorPlan("Internal authentication error", 500, sendCacheHeaders);
   }
   if (intercepted instanceof Response) {
@@ -376,11 +414,13 @@ export function retryableUnavailablePlan(
  * `08P01` (protocol violation) is in the connection class but is not an outage: Postgres
  * raises it for a message it cannot accept, such as a NUL byte inside a string or a bind
  * with the wrong number of parameters, and sending the same request again fails the same way.
+ * `25P03` and `25P04` are the idle and transaction timeouts, which end the connection as `57014`
+ * (`statement_timeout`) ends a statement.
  * Class `28` (invalid authorization) and `3D000` (database does not exist) only happen while
  * connecting, so they mean the server's own database settings are broken, not the request.
  */
 const TRANSIENT_SQLSTATE =
-  /^(?:08(?!P01)...|28...|3D000|53...|57...|40001|40P01|55P03|55006)$/;
+  /^(?:08(?!P01)...|25P0[34]|28...|3D000|53...|57...|40001|40P01|55P03|55006)$/;
 
 /** `PostgresConnectionError`, also after crossing the snapshot worker as a plain `Error`. */
 const CONNECTION_ERROR_MESSAGE = new RegExp(
@@ -389,7 +429,7 @@ const CONNECTION_ERROR_MESSAGE = new RegExp(
 
 /** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
 const TRANSIENT_CONNECTION_MESSAGE =
-  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
+  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|Snapshot worker pool closed|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
 
 /** The SQLSTATE of a Postgres error, also after crossing the snapshot worker as a plain `Error`. */
 function sqlStateOf(err: Error): string | undefined {
@@ -657,6 +697,48 @@ export function serveOffsetNowPlan(opts: {
   };
 }
 
+/** The 409 for a source that was invalidated: it names the handle of its replacement. */
+async function refetchAfterInvalidation(
+  source: SyncStreamSource,
+  sendCacheHeaders: boolean
+): Promise<SyncResponsePlan> {
+  let replacement = source.nextHandleAfterInvalidation;
+  try {
+    const fresh = await source.recreateOnInvalidation?.();
+    if (fresh) replacement = fresh;
+  } catch (err) {
+    if (isTransientDatabaseError(err)) return transientDatabaseErrorPlan(sendCacheHeaders);
+    if (
+      err instanceof Error &&
+      (err as { statusCode?: number }).statusCode === 503
+    ) {
+      return retryableUnavailablePlan(err.message, sendCacheHeaders);
+    }
+  }
+  return mustRefetchPlan(replacement, sendCacheHeaders);
+}
+
+/**
+ * The 409 for a client whose offset a purge has passed. It must not name the handle the
+ * client holds: `@electric-sql/client` takes that for a stale cached answer and gives up
+ * after a few tries (#157). So the source is started over first, and the 409 names the
+ * handle of what replaces it. A source that cannot start over keeps its handle.
+ */
+async function refetchBehindPurge(
+  source: SyncStreamSource,
+  offset: string,
+  sendCacheHeaders: boolean
+): Promise<SyncResponsePlan> {
+  source.startOverBehindPurge?.(offset);
+  if (source.isInvalidated) {
+    return await refetchAfterInvalidation(source, sendCacheHeaders);
+  }
+  if (source.startOverBehindPurge) {
+    return retryableUnavailablePlan("The history could not be started over; retry shortly", sendCacheHeaders);
+  }
+  return mustRefetchPlan(source.handle, sendCacheHeaders);
+}
+
 export async function serveLiveLongPollPlan(opts: {
   source: SyncStreamSource;
   method: string;
@@ -686,21 +768,10 @@ export async function serveLiveLongPollPlan(opts: {
     includeEtag = true,
   } = opts;
 
-  const refetchAfterInvalidationPlan = async (): Promise<SyncResponsePlan> => {
-    let replacement = source.nextHandleAfterInvalidation;
-    try {
-      const fresh = await source.recreateOnInvalidation?.();
-      if (fresh) replacement = fresh;
-    } catch (err) {
-      if (
-        err instanceof Error &&
-        (err as { statusCode?: number }).statusCode === 503
-      ) {
-        return retryableUnavailablePlan(err.message, sendCacheHeaders);
-      }
-    }
-    return mustRefetchPlan(replacement, sendCacheHeaders);
-  };
+  const refetchAfterInvalidationPlan = () =>
+    refetchAfterInvalidation(source, sendCacheHeaders);
+  const refetchBehindPurgePlan = () =>
+    refetchBehindPurge(source, afterOffset, sendCacheHeaders);
 
   const held = source.holdForBacklog?.();
   if (held) {
@@ -709,7 +780,7 @@ export async function serveLiveLongPollPlan(opts: {
       return await refetchAfterInvalidationPlan();
     }
     if (source.isOffsetBelowPurgedWatermark?.(afterOffset)) {
-      return mustRefetchPlan(source.handle, sendCacheHeaders);
+      return await refetchBehindPurgePlan();
     }
   }
 
@@ -748,7 +819,7 @@ export async function serveLiveLongPollPlan(opts: {
     }
 
     if (source.isOffsetBelowPurgedWatermark?.(afterOffset)) {
-      return mustRefetchPlan(source.handle, sendCacheHeaders);
+      return await refetchBehindPurgePlan();
     }
 
     immediate = source.readChunkRaw(afterOffset, limit);
@@ -860,16 +931,17 @@ export function serveLiveSsePlan(opts: {
   } = opts;
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
-    const rawGlobalStr = source.getGlobalLastSeenLsnString();
     const parsed = parseConcreteOffset(offsetStr);
-    const rawGlobal = BigInt(rawGlobalStr);
-    if (!parsed) return rawGlobal.toString(10);
-    // `@electric-sql/client` derives SSE offset from `${global_last_seen_lsn}_0`.
+    // `@electric-sql/client` derives SSE offset from `${global_last_seen_lsn}_0`, so this
+    // must not pass a commit that has not reached the log yet: the client would resume
+    // after it and never get its rows. Only the applied position guarantees that.
+    const applied = BigInt(source.getAppliedLsnString());
+    if (!parsed) return applied.toString(10);
     // When `opOffset > 0`, bump by 1 byte in LSN space so reconnects at `${lsn}_0`
     // are strictly past all operations of `parsed.txOffset`.
     const minNeeded =
       parsed.opOffset > 0 ? parsed.txOffset + 1n : parsed.txOffset;
-    const effective = rawGlobal > minNeeded ? rawGlobal : minNeeded;
+    const effective = applied > minNeeded ? applied : minNeeded;
     return effective.toString(10);
   };
 
@@ -883,6 +955,8 @@ export function serveLiveSsePlan(opts: {
     // acknowledging a frame. Never fetch another chunk while a write stalls.
     const flushPending = async (final: boolean): Promise<boolean> => {
       while (!connection.aborted) {
+        // The request this stream's client sends next must not find its old handle (#157).
+        source.startOverBehindPurge?.(cursorOffset);
         if (source.isInvalidated || source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
           await mustRefetch();
           return false;
@@ -929,6 +1003,7 @@ export function serveLiveSsePlan(opts: {
           if (held) await held;
           if (connection.aborted) return;
         }
+        source.startOverBehindPurge?.(cursorOffset);
         if (result === "invalidated" || source.isInvalidated ||
             source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
           void source.recreateOnInvalidation?.().catch(() => {});
@@ -1078,6 +1153,10 @@ export async function serveSyncStreamPlan(opts: {
       cacheStaleAge: opts.cacheStaleAge,
       includeEtag: true,
     });
+  }
+  if (opts.source.isOffsetBelowPurgedWatermark?.(opts.offset)) {
+    // Whatever the mode, a client behind a purge starts over under another handle (#157).
+    return await refetchBehindPurge(opts.source, opts.offset, opts.sendCacheHeaders);
   }
   if (opts.live && opts.liveSse) {
     return serveLiveSsePlan({

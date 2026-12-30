@@ -50,7 +50,6 @@ import {
   type ShapeDefinition,
   type ShapeLogMessage,
   type ShapeSchema,
-  type TableSnapshot,
   type WalChange,
 } from "../types.ts";
 import type { WaitResult } from "../engine/waiters.ts";
@@ -426,6 +425,9 @@ const EMPTY_TABLE_DELTAS: ReadonlyMap<string, Array<[RowData, number]>> =
 
 export const SORT_KEY_SUFFIX = ":sort-keys-v1";
 
+/** A query serves at least this many times as long as its snapshot took before it is started over. */
+const SERVE_PER_SNAPSHOT_TIME = 20;
+
 export class LiveQueryInstance {
   private positions?: Map<string, number>;
 
@@ -446,11 +448,15 @@ export class LiveQueryInstance {
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private nextAutoCompactAt = 0;
+  /** Set by an automatic compaction that could not bring the history back to the rows (#155). */
+  private historyOutgrown = false;
+  private readonly createdAt = performance.now();
+  /** Before this, starting over would cost Postgres more than the history costs clients. */
+  private keepUntil = 0;
   public readonly shapeConfig?: ShapeWireConfig;
 
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
-  private readonly ownsDefaultIvmStore: boolean;
   private readonly enableSharedRightJoin: boolean;
   private readonly pushdownByTable: ReadonlyMap<string, TablePushdownPredicate>;
   private parsedSelect: ParsedLiveSelect | null = null;
@@ -479,7 +485,6 @@ export class LiveQueryInstance {
   private hibernated = false;
   private dirtyWhileHibernated = false;
   private lastAccessedAtMs = Date.now();
-  private replacementHandle: string | null = null;
   private readonly waiters = new WaiterRegistry();
 
   constructor(options: {
@@ -490,7 +495,7 @@ export class LiveQueryInstance {
     defaultSchema?: string;
     baseTables: readonly QualifiedTable[];
     store: ShapeLogStore;
-    ivmStore?: SqliteIvmStateStore;
+    ivmStore: SqliteIvmStateStore;
     enableSharedRightJoin?: boolean;
     parsedSelect?: ParsedLiveSelect;
     pushdownByTable?: ReadonlyMap<string, TablePushdownPredicate>;
@@ -509,13 +514,7 @@ export class LiveQueryInstance {
     this.baseTables = options.baseTables;
     this.shapeConfig = options.shapeConfig;
     this.store = options.store;
-    if (options.ivmStore) {
-      this.ivmStore = options.ivmStore;
-      this.ownsDefaultIvmStore = false;
-    } else {
-      this.ivmStore = new SqliteIvmStateStore(":memory:");
-      this.ownsDefaultIvmStore = true;
-    }
+    this.ivmStore = options.ivmStore;
     this.enableSharedRightJoin = Boolean(options.enableSharedRightJoin);
     this.parsedSelect = options.parsedSelect ?? null;
     this.pushdownByTable = options.pushdownByTable ?? new Map();
@@ -551,6 +550,24 @@ export class LiveQueryInstance {
    * reads `relation`.
    */
   public saveAdoptedPartitions(relation: RelationInfo): boolean {
+    return this.saveFenceRelation(relation);
+  }
+
+  /** Holds `relation` in place of this query's own copy of the same table's. */
+  public adoptRelation(tableKey: string, relation: RelationInfo): void {
+    const fence = this.tableFences.get(tableKey);
+    if (fence) this.tableFences.set(tableKey, { ...fence, relation });
+  }
+
+  /** `relation` (one of this query's fences) was changed in place: save it wherever it is stored. */
+  public saveRelation(relation: RelationInfo): void {
+    this.saveFenceRelation(relation);
+    if (this.shapeConfig && this.getPrimaryRelation() === relation) {
+      this.store.setShapeRelation?.(this.handle, relation);
+    }
+  }
+
+  private saveFenceRelation(relation: RelationInfo): boolean {
     const keys = new Set<string>();
     for (const fence of this.tableFences.values()) {
       if (fence.relation === relation) keys.add(fence.tableKey);
@@ -839,6 +856,42 @@ export class LiveQueryInstance {
     );
   }
 
+  /**
+   * How long until this query is to be started over, `null` when it is not. It is once an
+   * automatic compaction has left more history beyond three entries per
+   * row than there are rows (and than `autoCompactThreshold`). Compaction folds the changes of
+   * a row that is still there, but a row that left stays in the log as a delete for
+   * good, so a small table that many rows pass through grows without bound (#155). The
+   * manager starts such a query over under a new handle: followers get `409
+   * must-refetch` and read the rows again, which is by then less than the history.
+   *
+   * Not before the query has served for a while compared to how long its snapshot took:
+   * a busy query that reads a large table (a count, say) could outgrow its few rows
+   * while the snapshot is still being taken, and would start over again and again.
+   */
+  public msUntilStartOver(): number | null {
+    // Rows may have come back since the compaction that set the flag.
+    if (!this.historyOutgrown || this.invalidated) return null;
+    if (!this.outgrowsRows(this.store.getEntryCount(this.handle))) return null;
+    return Math.max(0, Math.ceil(this.keepUntil - performance.now()));
+  }
+
+  /** Rows the store holds for this query, or `null` when the store keeps no count. */
+  private storedRowCount(): number | null {
+    return this.store.getShapeStats?.(this.handle).rowCount ?? null;
+  }
+
+  private outgrowsRows(remainingEntries: number): boolean {
+    const rows = this.storedRowCount();
+    // Without a row count there is nothing to compare with: keep the handle.
+    if (rows === null) return false;
+    // Compaction can leave a row that is still there a delete, an insert and an update.
+    return (
+      remainingEntries - this.autoCompactKeepTail - 3 * rows >
+      Math.max(this.autoCompactThreshold, rows)
+    );
+  }
+
   public getActiveWaiterCount(): number {
     return this.waiters.size;
   }
@@ -853,10 +906,6 @@ export class LiveQueryInstance {
   public touch(nowMs = Date.now()): void {
     this.awaitingReconnect = false;
     this.lastAccessedAtMs = nowMs;
-  }
-
-  public getReplacementHandle(): string | null {
-    return this.replacementHandle;
   }
 
   public getSchema(): ShapeSchema {
@@ -1150,6 +1199,8 @@ export class LiveQueryInstance {
     this.snapshotEndOffset = point.snapshotEndOffset;
     this.minValidOffset = point.minValidOffset;
     this.nextAutoCompactAt = point.nextAutoCompactAt;
+    // The compaction that measured the history was rolled back with the rest.
+    this.historyOutgrown = false;
     if (this.circuit !== point.circuit) {
       // Rebuilt during the apply: no state from before to go back to.
       throw new Error("live query circuit changed in a rolled-back WAL apply");
@@ -1696,44 +1747,13 @@ export class LiveQueryInstance {
     }
 
     this.persistQueryMetaToIvmStore(maxSnapLsn);
-    this.refreshAutoCompactBaseline();
+    this.refreshAutoCompactBaseline(true);
+    const now = performance.now();
+    this.keepUntil = now + (now - this.createdAt) * SERVE_PER_SNAPSHOT_TIME;
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.initialized = true;
     this.touch();
-  }
-
-  /**
-   * Initializes a brand-new Live Query from pre-collected `TableSnapshot`s, chunked in
-   * bounded `2,000`-row streaming batches.
-   */
-  public initializeFromSnapshots(
-    snapshots: ReadonlyMap<string, TableSnapshot>
-  ): void {
-    runWithEvalLimits(this.evalLimits, () => this.initializeFromSnapshotsGuarded(snapshots));
-  }
-
-  private initializeFromSnapshotsGuarded(
-    snapshots: ReadonlyMap<string, TableSnapshot>
-  ): void {
-    const metas = new Map<string, TableSnapshotMeta>();
-    for (const [tKey, snap] of snapshots) {
-      metas.set(tKey, {
-        relation: snap.relation,
-        lsn: snap.lsn,
-        pgSnapshot: snap.pgSnapshot,
-      });
-    }
-    this.beginStreamingInit(metas, { isRehydrate: false });
-    for (const [tKey, snap] of snapshots) {
-      for (let i = 0; i < snap.rows.length; i += STREAM_FLUSH_BATCH_SIZE) {
-        this.ingestSnapshotRowsBatch(
-          tKey,
-          snap.rows.slice(i, i + STREAM_FLUSH_BATCH_SIZE)
-        );
-      }
-    }
-    this.completeStreamingInit();
   }
 
   /**
@@ -1951,42 +1971,6 @@ export class LiveQueryInstance {
     this.completePendingPurgeRebaseIfNeeded();
     this.refreshAutoCompactBaseline();
     this.touch();
-  }
-
-  public rehydrateFromStoreAndSnapshots(
-    snapshots: ReadonlyMap<string, TableSnapshot>
-  ): void {
-    const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) {
-      this.initializeFromSnapshots(snapshots);
-      return;
-    }
-
-    const metas = new Map<string, TableSnapshotMeta>();
-    for (const [tKey, snap] of snapshots) {
-      metas.set(tKey, {
-        relation: snap.relation,
-        lsn: snap.lsn,
-        pgSnapshot: snap.pgSnapshot,
-      });
-    }
-
-    this.beginStreamingInit(metas, { isRehydrate: true });
-    const seenKeys = new Set<string>();
-    const statelessOps: Array<StatelessRehydrateOp> = [];
-
-    for (const [tKey, snap] of snapshots) {
-      for (let i = 0; i < snap.rows.length; i += STREAM_FLUSH_BATCH_SIZE) {
-        const ops = this.ingestSnapshotRowsBatch(
-          tKey,
-          snap.rows.slice(i, i + STREAM_FLUSH_BATCH_SIZE),
-          seenKeys
-        );
-        for (const op of ops) statelessOps.push(op);
-      }
-    }
-
-    this.completeStreamingRehydrate(statelessOps, seenKeys);
   }
 
   // ==========================================================================
@@ -2234,8 +2218,10 @@ export class LiveQueryInstance {
           }
           // The ingestor copies unchanged values from FULL tuples. Prefer
           // complete WAL images over a potentially pre-partition SQLite row.
+          // The stored row can also be another one: see the note on deferrable keys in
+          // `applyStatelessLinearTransaction`.
           let needsToast = change.unchangedToastColumns.size > 0;
-          if (needsToast && fence.rowGate && change.oldRow) {
+          if (needsToast && change.oldRow) {
             needsToast = false;
             for (const col of change.unchangedToastColumns) {
               if (getOwn(change.oldRow, col) === undefined || getOwn(change.newRow, col) === undefined) {
@@ -2377,13 +2363,6 @@ export class LiveQueryInstance {
       if (deltasByTable.size > 0 || hasRelevantSharedDelta) {
         activeCircuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
       }
-      if (tx.lsn > 0n) {
-        this.ivmStore.updateQueryLastAppliedLsn(
-          this.handle,
-          this.globalLastSeenLsn
-        );
-      }
-
       const txOffset = this.nextMonotonicTxOffset(tx.lsn);
 
       if (sawFullCircuitTruncateReset) {
@@ -2411,7 +2390,12 @@ export class LiveQueryInstance {
     const fence = this.tableFences.get(plan.tableKey);
     if (!fence || !this.shouldApplyTxToFence(tx, fence)) return;
 
-    const txOverlay = new Map<string, { before: RowData | undefined; current: RowData | null }>();
+    const txOverlay = new Map<string, {
+      before: RowData | undefined;
+      current: RowData | null;
+      /** Other rows that hold this key for the moment; see `arriveRow`. */
+      others?: RowData[];
+    }>();
 
     const getEffectiveRow = (key: string): RowData | undefined => {
       const entry = txOverlay.get(key);
@@ -2423,8 +2407,48 @@ export class LiveQueryInstance {
 
     const setEffectiveRow = (key: string, current: RowData | null): void => {
       const entry = txOverlay.get(key);
-      if (entry) entry.current = current;
-      else txOverlay.set(key, { before: this.store.getRowState(this.handle, key) ?? undefined, current });
+      if (entry) {
+        entry.current = current;
+        if (current === null) entry.others = undefined;
+      } else txOverlay.set(key, { before: this.store.getRowState(this.handle, key) ?? undefined, current });
+    };
+
+    // A DEFERRABLE primary key is checked at commit (or after the statement), so inside a
+    // transaction two rows can hold one key: `SET id = id + 1` moves row 1 onto key 2 before
+    // row 2 leaves it. Row 2 leaving must then not take row 1 with it. Such a key cannot be
+    // a replica identity, so these changes always carry the complete old row, which says
+    // which of the rows is meant.
+    const hasPk = fence.pkColumns.length > 0;
+
+    /** Puts a row on a key it did not hold before. */
+    const arriveRow = (key: string, row: RowData): void => {
+      const entry = txOverlay.get(key);
+      const held = entry ? entry.current : (this.store.getRowState(this.handle, key) ?? null);
+      if (entry) entry.current = row;
+      else txOverlay.set(key, { before: held ?? undefined, current: row });
+      if (hasPk && held) (txOverlay.get(key)!.others ??= []).push(held);
+    };
+
+    /**
+     * Takes the row `oldRow` describes off a key this transaction already changed. False
+     * when that row was not in the result, so the row that holds the key now is another.
+     */
+    const departRow = (key: string, oldRow: RowData, coercedOld: RowData): boolean => {
+      const entry = txOverlay.get(key)!;
+      const leaving = this.evaluateStatelessRow(oldRow, coercedOld, fence, plan);
+      if (!leaving) return false;
+      const others = entry.others;
+      if (!others?.length) {
+        if (entry.current === null) return false;
+        entry.current = null;
+      } else if (shallowEqualRows(entry.current!, leaving.fullRow)) {
+        entry.current = others.pop()!;
+      } else {
+        // The row that was there first may be stored in another form, so it is the default.
+        const at = others.findIndex((row) => shallowEqualRows(row, leaving.fullRow));
+        others.splice(Math.max(0, at), 1);
+      }
+      return true;
     };
 
     let touchedTable = false;
@@ -2445,7 +2469,7 @@ export class LiveQueryInstance {
         for (const existingKey of currentKeys) {
           setEffectiveRow(existingKey, null);
         }
-        for (const entry of txOverlay.values()) entry.current = null;
+        for (const key of txOverlay.keys()) setEffectiveRow(key, null);
         continue;
       }
 
@@ -2465,9 +2489,7 @@ export class LiveQueryInstance {
           fence,
           plan
         );
-        if (evaluated) {
-          setEffectiveRow(evaluated.key, evaluated.fullRow);
-        }
+        if (evaluated) arriveRow(evaluated.key, evaluated.fullRow);
       } else if (change.kind === "delete") {
         const rawOld = change.oldRow ?? change.keyRow;
         if (!rawOld) continue;
@@ -2489,7 +2511,9 @@ export class LiveQueryInstance {
             continue;
           }
         }
-        if (getEffectiveRow(oldKey) !== undefined) {
+        if (hasPk && change.oldRow && txOverlay.has(oldKey)) {
+          departRow(oldKey, change.oldRow, coercedOld);
+        } else if (getEffectiveRow(oldKey) !== undefined) {
           setEffectiveRow(oldKey, null);
         }
       } else if (change.kind === "update") {
@@ -2504,6 +2528,8 @@ export class LiveQueryInstance {
         }
         let oldKey: string | null = null;
         let hasOldKey = false;
+        let coercedOldRow: RowData | undefined;
+        let oldMatched: boolean | undefined;
         let precomputedNewEvaluated:
           | { key: string; fullRow: RowData }
           | null
@@ -2513,6 +2539,7 @@ export class LiveQueryInstance {
           const coercedOld = skipCoerce
             ? change.oldRow
             : getCoercedOldRow(change, fence.relation, cCache)!;
+          coercedOldRow = coercedOld;
           oldKey = this.computeStatelessKeyFromPartialRow(
             change.oldRow,
             coercedOld,
@@ -2521,7 +2548,7 @@ export class LiveQueryInstance {
           );
           hasOldKey = true;
           if (!oldKey || !txOverlay.has(oldKey)) {
-            const oldMatched = this.matchesStatelessRow(
+            oldMatched = this.matchesStatelessRow(
               change.oldRow,
               coercedOld,
               fence,
@@ -2552,6 +2579,7 @@ export class LiveQueryInstance {
               : change.keyRow
                 ? getCoercedKeyRow(change, fence.relation, cCache)!
                 : getCoercedNewRow(change, fence.relation, cCache);
+          if (change.oldRow) coercedOldRow = keySourceCoerced;
           oldKey = this.computeStatelessKeyFromPartialRow(
             keySourceRaw,
             keySourceCoerced,
@@ -2559,6 +2587,7 @@ export class LiveQueryInstance {
             plan
           );
         }
+        const seenInTx = oldKey !== null && txOverlay.has(oldKey);
         const prevEffective = oldKey ? getEffectiveRow(oldKey) : undefined;
 
         let newEvaluated: { key: string; fullRow: RowData } | null;
@@ -2597,17 +2626,25 @@ export class LiveQueryInstance {
           );
         }
 
+        const sameKey = newEvaluated?.key === oldKey;
+        // With one row on the key, an update in place just replaces it. A row that did not
+        // match is never the one held, also when this is the first change on its key: a
+        // filtered-out row can have arrived here without a trace.
+        const identify = hasPk && prevEffective !== undefined && coercedOldRow !== undefined &&
+          ((seenInTx && (!sameKey || !!txOverlay.get(oldKey!)!.others?.length)) ||
+            !(oldMatched ?? this.matchesStatelessRow(change.oldRow!, coercedOldRow, fence, plan)));
         if (oldKey && prevEffective !== undefined) {
-          if (!newEvaluated || newEvaluated.key !== oldKey) {
-            setEffectiveRow(oldKey, null);
-          }
-          if (newEvaluated && newEvaluated.key !== oldKey) {
+          let left = true;
+          if (identify) left = departRow(oldKey, change.oldRow!, coercedOldRow!);
+          else if (!sameKey) setEffectiveRow(oldKey, null);
+          if (left && newEvaluated && !sameKey) {
             keyChangeToByKey.set(oldKey, newEvaluated.key);
             keyChangeFromByKey.set(newEvaluated.key, oldKey);
           }
         }
         if (newEvaluated) {
-          setEffectiveRow(newEvaluated.key, newEvaluated.fullRow);
+          if (sameKey && !identify) setEffectiveRow(newEvaluated.key, newEvaluated.fullRow);
+          else arriveRow(newEvaluated.key, newEvaluated.fullRow);
         }
       }
     }
@@ -2668,28 +2705,18 @@ export class LiveQueryInstance {
       }
       return;
     }
-    if (tx.lsn > 0n) {
-      this.ivmStore.updateQueryLastAppliedLsn(
-        this.handle,
-        this.globalLastSeenLsn
-      );
-    }
     const txOffset = this.nextMonotonicTxOffset(tx.lsn);
     this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn, silentFullRowMutations);
   }
 
-  public invalidate(replacementHandle?: string): void {
+  public invalidate(): void {
     if (this.invalidated) return;
     this.invalidated = true;
-    this.replacementHandle = replacementHandle ?? null;
     this.circuit = null;
     this.positions = undefined;
     this.statelessPlan = null;
     try {
       this.ivmStore.deleteQueryAll(this.handle);
-      if (this.ownsDefaultIvmStore) {
-        this.ivmStore.close();
-      }
     } catch {
       // Ignore secondary cleanup error
     }
@@ -2965,10 +2992,19 @@ export class LiveQueryInstance {
     }
   }
 
-  private refreshAutoCompactBaseline(): void {
+  /**
+   * Sets when the next automatic compaction runs. A fresh snapshot counts its entries: one
+   * per row, nothing to fold. A restored or woken query counts its rows instead, so that a
+   * log holding far more than its rows (written before #155 was fixed, or while the query
+   * slept) is compacted, and measured, at its next write rather than after it doubled.
+   */
+  private refreshAutoCompactBaseline(freshSnapshot = false): void {
     if (this.autoCompactThreshold <= 0) return;
     const count = this.store.getEntryCount(this.handle);
-    this.nextAutoCompactAt = this.computeNextAutoCompactAt(count);
+    const rows = freshSnapshot ? null : this.storedRowCount();
+    this.nextAutoCompactAt = this.computeNextAutoCompactAt(
+      rows === null ? count : Math.min(count, rows)
+    );
   }
 
   private putOrAddBaseRow(
@@ -3365,7 +3401,8 @@ export class LiveQueryInstance {
       this.autoCompactThreshold > 0 &&
       this.store.getEntryCount(this.handle) >= this.nextAutoCompactAt
     ) {
-      this.compact({ keepTailCount: this.autoCompactKeepTail });
+      const stats = this.compact();
+      this.historyOutgrown = this.outgrowsRows(stats.remainingEntries);
     }
 
     this.waiters.notifyChanges(this.latestOffset);

@@ -6,11 +6,10 @@
  * are equal jsonb values with different texts), so comparisons decode it here. Numbers are
  * compared as numeric, never as doubles: 9007199254740993 is not 9007199254740992.
  *
- * Ordering (`<`, `>`, ...) is not implemented: the jsonb btree order has historical quirks that
- * aren't worth reproducing, so those clauses are refused when the shape is created.
+ * WHERE inequalities remain unsupported. Materialized subset sorting uses the comparator below.
  */
 
-import { PgNumeric } from "./numeric.ts";
+import { PgNumeric, compareCodePoints } from "./numeric.ts";
 
 export type PgJson = null | boolean | string | PgNumeric | PgJson[] | Map<string, PgJson>;
 
@@ -246,4 +245,62 @@ export function pgJsonbContains(container: string, subset: string): boolean {
   // is one of its elements. That exception exists at the top level only.
   if (!cIsContainer) return !sIsContainer && scalarEquals(c, s);
   return Array.isArray(c) && c.some((el) => !isContainer(el) && scalarEquals(el, s));
+}
+
+// Postgres compares objects in storage order (shorter UTF-8 keys first),
+// then compares key/value pairs lexically. Empty top-level arrays precede
+// scalars because Postgres stores a top-level scalar as a one-item array.
+export function jsonbSortKey(raw: unknown): PgJson {
+  // Prepare object storage order once per row, outside Array.sort.
+  return prepare(decode(typeof raw === "string" ? raw : JSON.stringify(raw)));
+}
+
+function prepare(value: PgJson): PgJson {
+  if (Array.isArray(value)) return value.map(prepare);
+  if (!(value instanceof Map)) return value;
+  const ordered = new Map<string, PgJson>();
+  for (const key of [...value.keys()].sort(storageOrder)) {
+    ordered.set(key, prepare(value.get(key)!));
+  }
+  return ordered;
+}
+
+function jsonbRank(value: PgJson, root: boolean): number {
+  if (Array.isArray(value)) return root && !value.length ? -1 : 4;
+  if (value === null) return 0;
+  if (typeof value === "string") return 1;
+  if (value instanceof PgNumeric) return 2;
+  if (typeof value === "boolean") return 3;
+  return 5;
+}
+
+function storageOrder(a: string, b: string): number {
+  return Buffer.byteLength(a) - Buffer.byteLength(b) || compareCodePoints(a, b);
+}
+
+export function compareJsonb(a: PgJson, b: PgJson, root = true): number {
+  if (a === b) return 0;
+  const rank = jsonbRank(a, root) - jsonbRank(b, root);
+  if (rank) return rank;
+  if (typeof a === "string" && typeof b === "string") return compareCodePoints(a, b);
+  if (a instanceof PgNumeric && b instanceof PgNumeric) return a.compare(b);
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return a.length - b.length;
+    for (let i = 0; i < a.length; i++) {
+      const cmp = compareJsonb(a[i]!, b[i]!, false);
+      if (cmp) return cmp;
+    }
+    return 0;
+  }
+  if (a instanceof Map && b instanceof Map) {
+    if (a.size !== b.size) return a.size - b.size;
+    const right = b.entries();
+    for (const [x, value] of a) {
+      const [y, other] = right.next().value!;
+      const cmp = compareCodePoints(x, y) || compareJsonb(value, other, false);
+      if (cmp) return cmp;
+    }
+    return 0;
+  }
+  return Number(a) - Number(b);
 }

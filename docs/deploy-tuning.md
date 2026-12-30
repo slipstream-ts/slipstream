@@ -44,8 +44,9 @@ live queries on that table are dropped, so clients get `409 must-refetch` and th
 Changes written between the switch and the next check still reach clients. With the check
 disabled (`0`) the switch goes unnoticed.
 
-Scope rows per client with `slipstream.config.ts` policies (see the README), not with row-level
-security on the sync role.
+Scope rows per client with `slipstream.config.ts` policies (see
+[Integrated Auth](https://slipstream-ts.com/docs/integrated-auth)), not with row-level security on the
+sync role.
 
 ### Why set `max_slot_wal_keep_size`
 
@@ -154,6 +155,64 @@ To take this off the request path, set `REPLICA IDENTITY FULL` yourself in a mig
 shape then only needs a lock that conflicts with open writes, not with readers. If you also add the
 table to the publication yourself, the first shape takes no table lock at all.
 
+## Shape and live query history
+
+Every shape and every live query (`/v1/query`) keeps a history of the changes to its rows. A
+client that follows it reads the new entries, a client that arrives new reads all of it, and
+it is what the storage directory holds. The server keeps it in proportion to the rows in two
+ways.
+
+- **It is compacted.** Once a history has gained `SLIPSTREAM_AUTO_COMPACT_THRESHOLD` entries
+  (default `5000`) and has grown by half or more since the last time, the entries of each row
+  are folded into at most a delete, an insert and one update. The newest entries (1,000 by default) are kept as written, so clients
+  keep their handle and their place.
+- **It is started over.** Compaction keeps the `delete` of every row that has left, because a
+  client that still holds the row needs it. On a table whose rows come and go (a job queue,
+  sessions, anything a retention job cleans), those deletes are soon most of the history. The
+  same goes for a live query whose rows have no key of their own (a join, for example), where
+  an update is recorded as a delete and an insert. Once a compacted history holds more entries
+  beyond three per row than the larger of `SLIPSTREAM_AUTO_COMPACT_THRESHOLD` and the number of rows
+  (not counting the newest entries kept as written), the server drops it. Clients that follow
+  it get `409 must-refetch` and read a fresh snapshot under a new handle, which the official
+  clients do on their own. A shape or live query nobody asks for again is simply gone.
+
+What this means:
+
+- A new client reads a few times the rows at most, or a few times the threshold for a small
+  table, however many rows have passed through.
+- A shape or live query on one table that is only updated, or only gains rows, is never
+  started over.
+- A client that follows one that is started over refetches now and then: about once per
+  `SLIPSTREAM_AUTO_COMPACT_THRESHOLD` rows that left, and never more rows than the deletes it
+  was sent since the last time.
+- Starting over needs Postgres for the new snapshot. While Postgres is away, clients of a
+  history that was just dropped wait (`503`, retried by the client) until it is back.
+
+`SLIPSTREAM_AUTO_COMPACT_THRESHOLD=0` turns both off: histories then grow with every write.
+A larger value means fewer refetches and more disk.
+
+## Synchronous replication
+
+With `synchronous_standby_names` set (for example Patroni in synchronous mode), Postgres writes a
+commit to the WAL, waits for the standby, and only then lets queries see the transaction. Logical
+replication sends the commit to slipstream-ts as soon as it is in the WAL. Two things follow.
+
+- **New shapes and live queries wait for commits in that state.** A first read taken during the
+  wait would not contain the commit, and the commit would never reach that shape. So slipstream-ts
+  checks every snapshot against the commits it has received and takes the snapshot again until it
+  shows them all. With a healthy standby this adds one standby round trip, and only when a commit
+  is waiting at that moment. If a commit stays invisible for `SLIPSTREAM_COMMIT_VISIBILITY_WAIT_MS`
+  (default 5000, for example while the standby is down), the request gets `503` with
+  `Retry-After: 1`; shapes that already exist keep serving.
+- **Clients of existing shapes can see a row before the application's `COMMIT` returns.** If the
+  primary fails before the standby has the commit, clients hold a row that the promoted standby
+  does not have. On Postgres 17 and later, list the standby's physical replication slot in
+  `synchronized_standby_slots` to make logical replication wait until the standby has received
+  the WAL.
+
+Without synchronous replication the same window exists but lasts microseconds, and the same check
+covers it.
+
 ## Small machines (256–512 MB)
 
 Measured with `scripts/mem-profile.ts` (200k-row table, one full-table shape plus 2,000 filtered
@@ -164,7 +223,7 @@ the numbers.
 | Variable | Default | Small-machine value | Effect |
 | :--- | :--- | :--- | :--- |
 | `SLIPSTREAM_SNAPSHOT_BATCH_SIZE` | `2000` | Try `250` for wide rows | Rows per fetch for streaming table snapshots, with or without workers. Smaller batches reduce peak memory at the cost of more database round trips. Benchmark with your row widths and network latency. This controls row count, not bytes or concurrent snapshots. |
-| `SLIPSTREAM_SNAPSHOT_WORKERS` | one per CPU, max 4 | `1` | Each snapshot worker is a separate V8 isolate (tens of MB). Idle workers stop after 30 s either way. `0` runs snapshot queries on the main thread and saves the most memory, but a large initial snapshot then stalls WAL apply and live requests while it streams, so keep it for the tightest boxes. |
+| `SLIPSTREAM_SNAPSHOT_WORKERS` | one per CPU, max 4 | `1` | Each snapshot worker is a separate V8 isolate (tens of MB). Idle workers stop after 30 s either way. With 1 worker it still runs up to 4 snapshot queries at once, each on its own Postgres connection, so a large first sync does not hold up new shapes on small tables. `0` runs snapshot queries on the main thread and saves the most memory, but a large initial snapshot then stalls WAL apply and live requests while it streams, so keep it for the tightest boxes. |
 | `SLIPSTREAM_SQLITE_CACHE_MB` | `64` | `8`–`16` | SQLite page cache. Shape reads are mostly sequential, so a small cache costs little. |
 | `SLIPSTREAM_SQLITE_MMAP_MB` | `256` | leave, or `0` | Mapped file pages show up in RSS but the kernel can drop them. Set `0` if your platform counts page cache against the memory limit and kills the process. |
 | `SLIPSTREAM_LIVE_MAX_QUERIES` | automatic | leave unset | Optionally bounds how many shapes and live queries are kept and loaded at startup; see [Live query limits](#live-query-limits). |
@@ -186,6 +245,13 @@ adds the flag itself: when Node was started without it, the CLI re-executes itse
 to skip that step. The flag is not accepted in `NODE_OPTIONS`. Set `SLIPSTREAM_LIFTOFF_ONLY=false`
 to keep V8's default tiering on machines with memory to spare. If you embed `startServer`
 in your own process, start Node with `--liftoff-only` yourself. Bun does not have the spike.
+
+The same re-execution turns on Node's compile cache in `compile-cache` inside the storage directory
+(3.3 MB per Node version). A start from source otherwise loads Node's TypeScript compiler: with a warm
+cache idle RSS was 100 MB instead of 120 MB. The first start on an empty directory saves nothing.
+Node runs what it reads there, so the cache is used only when no other account can write to that
+directory or replace it. Otherwise the server starts without one. Set `NODE_COMPILE_CACHE` to use
+another directory, or `NODE_DISABLE_COMPILE_CACHE=1` to turn it off.
 
 To profile your own workload:
 
