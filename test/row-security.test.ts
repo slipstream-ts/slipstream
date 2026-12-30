@@ -165,7 +165,6 @@ describe("a server whose database role is subject to row-level security (#114)",
       slotName,
       publicationName: pubName,
       sqlitePath: path.join(dir, "shapes.sqlite"),
-      ivmSqlitePath: path.join(dir, "ivm.sqlite"),
       livePollTimeoutMs: 300,
       schemaCheckIntervalMs: CHECK_MS,
     });

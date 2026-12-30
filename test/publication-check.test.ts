@@ -488,7 +488,6 @@ describe("The publication changed under the running server (#117)", { skip: !pgA
       slotName,
       publicationName: pubName,
       sqlitePath: path.join(dir, "shapes.sqlite"),
-      ivmSqlitePath: path.join(dir, "ivm.sqlite"),
       livePollTimeoutMs: 300,
       schemaCheckIntervalMs,
     });
@@ -649,7 +648,6 @@ describe("The publication changed under the running server (#117)", { skip: !pgA
         publicationName: missing,
         managePublications: false,
         sqlitePath: path.join(dir, "quiet.sqlite"),
-        ivmSqlitePath: path.join(dir, "quiet-ivm.sqlite"),
         schemaCheckIntervalMs: 0,
       });
       await q(`INSERT INTO "${schema}".t VALUES (7, 'g')`);
@@ -769,7 +767,6 @@ describe("A publication recreated while the stream is reconnecting (#117)", { sk
         slotName,
         publicationName: pubName,
         sqlitePath: path.join(dir, "shapes.sqlite"),
-        ivmSqlitePath: path.join(dir, "ivm.sqlite"),
         livePollTimeoutMs: 300,
         schemaCheckIntervalMs: 200,
       });

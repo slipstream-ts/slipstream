@@ -70,7 +70,6 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       snapshotProvider,
     });
     try {
-      assert.equal(s1.liveQueryManager.getIvmStore().isSharedDatabase(), true);
       assert.equal(s1.liveQueryManager.getIvmStore().filename, dbPath);
 
       const shapeRes = await s1.handler(
@@ -104,7 +103,6 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       snapshotProvider,
     });
     try {
-      assert.equal(s2.liveQueryManager.getIvmStore().isSharedDatabase(), true);
       assert.equal(existsSync(`${dbPath}.ivm`), false);
 
       const resumeShape = await s2.handler(
@@ -214,5 +212,10 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       await server.stop();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("refuses the removed ivmSqlitePath instead of trusting older state", async () => {
+    const config = { listenHttp: false, sqlitePath: ":memory:", ivmSqlitePath: "ivm.sqlite" };
+    await assert.rejects(startServer(config), /ivmSqlitePath is gone/);
   });
 });

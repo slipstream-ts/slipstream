@@ -518,34 +518,6 @@ describe("a commit that could not be stored is sent again", () => {
     }
   });
 
-  it("with the operator state in its own SQLite file, a query is rebuilt instead of counting the commit twice", async () => {
-    const rows: RowData[] = [{ id: 1, score: 10 }];
-    const dir = mkdtempSync(join(tmpdir(), "storage-full-ivmfile-"));
-    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
-    const server = await startServer({
-      listenHttp: false,
-      store,
-      ivmSqlitePath: join(dir, "ivm.db"),
-      snapshotProvider: {
-        getRelationInfo: async () => itemsRel,
-        queryTableSnapshot: async () => ({ relation: itemsRel, lsn: 10n, rows: rows.map((r) => ({ ...r })) }),
-      },
-    });
-    try {
-      const url = `http://localhost/v1/query?sql=${encodeURIComponent("SELECT COUNT(*) AS n FROM items")}`;
-      await readQuery(server, url);
-      rows.push({ id: 2, score: 20 });
-      // That file commits on its own, so a rollback of the log cannot take the commit back out of it.
-      await failThenResend(server, store, insertItem(20n, 2, 20));
-      const counts = [...(await readQuery(server, url)).rows.values()].map((r) => Number(r.value.n));
-      assert.deepEqual(counts, [2]);
-    } finally {
-      await server.stop();
-      store.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("a compaction that runs out of room while rewriting a query's log rebuilds that query", async () => {
     const rows: RowData[] = [{ id: 1, score: 10 }, { id: 2, score: 20 }, { id: 3, score: 30 }];
     const dir = mkdtempSync(join(tmpdir(), "storage-full-compact-"));

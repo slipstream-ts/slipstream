@@ -38,7 +38,6 @@ import type {
   StoredLogEntry,
   StoredShapeMeta,
 } from "../storage/interface.ts";
-import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import {
   isChangeMessage,
   type ChangeMessage,
@@ -458,9 +457,6 @@ export class LiveQueryInstance {
 
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
-  private readonly ownsDefaultIvmStore: boolean;
-  /** `ivmStore` writes in the shape log's transactions, so the store's own position covers it. */
-  private readonly lsnStoredWithLog: boolean;
   private readonly enableSharedRightJoin: boolean;
   private readonly pushdownByTable: ReadonlyMap<string, TablePushdownPredicate>;
   private parsedSelect: ParsedLiveSelect | null = null;
@@ -499,7 +495,7 @@ export class LiveQueryInstance {
     defaultSchema?: string;
     baseTables: readonly QualifiedTable[];
     store: ShapeLogStore;
-    ivmStore?: SqliteIvmStateStore;
+    ivmStore: SqliteIvmStateStore;
     enableSharedRightJoin?: boolean;
     parsedSelect?: ParsedLiveSelect;
     pushdownByTable?: ReadonlyMap<string, TablePushdownPredicate>;
@@ -518,18 +514,7 @@ export class LiveQueryInstance {
     this.baseTables = options.baseTables;
     this.shapeConfig = options.shapeConfig;
     this.store = options.store;
-    if (options.ivmStore) {
-      this.ivmStore = options.ivmStore;
-      this.ownsDefaultIvmStore = false;
-    } else {
-      this.ivmStore = new SqliteIvmStateStore(":memory:");
-      this.ownsDefaultIvmStore = true;
-    }
-    this.lsnStoredWithLog = this.ivmStore.sharesTransactionsWith(
-      (
-        options.store as { getSharedSqliteHandle?: () => SharedSqliteDatabase }
-      ).getSharedSqliteHandle?.()
-    );
+    this.ivmStore = options.ivmStore;
     this.enableSharedRightJoin = Boolean(options.enableSharedRightJoin);
     this.parsedSelect = options.parsedSelect ?? null;
     this.pushdownByTable = options.pushdownByTable ?? new Map();
@@ -1772,16 +1757,6 @@ export class LiveQueryInstance {
   }
 
   /**
-   * Records how far this query is, for a restart. In the shape log's own database the
-   * position saved for the whole store, in the same transaction, already says it
-   * (`rehydrateFromPersistedIvmState` takes the higher one), so nothing is written per query.
-   */
-  private persistLastAppliedLsn(): void {
-    if (this.lsnStoredWithLog) return;
-    this.ivmStore.updateQueryLastAppliedLsn(this.handle, this.globalLastSeenLsn);
-  }
-
-  /**
    * **Zero-Resnapshot Instant Restart**:
    * Reattaches directly to persisted SQLite operator B-trees (`SqliteIvmStateStore`)
    * and `SqliteShapeLogStore` without querying PostgreSQL snapshots at all!
@@ -2388,10 +2363,6 @@ export class LiveQueryInstance {
       if (deltasByTable.size > 0 || hasRelevantSharedDelta) {
         activeCircuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
       }
-      if (tx.lsn > 0n) {
-        this.persistLastAppliedLsn();
-      }
-
       const txOffset = this.nextMonotonicTxOffset(tx.lsn);
 
       if (sawFullCircuitTruncateReset) {
@@ -2734,9 +2705,6 @@ export class LiveQueryInstance {
       }
       return;
     }
-    if (tx.lsn > 0n) {
-      this.persistLastAppliedLsn();
-    }
     const txOffset = this.nextMonotonicTxOffset(tx.lsn);
     this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn, silentFullRowMutations);
   }
@@ -2749,9 +2717,6 @@ export class LiveQueryInstance {
     this.statelessPlan = null;
     try {
       this.ivmStore.deleteQueryAll(this.handle);
-      if (this.ownsDefaultIvmStore) {
-        this.ivmStore.close();
-      }
     } catch {
       // Ignore secondary cleanup error
     }

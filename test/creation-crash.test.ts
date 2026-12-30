@@ -73,9 +73,9 @@ type Restarted = Awaited<ReturnType<typeof startServer>> & {
  * Starts a server on what the crashed process left, when Postgres has every
  * transaction, and sends it the commits after its saved position, as Postgres would.
  */
-async function restart(dbFile: string, ivmFile?: string): Promise<Restarted> {
+async function restart(dbFile: string): Promise<Restarted> {
   const provider = snapshotProvider(() => TRANSACTIONS.length);
-  const started = await startServer(dbFile, provider, ivmFile);
+  const started = await startServer(dbFile, provider);
   return { ...started, provider };
 }
 
@@ -131,26 +131,6 @@ describe("a crash while a shape or live query is being created (issue 297)", () 
       });
     }
   }
-
-  it("live query state in its own file: a crash before the held commits are stored for the shape log", async () => {
-    for (const point of ["snapshot-stored", "replay-applied"] as const) {
-      for (const [index, sub] of SUBSCRIPTIONS.entries()) {
-        await withDbDir(async (dir) => {
-          const dbFile = path.join(dir, "db.sqlite");
-          const ivmFile = path.join(dir, "ivm.sqlite");
-          crash([dbFile, "create", String(index), point, ivmFile]);
-
-          const restarted = await restart(dbFile, ivmFile);
-          try {
-            assert.deepEqual(resendFromSavedPosition(restarted), [300n]);
-            await assertMatchesPostgres(restarted, newClient(sub.name));
-          } finally {
-            await restarted.server.stop();
-          }
-        });
-      }
-    }
-  });
 
   it("a shape manager built on the store does not take the unfinished shape as it is", async () => {
     await withDbDir(async (dir) => {
