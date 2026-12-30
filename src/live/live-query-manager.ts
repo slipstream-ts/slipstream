@@ -1401,7 +1401,7 @@ export class LiveQueryManager {
   private unregisterInFlightWalBuffer(buf: BoundedSnapshotWalBuffer): void {
     if (!this.inFlightWalBuffers.has(buf.bufId)) return;
     if (!buf.isOverflowed()) {
-      buf.noteSeenLsn(this.globalLastSeenLsn);
+      buf.noteSeenLsn(this.replicatedLsn);
     }
     this.inFlightWalBuffers.delete(buf.bufId);
     for (const tKey of buf.getRelevantTables()) {
