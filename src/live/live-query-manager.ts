@@ -483,6 +483,18 @@ interface SerializedSpillTx {
 }
 
 /**
+ * Whether the SQL gate can judge a row differently than the shape's own filter, which folds
+ * case and orders text as the column's collation does. Only `<`, `>`, `<=` and `>=` count,
+ * not the operators that hold these characters, such as `<>`, `@>` and `->`.
+ */
+function gateMayDiffer(filter: CompiledWhereFilter, relation: RelationInfo): boolean {
+  return (
+    /\b(?:lower|upper|initcap|ilike|between|greatest|least)\b|~\*|(?<![-@#<>])[<>](?![@<>])/i.test(filter.sql) &&
+    relation.columns.some((c) => c.collation && filter.referencedColumns.has(c.name))
+  );
+}
+
+/**
  * A shape's own filter, which decides about the writes after the snapshot. `relation` is
  * the catalog's: the relation of a WAL change does not hold collations.
  */
@@ -1356,7 +1368,9 @@ export class LiveQueryManager {
       params,
       true,
       // Without a primary key a shape is replayed through the SQL evaluator, as the gate is.
-      filter && relation?.columns.some((c) => c.isKey) ? { filter, relation } : undefined
+      filter && relation?.columns.some((c) => c.isKey) && gateMayDiffer(filter, relation)
+        ? { filter, relation }
+        : undefined
     );
   }
 

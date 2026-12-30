@@ -103,6 +103,17 @@ describe("a row written while a shape loads", () => {
     assert.deepEqual(await idsAfter({ where: "lower(t) = 'É'", during, after: { id: "2", t: "É" } }), ["1", "2"]);
   });
 
+  for (const [where, t] of [
+    ["t ILIKE 'É%'", "És"],
+    ["upper(t) = 'é'", "é"],
+    ["t > '\uFFFD'", "\u{1F600}"],
+    ["t < '\uFFFD'", "\uFB01"],
+  ] as const) {
+    it(`is kept for ${where}`, async () => {
+      assert.deepEqual(await idsAfter({ where, during: insert({ id: "1", t }), after: { id: "2", t } }), ["1", "2"]);
+    });
+  }
+
   it("is left out when the filter does not match it", async () => {
     const during = insert({ id: "1", t: "b" });
     assert.deepEqual(await idsAfter({ where: "lower(t) = 'a'", during, after: { id: "2", t: "A" } }), ["2"]);
