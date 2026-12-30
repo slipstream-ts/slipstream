@@ -860,9 +860,13 @@ class BoundedSnapshotWalBuffer {
   private rowMayMatter(gate: CompiledRowGate, raw: RowData, coerced: RowData): boolean {
     try {
       if (gate(coerced)) return true;
-      return this.shape ? this.shape.filter.evaluate(raw, this.shape.relation) : false;
     } catch {
       return true;
+    }
+    try {
+      return this.shape ? this.shape.filter.evaluate(raw, this.shape.relation) : false;
+    } catch {
+      return false; // The gate ruled the row out, so it must not fail the shape in replay.
     }
   }
 

@@ -68,7 +68,9 @@ async function idsAfter(options: {
     let lsn = 200n;
     for (const change of options.during(inWal(relation))) manager.applyTransaction(commit(lsn++, change));
     release();
-    const handle = (await first).headers.get("electric-handle");
+    const answer = await first;
+    assert.equal(answer.status, 200, await answer.clone().text());
+    const handle = answer.headers.get("electric-handle");
     if (options.after) {
       manager.applyTransaction(commit(300n, { kind: "insert", relation: inWal(relation), newRow: options.after }));
     }
@@ -121,5 +123,11 @@ describe("a row written while a shape loads", () => {
     ];
     const rows = [{ id: "1", t: "é" }];
     assert.deepEqual(await idsAfter({ where: "lower(t) = 'é'", relation: keyless, rows, during }), []);
+  });
+
+  it("does not fail the shape when it cannot match and the filter cannot read it", async () => {
+    const where = "t::uuid IS NOT NULL AND id = 1";
+    const rows = [{ id: "1", t: "6f9619ff-8b86-4011-b42d-00c04fc964ff" }];
+    assert.deepEqual(await idsAfter({ where, rows, during: insert({ id: "2", t: "nope" }) }), ["1"]);
   });
 });
