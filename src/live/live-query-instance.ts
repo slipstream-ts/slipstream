@@ -50,7 +50,6 @@ import {
   type ShapeDefinition,
   type ShapeLogMessage,
   type ShapeSchema,
-  type TableSnapshot,
   type WalChange,
 } from "../types.ts";
 import type { WaitResult } from "../engine/waiters.ts";
@@ -486,7 +485,6 @@ export class LiveQueryInstance {
   private hibernated = false;
   private dirtyWhileHibernated = false;
   private lastAccessedAtMs = Date.now();
-  private replacementHandle: string | null = null;
   private readonly waiters = new WaiterRegistry();
 
   constructor(options: {
@@ -908,10 +906,6 @@ export class LiveQueryInstance {
   public touch(nowMs = Date.now()): void {
     this.awaitingReconnect = false;
     this.lastAccessedAtMs = nowMs;
-  }
-
-  public getReplacementHandle(): string | null {
-    return this.replacementHandle;
   }
 
   public getSchema(): ShapeSchema {
@@ -1763,39 +1757,6 @@ export class LiveQueryInstance {
   }
 
   /**
-   * Initializes a brand-new Live Query from pre-collected `TableSnapshot`s, chunked in
-   * bounded `2,000`-row streaming batches.
-   */
-  public initializeFromSnapshots(
-    snapshots: ReadonlyMap<string, TableSnapshot>
-  ): void {
-    runWithEvalLimits(this.evalLimits, () => this.initializeFromSnapshotsGuarded(snapshots));
-  }
-
-  private initializeFromSnapshotsGuarded(
-    snapshots: ReadonlyMap<string, TableSnapshot>
-  ): void {
-    const metas = new Map<string, TableSnapshotMeta>();
-    for (const [tKey, snap] of snapshots) {
-      metas.set(tKey, {
-        relation: snap.relation,
-        lsn: snap.lsn,
-        pgSnapshot: snap.pgSnapshot,
-      });
-    }
-    this.beginStreamingInit(metas, { isRehydrate: false });
-    for (const [tKey, snap] of snapshots) {
-      for (let i = 0; i < snap.rows.length; i += STREAM_FLUSH_BATCH_SIZE) {
-        this.ingestSnapshotRowsBatch(
-          tKey,
-          snap.rows.slice(i, i + STREAM_FLUSH_BATCH_SIZE)
-        );
-      }
-    }
-    this.completeStreamingInit();
-  }
-
-  /**
    * **Zero-Resnapshot Instant Restart**:
    * Reattaches directly to persisted SQLite operator B-trees (`SqliteIvmStateStore`)
    * and `SqliteShapeLogStore` without querying PostgreSQL snapshots at all!
@@ -2010,42 +1971,6 @@ export class LiveQueryInstance {
     this.completePendingPurgeRebaseIfNeeded();
     this.refreshAutoCompactBaseline();
     this.touch();
-  }
-
-  public rehydrateFromStoreAndSnapshots(
-    snapshots: ReadonlyMap<string, TableSnapshot>
-  ): void {
-    const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) {
-      this.initializeFromSnapshots(snapshots);
-      return;
-    }
-
-    const metas = new Map<string, TableSnapshotMeta>();
-    for (const [tKey, snap] of snapshots) {
-      metas.set(tKey, {
-        relation: snap.relation,
-        lsn: snap.lsn,
-        pgSnapshot: snap.pgSnapshot,
-      });
-    }
-
-    this.beginStreamingInit(metas, { isRehydrate: true });
-    const seenKeys = new Set<string>();
-    const statelessOps: Array<StatelessRehydrateOp> = [];
-
-    for (const [tKey, snap] of snapshots) {
-      for (let i = 0; i < snap.rows.length; i += STREAM_FLUSH_BATCH_SIZE) {
-        const ops = this.ingestSnapshotRowsBatch(
-          tKey,
-          snap.rows.slice(i, i + STREAM_FLUSH_BATCH_SIZE),
-          seenKeys
-        );
-        for (const op of ops) statelessOps.push(op);
-      }
-    }
-
-    this.completeStreamingRehydrate(statelessOps, seenKeys);
   }
 
   // ==========================================================================
@@ -2784,10 +2709,9 @@ export class LiveQueryInstance {
     this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn, silentFullRowMutations);
   }
 
-  public invalidate(replacementHandle?: string): void {
+  public invalidate(): void {
     if (this.invalidated) return;
     this.invalidated = true;
-    this.replacementHandle = replacementHandle ?? null;
     this.circuit = null;
     this.positions = undefined;
     this.statelessPlan = null;

@@ -214,12 +214,6 @@ function normalizeDependencyKey(key: string, plans: SubqueryKeyPlan[]): string {
     : key;
 }
 
-type InSubqueryAst = Extract<WhereAst, { kind: "in_subquery" }>;
-
-function inSubqueryNodes(ast: InSubqueryAst): WhereAst[] {
-  return ast.expr.kind === "row_tuple" ? ast.expr.elements : [ast.expr];
-}
-
 /**
  * Membership with the dependency column types known: both sides are brought to the type
  * Postgres compares them in. A real 1e-05 is not the float8 1e-05 although both print the
