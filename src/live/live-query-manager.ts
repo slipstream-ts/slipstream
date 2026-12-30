@@ -65,7 +65,6 @@ import type {
 import type {
   CommittedTransaction,
   PgSnapshot,
-  QualifiedTable,
   RelationInfo,
   RowData,
   ShapeDefinition,
@@ -561,10 +560,6 @@ class BoundedSnapshotWalBuffer {
 
   public isOverflowed(): boolean {
     return this.overflowError !== null;
-  }
-
-  public getInMemoryBytes(): number {
-    return this.inMemoryBytes;
   }
 
   public hasEntries(): boolean {
@@ -1296,12 +1291,6 @@ export class LiveQueryManager {
     return this.ivmStore;
   }
 
-  public getPushdownPredicates(
-    handle: string
-  ): ReadonlyMap<string, TablePushdownPredicate> | undefined {
-    return this.pushdownsByHandle.get(handle);
-  }
-
   public getInFlightWalBufferStats(): {
     activeBuffers: number;
     totalInMemoryBytes: number;
@@ -1619,22 +1608,6 @@ export class LiveQueryManager {
     this.unregisterInstance(inst);
     inst.invalidate();
     return true;
-  }
-
-  /**
-   * Hibernates all queries with `0` active waiters that haven't been accessed within `idleQueryTtlMs`
-   * (or immediately if `idleQueryTtlMs` is omitted / `0` when invoked manually with `nowMs`).
-   */
-  public hibernateIdleQueries(nowMs = Date.now()): number {
-    if (this.closed) return 0;
-    const ttl = this.idleQueryTtlMs ?? 0;
-    let count = 0;
-    for (const inst of this.byHandle.values()) {
-      if (nowMs - inst.getLastAccessedAtMs() >= ttl && this.retireIdleInstance(inst, false)) {
-        count++;
-      }
-    }
-    return count;
   }
 
   /**
