@@ -505,17 +505,20 @@ describe("a query whose tables were read at different points in time", () => {
   it("without a wait for replication, takes in a commit the snapshot shows before it publishes", async () => {
     const store = new SqliteShapeLogStore(":memory:");
     const db = before();
+    let late = false;
     const manager = new LiveQueryManager({ store, snapshotProvider: {
       ...provider(db),
       queryTablesSnapshotStream: async (tables, onRows) => {
-        const metas = tables.map(() => ({ relation: relations.a, lsn: 20n }));
-        await onRows(0, after.rows.a, metas[0]!);
-        manager.applyTransaction(swap);
+        const table = tables[0]!.def.table as Table;
+        const metas = [{ relation: relations[table], lsn: late ? 20n : 10n }];
+        await onRows(0, (late ? after : db).rows[table], metas[0]!);
+        if (late) manager.applyTransaction(swap);
         return metas;
       },
     } });
     manager.applyTransaction(insert("c", 5, 10n));
-    await manager.getOrCreateQuery({ sql: "SELECT b.v, x.i FROM (SELECT 1 AS i) x JOIN b ON b.id = x.i" });
+    await manager.getOrCreateQuery({ sql: ofC });
+    late = true;
     const { instance } = await manager.getOrCreateQuery({ sql: ofA });
     assert.deepEqual(sent(store, instance.handle), []);
     manager.close();
@@ -586,6 +589,88 @@ describe("a query whose tables were read at different points in time", () => {
     const instance = await askWhile(manager, ofC, () => manager.noteReplicatedPosition(30n), handle);
     assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 10 }]);
     assert.deepEqual(sent(store, handle), ["insert"]);
+    manager.close();
+  });
+
+  for (const streams of [true, false]) {
+    it(`joins constants with one table (${streams ? "streamed" : "read whole"})`, async () => {
+      const db = before();
+      const base = provider(db);
+      const store = new SqliteShapeLogStore(":memory:");
+      const manager = new LiveQueryManager({ store, ...waits, snapshotProvider: {
+        ...base,
+        ...(streams ? {
+          queryTableSnapshotStream: async (def, onRows) => {
+            const { rows, ...meta } = await base.queryTableSnapshot(def);
+            await onRows(rows, meta);
+            return meta;
+          },
+        } satisfies Partial<SnapshotProvider> : {}),
+      } });
+      manager.noteReplicatedPosition(10n);
+      await manager.getOrCreateQuery({ sql: ofC }); // b has a shared copy
+      const outer = (await manager.getOrCreateQuery({ sql: "SELECT x.i, b.v FROM (SELECT 2 AS i) x LEFT JOIN b ON b.id = x.i" })).instance;
+      const inner = (await manager.getOrCreateQuery({ sql: "SELECT x.i, b.v FROM (SELECT 1 AS i) x JOIN b ON b.id = x.i" })).instance;
+      assert.deepEqual(outer.getCurrentOrderedRows(), [{ i: 2, v: null }]);
+      assert.deepEqual(inner.getCurrentOrderedRows(), [{ i: 1, v: 10 }]);
+      manager.applyTransaction(insert("b", 2, 11n));
+      manager.applyTransaction(update(12, 12n, 10));
+      assert.deepEqual(outer.getCurrentOrderedRows(), [{ i: 2, v: 5 }]);
+      assert.deepEqual(inner.getCurrentOrderedRows(), [{ i: 1, v: 12 }]);
+      manager.close();
+    });
+  }
+
+  it("lines up all tables of a query that starts from constants", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const db = before();
+    const manager = new LiveQueryManager({ store, snapshotProvider: provider(db), ...waits });
+    manager.noteReplicatedPosition(10n);
+    await manager.getOrCreateQuery({ sql: ofC });
+    Object.assign(db, after);
+    const instance = await askWhile(
+      manager, "SELECT a.id, b.v FROM (SELECT 1 AS i) x JOIN b ON b.id = x.i JOIN a ON a.id = x.i",
+      () => manager.applyTransaction(swap)
+    );
+    assert.deepEqual(sent(store, instance.handle), []);
+    manager.close();
+  });
+
+  it("without a wait for replication, later rows do not meet what a late commit deleted", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const db = before();
+    db.rows.b.push({ id: 2, v: 5 });
+    const manager = new LiveQueryManager({ store, snapshotProvider: {
+      ...provider(db),
+      queryTablesSnapshotStream: async (tables, onRows) => {
+        const metas = tables.map(({ def }) => ({ relation: relations[def.table as Table], lsn: 20n }));
+        await onRows(0, [{ id: 2, v: 0 }], metas[0]!);
+        manager.applyTransaction(swap);
+        await onRows(0, [{ id: 1, v: 0 }], metas[0]!);
+        return metas;
+      },
+    } });
+    const { instance } = await manager.getOrCreateQuery({
+      sql: "SELECT a.v, SUM(CASE WHEN b.v = 10 THEN 1e16::float8 ELSE 0.5::float8 END) AS s, SUM(1 / (b.v - 10)) AS q FROM a JOIN b ON b.id = a.id GROUP BY a.v",
+    });
+    assert.equal(Number(instance.getCurrentOrderedRows()[0]!.s), 0.5);
+    manager.close();
+  });
+
+  it("holds constants to the evaluation limits, and leaves nothing of a load that fails on them", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({ store, snapshotProvider: provider(before()), ...waits, evalLimits: { maxBuiltBytes: 100 } });
+    manager.noteReplicatedPosition(10n);
+    await manager.getOrCreateQuery({ sql: ofC });
+    const from = "FROM (SELECT 1 AS i UNION ALL SELECT 2) x JOIN b ON b.id = x.i LEFT JOIN a ON a.id = x.i";
+    await assert.rejects(
+      manager.getOrCreateQuery({ sql: `SELECT y.s, a.v FROM (SELECT repeat('a', 79 + i) AS s, i FROM (SELECT 1 AS i UNION ALL SELECT 2) z) y JOIN b ON b.id = y.i LEFT JOIN a ON a.id = y.i` }),
+      /MAX_BUILT_BYTES/
+    );
+    for (let i = 0; i < 3; i++) await assert.rejects(manager.getOrCreateQuery({ sql: `SELECT 1 / (x.i - x.i) AS q, a.v ${from}` }), /division by zero/);
+    const { inFlightLoads } = manager as unknown as { inFlightLoads: Map<string, unknown> };
+    assert.equal(inFlightLoads.size, 0);
+    assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 0);
     manager.close();
   });
 });

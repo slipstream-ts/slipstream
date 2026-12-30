@@ -44,6 +44,13 @@ const queries: Record<string, (s: State) => unknown[][]> = {
     (s) => [...s.a.values()].filter((a) => [...s.b.values()].some((b) => b.k === a.k)).map((a) => [a.id, a.f]),
   "SELECT a.id AS x, b.id AS y FROM a JOIN b ON b.k > a.k":
     (s) => [...s.a.values()].flatMap((a) => [...s.b.values()].filter((b) => num(b.k) > num(a.k)).map((b) => [a.id, b.id])),
+  "SELECT c.i AS x, b.id AS y, b.f AS z FROM (SELECT 1 AS i) c LEFT JOIN b ON b.k = c.i":
+    (s) => {
+      const own = [...s.b.values()].filter((b) => b.k === 1);
+      return own.length ? own.map((b) => [1, b.id, b.f]) : [[1, null, null]];
+    },
+  "SELECT a.id AS x, b.id AS y FROM (SELECT 1 AS i) c JOIN b ON b.k = c.i JOIN a ON a.k = c.i":
+    (s) => pairs(s).filter(([a]) => a.k === 1).map(([a, b]) => [a.id, b.id]),
 };
 const show = (rows: unknown[][]) => rows.map((r) => JSON.stringify(r)).sort();
 
@@ -53,7 +60,7 @@ function random(seed: number) {
 }
 const copy = (s: State): State => ({ a: new Map(s.a), b: new Map(s.b) });
 
-async function run(seed: number, options: { pg: boolean; together: boolean; spill?: boolean }) {
+async function run(seed: number, options: { pg: boolean; together: boolean; spill?: boolean; noWait?: boolean }) {
   const rnd = random(seed);
   // history[i] is the database after the commit with lsn 10 * i. Up to three transactions
   // are open at a time, so commits are not in the order of their ids.
@@ -119,7 +126,7 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
   };
   manager = new LiveQueryManager({
     store,
-    replicationCatchUpWaitMs: 5_000,
+    replicationCatchUpWaitMs: options.noWait ? 0 : 5_000,
     snapshotBatchSize: 1 + rnd(3),
     ...(options.spill ? { snapshotWalSpillThresholdBytes: 1 } : {}),
     snapshotProvider: {
@@ -181,6 +188,7 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
     let named = false;
     let last = 0;
     const check = (what: string) => {
+      if (options.noWait) return; // Only the final result is promised then.
       const i = named ? Number(group) / 10 : truth.indexOf(now(), last);
       assert.ok(i >= last && truth[i] === now(), `seed ${seed}: ${sql}\n${what}: not the result then: ${now()}`);
       last = i;
@@ -200,7 +208,7 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
       named = Boolean(m.headers.txids);
       if (m.headers.operation === "delete") rows.delete(m.key);
       else rows.set(m.key, { ...rows.get(m.key), ...m.value });
-      if (m.headers.txids && options.together) {
+      if (m.headers.txids && options.together && !options.noWait) {
         assert.equal((m.headers.txids as number[]).length, 1, `seed ${seed}: ${sql}`);
       }
     }
@@ -217,6 +225,7 @@ describe("loading queries while their tables change", () => {
     "without snapshot details": { pg: false, together: true },
     "with writes held on disk": { pg: true, together: true, spill: true },
     "with a provider that reads one table at a time": { pg: true, together: false },
+    "without a wait for replication": { pg: true, together: true, noWait: true },
   })) {
     it(name, async () => {
       for (let seed = 1; seed <= 60; seed++) await run(seed, options);

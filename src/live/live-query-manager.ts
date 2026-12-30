@@ -482,10 +482,6 @@ interface InFlightLoad {
    * the query sees its shared tables as of that snapshot too (`moveSharedView`).
    */
   snapshot?: TableSnapshotMeta;
-  /** Index of the first buffered commit that came after `snapshot` was set. */
-  since: number;
-  /** One of those is in `snapshot`: without a wait for replication that can happen. */
-  late: boolean;
 }
 
 interface WalBufferCoordinator {
@@ -609,10 +605,6 @@ class BoundedSnapshotWalBuffer {
 
   public hasEntries(): boolean {
     return this.bufferedTxCount > 0;
-  }
-
-  public get size(): number {
-    return this.bufferedTxCount;
   }
 
   public excludeTables(tables: Iterable<string>): void {
@@ -747,20 +739,18 @@ class BoundedSnapshotWalBuffer {
     this.bufferedTxCount++;
   }
 
-  /** In commit order; `index` counts from the first commit buffered. */
-  public forEachTransaction(fn: (tx: BufferedTransaction, index: number) => void): void {
+  public forEachTransaction(fn: (tx: BufferedTransaction) => void): void {
     this.throwIfOverflowed();
     if (this.bufferedTxCount === 0) return;
 
     if (!this.spilled) {
       for (let i = 0; i < this.inMemory.length; i++) {
-        fn(this.inMemory[i]!.tx, i);
+        fn(this.inMemory[i]!.tx);
       }
       return;
     }
 
     let cursorSeq = 0;
-    let index = 0;
     while (true) {
       const page = this.coordinator.ivmStore.readInflightWalPage(
         this.bufId,
@@ -771,7 +761,7 @@ class BoundedSnapshotWalBuffer {
       for (let i = 0; i < page.length; i++) {
         const row = page[i]!;
         cursorSeq = row.seq;
-        fn(this.decodeTxFromSpill(row.payload), index++);
+        fn(this.decodeTxFromSpill(row.payload));
       }
       if (page.length < INFLIGHT_WAL_REPLAY_PAGE_SIZE) break;
     }
@@ -2511,9 +2501,13 @@ export class LiveQueryManager {
     for (const [load, deltas] of sharedForLoads) {
       load.walBuf.push(tx, coercedCache, deltas);
       if (!load.snapshot || load.error || load.walBuf.isOverflowed()) continue;
-      load.late ||= !isMissingFrom(tx, load.snapshot);
+      const { inst, snapshot } = load;
       try {
-        this.ivmStore.runInTransaction(() => load.inst.moveSharedView(deltas, -1));
+        this.ivmStore.runInTransaction(() => {
+          if (isMissingFrom(tx, snapshot)) inst.moveSharedView(deltas, -1);
+          // Only without a wait for replication. The rows read so far have joined without it.
+          else inst.foldSharedChanges(deltas);
+        });
       } catch (err) {
         load.error = err instanceof Error ? err : new Error(String(err));
       }
@@ -3907,7 +3901,7 @@ export class LiveQueryManager {
     this.store.setShapeRebuilding?.(inst.handle, true);
 
     const load: InFlightLoad = {
-      inst, walBuf: preSnapshotWalBuf, error: null, since: 0, late: false,
+      inst, walBuf: preSnapshotWalBuf, error: null,
     };
     /** After every wait: whether this load may go on. */
     const check = (): void => {
@@ -3921,13 +3915,6 @@ export class LiveQueryManager {
     /** Publishes what was read, then applies the commits that came after it. */
     const complete = (): void => {
       check();
-      if (load.late) {
-        preSnapshotWalBuf.forEachTransaction((tx, index) => {
-          if (tx.shared && index >= load.since && !isMissingFrom(tx, load.snapshot!)) {
-            inst.foldSharedChanges(tx.shared);
-          }
-        });
-      }
       if (isRehydrate) {
         inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
       } else {
@@ -4050,36 +4037,31 @@ export class LiveQueryManager {
       const tKey = `${qt.schema}.${qt.table}`;
       metas.set(tKey, loaded?.get(tKey) ?? { relation: this.knownRelationsByName.get(tKey)!, lsn: 0n });
     }
-    inst.beginStreamingInit(metas, { isRehydrate });
-
-    // Shared tables first: a copy then shows no commit that the snapshot below lacks and
-    // that this query is not told of.
-    const sharedDescs = inst.getSharedRightTables();
-    if (!loaded) preSnapshotWalBuf.excludeTables(sharedDescs.keys());
-    const boundShared: SharedRightJoinEntry[] = [];
-    for (const [tKey, desc] of sharedDescs) {
-      const snap = loaded?.get(tKey);
-      const entry = await (snap
-        ? this.populateSharedRightJoinFromLoadedSnapshot(
-            desc, pushdowns.get(tKey), snap, preSnapshotWalBuf, epoch
-          )
-        : this.ensureSharedRightJoinPopulated(desc, pushdowns.get(tKey)));
-      this.bindHandleToSharedJoin(inst.handle, entry);
-      boundShared.push(entry);
-    }
-    this.checkSharedJoins(boundShared);
-    if (sharedDescs.size > 0) {
-      // No await since the check: from here on commits, and a retired copy, reach the load.
-      this.inFlightLoads.set(inst.handle, load);
-      preSnapshotWalBuf.excludeTables(sharedDescs.keys());
-      if (sharedDescs.size === parsed.baseTables.length) {
-        // No table of its own to go by: it takes the shared ones as they are now.
-        inst.startOnSharedTables();
-        const { relation, lastAppliedLsn: lsn, pgSnapshot } = boundShared[0]!;
-        load.snapshot = { relation, lsn, pgSnapshot };
-      }
-    }
     try {
+      inst.beginStreamingInit(metas, { isRehydrate });
+
+      // Shared tables first: a copy then shows no commit that the snapshot below lacks and
+      // that this query is not told of.
+      const sharedDescs = inst.getSharedRightTables();
+      if (!loaded) preSnapshotWalBuf.excludeTables(sharedDescs.keys());
+      const boundShared: SharedRightJoinEntry[] = [];
+      for (const [tKey, desc] of sharedDescs) {
+        const snap = loaded?.get(tKey);
+        const entry = await (snap
+          ? this.populateSharedRightJoinFromLoadedSnapshot(
+              desc, pushdowns.get(tKey), snap, preSnapshotWalBuf, epoch
+            )
+          : this.ensureSharedRightJoinPopulated(desc, pushdowns.get(tKey)));
+        check();
+        this.bindHandleToSharedJoin(inst.handle, entry);
+        boundShared.push(entry);
+      }
+      this.checkSharedJoins(boundShared);
+      if (sharedDescs.size > 0) {
+        // No await since the check: from here on commits, and a retired copy, reach the load.
+        this.inFlightLoads.set(inst.handle, load);
+        preSnapshotWalBuf.excludeTables(sharedDescs.keys());
+      }
       const own = parsed.baseTables.filter((qt) => !sharedDescs.has(`${qt.schema}.${qt.table}`));
       let batchCount = 0;
       const onRows = async (index: number, rows: RowData[], meta: TableSnapshotMeta) => {
@@ -4111,7 +4093,7 @@ export class LiveQueryManager {
         if (lsn > this.globalLastSeenLsn) this.globalLastSeenLsn = lsn;
       }
       for (const entry of boundShared) {
-        const { lsn, pgSnapshot } = load.snapshot ?? { lsn: entry.lastAppliedLsn, pgSnapshot: entry.pgSnapshot };
+        const { lsn, pgSnapshot } = load.snapshot!;
         metas.set(entry.tableKey, { relation: entry.relation, lsn, pgSnapshot });
       }
       await beforeComplete?.(metas);
@@ -4182,7 +4164,6 @@ export class LiveQueryManager {
         });
       });
     });
-    load.since = load.walBuf.size;
     load.snapshot = snapshot;
   }
 
@@ -4229,8 +4210,7 @@ export class LiveQueryManager {
 
   /**
    * `resetAllQueries` or `resetAllShapes` ran since `epoch` was read. A reset of all
-   * queries disposed the buffer that held the commits arriving during a snapshot (a
-   * disposed buffer does not throw) and deleted what the snapshot had stored so far, so
+   * queries disposed the buffer that held the commits arriving during a snapshot and deleted what the snapshot had stored so far, so
    * whatever that snapshot was building has missed commits and must not be registered:
    * another query could pick it up before its creator notices (issue 297).
    */
@@ -4568,17 +4548,17 @@ export class LiveQueryManager {
         this.ivmStore.runInLazyBatch(() => {
           const before = this.store.getEntryCount(inst.handle);
           walBuf.forEachTransaction((tx) => {
-            if (this.store.getEntryCount(inst.handle) - before > MAX_REPLAYED_ENTRIES) {
-              throw new SnapshotWalBufferOverflowError(
-                "Too many changes to the query's result while it loaded; retry shortly"
-              );
-            }
             const shared =
               load.snapshot && isMissingFrom(tx, load.snapshot) ? tx.shared : undefined;
             if (!shared && tx.changes.length === 0) return;
             // As for a live commit: the operators read the shared tables from before it.
             inst.applyTransaction(tx, undefined, shared);
             if (shared) inst.moveSharedView(shared, 1);
+            if (this.store.getEntryCount(inst.handle) - before > MAX_REPLAYED_ENTRIES) {
+              throw new SnapshotWalBufferOverflowError(
+                "Too many changes to the query's result while it loaded; retry shortly"
+              );
+            }
           });
         });
       });

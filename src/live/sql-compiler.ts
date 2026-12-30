@@ -145,7 +145,7 @@ export interface SqliteCircuitStateBinding {
   readonly enableSharedRightJoin?: boolean;
   /** The caller runs `start()` itself, before it pushes any rows. */
   readonly startLater?: boolean;
-  /** Set while the query loads, see `LiveQueryInstance.rewindSharedTables`. */
+  /** Set while the query loads, see `LiveQueryInstance.startOnSharedTables`. */
   readonly rewindIndexId?: (sharedHandle: string) => number | undefined;
   /** Optional pushed-down base-table predicates so shared join handles incorporate static `WHERE` gates. */
   readonly pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
@@ -3395,6 +3395,8 @@ function combineStreamsWithJoin(
       (env.physicalTableOccurrences.get(right.directBaseTable.tableKey) ?? 0) ===
         1 &&
       !env.sharedRightTables.has(right.directBaseTable.tableKey) &&
+      // One table stays the query's own: its snapshot is what the shared ones are lined up with.
+      env.sharedRightTables.size + 1 < env.physicalTableOccurrences.size &&
       equiPairs.every(
         (p) => !p.nullMatchesNull && !containsParamRef(p.rightExpr)
       ) &&

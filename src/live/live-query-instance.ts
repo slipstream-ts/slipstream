@@ -825,14 +825,16 @@ export class LiveQueryInstance {
       this.rewindIndexes.set(sharedHandle, -1 - this.rewindIndexes.size);
     }
     goBack?.();
-    withAmbientLiveEvalLimits(this.evalLimits, () => this.circuit?.start());
+    runWithEvalLimits(this.evalLimits, () => this.circuit?.start());
   }
 
   /**
-   * Takes shared changes into the state of a query that has not published yet. Only for a
-   * commit that the snapshot shows but replication had not delivered when the view was fixed.
+   * Takes shared changes into the state of a query that has not published yet: a commit that
+   * the snapshot shows, but replication had not delivered when the view was fixed.
    */
   public foldSharedChanges(deltas: ExternalSharedDeltaMap): void {
+    // Operators read the shared tables from before the changes they are given.
+    this.moveSharedView(deltas, -1);
     withAmbientLiveEvalLimits(this.evalLimits, () =>
       this.circuit?.pushTableDeltas(new Map(), deltas)
     );

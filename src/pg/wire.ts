@@ -2087,42 +2087,46 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     const deadline = performance.now() + this.snapshotLockTimeoutMs;
     const begin = `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '${lockWaitMs}ms'`;
     const names = tables.map((t) => `${quoteIdent(t.schema)}.${quoteIdent(t.table)}`).sort();
-    // Not in one query string with LOCK: when that failed, the pool would not see that a
-    // transaction is open and hand the connection out again without rolling it back.
-    for (;;) {
+    const roots = names.map((name) => `SELECT ${quoteLiteral(name)}::regclass::oid`).join(" UNION ");
+    let mayLock = true;
+    for (let attempt = 0; attempt < 5;) {
+      // Not in one query string with LOCK: when that failed, the pool would not see that a
+      // transaction is open and hand the connection out again without rolling it back.
       await client.query(begin);
       try {
-        await client.query(`LOCK TABLE ${names.join(", ")} IN ACCESS SHARE MODE`);
-        return await this.captureSnapshotContext(client);
+        if (mayLock) {
+          await client.query(`LOCK TABLE ${names.join(", ")} IN ACCESS SHARE MODE`);
+          return await this.captureSnapshotContext(client);
+        }
+        // Then only a statement that already has a snapshot takes the lock. Under the lock,
+        // compare the data files the snapshot knows with the current ones: TRUNCATE gives a
+        // table a new one.
+        const context = await this.captureSnapshotContext(client);
+        for (const name of names) await client.query(`SELECT 1 FROM ${name} LIMIT 0`);
+        const replaced = await client.query(`
+          WITH RECURSIVE tree(oid) AS (
+            (${roots})
+            UNION
+            SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN tree t ON i.inhparent = t.oid
+          )
+          SELECT 1 FROM tree JOIN pg_catalog.pg_class c USING (oid)
+          WHERE c.relkind IN ('r', 'm')
+            AND c.relfilenode IS DISTINCT FROM pg_catalog.pg_relation_filenode(c.oid)
+          LIMIT 1`);
+        if (!replaced[0]?.rows.length) return context;
+        attempt++;
       } catch (err) {
         if (!(err instanceof PostgresQueryError)) throw err;
-        // A role that may read columns but not the table (`GRANT SELECT (a, b)`) cannot lock it.
-        if (err.code === "42501") break;
-        if (err.code !== "55P03" || performance.now() + lockWaitMs > deadline) throw err;
-        await client.query("ROLLBACK");
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        if (mayLock && err.code === "42501") {
+          // A role that may read columns but not the table (`GRANT SELECT (a, b)`) cannot lock it.
+          mayLock = false;
+        } else if (err.code === "55P03" && performance.now() + lockWaitMs <= deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        } else {
+          throw err;
+        }
       }
-    }
-
-    // Then only a statement that already has a snapshot takes the lock. Under the lock, compare
-    // the data files the snapshot knows with the current ones: TRUNCATE gives a table a new one.
-    const roots = names.map((name) => `SELECT ${quoteLiteral(name)}::regclass::oid`).join(" UNION ");
-    for (let attempt = 0; attempt < 5; attempt++) {
       await client.query("ROLLBACK");
-      await client.query(begin);
-      const context = await this.captureSnapshotContext(client);
-      for (const name of names) await client.query(`SELECT 1 FROM ${name} LIMIT 0`);
-      const replaced = await client.query(`
-        WITH RECURSIVE tree(oid) AS (
-          (${roots})
-          UNION
-          SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN tree t ON i.inhparent = t.oid
-        )
-        SELECT 1 FROM tree JOIN pg_catalog.pg_class c USING (oid)
-        WHERE c.relkind IN ('r', 'm')
-          AND c.relfilenode IS DISTINCT FROM pg_catalog.pg_relation_filenode(c.oid)
-        LIMIT 1`);
-      if (!replaced[0]?.rows.length) return context;
     }
     // As a serialization failure, so that it is answered 503 with Retry-After.
     throw new PostgresQueryError({
