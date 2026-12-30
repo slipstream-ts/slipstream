@@ -35,7 +35,7 @@ Both Ian and Alec run background agents on this repo.
 
 ## Verification
 ```bash
-npm run typecheck      # Strict tsc --noEmit
+npm run typecheck      # Strict tsc --noEmit (TypeScript 7, under a second)
 npm test               # Node 24 native runner (node --test)
 npm run test:bun       # Run when changing runtime/SQLite/socket/TLS code
 npm run test:upstream  # Requires local Postgres 17 + UPSTREAM_CLIENT_DIR

@@ -76,7 +76,7 @@
     "esbuild": "^0.28.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "typescript": "^5.8.0"
+    "typescript": "^7.1.2"
   },
   "license": "Apache-2.0",
   "dependencies": {
