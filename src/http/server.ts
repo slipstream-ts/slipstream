@@ -76,7 +76,7 @@ import {
   type SlipstreamLiveQueryAuthFn,
   type LiveQueryHttpHandlerOptions,
 } from "../live/http-handler.ts";
-import { LiveQueryManager } from "../live/live-query-manager.ts";
+import { LiveQueryManager, refuseSeparateIvmStore } from "../live/live-query-manager.ts";
 import {
   createLiveQueryShapeBackend,
   type LiveQueryShapeFacade,
@@ -131,7 +131,6 @@ export interface SlipstreamServerConfig extends ServerSettings {
   sqlitePath?: string;
   /** How long to wait for another process to release `sqlitePath` at startup (default 60000 ms). */
   sqliteLockTimeoutMs?: number;
-  ivmSqlitePath?: string;
   liveQueryRehydrateMode?: "persisted" | "resnapshot";
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
@@ -245,6 +244,7 @@ class RequestTimeoutError extends Error {
 export async function startServer(
   config: SlipstreamServerConfig
 ): Promise<RunningSlipstreamServer> {
+  refuseSeparateIvmStore(config);
   // Checked before anything is opened, so a bad setting leaves nothing behind (issue #145).
   const chunkBytesThreshold =
     config.chunkBytesThreshold !== undefined
@@ -399,7 +399,6 @@ export async function startServer(
     snapshotProvider,
     publicationManager,
     deferPublicationRestore: true,
-    ivmSqlitePath: config.ivmSqlitePath,
     rehydrateMode:
       config.liveQueryRehydrateMode ??
       (config.databaseUrl ? "persisted" : "resnapshot"),

@@ -23,51 +23,47 @@ import {
 } from "./creation-crash-fixture.ts";
 
 describe("the position of queries across a restart", () => {
-  for (const ownFile of [false, true]) {
-    it(`clients resume without a refetch (${ownFile ? "state in its own file" : "one file"})`, async () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "query-position-"));
-      const written: string[] = [];
-      const update = SqliteIvmStateStore.prototype.updateQueryLastAppliedLsn;
-      SqliteIvmStateStore.prototype.updateQueryLastAppliedLsn = function (handle, lsn) {
-        written.push(handle);
-        update.call(this, handle, lsn);
-      };
-      const dbFile = path.join(dir, "db.sqlite");
-      const ivmFile = ownFile ? path.join(dir, "ivm.sqlite") : undefined;
-      const clients = SUBSCRIPTIONS.map((s) => newClient(s.name));
-      const provider = snapshotProvider(() => 0);
-      try {
-        for (let applied = 0; applied <= TRANSACTIONS.length; applied++) {
-          const { server, store } = await startServer(dbFile, provider, ivmFile);
-          try {
-            const live = server.liveQueryManager;
-            const snapshots = provider.calls;
-            for (const c of clients) {
-              await catchUp(server.url, c);
-              assert.deepEqual(answerOf(c), subscriptionOf(c).expected(tablesAfter(applied)), c.name);
-              assert.equal(c.refetches, 0, c.name);
-              if (applied > 0) {
-                const inst = live.getByHandle(c.handle!)!;
-                assert.equal(inst.getGlobalLastSeenLsn(), TRANSACTIONS[applied - 1]!.lsn, c.name);
-              }
+  it("clients resume without a refetch", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "query-position-"));
+    const written: string[] = [];
+    const update = SqliteIvmStateStore.prototype.updateQueryLastAppliedLsn;
+    SqliteIvmStateStore.prototype.updateQueryLastAppliedLsn = function (handle, lsn) {
+      written.push(handle);
+      update.call(this, handle, lsn);
+    };
+    const dbFile = path.join(dir, "db.sqlite");
+    const clients = SUBSCRIPTIONS.map((s) => newClient(s.name));
+    const provider = snapshotProvider(() => 0);
+    try {
+      for (let applied = 0; applied <= TRANSACTIONS.length; applied++) {
+        const snapshots = provider.calls;
+        const { server, store } = await startServer(dbFile, provider);
+        try {
+          const live = server.liveQueryManager;
+          for (const c of clients) {
+            await catchUp(server.url, c);
+            assert.deepEqual(answerOf(c), subscriptionOf(c).expected(tablesAfter(applied)), c.name);
+            assert.equal(c.refetches, 0, c.name);
+            if (applied > 0) {
+              const inst = live.getByHandle(c.handle!)!;
+              assert.equal(inst.getGlobalLastSeenLsn(), TRANSACTIONS[applied - 1]!.lsn, c.name);
             }
-            if (applied > 0) assert.equal(provider.calls, snapshots, "no snapshot after a restart");
-            const next = TRANSACTIONS[applied];
-            if (next) {
-              live.applyTransaction(next);
-              assert.equal(store.getLastAppliedLsn(), next.lsn);
-            }
-          } finally {
-            await server.stop();
           }
+          if (applied > 0) assert.equal(provider.calls, snapshots, "no snapshot after a restart");
+          const next = TRANSACTIONS[applied];
+          if (next) {
+            live.applyTransaction(next);
+            assert.equal(store.getLastAppliedLsn(), next.lsn);
+          }
+        } finally {
+          await server.stop();
         }
-        const perQuery = clients.filter((c) => written.includes(c.handle!));
-        if (ownFile) assert.ok(perQuery.length > 0);
-        else assert.deepEqual(perQuery, [], "no write per query and commit");
-      } finally {
-        SqliteIvmStateStore.prototype.updateQueryLastAppliedLsn = update;
-        fs.rmSync(dir, { recursive: true, force: true });
       }
-    });
-  }
+      const perQuery = clients.filter((c) => written.includes(c.handle!));
+      assert.deepEqual(perQuery, [], "no write per query and commit");
+    } finally {
+      SqliteIvmStateStore.prototype.updateQueryLastAppliedLsn = update;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

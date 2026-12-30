@@ -55,7 +55,6 @@ import type {
   PublicationManager,
   PublishedRelation,
 } from "../pg/publication-manager.ts";
-import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import type {
   AppliedCommit,
   CompactionOptions,
@@ -204,10 +203,6 @@ export interface LiveQueryManagerOptions {
   publicationManager?: PublicationManager;
   /** Defer `restorePublication()` during startup so `startServer` can coordinate with `ShapeManager`. */
   deferPublicationRestore?: boolean;
-  /** Optional explicit `SqliteIvmStateStore` instance for DBSP operator B-trees. */
-  ivmStore?: SqliteIvmStateStore;
-  /** Optional disk file path for `SqliteIvmStateStore` (defaults to `<storeDb>.ivm` on disk or `:memory:`). */
-  ivmSqlitePath?: string;
   /**
    * How persisted queries rehydrate on startup:
    * - `"persisted"` (default on disk IVM store): Zero-resnapshot instant restart from persisted SQLite B-trees!
@@ -1067,15 +1062,23 @@ class LiveQuerySnapshotSupersededError extends Error {
   }
 }
 
+/**
+ * Live query state had a database of its own if asked. The shapes file may hold older state
+ * of the same queries, and nothing says which is right, so such a setup starts over.
+ */
+export function refuseSeparateIvmStore(options: object): void {
+  const { ivmSqlitePath, ivmStore } = options as { ivmSqlitePath?: unknown; ivmStore?: unknown };
+  if (ivmSqlitePath || ivmStore) {
+    throw new Error(
+      `${ivmStore ? "ivmStore" : "ivmSqlitePath"} is gone: live query state is kept in the shapes database. ` +
+        "Remove the setting and start with a new shapes file; clients then sync again."
+    );
+  }
+}
+
 export class LiveQueryManager {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
-  private readonly ownsIvmStore: boolean;
-  /**
-   * Whether the operator state rolls back with the shape log's store transaction. Only
-   * then can a WAL commit that failed to store keep the queries it reached (#130).
-   */
-  private readonly ivmRollsBackWithStore: boolean;
   private readonly deferPublicationRestore: boolean;
   private readonly rehydrateMode: "persisted" | "resnapshot";
   private readonly snapshotBatchSize: number;
@@ -1196,39 +1199,12 @@ export class LiveQueryManager {
   private closed = false;
 
   constructor(options: LiveQueryManagerOptions) {
+    refuseSeparateIvmStore(options);
     this.store = options.store;
     if (options.onEvent) this.events = createEventReporter(options.onEvent);
     this.deferPublicationRestore = Boolean(options.deferPublicationRestore);
-    if (options.ivmStore) {
-      this.ivmStore = options.ivmStore;
-      this.ownsIvmStore = false;
-    } else if (options.ivmSqlitePath) {
-      this.ivmStore = new SqliteIvmStateStore(options.ivmSqlitePath);
-      this.ownsIvmStore = true;
-    } else {
-      const maybeShared = (
-        options.store as unknown as {
-          getSharedSqliteHandle?: () => SharedSqliteDatabase;
-        }
-      ).getSharedSqliteHandle?.();
-      if (maybeShared) {
-        this.ivmStore = new SqliteIvmStateStore(maybeShared);
-        this.ownsIvmStore = true;
-      } else {
-        this.ivmStore = new SqliteIvmStateStore(":memory:");
-        this.ownsIvmStore = true;
-      }
-    }
-    const logFile = (options.store as { filename?: string }).filename;
-    this.diskFiles = [...new Set([logFile, this.ivmStore.filename])]
-      .filter((f): f is string => !!f && f !== ":memory:");
-    this.ivmRollsBackWithStore = this.ivmStore.sharesTransactionsWith(
-      (
-        options.store as unknown as {
-          getSharedSqliteHandle?: () => SharedSqliteDatabase;
-        }
-      ).getSharedSqliteHandle?.()
-    );
+    this.ivmStore = new SqliteIvmStateStore(options.store.getSharedSqliteHandle());
+    this.diskFiles = this.ivmStore.isPersistentDisk() ? [this.ivmStore.filename] : [];
     this.rehydrateMode =
       options.rehydrateMode ??
       (this.ivmStore.isPersistentDisk() ? "persisted" : "resnapshot");
@@ -1435,9 +1411,7 @@ export class LiveQueryManager {
     for (const buf of [...this.inFlightWalBuffers.values()]) {
       buf.dispose();
     }
-    if (this.ownsIvmStore) {
-      this.ivmStore.close();
-    }
+    this.ivmStore.close();
   }
 
   /**
@@ -2149,8 +2123,6 @@ export class LiveQueryManager {
       error: Error | null;
     }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
-    /** Shared joins this commit wrote to, to rebuild if their state cannot roll back. */
-    let sharedEntriesWritten: readonly SharedRightJoinEntry[] = [];
     /**
      * Shared joins whose rows this commit could not be evaluated for (a division by zero in
      * a pushed-down condition, a value the evaluator cannot read). Their queries are dropped
@@ -2397,7 +2369,7 @@ export class LiveQueryManager {
       }
       {
         // Entries came from a Set. Only a failed filter needs a shorter list.
-        sharedEntriesWritten = failedSharedEntries.size === 0
+        const sharedEntriesWritten = failedSharedEntries.size === 0
           ? sharedEntriesReached
           : sharedEntriesReached.filter(entry => !failedSharedEntries.has(entry));
         for (const [sharedHandle, deltaB] of externalSharedDeltas) {
@@ -2444,11 +2416,7 @@ export class LiveQueryManager {
     try {
       // WAL evaluation runs outside a guarded slice; apply this manager's value caps.
       withAmbientLiveEvalLimits(this.evalLimits, () => {
-        if (this.store.transaction) {
-          this.store.transaction(runBody);
-        } else {
-          runBody();
-        }
+        this.store.transaction(runBody);
       });
     } catch (err) {
       // Restore in-memory shared-join replay fences so a rolled-back transaction is
@@ -2469,26 +2437,6 @@ export class LiveQueryManager {
       // The store failing to write (volume full, I/O error) is not the queries' fault,
       // and SQLite rolled back the whole transaction. Fail the WAL commit instead:
       // nothing of it is stored, the LSN is not acknowledged, and Postgres resends it (#130).
-      if (isStorageWriteError(err) && !this.ivmRollsBackWithStore) {
-        // The operator state is in its own database, which committed on its own: the
-        // queries this commit reached would count it again when it is resent. Rebuild
-        // them, and the shared joins it wrote to, from a fresh snapshot instead.
-        const error = err instanceof Error ? err : new Error(String(err));
-        const toDrop = new Set<LiveQueryInstance>(affected);
-        for (const entry of sharedEntriesWritten) {
-          for (const qh of entry.refHandles) {
-            const sub = this.byHandle.get(qh);
-            if (sub) toDrop.add(sub);
-          }
-        }
-        for (const inst of toDrop) {
-          if (!inst.isInvalidated()) this.isolateQueryError(inst, error);
-        }
-        for (const state of affectedInFlightPhase2) {
-          if (state.error === null) state.error = error;
-        }
-        throw err;
-      }
       if (isStorageWriteError(err)) {
         // SQLite put back the rows and operator state; put back what it does not hold.
         for (const [inst, point] of appliedInstances) {
@@ -2800,9 +2748,7 @@ export class LiveQueryManager {
       }
     };
     try {
-      const saveAll = () => this.ivmStore.runInTransaction(save);
-      if (this.store.transaction) this.store.transaction(saveAll);
-      else saveAll();
+      this.store.transaction(save);
       return true;
     } catch {
       return false; // Replication reports storage failures.
@@ -4645,11 +4591,7 @@ export class LiveQueryManager {
       this.store.setShapeRebuilding?.(inst.handle, false);
     };
     try {
-      if (this.store.transaction) {
-        this.store.transaction(replay);
-      } else {
-        replay();
-      }
+      this.store.transaction(replay);
       inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
     } catch (err) {
       // Also for a storage failure (#130): these transactions were buffered while the
