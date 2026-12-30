@@ -278,6 +278,7 @@ describe("live Postgres outage behind a proxy", { skip: !pgAvailable }, () => {
 
   it("answers new work with 503 in every kind of outage, then recovers", async (t) => {
     const modes: ProxyMode[] = tls ? ["refuse", "reset", "nossl", "badtls"] : ["refuse", "reset"];
+    // Every server that `npm test` starts offers TLS, unless openssl is missing.
     if (!tls) t.diagnostic("the test Postgres does not offer TLS; TLS outages not covered");
     const proxyAddress = `127.0.0.1:${proxy.port}`;
     for (const mode of modes) {
