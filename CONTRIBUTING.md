@@ -13,23 +13,25 @@ npm start
 
 ## Tests
 
-Requires **Node.js 24+**. Most tests run without a database, but the live Postgres suites need PostgreSQL 16+ with `wal_level = logical`.
+Requires **Node.js 24+** and PostgreSQL 16+ installed. Postgres does not have to be running: each run starts throwaway servers of its own, one per test worker, and deletes them at the end.
 
 ```bash
 npm install
 npm run typecheck     # Strict tsc --noEmit
-
-# One-time setup: creates the database in DATABASE_URL and the `unprivileged`
-# role the permission tests use, and checks wal_level. Safe to re-run.
-npm run test:setup
-
-npm test              # Node 24 test suite
-npm run test:bun      # Bun test suite
+npm run test:fast     # The quick test files, in seconds
+npm run smoke         # Real server and client end to end, in about 2 seconds
+npm test              # Every test on Node 24
+npm run test:bun      # Every test on Bun
+npm run check         # All of the above except test:fast, as CI does
 ```
 
-The tests connect with `DATABASE_URL`, which defaults to `postgresql://postgres:password@127.0.0.1:5432/electric`. The user in it must be able to create databases and roles, and use replication.
+Pass words to run only the files whose name contains one, and `--repeat` to look for flaky tests: `npm test -- where auth --repeat=20`. If Postgres is installed in an unusual place, set `SLIPSTREAM_TEST_PG_BIN` to the directory with `initdb`. To use Docker, set `SLIPSTREAM_TEST_PG_IMAGE=postgres:17`.
 
-If Postgres is not reachable, the live suites are **skipped** and a warning is printed, so a green run without a database does not cover replication. Set `SLIPSTREAM_TEST_REQUIRE_PG=1` (for example in CI) to make the run fail instead.
+### Against a server of your own
+
+`npm run test:shared` runs the Node suite against one running server with `wal_level = logical`. It connects with `DATABASE_URL`, which defaults to `postgresql://postgres:password@127.0.0.1:5432/electric`. The user in it must be able to create databases and roles, and use replication. Run `npm run test:setup` once first: it creates the database and the `unprivileged` role the permission tests use, and checks `wal_level`.
+
+If that server is not reachable, the live suites are **skipped** and a warning is printed, so a green run without a database does not cover replication. Set `SLIPSTREAM_TEST_REQUIRE_PG=1` to make the run fail instead.
 
 ### Upstream client suite
 
@@ -46,9 +48,11 @@ The checkout goes to `/tmp/electric-upstream` (set `UPSTREAM_REPO_DIR` to change
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | `postgresql://postgres:password@127.0.0.1:5432/electric` | Postgres used by the live tests and `test:setup` |
+| `DATABASE_URL` | `postgresql://postgres:password@127.0.0.1:5432/electric` | Postgres used by `test:shared`, `test:upstream` and `test:setup` |
 | `SLIPSTREAM_TEST_REQUIRE_PG` | unset | `1` makes the live suites fail instead of skip when Postgres is unreachable |
 | `SLIPSTREAM_TEST_UNPRIV_DATABASE_URL` | `DATABASE_URL` with `unprivileged:password` | Non-superuser connection for the permission-error tests |
+| `SLIPSTREAM_TEST_PG_BIN` | found automatically | Directory of the Postgres programs used for throwaway servers |
+| `SLIPSTREAM_TEST_PG_IMAGE` | unset | Docker image to use for throwaway servers instead |
 | `UPSTREAM_REPO_DIR` | `/tmp/electric-upstream` | Where `test:setup -- --upstream` clones the upstream repo |
 
 ## Releases

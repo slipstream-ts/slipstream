@@ -26,7 +26,7 @@ Both Ian and Alec run background agents on this repo.
 - **Single-threaded event loop**: `node:sqlite` (`DatabaseSync` in `src/storage/sqlite.ts`) is synchronous. Avoid unbounded full-table scans, unnecessary `JSON.parse`/`JSON.stringify` round-trips, or heavy work on the main thread that stalls WAL ingestion or live SSE/long-poll connections. Heavy Postgres snapshot queries belong in `WorkerSnapshotProvider` (`src/pg/snapshot-worker.ts`).
 - **Per-shape fault isolation**: Shape- and query-level failures during `applyTransaction` must go through `isolateQueryError` (`src/live/live-query-manager.ts`) so one broken shape becomes `409 must-refetch` instead of taking down the WAL replication loop. That includes the shared join pass, which evaluates client-written conditions and join keys for every changed row of a shared table: a failure there drops that shared join and its queries (`dropFailedSharedJoin`), never the commit (#321). An error that leaves `applyTransaction` makes Postgres resend the same commit for ever.
 - **Postgres wire & replication**: `src/pg/wire.ts` speaks raw Postgres v3 TCP + wire-level `SSLRequest`/`node:tls` upgrade. `PublicationManager` upgrades subscribed tables to `REPLICA IDENTITY FULL` under `LOCK TABLE ... IN SHARE MODE`, always with a short `lock_timeout` (a waiting lock request queues the application's own queries on that table): a timeout rolls back, backs the table off and answers `503 Retry-After` (#103).
-- **Silent test skips**: Live Postgres tests (`test/live-postgres.test.ts` and section 4 of `test/production-hardening.test.ts`) automatically skip when Postgres isn't reachable on `127.0.0.1:5432` — check test output so you know whether live PG actually ran. Note also that `test/stress.test.ts` and `scripts/run-upstream-vitest.ts` default to `:memory:` SQLite, so benchmark disk persistence explicitly when touching `src/storage/sqlite.ts`.
+- **Live Postgres tests**: `npm test`, `test:fast` and `test:bun` start throwaway Postgres servers of their own, so live tests always run there. Only `npm run test:shared` and a bare `node --test` can skip them. In a new test, get the address from `test/live-pg.ts` (`LIVE_PG_URL`, `probeLivePostgres()`), never from a fixed port. Note also that `test/stress.test.ts` and `scripts/run-upstream-vitest.ts` default to `:memory:` SQLite, so benchmark disk persistence explicitly when touching `src/storage/sqlite.ts`.
 
 ## Releases
 - **Merging a new `version` in `package.json` to `main` releases it**: `.github/workflows/publish.yml` publishes `slipstream-ts` to npm and creates the `v…` tag and GitHub release. npm never accepts the same version twice, so change `version` only in a PR meant as a release, and only when Ian or Alec asks for one.
@@ -36,8 +36,12 @@ Both Ian and Alec run background agents on this repo.
 ## Verification
 ```bash
 npm run typecheck      # Strict tsc --noEmit
-npm test               # Node 24 native runner (node --test)
-npm run test:bun       # Run when changing runtime/SQLite/socket/TLS code
-npm run test:upstream  # Requires local Postgres 17 + UPSTREAM_CLIENT_DIR
+npm run test:fast      # The quick test files, in seconds: after every edit
+npm test -- where auth # Files whose name contains a word (add --repeat=20 to look for flakiness)
+npm run smoke          # Real server and client end to end, in about 2 s (--keep leaves it running)
+npm run check          # Before pushing: types, dashboard bundle, smoke, Node and Bun suites (3-4 min)
+npm run test:upstream  # Upstream client suite. Requires local Postgres 17 + UPSTREAM_CLIENT_DIR
 ```
+The suites (`scripts/test.ts`) run files in parallel, one private Postgres per worker, slowest first by `test/timings.json`. Refresh that file with `npm test -- --update-timings` when a file's time changes a lot.
+
 For performance benchmarking, 512 MB Elixir Electric parity shootouts on Jog (`perf-parity.yml`), capacity cliffs, edge evals, and soak/CDN testing, load the repo skill `.agents/skills/perf-bench/SKILL.md`.

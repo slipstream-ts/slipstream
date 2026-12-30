@@ -40,6 +40,12 @@ export const DASHBOARD_JS = ${JSON.stringify(jsFile.text)};
 export const DASHBOARD_CSS = ${JSON.stringify(cssFile.text)};
 `;
 
+if (process.argv.includes("--check")) {
+  if (fs.readFileSync(outFile, "utf8") === content) process.exit(0);
+  console.error("src/http/dashboard-assets.generated.ts is out of date. Run `npm run build:dashboard`.");
+  process.exit(1);
+}
+
 fs.writeFileSync(outFile, content, "utf8");
 console.log(
   `Built dashboard bundle -> src/http/dashboard-assets.generated.ts ` +

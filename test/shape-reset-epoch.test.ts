@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import net from "node:net";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { recreateReplicationSlot } from "../src/pg/replication-slot.ts";
@@ -7,6 +6,7 @@ import { WorkerSnapshotProvider } from "../src/pg/snapshot-worker.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const rel: RelationInfo = {
   oid: 4001,
@@ -134,28 +134,17 @@ describe("resetAllShapes and in-flight snapshots", () => {
   });
 });
 
-const PG_URL =
-  process.env.DATABASE_URL ?? "postgresql://postgres:password@127.0.0.1:5432/electric";
-const pgAvailable = await new Promise<boolean>((resolve) => {
-  const sock = net.createConnection({ host: "127.0.0.1", port: 5432 });
-  const done = (ok: boolean) => {
-    sock.destroy();
-    resolve(ok);
-  };
-  sock.setTimeout(600, () => done(false));
-  sock.once("connect", () => done(true));
-  sock.once("error", () => done(false));
-});
+const pgAvailable = await probeLivePostgres();
 
 describe("WorkerSnapshotProvider batch failures", { skip: !pgAvailable }, () => {
   it("rejects the snapshot call without an unhandled rejection", async () => {
     const table = `reset_epoch_worker_${Date.now().toString(36)}`;
-    const admin = PostgresWireClient.fromUrl(PG_URL, false);
+    const admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
     await admin.connect();
     const unhandled: unknown[] = [];
     const onUnhandled = (err: unknown) => unhandled.push(err);
     process.on("unhandledRejection", onUnhandled);
-    const provider = new WorkerSnapshotProvider({ databaseUrl: PG_URL, poolSize: 1 });
+    const provider = new WorkerSnapshotProvider({ databaseUrl: LIVE_PG_URL, poolSize: 1 });
     try {
       await admin.query(
         `CREATE TABLE public.${table} (id INT PRIMARY KEY, label TEXT NOT NULL);
