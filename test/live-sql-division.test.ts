@@ -146,6 +146,11 @@ describe("live SQL divides by type, not by value", () => {
     [`SELECT (SELECT "X".v / 2 FROM (SELECT 7.0 AS v) x) AS z FROM (SELECT 7 AS v) "X"`, ["3"]],
     [`WITH "X" AS (SELECT 7 AS v), x AS (SELECT 7.0 AS v) SELECT v / 2 AS z FROM "X"`, ["3"]],
     ["SELECT id FROM t WHERE (ARRAY[f / 2, 2.5]::int[])[2] = 3 AND id = 4", ["4"]],
+    ["SELECT id FROM t WHERE (ARRAY[(f - 2) / 2, 0]::int[])[1] = 2 AND id = 4", ["4"]],
+    ["SELECT id FROM t WHERE (ARRAY[(f - 2) / 2, NULL]::int[])[1] = 2 AND id = 4", ["4"]],
+    // With two arguments these give a numeric for integers too.
+    ["SELECT id FROM t WHERE (round(5, 0) * 0.5)::int = 3 AND (trunc(5, 0) * 0.5)::int = 3 AND id = 4", ["4"]],
+    ["SELECT id FROM t WHERE round(log(10, 100000) * 0.5) = 3 AND id = 4", ["4"]],
     // Halves of a float8 are rounded to the even integer, those of a numeric away from zero.
     ["SELECT id FROM t WHERE 1 / (3 - ((f - 2) / 2)::int) > 0 AND id = 4", ["4"]],
     ["SELECT ((f - 2) / 2)::int AS a, round((f - 2) / 2) AS b, ((f - 2) / 2)::int8 AS c FROM t WHERE id = 4", ["2|2|2"]],

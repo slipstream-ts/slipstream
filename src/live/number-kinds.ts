@@ -9,7 +9,7 @@
  * Whatever is not certain has no kind, and is calculated by its value alone.
  */
 
-import type { A_Const, A_Expr, FuncCall, Node, SelectStmt, TypeName } from "libpg-query";
+import type { A_Const, A_Expr, FuncCall, Node, SelectStmt, TypeCast, TypeName } from "libpg-query";
 import type { RelationColumn } from "../types.ts";
 import { extractPgString, extractQualifiedNameLast, extractStringList } from "./pg-ast.ts";
 import type { EvalContext, RowLayout } from "./sql-evaluator.ts";
@@ -99,15 +99,23 @@ const FLOAT_FUNCTIONS = new Set(["date_part", "percent_rank", "cume_dist"]);
 const fractionOf = (kind: Kind): Kind =>
   isScalar(kind) ? (kind === "numeric" ? "numeric" : "float") : undefined;
 
-function functionKind(call: FuncCall, kindOf: (node: Node | undefined) => Kind): Kind {
+/** The name of a built-in function, or null for a function of another schema. */
+function builtinName(call: FuncCall): string | null {
   const names = extractStringList(call.funcname);
-  if (names.length > 1 && names[0] !== "pg_catalog") return undefined;
-  const name = (names[names.length - 1] ?? "").toLowerCase();
+  if (names.length > 1 && names[0] !== "pg_catalog") return null;
+  return (names[names.length - 1] ?? "").toLowerCase();
+}
+
+function functionKind(call: FuncCall, kindOf: (node: Node | undefined) => Kind): Kind {
+  const name = builtinName(call);
+  if (name === null) return undefined;
   if (INT4_FUNCTIONS.has(name)) return "int";
   if (INT8_FUNCTIONS.has(name)) return "int8";
   if (FLOAT_FUNCTIONS.has(name)) return "float";
   if (name === "extract") return "numeric";
   const args = call.args ?? [];
+  // With a second argument these exist for numerics only.
+  if (args.length > 1 && (name === "round" || name === "trunc" || name === "log")) return "numeric";
   if (FRACTIONAL_OF_NUMBER.has(name)) return fractionOf(commonKind(args.map(kindOf)));
   switch (name) {
     case "avg": {
@@ -241,10 +249,11 @@ export function mergedNumberKind(
 
 /** The kind of the values a set-returning function gives. */
 export function rowFunctionNumberKind(
-  name: string,
-  args: readonly Node[],
+  call: FuncCall,
   ctx: EvalContext
 ): NumberKind | undefined {
+  const name = builtinName(call);
+  const args = call.args ?? [];
   if (name === "generate_series") return commonNumberKind(args, ctx);
   return name === "unnest" ? known(elementOf(numberKindOf(args[0], ctx))) : undefined;
 }
@@ -264,16 +273,51 @@ export function dividesFractions(division: A_Expr, ctx: EvalContext): boolean {
   return kind === "numeric" || kind === "float";
 }
 
-/** Rounds the value of `node` to an integer the way Postgres does for its type. */
-export function roundingOf(node: Node | undefined, ctx: EvalContext): (n: number) => number {
-  let kind = kindOf(node, ctx);
-  if (node && "A_ArrayExpr" in node) {
-    // Postgres casts the elements of ARRAY[...] each by its own type, so they have to agree.
-    const kinds = new Set((node.A_ArrayExpr?.elements ?? []).map((element) => kindOf(element, ctx)));
-    kind = kinds.size === 1 ? [...kinds][0] : undefined;
-  }
+type Rounding = (n: number) => number;
+
+const INTEGER_TYPES = new Set(["int2", "int4", "int8", "int", "integer", "smallint", "bigint", "oid"]);
+
+function castsToInteger(cast: TypeCast): boolean {
+  return INTEGER_TYPES.has(extractQualifiedNameLast(cast.typeName?.names).toLowerCase());
+}
+
+function roundingForKind(kind: Kind): Rounding {
   const scalar = elementOf(kind) ?? kind;
   return scalar === "float" ? roundHalfToEven : scalar === "numeric" ? roundHalfAwayFromZero : Math.round;
+}
+
+/** Found once for each cast or call, as they are evaluated for every row. */
+const roundings = new WeakMap<TypeCast | FuncCall, WeakMap<RowLayout, Rounding | Rounding[]>>();
+
+function cachedRounding<T extends Rounding | Rounding[]>(
+  key: TypeCast | FuncCall,
+  ctx: EvalContext,
+  find: () => T
+): T {
+  let byLayout = roundings.get(key);
+  if (!byLayout) roundings.set(key, (byLayout = new WeakMap()));
+  let rounding = byLayout.get(ctx.layout) as T | undefined;
+  if (!rounding) byLayout.set(ctx.layout, (rounding = find()));
+  return rounding;
+}
+
+/**
+ * How Postgres rounds the value of a cast to an integer: one way for each element of
+ * `ARRAY[...]::int[]`, whose elements are cast each by its own type.
+ */
+export function roundingOfCast(cast: TypeCast, ctx: EvalContext): Rounding | Rounding[] | undefined {
+  if (!castsToInteger(cast)) return undefined;
+  return cachedRounding(cast, ctx, () => {
+    const arg = cast.arg;
+    return arg && "A_ArrayExpr" in arg
+      ? (arg.A_ArrayExpr?.elements ?? []).map((element) => roundingForKind(kindOf(element, ctx)))
+      : roundingForKind(kindOf(arg, ctx));
+  });
+}
+
+/** How Postgres rounds in `round(x)`. */
+export function roundingOfCall(call: FuncCall, ctx: EvalContext): Rounding {
+  return cachedRounding(call, ctx, () => roundingForKind(kindOf(call.args?.[0], ctx)));
 }
 
 function roundHalfToEven(n: number): number {
@@ -299,12 +343,12 @@ export function dependsOnNumberKinds(node: SelectStmt | Node | readonly Node[] |
     if (extractQualifiedNameLast(node.FuncCall.funcname).toLowerCase() === "round") return true;
   }
   if ("TypeCast" in node && node.TypeCast) {
-    const { arg, typeName } = node.TypeCast;
+    const { arg } = node.TypeCast;
     const isWhole =
       arg &&
       (("A_Const" in arg && arg.A_Const?.fval === undefined) ||
         ("FuncCall" in arg && extractQualifiedNameLast(arg.FuncCall?.funcname) === "count"));
-    if (!isWhole && /^(int[248]?|oid)$/.test(extractQualifiedNameLast(typeName?.names))) return true;
+    if (!isWhole && castsToInteger(node.TypeCast)) return true;
   }
   return Object.values(node).some((child) => dependsOnNumberKinds(child as Node));
 }

@@ -2811,7 +2811,7 @@ function compileRangeFunction(
       tableAlias: aliasName || fnName,
       name: outColName,
       index: 0,
-      numberKind: rowFunctionNumberKind(fnName, fc.args ?? [], domainCtx),
+      numberKind: rowFunctionNumberKind(fc, domainCtx),
     },
   ];
   const outerSlotMap = new Map<string, number>();

@@ -24,7 +24,7 @@ import {
 } from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
 import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
-import { dividesFractions, roundingOf, type ColumnKind } from "./number-kinds.ts";
+import { dividesFractions, roundingOfCall, roundingOfCast, type ColumnKind } from "./number-kinds.ts";
 import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
   decodeAConst,
@@ -919,7 +919,7 @@ export function coerceToBool(val: unknown): boolean | null {
 export function castSqlValue(
   val: unknown,
   typeNameNode?: TypeName,
-  round: (n: number) => number = Math.round
+  round: ((n: number) => number) | Array<(n: number) => number> = Math.round
 ): unknown {
   if (val === null || val === undefined) return null;
   if (!typeNameNode) return val;
@@ -936,10 +936,12 @@ export function castSqlValue(
       : typeof val === "string"
         ? pgArrayParser(val)
         : [val];
-    return arr.map((item) => castScalarType(item, baseType, round));
+    return arr.map((item, i) =>
+      castScalarType(item, baseType, typeof round === "function" ? round : (round[i] ?? Math.round))
+    );
   }
 
-  return castScalarType(val, baseType, round);
+  return castScalarType(val, baseType, typeof round === "function" ? round : Math.round);
 }
 
 function castScalarType(
@@ -1156,7 +1158,7 @@ export function evalSqlExpr(
 
   if ("TypeCast" in node && node.TypeCast) {
     const inner = evalSqlExpr(node.TypeCast.arg, tuple, ctx);
-    return castSqlValue(inner, node.TypeCast.typeName, roundingOf(node.TypeCast.arg, ctx));
+    return castSqlValue(inner, node.TypeCast.typeName, roundingOfCast(node.TypeCast, ctx));
   }
 
   if ("BoolExpr" in node && node.BoolExpr) {
@@ -2245,7 +2247,7 @@ function evalScalarFuncCall(
       return Math.floor(Number(args[0]));
     case "round": {
       const v = Number(args[0]);
-      if (args.length < 2) return roundingOf(fc.args?.[0], ctx)(v);
+      if (args.length < 2) return roundingOfCall(fc, ctx)(v);
       const places = Number(args[1]);
       const factor = Math.pow(10, places);
       // Only numerics are rounded to a place, and their halves go away from zero.
