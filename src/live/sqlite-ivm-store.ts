@@ -1426,6 +1426,7 @@ export class SqliteIvmStateStore {
         map.set(r.idx_key, bucket);
       }
       bucket.entries.set(r.val_hash, {
+        valHash: r.val_hash,
         valJson: r.val_json,
         value: decodeIvmValue<V>(r.val_json),
         mult: -r.mult,
@@ -2828,7 +2829,7 @@ export interface DeltaBucket<K, V> {
   readonly rawKey: K;
   readonly entries: Map<
     string,
-    { valJson: string; value: V; mult: number }
+    { valHash: string; valJson: string; value: V; mult: number }
   >;
   totalMult: number;
 }
@@ -2859,7 +2860,7 @@ function buildDeltaMap<K, V>(
       const valHash = computeCompactValHash(valJson);
       const ex = bucket.entries.get(valHash);
       if (!ex) {
-        bucket.entries.set(valHash, { valJson, value, mult });
+        bucket.entries.set(valHash, { valHash, valJson, value, mult });
       } else {
         const next = ex.mult + mult;
         if (next === 0) {
@@ -2879,31 +2880,57 @@ function buildDeltaMap<K, V>(
   return map;
 }
 
+type JoinSide<V> = { readonly valHash: string; readonly value: V };
+
 /**
- * What a join sends on. When one step changes both sides of a key, a changed row also meets
- * the other side as it was, and a second entry takes that pair back. The two have to cancel
+ * What one step of a join sends on. When it changes both sides of a key, a changed row also
+ * meets the other side as it was, and a second entry takes that pair back. The two cancel
  * here: such a pair never existed, and an expression can fail on it, or a float sum lose
- * digits to it that taking it back does not restore.
+ * digits to it that taking it back does not restore. For the sake of such sums, everything
+ * else is sent in the order it was added.
  */
-function withoutCancelledPairs<K, V>(
-  results: Array<[KeyValue<K, V>, number]>,
-  deltaA: ReadonlyMap<string, unknown>,
-  deltaB: ReadonlyMap<string, unknown>
-): Array<[KeyValue<K, V>, number]> {
-  const [few, many] = deltaA.size < deltaB.size ? [deltaA, deltaB] : [deltaB, deltaA];
-  let both = false;
-  for (const key of few.keys()) {
-    if (many.has(key)) {
-      both = true;
-      break;
+class JoinOutput<K, A, B> {
+  private readonly results: Array<[KeyValue<K, [A, B] | [A, null] | [null, B]>, number]> = [];
+  /** For each pair of a key that both sides change: where it stands in `results`. */
+  private readonly open = new Map<string, number[]>();
+  private cancelled = false;
+  private readonly deltaA: ReadonlyMap<string, unknown>;
+  private readonly deltaB: ReadonlyMap<string, unknown>;
+
+  constructor(deltaA: ReadonlyMap<string, unknown>, deltaB: ReadonlyMap<string, unknown>) {
+    this.deltaA = deltaA;
+    this.deltaB = deltaB;
+  }
+
+  public add(idxKey: string, rawKey: K, a: JoinSide<A> | null, b: JoinSide<B> | null, mult: number): void {
+    if (this.deltaA.has(idxKey) && this.deltaB.has(idxKey)) {
+      const pair = `${a?.valHash ?? ""}|${b?.valHash ?? ""}|${idxKey}`;
+      let open = this.open.get(pair);
+      if (!open) this.open.set(pair, (open = []));
+      while (open.length > 0) {
+        const last = this.results[open.at(-1)!]!;
+        if (last[1] > 0 === mult > 0) break;
+        const sum = last[1] + mult;
+        if (sum !== 0 && sum > 0 === last[1] > 0) {
+          last[1] = sum;
+          return;
+        }
+        last[1] = 0;
+        this.cancelled = true;
+        open.pop();
+        if (sum === 0) return;
+        mult = sum;
+      }
+      open.push(this.results.length);
     }
+    const values = [a && a.value, b && b.value] as [A, B] | [A, null] | [null, B];
+    this.results.push([[rawKey, values], mult]);
   }
-  if (!both) return results;
-  const kept: Array<[KeyValue<K, V>, number]> = [];
-  for (const { rawKey, entries } of buildDeltaMapFromItems(results).values()) {
-    for (const { value, mult } of entries.values()) kept.push([[rawKey, value], mult]);
+
+  public sendTo(out: { sendData(data: MultiSet<KeyValue<K, [A, B] | [A, null] | [null, B]>>): void }): void {
+    const sent = this.cancelled ? this.results.filter(([, mult]) => mult !== 0) : this.results;
+    if (sent.length > 0) out.sendData(new MultiSet(sent));
   }
-  return kept;
 }
 
 /** The change on each side joins the other side's changes exactly once.
@@ -2911,7 +2938,7 @@ function withoutCancelledPairs<K, V>(
 function appendJoinCrossTerm<K, A, B>(
   left: ReadonlyMap<string, DeltaBucket<K, A>>,
   right: ReadonlyMap<string, DeltaBucket<K, B>>,
-  results: Array<[KeyValue<K, [A, B] | [A, null] | [null, B]>, number]>,
+  out: JoinOutput<K, A, B>,
   chargeWork?: (units: number) => void
 ): void {
   if (!right.size) return;
@@ -2922,7 +2949,7 @@ function appendJoinCrossTerm<K, A, B>(
     chargeWork?.(a.entries.size * b.entries.size);
     for (const x of a.entries.values()) {
       for (const y of b.entries.values()) {
-        results.push([[a.rawKey, [x.value, y.value]], x.mult * y.mult]);
+        out.add(key, a.rawKey, x, y, x.mult * y.mult);
       }
     }
   }
@@ -3006,9 +3033,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
 
         if (deltaA.size === 0 && deltaB.size === 0) return;
 
-        const results: Array<
-          [KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>, number]
-        > = [];
+        const out = new JoinOutput<K, V1, V2>(deltaA, uncommittedExtOverlay);
 
         // 1. Inner terms: ΔA ⋈ B_shared_old + A_private_old ⋈ ΔB + ΔA ⋈ uncommittedΔB
         if (deltaA.size > 0) {
@@ -3019,10 +3044,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
             chargeWork?.(bucketA.entries.size * bOld.length);
             for (const entryA of bucketA.entries.values()) {
               for (const entryB of bOld) {
-                results.push([
-                  [bucketA.rawKey, [entryA.value, entryB.value]],
-                  entryA.mult * entryB.mult,
-                ]);
+                out.add(idxKey, bucketA.rawKey, entryA, entryB, entryA.mult * entryB.mult);
               }
             }
           }
@@ -3040,16 +3062,13 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
             chargeWork?.(aOld.length * bucketB.entries.size);
             for (const entryA of aOld) {
               for (const entryB of bucketB.entries.values()) {
-                results.push([
-                  [bucketB.rawKey, [entryA.value, entryB.value]],
-                  entryA.mult * entryB.mult,
-                ]);
+                out.add(idxKey, bucketB.rawKey, entryA, entryB, entryA.mult * entryB.mult);
               }
             }
           }
         }
 
-        appendJoinCrossTerm(deltaA, uncommittedExtOverlay, results, chargeWork);
+        appendJoinCrossTerm(deltaA, uncommittedExtOverlay, out, chargeWork);
 
         // 2. Left outer null-extension transitions
         if (mode === "left") {
@@ -3060,10 +3079,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
               bBefore + (uncommittedExtOverlay.get(idxKey)?.totalMult ?? 0);
             if (bAfter === 0) {
               for (const entryA of bucketA.entries.values()) {
-                results.push([
-                  [bucketA.rawKey, [entryA.value, null]],
-                  entryA.mult,
-                ]);
+                out.add(idxKey, bucketA.rawKey, entryA, null, entryA.mult);
               }
             }
           }
@@ -3079,10 +3095,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
             );
             chargeWork?.(aOld.length);
             for (const entryA of aOld) {
-              results.push([
-                [bucketB.rawKey, [entryA.value, null]],
-                bBefore === 0 ? -entryA.mult : entryA.mult,
-              ]);
+              out.add(idxKey, bucketB.rawKey, entryA, null, bBefore === 0 ? -entryA.mult : entryA.mult);
             }
           }
         }
@@ -3128,10 +3141,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
           store.commitSharedDeltaMap(sharedRightHandle, deltaB);
         }
 
-        const sent = withoutCancelledPairs(results, deltaA, uncommittedExtOverlay);
-        if (sent.length > 0) {
-          outStream.writer.sendData(new MultiSet(sent));
-        }
+        out.sendTo(outStream.writer);
       },
     };
 
@@ -3172,9 +3182,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
         const deltaB = buildDeltaMap<K, V2>(readerB.drain());
         if (deltaA.size === 0 && deltaB.size === 0) return;
 
-        const results: Array<
-          [KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>, number]
-        > = [];
+        const out = new JoinOutput<K, V1, V2>(deltaA, deltaB);
 
         if (mode !== "anti") {
           if (deltaA.size > 0) {
@@ -3185,10 +3193,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
               chargeWork?.(bucketA.entries.size * bOld.length);
               for (const entryA of bucketA.entries.values()) {
                 for (const entryB of bOld) {
-                  results.push([
-                    [bucketA.rawKey, [entryA.value, entryB.value]],
-                    entryA.mult * entryB.mult,
-                  ]);
+                  out.add(idxKey, bucketA.rawKey, entryA, entryB, entryA.mult * entryB.mult);
                 }
               }
             }
@@ -3202,16 +3207,13 @@ export function createSqliteJoinOperator<K, V1, V2>(
               chargeWork?.(aOld.length * bucketB.entries.size);
               for (const entryA of aOld) {
                 for (const entryB of bucketB.entries.values()) {
-                  results.push([
-                    [bucketB.rawKey, [entryA.value, entryB.value]],
-                    entryA.mult * entryB.mult,
-                  ]);
+                  out.add(idxKey, bucketB.rawKey, entryA, entryB, entryA.mult * entryB.mult);
                 }
               }
             }
           }
 
-          appendJoinCrossTerm(deltaA, deltaB, results, chargeWork);
+          appendJoinCrossTerm(deltaA, deltaB, out, chargeWork);
         }
 
         if (mode === "left" || mode === "full" || mode === "anti") {
@@ -3225,10 +3227,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
             const bAfter = bBefore + (deltaB.get(idxKey)?.totalMult ?? 0);
             if (bAfter === 0) {
               for (const entryA of bucketA.entries.values()) {
-                results.push([
-                  [bucketA.rawKey, [entryA.value, null]],
-                  entryA.mult,
-                ]);
+                out.add(idxKey, bucketA.rawKey, entryA, null, entryA.mult);
               }
             }
           }
@@ -3244,10 +3243,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
             const aOld = store.getIndexEntries<V1>(handle, indexAId, idxKey);
             chargeWork?.(aOld.length);
             for (const entryA of aOld) {
-              results.push([
-                [bucketB.rawKey, [entryA.value, null]],
-                bBefore === 0 ? -entryA.mult : entryA.mult,
-              ]);
+              out.add(idxKey, bucketB.rawKey, entryA, null, bBefore === 0 ? -entryA.mult : entryA.mult);
             }
           }
         }
@@ -3263,10 +3259,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
             const aAfter = aBefore + (deltaA.get(idxKey)?.totalMult ?? 0);
             if (aAfter === 0) {
               for (const entryB of bucketB.entries.values()) {
-                results.push([
-                  [bucketB.rawKey, [null, entryB.value]],
-                  entryB.mult,
-                ]);
+                out.add(idxKey, bucketB.rawKey, null, entryB, entryB.mult);
               }
             }
           }
@@ -3282,10 +3275,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
             const bOld = store.getIndexEntries<V2>(handle, indexBId, idxKey);
             chargeWork?.(bOld.length);
             for (const entryB of bOld) {
-              results.push([
-                [bucketA.rawKey, [null, entryB.value]],
-                aBefore === 0 ? -entryB.mult : entryB.mult,
-              ]);
+              out.add(idxKey, bucketA.rawKey, null, entryB, aBefore === 0 ? -entryB.mult : entryB.mult);
             }
           }
         }
@@ -3334,10 +3324,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
           }
         }
 
-        const sent = withoutCancelledPairs(results, deltaA, deltaB);
-        if (sent.length > 0) {
-          outStream.writer.sendData(new MultiSet(sent));
-        }
+        out.sendTo(outStream.writer);
       },
     };
 
@@ -3356,8 +3343,8 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
   KeyValue<K, V1>,
   KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
 > {
-  const indexA = new Map<string, Map<string, { value: V1; mult: number }>>();
-  const indexB = new Map<string, Map<string, { value: V2; mult: number }>>();
+  const indexA = new Map<string, Map<string, { valHash: string; value: V1; mult: number }>>();
+  const indexB = new Map<string, Map<string, { valHash: string; value: V2; mult: number }>>();
   const presenceA = new Map<string, number>();
   const presenceB = new Map<string, number>();
 
@@ -3377,9 +3364,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
         const deltaB = buildDeltaMap<K, V2>(readerB.drain());
         if (deltaA.size === 0 && deltaB.size === 0) return;
 
-        const results: Array<
-          [KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>, number]
-        > = [];
+        const out = new JoinOutput<K, V1, V2>(deltaA, deltaB);
 
         if (mode !== "anti") {
           if (deltaA.size > 0) {
@@ -3390,10 +3375,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
               chargeWork?.(bucketA.entries.size * bOld.size);
               for (const entryA of bucketA.entries.values()) {
                 for (const entryB of bOld.values()) {
-                  results.push([
-                    [bucketA.rawKey, [entryA.value, entryB.value]],
-                    entryA.mult * entryB.mult,
-                  ]);
+                  out.add(idxKey, bucketA.rawKey, entryA, entryB, entryA.mult * entryB.mult);
                 }
               }
             }
@@ -3407,16 +3389,13 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
               chargeWork?.(aOld.size * bucketB.entries.size);
               for (const entryA of aOld.values()) {
                 for (const entryB of bucketB.entries.values()) {
-                  results.push([
-                    [bucketB.rawKey, [entryA.value, entryB.value]],
-                    entryA.mult * entryB.mult,
-                  ]);
+                  out.add(idxKey, bucketB.rawKey, entryA, entryB, entryA.mult * entryB.mult);
                 }
               }
             }
           }
 
-          appendJoinCrossTerm(deltaA, deltaB, results, chargeWork);
+          appendJoinCrossTerm(deltaA, deltaB, out, chargeWork);
         }
 
         if (mode === "left" || mode === "full" || mode === "anti") {
@@ -3427,10 +3406,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
             if (bAfter === 0) {
               chargeWork?.(bucketA.entries.size);
               for (const entryA of bucketA.entries.values()) {
-                results.push([
-                  [bucketA.rawKey, [entryA.value, null]],
-                  entryA.mult,
-                ]);
+                out.add(idxKey, bucketA.rawKey, entryA, null, entryA.mult);
               }
             }
           }
@@ -3443,10 +3419,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
             if (aOld && aOld.size > 0) {
               chargeWork?.(aOld.size);
               for (const entryA of aOld.values()) {
-                results.push([
-                  [bucketB.rawKey, [entryA.value, null]],
-                  bBefore === 0 ? -entryA.mult : entryA.mult,
-                ]);
+                out.add(idxKey, bucketB.rawKey, entryA, null, bBefore === 0 ? -entryA.mult : entryA.mult);
               }
             }
           }
@@ -3460,10 +3433,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
             if (aAfter === 0) {
               chargeWork?.(bucketB.entries.size);
               for (const entryB of bucketB.entries.values()) {
-                results.push([
-                  [bucketB.rawKey, [null, entryB.value]],
-                  entryB.mult,
-                ]);
+                out.add(idxKey, bucketB.rawKey, null, entryB, entryB.mult);
               }
             }
           }
@@ -3476,10 +3446,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
             if (bOld && bOld.size > 0) {
               chargeWork?.(bOld.size);
               for (const entryB of bOld.values()) {
-                results.push([
-                  [bucketA.rawKey, [null, entryB.value]],
-                  aBefore === 0 ? -entryB.mult : entryB.mult,
-                ]);
+                out.add(idxKey, bucketA.rawKey, null, entryB, aBefore === 0 ? -entryB.mult : entryB.mult);
               }
             }
           }
@@ -3495,7 +3462,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
             const ex = mapA.get(valHash);
             const next = (ex?.mult ?? 0) + entryA.mult;
             if (next === 0) mapA.delete(valHash);
-            else mapA.set(valHash, { value: entryA.value, mult: next });
+            else mapA.set(valHash, { valHash, value: entryA.value, mult: next });
           }
           if (mapA.size === 0) indexA.delete(idxKey);
           if (bucketA.totalMult !== 0) {
@@ -3515,7 +3482,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
             const ex = mapB.get(valHash);
             const next = (ex?.mult ?? 0) + entryB.mult;
             if (next === 0) mapB.delete(valHash);
-            else mapB.set(valHash, { value: entryB.value, mult: next });
+            else mapB.set(valHash, { valHash, value: entryB.value, mult: next });
           }
           if (mapB.size === 0) indexB.delete(idxKey);
           if (bucketB.totalMult !== 0) {
@@ -3525,10 +3492,7 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
           }
         }
 
-        const sent = withoutCancelledPairs(results, deltaA, deltaB);
-        if (sent.length > 0) {
-          outStream.writer.sendData(new MultiSet(sent));
-        }
+        out.sendTo(outStream.writer);
       },
     };
 

@@ -1101,7 +1101,7 @@ class BoundedSnapshotWalBuffer {
                   rawKey: idxKey.startsWith("s:") ? idxKey.slice(2) : idxKey,
                   entries: new Map(entries.map(([valHash, valJson, mult]) => [
                     valHash,
-                    { valJson, value: decodeIvmValue<[string, TupleValues]>(valJson), mult },
+                    { valHash, valJson, value: decodeIvmValue<[string, TupleValues]>(valJson), mult },
                   ])),
                   totalMult: entries.reduce((sum, [, , mult]) => sum + mult, 0),
                 },
@@ -1592,9 +1592,7 @@ export class LiveQueryManager {
   }
 
   public listActiveHandles(): string[] {
-    return [...this.byHandle.values()]
-      .filter((inst) => !inst.isHibernated() && !inst.isInvalidated())
-      .map((inst) => inst.handle);
+    return this.awakeInstances().map((inst) => inst.handle);
   }
 
   public listHibernatedHandles(): string[] {
@@ -2549,6 +2547,13 @@ export class LiveQueryManager {
       // Never in place of a query that somebody asked for.
       if (this.maxActiveQueries && this.awakeInstances().length >= this.maxActiveQueries) return;
       await this.wakeHibernatedInstance(inst, false).catch(() => {});
+      // Clients may have opened others meanwhile.
+      if (
+        this.maxActiveQueries && this.awakeInstances().length > this.maxActiveQueries &&
+        inst.awaitingReconnect && !inst.isHibernated() && !inst.isInvalidated()
+      ) {
+        this.hibernateInstanceInternal(inst);
+      }
     }
   }
 

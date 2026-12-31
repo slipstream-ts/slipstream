@@ -778,4 +778,47 @@ describe("a query whose tables were read at different points in time", () => {
     assert.equal((await manager.getOrCreateQuery({ sql: ofC, handle })).instance.getCurrentOrderedRows().length, 1);
     manager.close();
   });
+
+  it("adds up what a commit on both sides of a join leaves in the order it always did", async () => {
+    for (const from of ["a JOIN b ON b.id = a.v", "a FULL JOIN b ON b.id = a.v"]) {
+      const store = new SqliteShapeLogStore(":memory:");
+      const manager = new LiveQueryManager({ store, snapshotProvider: provider({ lsn: 10n, rows: {
+        a: [{ id: 1, v: 1 }, { id: 2, v: 2 }], b: [{ id: 1, v: 0 }, { id: 2, v: 9 }], c: [],
+      } }) });
+      const { instance } = await manager.getOrCreateQuery({
+        sql: `SELECT SUM(CASE b.v WHEN 9 THEN 1e16::float8 WHEN 1 THEN 0.25::float8 ELSE 0::float8 END) AS s FROM ${from}`,
+      });
+      // 1e16 has to go before 0.25 comes twice, though that is for another key.
+      manager.applyTransaction({ xid: 20, lsn: 20n, commitTimestampUs: 0n, changes: [
+        { kind: "insert", relation: relations.a, newRow: { id: 3, v: 1 } },
+        { kind: "delete", relation: relations.b, keyRow: null, oldRow: { id: 2, v: 9 } },
+        { kind: "update", relation: relations.b, keyRow: null, oldRow: { id: 1, v: 0 }, newRow: { id: 1, v: 1 }, unchangedToastColumns: new Set() },
+      ] });
+      assert.equal(Number(instance.getCurrentOrderedRows()[0]!.s), 0.5, from);
+      manager.close();
+    }
+  });
+
+  it("puts a query it loaded by itself back to sleep when clients opened others meanwhile", async () => {
+    let open!: () => void;
+    let armed = false;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const base = provider(before());
+    const { manager, handle } = await restartAsleep(ofC, {
+      ...base,
+      queryTableSnapshot: async (def) => {
+        if (armed && def.table === "c") await gate;
+        return base.queryTableSnapshot(def);
+      },
+    }, false, { maxActiveQueries: 1 });
+    armed = true;
+    manager.noteReplicatedPosition(10n);
+    await settle();
+    const other = (await manager.getOrCreateQuery({ sql: "SELECT id FROM a" })).instance;
+    open();
+    await settle();
+    assert.deepEqual(manager.listActiveHandles(), [other.handle]);
+    assert.equal((await manager.getOrCreateQuery({ sql: ofC, handle })).instance.getCurrentOrderedRows().length, 1);
+    manager.close();
+  });
 });
