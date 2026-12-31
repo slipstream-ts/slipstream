@@ -24,7 +24,7 @@ import {
 } from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
 import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
-import { divisionKindOf, type DivisionKind } from "./division-types.ts";
+import { dividesFractions, type NumberKind } from "./number-kinds.ts";
 import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
   decodeAConst,
@@ -80,6 +80,8 @@ export interface ColumnSlot {
   readonly index: number;
   /** Optional PostgreSQL column type name (`int4`, `text`, `bool`, etc.). */
   readonly typeName?: string;
+  /** What the column holds if it is surely a number (or an array of them), see number-kinds.ts. */
+  readonly numberKind?: NumberKind;
   /** Hidden from `SELECT *` expansion (e.g. superseded USING/NATURAL raw side or synthetic internal slot). */
   readonly hiddenFromStar?: boolean;
   /** Only resolvable via `tableAlias.name`, skipped during unqualified column lookup. */
@@ -1653,25 +1655,14 @@ function evalAExpr(
       return false;
     }
   }
-  if (opName === "/") {
-    const kind = divisionKindOf(expr);
-    if (kind && l !== null && l !== undefined && r !== null && r !== undefined) {
-      return divide(kind, l, r);
-    }
+  if (
+    opName === "/" &&
+    l !== null && l !== undefined && r !== null && r !== undefined &&
+    dividesFractions(expr, ctx)
+  ) {
+    return divideFractions(l, r);
   }
   return evalBinaryOperator(opName, l, r);
-}
-
-/** Division by the operator Postgres picks for the operands' types, not by their values. */
-function divide(kind: DivisionKind, l: unknown, r: unknown): number | bigint {
-  if (typeof l === "bigint" && typeof r === "bigint" && kind === "integer") {
-    return evalNumericOp("/", l, r) as bigint;
-  }
-  const nl = operandNumber(l);
-  const nr = operandNumber(r);
-  if (nr === 0) throw new LiveSqlValidationError("division by zero");
-  // `+ 0` turns -0 into 0: an integer has no negative zero.
-  return kind === "integer" ? Math.trunc(nl / nr) + 0 : nl / nr;
 }
 
 /** Whether all non-NULL values are numbers, all are strings, all booleans, or all timestamps. */
@@ -1931,6 +1922,15 @@ function operandNumber(v: unknown): number {
 
 /** PostgreSQL's numeric holds at most 131072 digits before the decimal point. */
 const NUMERIC_LIMIT = 10n ** 131072n;
+
+/** Division of floats or numerics, which may be held as whole numbers. */
+function divideFractions(l: unknown, r: unknown): number | bigint {
+  // An exact quotient of a sum of bigints stays exact.
+  if (typeof l === "bigint" && typeof r === "bigint" && r !== 0n && l % r === 0n) return l / r;
+  const divisor = operandNumber(r);
+  if (divisor === 0) throw new LiveSqlValidationError("division by zero");
+  return operandNumber(l) / divisor;
+}
 
 function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
   // int8 shifts keep 64 bits and use the low 6 bits of the count, as PostgreSQL does. An

@@ -87,7 +87,16 @@ import {
   type TupleValues,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
-import { typeDivisions } from "./division-types.ts";
+import {
+  columnNumberKind,
+  commonNumberKind,
+  containsDivision,
+  DIVISION_SIGNATURE,
+  mergedNumberKind,
+  numberKindOf,
+  rowFunctionNumberKind,
+  sublinkNumberKind,
+} from "./number-kinds.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
 import {
   createBoundedInMemoryJoinOperator,
@@ -205,6 +214,8 @@ export interface CompiledLiveSqlCircuit {
   readonly hasOrderBy: boolean;
   /** Deterministic stateful operator signature for zero-resnapshot restart compatibility checks. */
   readonly planSignature: string;
+  /** Its state holds results of a division, or may: see `DIVISION_SIGNATURE`. */
+  readonly dividesNumbers: boolean;
   /** `true` when any `GROUP BY` / global aggregate uses `O(log U)` B-tree `min` or `max`. */
   readonly usesAlgebraicExtrema: boolean;
   /** `true` when any `ORDER BY ... LIMIT/OFFSET` operator uses `ivm_topk_entries` sort keys. */
@@ -672,12 +683,7 @@ export function compileLiveSqlCircuit(options: {
     });
   }
 
-  const hasTypedDivision = typeDivisions(parsed.stmt, {
-    getRelation: (schema, table) => options.catalog.getRelation(schema, table),
-    defaultSchema,
-    params,
-  });
-
+  const dividesNumbers = containsDivision(parsed.stmt);
   const unitInput = graph.newInput<KeyValue<string, TupleValues>>();
 
   const rootDomain: DomainContext = {
@@ -983,11 +989,10 @@ export function compileLiveSqlCircuit(options: {
     // The suffix marks stored logs whose ordered rows carry `sort_key` and not the
     // `op_position` of before #304: state saved without it is rebuilt at restart, and
     // that sends every kept row its sort key.
-    // `div:types-1` marks state computed since division goes by the operands' SQL types: state
-    // saved before that can hold rows and groups this engine no longer computes.
     planSignature:
       `v5:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}` +
-      (hasTypedDivision ? ";div:types-1" : ""),
+      (dividesNumbers ? `;${DIVISION_SIGNATURE}` : ""),
+    dividesNumbers,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
@@ -1672,6 +1677,7 @@ function compileSelectFrom(
       name: t.name,
       index: idx,
       typeName: inferProjectedColumnType(t, current.layout),
+      numberKind: projectedNumberKind(t, evalCtxForProjection),
     }));
     for (let s = 0; s < extraHiddenSortCount; s++) {
       outSlots.push({
@@ -1728,6 +1734,7 @@ function compileSelectFrom(
     name: t.name,
     index: idx,
     ...(correlatedJoin ? {} : { typeName: inferProjectedColumnType(t, current.layout) }),
+    numberKind: projectedNumberKind(t, evalCtxForProjection),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1751,6 +1758,15 @@ function compileSelectFrom(
     })),
     ...(correlatedJoin ? {} : { semanticKeyIndices: projectedSemanticIndices }),
   };
+}
+
+function projectedNumberKind(
+  target: { expr: Node; fromStarSlotIndex?: number },
+  ctx: EvalContext
+): ColumnSlot["numberKind"] {
+  return target.fromStarSlotIndex !== undefined
+    ? ctx.layout.slots[target.fromStarSlotIndex]?.numberKind
+    : numberKindOf(target.expr, ctx);
 }
 
 function inferProjectedColumnType(
@@ -1864,6 +1880,8 @@ function compileRecursiveCte(
   const outColNames = anchorRel.outputColumns.map(
     (c, idx) => colAliases?.[idx] ?? c.name
   );
+  // A recursive query has the column types of its first arm.
+  const numberKinds = outColNames.map((_, idx) => anchorRel.layout.slots[idx]?.numberKind);
 
   // Collect all physical base tables referenced in `recursiveStmt` (excluding `cteName`)
   const recTables = new Set<string>();
@@ -1950,6 +1968,7 @@ function compileRecursiveCte(
           const stepOut = evaluateOneRecursiveStep(
             cteName,
             outColNames,
+            numberKinds,
             workingTable,
             recursiveStmt,
             baseSnapshot,
@@ -1996,6 +2015,7 @@ function compileRecursiveCte(
     tableAlias: cteName,
     name,
     index: idx,
+    numberKind: numberKinds[idx],
   }));
 
   return {
@@ -2009,6 +2029,7 @@ function compileRecursiveCte(
 function evaluateOneRecursiveStep(
   cteName: string,
   cteColNames: readonly string[],
+  numberKinds: ReadonlyArray<ColumnSlot["numberKind"]>,
   workingTuples: readonly TupleValues[],
   recursiveStmt: SelectStmt,
   baseSnapshot: ReadonlyMap<string, TupleValues[]>,
@@ -2034,6 +2055,7 @@ function evaluateOneRecursiveStep(
     tableAlias: cteName,
     name,
     index: idx,
+    numberKind: numberKinds[idx],
   }));
   const workingRel: CompiledRelation = {
     stream: workingInput,
@@ -2243,7 +2265,14 @@ function compileSetOperation(
 
   let resultRel: CompiledRelation = {
     stream: combinedStream,
-    layout: left.layout,
+    layout: new RowLayout(
+      left.layout.slots.map((s, idx) =>
+        idx < colCount
+          ? { ...s, numberKind: mergedNumberKind(s.numberKind, right.layout.slots[idx]?.numberKind) }
+          : s
+      ),
+      { parent: left.layout.parent }
+    ),
     outerSlotMap: left.outerSlotMap,
     outputColumns: left.outputColumns,
   };
@@ -2349,6 +2378,10 @@ function compileValuesStmt(
     tableAlias: `__select_${idx}__`,
     name,
     index: idx,
+    numberKind: commonNumberKind(rowsNodes.map((row) => row[idx]!), {
+      layout: new RowLayout([], { parent: env.domain.outerLayout }),
+      params: env.params,
+    }),
   }));
   for (let c = 0; c < corrKeys.length; c++) {
     slots.push({
@@ -2556,6 +2589,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
     name: colAliases?.[idx] ?? col.name,
     index: idx,
     typeName: (col.dimensions ?? 0) > 0 ? `${col.typeName}[]` : col.typeName,
+    numberKind: columnNumberKind(col),
   }));
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2768,7 +2802,12 @@ function compileRangeFunction(
   );
 
   const slots: ColumnSlot[] = [
-    { tableAlias: aliasName || fnName, name: outColName, index: 0 },
+    {
+      tableAlias: aliasName || fnName,
+      name: outColName,
+      index: 0,
+      numberKind: rowFunctionNumberKind(fnName, fc.args ?? [], domainCtx),
+    },
   ];
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2971,6 +3010,7 @@ function compileLateralJoin(
       tableAlias: rs.tableAlias,
       name: rs.name,
       index: leftWidth + i,
+      numberKind: rs.numberKind,
     });
   }
   const mergedLayout = new RowLayout(mergedSlots, {
@@ -3171,6 +3211,10 @@ function combineStreamsWithJoin(
       tableAlias: "",
       name: usingResolved[u]!.name,
       index: u,
+      numberKind: mergedNumberKind(
+        left.layout.slots[usingResolved[u]!.leftIdx]?.numberKind,
+        right.layout.slots[usingResolved[u]!.rightIdx]?.numberKind
+      ),
     });
     mergedUsingMap.set(usingResolved[u]!.name, u);
   }
@@ -3184,6 +3228,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + i,
       typeName: s.typeName,
+      numberKind: s.numberKind,
       hiddenFromStar: s.hiddenFromStar || usingHiddenLeft.has(s.index),
       usingMerged: s.usingMerged || usingHiddenLeft.has(s.index),
     });
@@ -3196,6 +3241,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + leftVisibleCount + i,
       typeName: s.typeName,
+      numberKind: s.numberKind,
       hiddenFromStar: s.hiddenFromStar || usingHiddenRight.has(s.index),
       usingMerged: s.usingMerged || usingHiddenRight.has(s.index),
     });
@@ -3441,6 +3487,13 @@ function combineStreamsWithJoin(
           eq: equiPairs.map((p) =>
             normalizeLocalAstForSharedSig(p.rightExpr, right.layout)
           ),
+          ...(containsDivision([
+            ...(rightPush?.astConjuncts ?? []),
+            ...rightPreFilters,
+            ...equiPairs.map((p) => p.rightExpr),
+          ])
+            ? { div: [DIVISION_SIGNATURE, ...rightRelation.columns.map((c) => columnNumberKind(c) ?? null)] }
+            : {}),
         });
         const sigHash = createHash("sha256")
           .update(sigPayload)
@@ -4073,6 +4126,7 @@ function attachExpressionSublinks(
           tableAlias: "",
           name: `__sublink_${newSlotIdx}`,
           index: newSlotIdx,
+          numberKind: sublinkNumberKind(sl.subLinkType, subCompiled.layout.slots[0]?.numberKind),
           hiddenFromStar: true,
           internal: true,
         },
@@ -4165,6 +4219,7 @@ function attachExpressionSublinks(
         tableAlias: "",
         name: `__sublink_${newSlotIdx}`,
         index: newSlotIdx,
+        numberKind: sublinkNumberKind(sl.subLinkType, subCompiled.layout.slots[0]?.numberKind),
         hiddenFromStar: true,
         internal: true,
       },
@@ -4218,6 +4273,7 @@ function compileCorrelatedSelectOptimized(
           tableAlias: aliasName,
           name: colAliases?.[idx] ?? col.name,
           index: idx,
+          numberKind: columnNumberKind(col),
         }));
         const outerSlotMap = new Map<string, number>();
         for (let c = 0; c < corrKeys.length; c++) {
@@ -4989,6 +5045,7 @@ function compileGroupByAndAggregates(
       tableAlias: colInfo.tableAlias,
       name: colInfo.name ?? `__group_${g}`,
       index: g,
+      numberKind: numberKindOf(ge, preGroupCtx),
     });
   }
 
@@ -4999,6 +5056,7 @@ function compileGroupByAndAggregates(
       tableAlias: "",
       name: `__agg_${a}`,
       index: slotIdx,
+      numberKind: numberKindOf({ FuncCall: aggCalls[a]! }, preGroupCtx),
       hiddenFromStar: true,
       internal: true,
     });
@@ -5343,6 +5401,7 @@ function compileWindowFunctions(
         tableAlias: "",
         name: `__win_${newSlotIdx}`,
         index: newSlotIdx,
+        numberKind: numberKindOf({ FuncCall: fc }, winCtx),
         hiddenFromStar: true,
         internal: true,
       },

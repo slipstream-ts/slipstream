@@ -1891,6 +1891,7 @@ export class LiveQueryInstance {
           : !compiledCircuit.usesAlgebraicExtrema &&
             !compiledCircuit.usesTopK &&
             !compiledCircuit.hasOrderBy &&
+            !compiledCircuit.dividesNumbers &&
             this.persistedPlanSignature(compiledCircuit.planSignature) ===
               compiledCircuit.planSignature;
       if (!planCompatible) {

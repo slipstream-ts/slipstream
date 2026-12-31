@@ -60,7 +60,7 @@ import {
   type EvalContext,
   type TupleValues,
 } from "./sql-evaluator.ts";
-import { typeDivisions, typeDivisionsOfTableConditions } from "./division-types.ts";
+import { columnNumberKind, containsDivision, DIVISION_SIGNATURE } from "./number-kinds.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
 
 export interface RawEqualityCandidate {
@@ -98,10 +98,7 @@ export interface StatelessLinearPlan {
   readonly relation: RelationInfo;
   readonly columns: readonly CompiledColumnMeta[];
   readonly pkColumns: readonly string[];
-  /**
-   * Set where the stored log can hold answers of an engine before this one, which then has to
-   * be rebuilt at restart: a query that divides (division goes by SQL types since then).
-   */
+  /** Set for a query that divides, see `DIVISION_SIGNATURE`. */
   readonly planSignature?: string;
   /** Evaluates `WHERE` + `SELECT` on a coerced base row (`O(1)` RAM, zero stored state). */
   evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null;
@@ -229,6 +226,7 @@ export function tryCompileStatelessLinearQuery(options: {
     name: c.name,
     index: idx,
     typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    numberKind: columnNumberKind(c),
   }));
   const innerLayout = new RowLayout(innerSlots);
 
@@ -259,6 +257,7 @@ export function tryCompileStatelessLinearQuery(options: {
           name: `__hidden_${idx}`,
           index: idx,
           typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+          numberKind: columnNumberKind(c),
           hiddenFromStar: true,
           internal: true,
         };
@@ -268,6 +267,7 @@ export function tryCompileStatelessLinearQuery(options: {
         name: colAliases?.[k] ?? c.name,
         index: idx,
         typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+        numberKind: columnNumberKind(c),
       };
     });
     starSlots = projectedRelIndices.map((relIdx) => slots[relIdx]!);
@@ -280,6 +280,7 @@ export function tryCompileStatelessLinearQuery(options: {
       name: colAliases?.[idx] ?? c.name,
       index: idx,
       typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+      numberKind: columnNumberKind(c),
     }));
     starSlots = slots;
   }
@@ -396,11 +397,6 @@ export function tryCompileStatelessLinearQuery(options: {
     checkTemporalConstants(whereNode, layout, options.params);
     checkTemporalConstants(innerWhereNode, innerLayout, options.params);
   }
-  const hasTypedDivision = typeDivisions(stmt, {
-    getRelation: (s, t) => options.catalog.getRelation(s, t),
-    defaultSchema,
-    params: options.params,
-  });
   const relCols = relation.columns;
   const outputColumns: CompiledColumnMeta[] = expanded.map((e) => ({
     name: e.name,
@@ -437,7 +433,7 @@ export function tryCompileStatelessLinearQuery(options: {
     relation,
     columns: outputColumns,
     pkColumns,
-    ...(hasTypedDivision ? { planSignature: "div:types-1" } : {}),
+    ...(containsDivision(stmt) ? { planSignature: DIVISION_SIGNATURE } : {}),
 
     evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null {
       const pkKey = computePkRowKey(coercedBaseRow);
@@ -906,13 +902,13 @@ export function compileTableRowGate(
     return refs.every((r) => colNamesLower.has(r.column.toLowerCase()));
   });
   if (validConjuncts.length === 0) return null;
-  typeDivisionsOfTableConditions(validConjuncts, relation, params);
 
   const slots: ColumnSlot[] = relCols.map((c, idx) => ({
     tableAlias: relation.table,
     name: c.name,
     index: idx,
     typeName: c.typeName,
+    numberKind: columnNumberKind(c),
   }));
   const layout = new RowLayout(slots);
   const evalCtx: EvalContext = { layout, params };

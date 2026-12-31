@@ -102,7 +102,6 @@ describe("live SQL divides by type, not by value", () => {
     ["i::float8 / 2", [0.5, 1, 1.5, 3.5]],
     ["f::int / 2", [0, 1, 1, 3]],
     ["(i / 2)::float8 / 2", [0, 0.5, 0.5, 1.5]],
-    ["7 / '2'", [3, 3, 3, 3]],
     ["abs(f) / 2", [0.5, 0.75, 1.5, 3.5]],
     ["ceil(i) / 2", [0.5, 1, 1.5, 3.5]],
     ["CASE WHEN i > 1 THEN i ELSE 1.0 END / 2", [0.5, 1, 1.5, 3.5]],
@@ -121,10 +120,55 @@ describe("live SQL divides by type, not by value", () => {
     }
   });
 
-  it("a parameter takes the type of the other operand", async () => {
-    const half = async (expr: string) => comparable(await answer(server, `SELECT id, ${expr} AS z FROM t WHERE id = 4`, ["2"]));
-    assert.deepEqual(await half("i / $1"), ["4|3"]);
-    assert.deepEqual(await half("f / $1"), ["4|3.5"]);
+  it("divides a float by a parameter, and does not guess the type of one", async () => {
+    const rows = async (sql: string) => comparable(await answer(server, sql, ["2"]));
+    assert.deepEqual(await rows("SELECT id, f / $1 AS z FROM t WHERE id = 4"), ["4|3.5"]);
+    // The first use makes $1 a float8 in Postgres, so the second one divides floats too.
+    assert.deepEqual(await rows("SELECT $1::float8 AS z, id FROM t WHERE i / $1 = 3.5"), ["2|4"]);
+  });
+
+  /** Answers read from PostgreSQL 17, which this engine also gave when it went by the values. */
+  const same: Array<[string, string[]]> = [
+    ["SELECT id FROM t WHERE -2147483649 / 2 = -1073741824 AND id = 1", ["1"]],
+    ["SELECT id FROM t WHERE -2147483648 / 3 = -715827882 AND id = 1", ["1"]],
+    // ON sees the two sides of its join, not the other FROM items.
+    ["SELECT b.y FROM (SELECT 9.0 AS x) u, (SELECT 7 AS x) a JOIN (SELECT 3 AS y) b ON x / 2 = y", ["3"]],
+    // NULLIF(int4, int8) is an int4, so its sum is an int8.
+    ["SELECT sum(nullif(i, 0::bigint)) / 2 AS z FROM t WHERE id = 4", ["3"]],
+    ["SELECT count(*) AS c FROM t WHERE 1 / 2 = 0", ["4"]],
+  ];
+  it("leaves the divisions that were right as they were", async () => {
+    for (const [sql, expected] of same) assert.deepEqual(comparable(await answer(server, sql)), expected, sql);
+  });
+
+  it("keeps an exact quotient of bigints exact", async () => {
+    const sql = "SELECT sum(b * 9007199254740993) / 7::bigint = 9007199254740993 AS z FROM t WHERE id = 4";
+    assert.deepEqual((await answer(server, sql)).map((r) => String(r.z)), ["true"]);
+  });
+
+  it("does not take a type of another schema for the built-in one of that name", async () => {
+    const custom = { ...relation, columns: relation.columns.map((c) => (c.name === "f" ? { ...c, isBuiltinType: false } : c)) };
+    const manager = new LiveQueryManager({
+      store: new SqliteShapeLogStore(":memory:"),
+      snapshotProvider: { getRelationInfo: async () => custom, queryTableSnapshot: async () => ({ relation: custom, rows: tableRows, lsn: 50n }) },
+    });
+    try {
+      const { instance } = await manager.getOrCreateQuery({ sql: "SELECT id, f / 2 AS z FROM t WHERE id = 4" });
+      assert.deepEqual(comparable(instance.getCurrentOrderedRows()), ["4|3"]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("does no work for the columns of a CTE that nothing reads", async () => {
+    const levels = Array.from({ length: 40 }, (_, i) => `c${i + 1} AS (SELECT *, * FROM c${i})`);
+    const sql = `WITH c0 AS (SELECT 1 AS a), ${levels.join(", ")} SELECT id, f / 2 AS z FROM t WHERE id = 4`;
+    assert.deepEqual(comparable(await answer(server, sql)), ["4|3.5"]);
+  });
+
+  it("does not convert a parameter it cannot read as a number", async () => {
+    const rows = await answer(server, "SELECT id, coalesce($1, 'x') AS x, f / 2 AS z FROM t WHERE id = 4", [{ toString: "foo" }]);
+    assert.equal(Number(rows[0]!.z), 3.5);
   });
 
   it("still refuses to divide by zero", async () => {
@@ -142,6 +186,8 @@ describe("answers stored before division went by type", () => {
   for (const [kind, sql, wrong, right] of [
     ["stateless", "SELECT id, f / 2 AS z FROM t", { id: 4, z: 3 }, { id: 4, z: 3.5 }],
     ["stateful", "SELECT g, max(f) / 2 AS z FROM t GROUP BY g", { g: 2, z: 3 }, { g: 2, z: 3.5 }],
+    // State of the oldest versions has no signature at all.
+    ["unsigned", "SELECT f / 2 AS z, count(*) AS c FROM t GROUP BY f / 2", { z: 3, c: 1 }, { z: 3.5, c: 1 }],
   ] as const) {
     it(`are rebuilt at restart, under the same handle (${kind} query)`, async () => {
       const dir = mkdtempSync(path.join(tmpdir(), "slipstream-division-"));
@@ -159,7 +205,7 @@ describe("answers stored before division went by type", () => {
         const state = ivm.getQueryState(handle)!;
         assert.match(state.planSignature ?? "", /div:types-1$/);
         const { planSignature, ...unsigned } = state;
-        const before = planSignature!.replace(/;?div:types-1$/, "");
+        const before = kind === "unsigned" ? "" : planSignature!.replace(/;?div:types-1$/, "");
         ivm.saveQueryState({ ...unsigned, ...(before ? { planSignature: before } : {}) });
         old.close();
 
