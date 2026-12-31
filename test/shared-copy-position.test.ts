@@ -53,6 +53,7 @@ function sent(store: SqliteShapeLogStore, handle: string): string[] {
 }
 
 const waits = { replicationCatchUpWaitMs: 5_000 };
+const diskFull = () => Object.assign(new Error("database or disk is full"), { errcode: 13 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 /** Asks for `sql`, and applies `txs` once the query has taken its snapshots. */
@@ -808,13 +809,15 @@ describe("a query whose tables were read at different points in time", () => {
       const gate = new Promise<void>((resolve) => { open = resolve; });
       const started = new Promise<void>((resolve) => { reading = resolve; });
       const base = provider(before());
-      const { manager, store, handle } = await restartAsleep(ofC, {
+      const reported: string[] = [];
+      const { manager, handle } = await restartAsleep(ofC, {
         ...base,
         queryTableSnapshot: async (def) => {
           if (armed && def.table === "c") { reading(); await gate; }
           return base.queryTableSnapshot(def);
         },
       }, false, { maxActiveQueries: 1 });
+      Object.assign(manager, { events: { storageError: (source: string) => reported.push(source) } });
       const internals = manager as unknown as { wakeRestoredQueries(): Promise<void> };
       const wake = internals.wakeRestoredQueries.bind(manager);
       let woken: Promise<void> | undefined;
@@ -825,25 +828,87 @@ describe("a query whose tables were read at different points in time", () => {
       const other = (await manager.getOrCreateQuery({ sql: "SELECT id FROM a" })).instance;
       const instance = manager.getByHandle(handle)!;
       if (broken) {
-        const { db } = store as unknown as { db: { exec(sql: string): void } };
-        const hibernate = instance.hibernate.bind(instance);
-        instance.hibernate = () => {
-          db.exec("CREATE TEMP TRIGGER full BEFORE DELETE ON ivm_index_entries BEGIN SELECT RAISE(ABORT, 'disk full'); END");
-          try { return hibernate(); } finally { db.exec("DROP TRIGGER full"); }
-        };
+        instance.hibernate = () => { throw diskFull(); };
       }
       open();
       await woken;
       assert.deepEqual(manager.listActiveHandles().sort(), (broken ? [other.handle, handle] : [other.handle]).sort());
+      assert.deepEqual(reported, broken ? ["maintenance"] : []);
       assert.equal((await manager.getOrCreateQuery({ sql: ofC, handle })).instance.getCurrentOrderedRows().length, 1);
       manager.applyTransaction(insert("c", 99, 20n));
-      assert.equal(manager.getByHandle(handle)!.getCurrentOrderedRows().length, 1);
+      manager.applyTransaction(insert("b", 99, 21n));
+      assert.equal(manager.getByHandle(handle)!.getCurrentOrderedRows().length, 2);
       manager.close();
     });
   }
 
+  it("gives up on a load that the commits since its snapshot give too much work, though its result stays the same", async () => {
+    const rows = { a: Array.from({ length: 100 }, (_, i) => ({ id: i, v: 1 })), b: [{ id: 1, v: 0 }], c: [{ id: 1, v: 0 }] };
+    const base = provider({ lsn: 10n, rows });
+    let commits = 0;
+    let lsn = 20;
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager: LiveQueryManager = new LiveQueryManager({ store, ...waits, maxQueryWorkBudget: 1000, snapshotProvider: {
+      ...base,
+      queryTableSnapshot: async (def) => {
+        const snap = await base.queryTableSnapshot(def);
+        for (; def.table === "a" && commits > 0; commits--, lsn++) {
+          manager.applyTransaction({ xid: lsn, lsn: BigInt(lsn), commitTimestampUs: 0n, changes: [{
+            kind: "update", relation: relations.b, keyRow: null, oldRow: { id: 1, v: lsn - 20 }, newRow: { id: 1, v: lsn - 19 }, unchangedToastColumns: new Set(),
+          }] });
+        }
+        return snap;
+      },
+    } });
+    manager.noteReplicatedPosition(10n);
+    await manager.getOrCreateQuery({ sql: ofC });
+    const sql = "SELECT COUNT(*) AS n FROM a JOIN b ON b.id = a.v";
+    commits = 50;
+    await assert.rejects(manager.getOrCreateQuery({ sql }), (err: { statusCode?: number; message: string }) =>
+      err.statusCode === 503 && /Too many changes to the query's rows/.test(err.message));
+    rows.b = [{ id: 1, v: 50 }];
+    commits = 2;
+    const { instance } = await manager.getOrCreateQuery({ sql });
+    assert.equal(Number(instance.getCurrentOrderedRows()[0]!.n), 100);
+    manager.close();
+  });
+
+  it("keeps a sleeping query when SQLite cannot write while it wakes", async () => {
+    const base = provider(before());
+    let act: (() => void) | undefined;
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({ store, ...waits, snapshotProvider: {
+      ...base,
+      queryTableSnapshotStream: async (def, onRows) => {
+        const snap = await base.queryTableSnapshot(def);
+        await onRows(snap.rows, snap);
+        if (def.table === "c") act?.();
+        return snap;
+      },
+    } });
+    manager.noteReplicatedPosition(10n);
+    await manager.getOrCreateQuery({ sql: "SELECT a.id, b.v FROM a LEFT JOIN b ON b.id = a.id" });
+    const { instance } = await manager.getOrCreateQuery({ sql: ofC });
+    assert.equal(manager.hibernateQuery(instance.handle), true);
+    act = () => {
+      act = undefined;
+      const { moveSharedView } = instance;
+      instance.moveSharedView = () => { instance.moveSharedView = moveSharedView; throw diskFull(); };
+      manager.applyTransaction(insert("b", 99, 20n));
+    };
+    const asked = { sql: ofC, handle: instance.handle };
+    await assert.rejects(manager.getOrCreateQuery(asked), /disk is full/);
+    assert.equal(act, undefined);
+    const again = await manager.getOrCreateQuery(asked);
+    assert.equal(again.instance, instance);
+    assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 10 }]);
+    manager.applyTransaction(insert("c", 99, 21n));
+    assert.equal(instance.getCurrentOrderedRows().length, 2);
+    manager.close();
+  });
+
   it("reads a shared table back in the order it had, so that sums come out the same", async () => {
-    // Every order of deleting three of four rows, during the load and after it.
+    // Three of the four rows are deleted, during the load and after it.
     const values = ["-0.5", "1e16", "1.5", "0.5"];
     const sql = `SELECT SUM(CASE b.id ${values.map((v, i) => `WHEN ${i + 1} THEN (${v})::float8`).join(" ")} END) AS s FROM a JOIN b ON b.v = a.v`;
     const rows: Record<Table, RowData[]> = { a: [{ id: 1, v: 7 }], b: values.map((_, i) => ({ id: i + 1, v: 7 })), c: [{ id: 1, v: 7 }] };

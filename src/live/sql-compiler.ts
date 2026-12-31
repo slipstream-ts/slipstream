@@ -212,6 +212,8 @@ export interface CompiledLiveSqlCircuit {
   readonly sharedRightTables: ReadonlyMap<string, SharedRightTableDescriptor>;
   /** Brings in constant rows. They join at once, so shared tables have to be in place. */
   start(): void;
+  /** Tuple operations of all steps so far, also those whose results an aggregate absorbed. */
+  workDone(): number;
   /** Work-budget totals that SQLite does not hold, saved before a WAL apply. */
   saveAccounting(): LiveCircuitAccounting;
   /** Puts saved totals back after the store transaction of an apply rolled back (#130). */
@@ -624,12 +626,15 @@ export function compileLiveSqlCircuit(options: {
   const maxWorkBudget =
     options.maxQueryWorkBudget ?? DEFAULT_MAX_QUERY_WORK_UNITS;
   let stepWorkUnits = 0;
+  let workDone = 0;
   let totalMaterializedOutputRows = 0;
   let totalMaterializedStateUnits = 0;
 
   const chargeWork = (units: number): void => {
-    if (units > 0) chargeEvalSteps(units);
-    if (units <= 0 || maxWorkBudget <= 0) return;
+    if (units <= 0) return;
+    chargeEvalSteps(units);
+    workDone += units;
+    if (maxWorkBudget <= 0) return;
     stepWorkUnits += units;
     if (stepWorkUnits > maxWorkBudget) {
       throw new LiveSqlValidationError(
@@ -980,6 +985,7 @@ export function compileLiveSqlCircuit(options: {
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
+    workDone: () => workDone,
 
     pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
       stepWorkUnits = 0;

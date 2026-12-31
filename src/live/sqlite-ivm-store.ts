@@ -1001,6 +1001,7 @@ export class SqliteIvmStateStore {
       scanIndexEntriesByKey: this.db.prepare(`
         SELECT val_hash, val_json, mult FROM ivm_index_entries
         WHERE handle = ? AND index_id = ? AND idx_key = ?
+        ORDER BY val_hash
       `),
       // In the order of scanIndexEntriesByKey, which float sums depend on.
       scanRewoundEntriesByKey: this.db.prepare(`

@@ -818,6 +818,11 @@ export class LiveQueryInstance {
    */
   private readonly rewindIndexes = new Map<string, number>();
 
+  /** Tuple operations this query's operators have run. */
+  public workDone(): number {
+    return this.circuit?.workDone() ?? 0;
+  }
+
   /** Fixes that view, after `goBack` has moved it with `moveSharedView`, and starts the operators. */
   public startOnSharedTables(goBack?: () => void): void {
     for (const { sharedHandle } of this.getSharedRightTables().values()) {

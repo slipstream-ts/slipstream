@@ -105,7 +105,11 @@ import {
   type CompiledRowGate,
   type TablePushdownPredicate,
 } from "./predicate-pushdown.ts";
-import type { ExternalSharedDeltaMap, SharedRightTableDescriptor } from "./sql-compiler.ts";
+import {
+  DEFAULT_MAX_QUERY_WORK_UNITS,
+  type ExternalSharedDeltaMap,
+  type SharedRightTableDescriptor,
+} from "./sql-compiler.ts";
 import {
   canonicalValueKey,
   findColumnIndex,
@@ -330,6 +334,8 @@ const DEFAULT_SNAPSHOT_WAL_SPILL_BYTES = 64 * 1024;
  * a table that many rows join with adds many, and nothing else runs meanwhile.
  */
 const MAX_REPLAYED_ENTRIES = 200_000;
+/** The same for its work, in budgets of one commit: an aggregate can take in a lot and store nothing. */
+const MAX_REPLAYED_WORK_BUDGETS = 2;
 const GLOBAL_IN_MEMORY_WAL_SPILL_CAP_BYTES = 2 * 1024 * 1024;
 const DEFAULT_DISK_MAX_SNAPSHOT_WAL_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MEM_MAX_SNAPSHOT_WAL_BYTES = 8 * 1024 * 1024;
@@ -4130,7 +4136,9 @@ export class LiveQueryManager {
       load.error ??= err instanceof Error ? err : new Error(String(err));
       if (this.inFlightLoads.get(inst.handle) === load) this.inFlightLoads.delete(inst.handle);
       this.discardLoad(inst);
-      if (failed && this.byHandle.get(inst.handle) === inst) {
+      // SQLite failing to write is not the query's fault: one that was asleep stays so.
+      const keep = isStorageWriteError(failed) && inst.isHibernated();
+      if (failed && !keep && this.byHandle.get(inst.handle) === inst) {
         this.isolateQueryError(inst, failed);
       }
       throw err;
@@ -4573,7 +4581,9 @@ export class LiveQueryManager {
       inst.catchUp(() => {
         if (!walBuf.hasEntries()) return;
         this.ivmStore.runInLazyBatch(() => {
-          const before = this.store.getEntryCount(inst.handle);
+          const entries = this.store.getEntryCount(inst.handle);
+          const work = inst.workDone();
+          const maxWork = MAX_REPLAYED_WORK_BUDGETS * (this.maxQueryWorkBudget ?? DEFAULT_MAX_QUERY_WORK_UNITS);
           walBuf.forEachTransaction((tx) => {
             const shared =
               load.snapshot && isMissingFrom(tx, load.snapshot) ? tx.shared : undefined;
@@ -4581,9 +4591,12 @@ export class LiveQueryManager {
             // As for a live commit: the operators read the shared tables from before it.
             inst.applyTransaction(tx, undefined, shared);
             if (shared) inst.moveSharedView(shared, 1);
-            if (this.store.getEntryCount(inst.handle) - before > MAX_REPLAYED_ENTRIES) {
+            if (
+              this.store.getEntryCount(inst.handle) - entries > MAX_REPLAYED_ENTRIES ||
+              (maxWork > 0 && inst.workDone() - work > maxWork)
+            ) {
               throw new SnapshotWalBufferOverflowError(
-                "Too many changes to the query's result while it loaded; retry shortly"
+                "Too many changes to the query's rows while it loaded; retry shortly"
               );
             }
           });
