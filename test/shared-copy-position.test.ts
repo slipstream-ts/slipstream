@@ -799,26 +799,78 @@ describe("a query whose tables were read at different points in time", () => {
     }
   });
 
-  it("puts a query it loaded by itself back to sleep when clients opened others meanwhile", async () => {
-    let open!: () => void;
-    let armed = false;
-    const gate = new Promise<void>((resolve) => { open = resolve; });
-    const base = provider(before());
-    const { manager, handle } = await restartAsleep(ofC, {
-      ...base,
-      queryTableSnapshot: async (def) => {
-        if (armed && def.table === "c") await gate;
-        return base.queryTableSnapshot(def);
-      },
-    }, false, { maxActiveQueries: 1 });
-    armed = true;
-    manager.noteReplicatedPosition(10n);
-    await settle();
-    const other = (await manager.getOrCreateQuery({ sql: "SELECT id FROM a" })).instance;
-    open();
-    await settle();
-    assert.deepEqual(manager.listActiveHandles(), [other.handle]);
-    assert.equal((await manager.getOrCreateQuery({ sql: ofC, handle })).instance.getCurrentOrderedRows().length, 1);
-    manager.close();
+  for (const broken of [false, true]) {
+    it(`puts a query it loaded by itself back to sleep when clients opened others meanwhile${broken ? ", if the disk lets it" : ""}`, async () => {
+      let open!: () => void;
+      let reading!: () => void;
+      let armed = false;
+      const gate = new Promise<void>((resolve) => { open = resolve; });
+      const started = new Promise<void>((resolve) => { reading = resolve; });
+      const base = provider(before());
+      const { manager, store, handle } = await restartAsleep(ofC, {
+        ...base,
+        queryTableSnapshot: async (def) => {
+          if (armed && def.table === "c") { reading(); await gate; }
+          return base.queryTableSnapshot(def);
+        },
+      }, false, { maxActiveQueries: 1 });
+      const internals = manager as unknown as { wakeRestoredQueries(): Promise<void> };
+      const wake = internals.wakeRestoredQueries.bind(manager);
+      let woken: Promise<void> | undefined;
+      internals.wakeRestoredQueries = () => (woken ??= wake());
+      armed = true;
+      manager.noteReplicatedPosition(10n);
+      await started;
+      const other = (await manager.getOrCreateQuery({ sql: "SELECT id FROM a" })).instance;
+      const instance = manager.getByHandle(handle)!;
+      if (broken) {
+        const { db } = store as unknown as { db: { exec(sql: string): void } };
+        const hibernate = instance.hibernate.bind(instance);
+        instance.hibernate = () => {
+          db.exec("CREATE TEMP TRIGGER full BEFORE DELETE ON ivm_index_entries BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+          try { return hibernate(); } finally { db.exec("DROP TRIGGER full"); }
+        };
+      }
+      open();
+      await woken;
+      assert.deepEqual(manager.listActiveHandles().sort(), (broken ? [other.handle, handle] : [other.handle]).sort());
+      assert.equal((await manager.getOrCreateQuery({ sql: ofC, handle })).instance.getCurrentOrderedRows().length, 1);
+      manager.applyTransaction(insert("c", 99, 20n));
+      assert.equal(manager.getByHandle(handle)!.getCurrentOrderedRows().length, 1);
+      manager.close();
+    });
+  }
+
+  it("reads a shared table back in the order it had, so that sums come out the same", async () => {
+    // Every order of deleting three of four rows, during the load and after it.
+    const values = ["-0.5", "1e16", "1.5", "0.5"];
+    const sql = `SELECT SUM(CASE b.id ${values.map((v, i) => `WHEN ${i + 1} THEN (${v})::float8`).join(" ")} END) AS s FROM a JOIN b ON b.v = a.v`;
+    const rows: Record<Table, RowData[]> = { a: [{ id: 1, v: 7 }], b: values.map((_, i) => ({ id: i + 1, v: 7 })), c: [{ id: 1, v: 7 }] };
+    for (const gone of [[1, 2, 4], [2, 1, 4], [4, 2, 1], [1, 2, 3], [3, 2, 4]]) {
+      const results: unknown[][] = [];
+      for (const during of [true, false]) {
+        const store = new SqliteShapeLogStore(":memory:");
+        const base = provider({ lsn: 10n, rows });
+        const act = () => manager.applyTransaction({ xid: 20, lsn: 20n, commitTimestampUs: 0n, changes: gone.map((id) => (
+          { kind: "delete" as const, relation: relations.b, keyRow: null, oldRow: { id, v: 7 } })) });
+        let armed = false;
+        const manager: LiveQueryManager = new LiveQueryManager({ store, ...waits, snapshotProvider: {
+          ...base,
+          queryTableSnapshot: async (def) => {
+            const snap = await base.queryTableSnapshot(def);
+            if (armed && def.table === "a") act();
+            return snap;
+          },
+        } });
+        manager.noteReplicatedPosition(10n);
+        await manager.getOrCreateQuery({ sql: "SELECT c.id, b.id AS b FROM c JOIN b ON b.v = c.v" });
+        armed = during;
+        const { instance } = await manager.getOrCreateQuery({ sql });
+        if (!during) act();
+        results.push(store.readChunkRaw(instance.handle, "-1", 100).rawJsonItems.map((raw) => JSON.parse(raw).value?.s).filter((v) => v !== undefined));
+        manager.close();
+      }
+      assert.deepEqual(results[0], results[1], `rows ${gone} deleted`);
+    }
   });
 });

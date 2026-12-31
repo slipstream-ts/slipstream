@@ -2546,13 +2546,23 @@ export class LiveQueryManager {
       if (this.closed || !inst?.isRestoredAsleep()) continue;
       // Never in place of a query that somebody asked for.
       if (this.maxActiveQueries && this.awakeInstances().length >= this.maxActiveQueries) return;
-      await this.wakeHibernatedInstance(inst, false).catch(() => {});
+      try {
+        await this.wakeHibernatedInstance(inst, false);
+      } catch {
+        continue;
+      }
       // Clients may have opened others meanwhile.
       if (
         this.maxActiveQueries && this.awakeInstances().length > this.maxActiveQueries &&
         inst.awaitingReconnect && !inst.isHibernated() && !inst.isInvalidated()
       ) {
-        this.hibernateInstanceInternal(inst);
+        try {
+          this.hibernateInstanceInternal(inst);
+        } catch (err) {
+          // It stays awake and works. The limit is applied again with the next query.
+          if (isStorageWriteError(err)) this.events?.storageError("maintenance");
+          console.warn("Could not put a restored query back to sleep", err);
+        }
       }
     }
   }

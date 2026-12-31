@@ -2891,20 +2891,47 @@ type JoinSide<V> = { readonly valHash: string; readonly value: V };
  */
 class JoinOutput<K, A, B> {
   private readonly results: Array<[KeyValue<K, [A, B] | [A, null] | [null, B]>, number]> = [];
-  /** For each pair of a key that both sides change: where it stands in `results`. */
-  private readonly open = new Map<string, number[]>();
+  /**
+   * For each key: where its pairs stand in `results`, or null if none of them can cancel.
+   * Pairs go by their rows' hashes alone, as a key can be long and have many of them.
+   */
+  private readonly openByKey = new Map<string, Map<string, number[]> | null>();
+  private key: string | undefined;
+  private open: Map<string, number[]> | null = null;
   private cancelled = false;
-  private readonly deltaA: ReadonlyMap<string, unknown>;
-  private readonly deltaB: ReadonlyMap<string, unknown>;
+  private readonly deltaA: ReadonlyMap<string, DeltaBucket<K, A>>;
+  private readonly deltaB: ReadonlyMap<string, DeltaBucket<K, B>>;
 
-  constructor(deltaA: ReadonlyMap<string, unknown>, deltaB: ReadonlyMap<string, unknown>) {
+  constructor(
+    deltaA: ReadonlyMap<string, DeltaBucket<K, A>>,
+    deltaB: ReadonlyMap<string, DeltaBucket<K, B>>
+  ) {
     this.deltaA = deltaA;
     this.deltaB = deltaB;
   }
 
+  private openFor(idxKey: string): Map<string, number[]> | null {
+    let open = this.openByKey.get(idxKey);
+    if (open !== undefined) return open;
+    const a = this.deltaA.get(idxKey);
+    const b = this.deltaB.get(idxKey);
+    const removes = (delta: DeltaBucket<K, A | B>): boolean => {
+      for (const { mult } of delta.entries.values()) if (mult < 0) return true;
+      return false;
+    };
+    // Without a removal on either side nothing is taken back.
+    open = a && b && (removes(a) || removes(b)) ? new Map() : null;
+    this.openByKey.set(idxKey, open);
+    return open;
+  }
+
   public add(idxKey: string, rawKey: K, a: JoinSide<A> | null, b: JoinSide<B> | null, mult: number): void {
-    if (this.deltaA.has(idxKey) && this.deltaB.has(idxKey)) {
-      const pair = `${a?.valHash ?? ""}|${b?.valHash ?? ""}|${idxKey}`;
+    if (idxKey !== this.key) {
+      this.key = idxKey;
+      this.open = this.openFor(idxKey);
+    }
+    if (this.open) {
+      const pair = `${a?.valHash ?? ""}|${b?.valHash ?? ""}`;
       let open = this.open.get(pair);
       if (!open) this.open.set(pair, (open = []));
       while (open.length > 0) {
@@ -2985,7 +3012,8 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
       if (mult === 0) byHash.delete(change.valHash);
       else byHash.set(change.valHash, { ...change, mult });
     }
-    return [...byHash.values()];
+    // In the order of the index, as if read back then: float sums depend on it.
+    return [...byHash.values()].sort((x, y) => (x.valHash < y.valHash ? -1 : 1));
   };
   const sharedMultiplicity = (idxKey: string): number => {
     const live = store.getIndexConsolidatedMultiplicity(sharedRightHandle, 0, idxKey);
