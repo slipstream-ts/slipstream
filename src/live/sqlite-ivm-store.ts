@@ -998,10 +998,11 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_index_entries
         WHERE handle = ? AND index_id = ? AND idx_key = ? AND val_hash = ?
       `),
+      // Comes in the order of val_hash, as the primary key is the only index. Asking for
+      // that order gives the same plan, but makes this hot read measurably slower.
       scanIndexEntriesByKey: this.db.prepare(`
         SELECT val_hash, val_json, mult FROM ivm_index_entries
         WHERE handle = ? AND index_id = ? AND idx_key = ?
-        ORDER BY val_hash
       `),
       // In the order of scanIndexEntriesByKey, which float sums depend on.
       scanRewoundEntriesByKey: this.db.prepare(`
