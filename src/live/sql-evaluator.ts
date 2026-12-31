@@ -24,6 +24,7 @@ import {
 } from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
 import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
+import { dividesFractions, roundingOfCall, roundingOfCast, type ColumnKind } from "./number-kinds.ts";
 import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
   decodeAConst,
@@ -79,6 +80,8 @@ export interface ColumnSlot {
   readonly index: number;
   /** Optional PostgreSQL column type name (`int4`, `text`, `bool`, etc.). */
   readonly typeName?: string;
+  /** What the column holds if it is surely a number (or an array of them), see number-kinds.ts. */
+  readonly numberKind?: ColumnKind;
   /** Hidden from `SELECT *` expansion (e.g. superseded USING/NATURAL raw side or synthetic internal slot). */
   readonly hiddenFromStar?: boolean;
   /** Only resolvable via `tableAlias.name`, skipped during unqualified column lookup. */
@@ -913,7 +916,11 @@ export function coerceToBool(val: unknown): boolean | null {
   throw new LiveSqlValidationError(`invalid input syntax for type boolean: "${String(val)}"`);
 }
 
-export function castSqlValue(val: unknown, typeNameNode?: TypeName): unknown {
+export function castSqlValue(
+  val: unknown,
+  typeNameNode?: TypeName,
+  round: ((n: number) => number) | Array<(n: number) => number> = Math.round
+): unknown {
   if (val === null || val === undefined) return null;
   if (!typeNameNode) return val;
 
@@ -929,13 +936,19 @@ export function castSqlValue(val: unknown, typeNameNode?: TypeName): unknown {
       : typeof val === "string"
         ? pgArrayParser(val)
         : [val];
-    return arr.map((item) => castScalarType(item, baseType));
+    return arr.map((item, i) =>
+      castScalarType(item, baseType, typeof round === "function" ? round : (round[i] ?? Math.round))
+    );
   }
 
-  return castScalarType(val, baseType);
+  return castScalarType(val, baseType, typeof round === "function" ? round : Math.round);
 }
 
-function castScalarType(val: unknown, baseType: string): unknown {
+function castScalarType(
+  val: unknown,
+  baseType: string,
+  round: (n: number) => number
+): unknown {
   if (val === null || val === undefined) return null;
 
   switch (baseType) {
@@ -953,13 +966,13 @@ function castScalarType(val: unknown, baseType: string): unknown {
           `invalid input syntax for type integer: "${String(val)}"`
         );
       }
-      return Math.round(n);
+      return round(n);
     }
     case "int8":
     case "bigint": {
       if (typeof val === "bigint") return val;
       if (typeof val === "boolean") return val ? 1n : 0n;
-      if (typeof val === "number") return BigInt(Math.round(val));
+      if (typeof val === "number") return BigInt(round(val));
       const trimmed = String(val).trim();
       if (/^-?\d+$/.test(trimmed)) {
         const asNum = Number(trimmed);
@@ -971,7 +984,7 @@ function castScalarType(val: unknown, baseType: string): unknown {
           `invalid input syntax for type bigint: "${String(val)}"`
         );
       }
-      return Math.round(n);
+      return round(n);
     }
     case "float4":
     case "float8":
@@ -1145,7 +1158,7 @@ export function evalSqlExpr(
 
   if ("TypeCast" in node && node.TypeCast) {
     const inner = evalSqlExpr(node.TypeCast.arg, tuple, ctx);
-    return castSqlValue(inner, node.TypeCast.typeName);
+    return castSqlValue(inner, node.TypeCast.typeName, roundingOfCast(node.TypeCast, ctx));
   }
 
   if ("BoolExpr" in node && node.BoolExpr) {
@@ -1652,6 +1665,13 @@ function evalAExpr(
       return false;
     }
   }
+  if (
+    opName === "/" &&
+    l !== null && l !== undefined && r !== null && r !== undefined &&
+    dividesFractions(expr, ctx)
+  ) {
+    return divideFractions(l, r);
+  }
   return evalBinaryOperator(opName, l, r);
 }
 
@@ -1912,6 +1932,15 @@ function operandNumber(v: unknown): number {
 
 /** PostgreSQL's numeric holds at most 131072 digits before the decimal point. */
 const NUMERIC_LIMIT = 10n ** 131072n;
+
+/** Division of floats or numerics, which may be held as whole numbers. */
+function divideFractions(l: unknown, r: unknown): number | bigint {
+  // An exact quotient of a sum of bigints stays exact.
+  if (typeof l === "bigint" && typeof r === "bigint" && r !== 0n && l % r === 0n) return l / r;
+  const divisor = operandNumber(r);
+  if (divisor === 0) throw new LiveSqlValidationError("division by zero");
+  return operandNumber(l) / divisor;
+}
 
 function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
   // int8 shifts keep 64 bits and use the low 6 bits of the count, as PostgreSQL does. An
@@ -2218,10 +2247,11 @@ function evalScalarFuncCall(
       return Math.floor(Number(args[0]));
     case "round": {
       const v = Number(args[0]);
-      if (args.length < 2) return Math.round(v);
+      if (args.length < 2) return roundingOfCall(fc, ctx)(v);
       const places = Number(args[1]);
       const factor = Math.pow(10, places);
-      return Math.round((v + Number.EPSILON) * factor) / factor;
+      // Only numerics are rounded to a place, and their halves go away from zero.
+      return (Math.sign(v) * Math.round((Math.abs(v) + Number.EPSILON) * factor)) / factor;
     }
     case "trunc": {
       const v = Number(args[0]);

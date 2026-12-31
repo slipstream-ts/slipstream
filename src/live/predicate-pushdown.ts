@@ -60,6 +60,7 @@ import {
   type EvalContext,
   type TupleValues,
 } from "./sql-evaluator.ts";
+import { columnNumberKind, dependsOnNumberKinds, NUMBER_KINDS_SIGNATURE } from "./number-kinds.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
 
 export interface RawEqualityCandidate {
@@ -97,6 +98,8 @@ export interface StatelessLinearPlan {
   readonly relation: RelationInfo;
   readonly columns: readonly CompiledColumnMeta[];
   readonly pkColumns: readonly string[];
+  /** Set for a query whose values depend on the kinds of numbers, see `NUMBER_KINDS_SIGNATURE`. */
+  readonly planSignature?: string;
   /** Evaluates `WHERE` + `SELECT` on a coerced base row (`O(1)` RAM, zero stored state). */
   evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null;
   /** Computes the exact deterministic output `ChangeMessage.key` from a partial `oldRow` / `keyRow` containing PK columns. */
@@ -223,6 +226,7 @@ export function tryCompileStatelessLinearQuery(options: {
     name: c.name,
     index: idx,
     typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    numberKind: columnNumberKind(c),
   }));
   const innerLayout = new RowLayout(innerSlots);
 
@@ -253,6 +257,7 @@ export function tryCompileStatelessLinearQuery(options: {
           name: `__hidden_${idx}`,
           index: idx,
           typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+          numberKind: columnNumberKind(c),
           hiddenFromStar: true,
           internal: true,
         };
@@ -262,6 +267,7 @@ export function tryCompileStatelessLinearQuery(options: {
         name: colAliases?.[k] ?? c.name,
         index: idx,
         typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+        numberKind: columnNumberKind(c),
       };
     });
     starSlots = projectedRelIndices.map((relIdx) => slots[relIdx]!);
@@ -274,6 +280,7 @@ export function tryCompileStatelessLinearQuery(options: {
       name: colAliases?.[idx] ?? c.name,
       index: idx,
       typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+      numberKind: columnNumberKind(c),
     }));
     starSlots = slots;
   }
@@ -426,6 +433,7 @@ export function tryCompileStatelessLinearQuery(options: {
     relation,
     columns: outputColumns,
     pkColumns,
+    ...(dependsOnNumberKinds(stmt) ? { planSignature: NUMBER_KINDS_SIGNATURE } : {}),
 
     evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null {
       const pkKey = computePkRowKey(coercedBaseRow);
@@ -900,6 +908,7 @@ export function compileTableRowGate(
     name: c.name,
     index: idx,
     typeName: c.typeName,
+    numberKind: columnNumberKind(c),
   }));
   const layout = new RowLayout(slots);
   const evalCtx: EvalContext = { layout, params };

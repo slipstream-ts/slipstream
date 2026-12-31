@@ -1859,6 +1859,9 @@ export class LiveQueryInstance {
     if (persisted.executionMode === "stateless") {
       const linearPlan = this.compileLinearPlan(catalog);
       if (!linearPlan) return false;
+      if (!("shape" in linearPlan) && linearPlan.planSignature !== persisted.planSignature) {
+        return false;
+      }
       this.executionMode = "stateless";
       this.statelessPlan = linearPlan;
       this.circuit = null;
@@ -1888,6 +1891,7 @@ export class LiveQueryInstance {
           : !compiledCircuit.usesAlgebraicExtrema &&
             !compiledCircuit.usesTopK &&
             !compiledCircuit.hasOrderBy &&
+            !compiledCircuit.dependsOnKinds &&
             this.persistedPlanSignature(compiledCircuit.planSignature) ===
               compiledCircuit.planSignature;
       if (!planCompatible) {
@@ -2988,7 +2992,9 @@ export class LiveQueryInstance {
       fences,
       ...(this.circuit
         ? { planSignature: this.persistedPlanSignature(this.circuit.planSignature) }
-        : {}),
+        : this.statelessPlan && !("shape" in this.statelessPlan) && this.statelessPlan.planSignature
+          ? { planSignature: this.statelessPlan.planSignature }
+          : {}),
     });
   }
 
