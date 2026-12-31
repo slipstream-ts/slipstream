@@ -875,6 +875,25 @@ export class LiveQueryInstance {
     return this.restoredAsleep;
   }
 
+  /**
+   * `publish` ends the load of a stored query, in one store transaction. If it fails nothing
+   * of it is stored, and the query is asleep as before: the next wake reads its tables again.
+   */
+  public wakeOrStayAsleep(publish: () => void): void {
+    const { hibernated, restoredAsleep } = this;
+    const point = this.captureRollbackPoint();
+    try {
+      this.store.transaction(publish);
+    } catch (err) {
+      this.circuit = point.circuit;
+      this.discardRolledBackApply(point);
+      this.hibernated = hibernated;
+      this.dirtyWhileHibernated = true;
+      this.restoredAsleep = restoredAsleep;
+      throw err;
+    }
+  }
+
   /** After a load that failed: asleep as before, holding nothing. */
   public releaseFailedWake(): void {
     this.circuit = null;

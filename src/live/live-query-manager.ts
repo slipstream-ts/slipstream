@@ -3175,16 +3175,11 @@ export class LiveQueryManager {
             }
           );
         } catch (err) {
-          if (inst.isInvalidated()) {
-            // Already dropped, with its followers told.
-            this.discardLoad(inst);
-          } else if (err instanceof LiveSqlValidationError || !inst.isHibernated()) {
-            // Not hibernated: it failed while publishing, with part of the changes stored.
-            this.isolateQueryError(inst, err instanceof Error ? err : new Error(String(err)));
-          } else {
-            this.discardLoad(inst);
-            inst.releaseFailedWake();
+          if (err instanceof LiveSqlValidationError && !inst.isInvalidated()) {
+            this.isolateQueryError(inst, err);
           }
+          inst.releaseFailedWake();
+          this.discardLoad(inst);
           throw err;
         } finally {
           this.unregisterInFlightWalBuffer(walBuf);
@@ -3929,14 +3924,22 @@ export class LiveQueryManager {
     /** Publishes what was read, then applies the commits that came after it. */
     const complete = (): void => {
       check();
-      if (isRehydrate) {
-        inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
-      } else {
-        inst.completeStreamingInit();
-      }
       this.inFlightLoads.delete(inst.handle);
       this.unregisterInFlightWalBuffer(preSnapshotWalBuf);
-      this.replayBufferedWalOnInstance(inst, preSnapshotWalBuf, load);
+      try {
+        if (isRehydrate) {
+          inst.wakeOrStayAsleep(() => {
+            inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
+            this.replayBufferedWalOnInstance(inst, preSnapshotWalBuf, load);
+          });
+        } else {
+          inst.completeStreamingInit();
+          this.replayBufferedWalOnInstance(inst, preSnapshotWalBuf, load);
+        }
+      } catch (err) {
+        load.error = err instanceof Error ? err : new Error(String(err));
+        throw err;
+      }
       onReady();
     };
 
@@ -4125,8 +4128,9 @@ export class LiveQueryManager {
       load.error ??= err instanceof Error ? err : new Error(String(err));
       if (this.inFlightLoads.get(inst.handle) === load) this.inFlightLoads.delete(inst.handle);
       this.discardLoad(inst);
-      // SQLite failing to write is not the query's fault: one that was asleep stays so.
-      const keep = isStorageWriteError(failed) && inst.isHibernated();
+      // Neither a full disk nor many writes are the query's fault: one that was asleep stays so.
+      const keep = inst.isHibernated() &&
+        (isStorageWriteError(failed) || failed instanceof SnapshotWalBufferOverflowError);
       if (failed && !keep && this.byHandle.get(inst.handle) === inst) {
         this.isolateQueryError(inst, failed);
       }
@@ -4596,29 +4600,8 @@ export class LiveQueryManager {
       });
       this.store.setShapeRebuilding?.(inst.handle, false);
     };
-    try {
-      this.store.transaction(replay);
-      inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
-    } catch (err) {
-      // Also for a storage failure (#130): these transactions were buffered while the
-      // snapshot ran and Postgres will not send them again, so a query that keeps running
-      // without them is missing changes for good. Drop it (409 for its followers); the
-      // error still reaches the caller, which answers a storage failure with 503.
-      const error = err instanceof Error ? err : new Error(String(err));
-      if (this.byHandle.get(inst.handle) === inst) {
-        this.isolateQueryError(inst, error);
-      } else {
-        this.detachSharedJoinsForHandle(inst.handle);
-        this.pushdownsByHandle.delete(inst.handle);
-        inst.invalidate();
-        try {
-          this.store.deleteShape(inst.handle);
-        } catch {
-          // Ignore secondary storage cleanup errors
-        }
-      }
-      throw error;
-    }
+    this.store.transaction(replay);
+    inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
   }
 
   private ingestSharedJoinSnapshotBatch(

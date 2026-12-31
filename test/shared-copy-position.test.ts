@@ -867,7 +867,7 @@ describe("a query whose tables were read at different points in time", () => {
     } });
     manager.noteReplicatedPosition(10n);
     await manager.getOrCreateQuery({ sql: ofC });
-    const sql = "SELECT COUNT(*) AS n FROM a JOIN b ON b.id = a.v";
+    const sql = "SELECT SUM(b.v) AS n FROM a JOIN b ON b.id = a.v";
     Object.assign(manager, { maxReplayMs: -1 }); // Any time at all is too long.
     commits = 2;
     await assert.rejects(manager.getOrCreateQuery({ sql }), (err: { statusCode?: number; message: string }) =>
@@ -875,10 +875,90 @@ describe("a query whose tables were read at different points in time", () => {
     rows.b = [{ id: 1, v: 2 }];
     commits = 1; // But one commit always gets through.
     const { instance } = await manager.getOrCreateQuery({ sql });
-    assert.equal(Number(instance.getCurrentOrderedRows()[0]!.n), 100);
+    assert.equal(Number(instance.getCurrentOrderedRows()[0]!.n), 300);
     assert.equal(manager.getInFlightWalBufferStats().totalBufferedBytes, 0);
     manager.close();
   });
+
+  for (const how of ["by a client", "by itself after a restart"]) {
+    for (const why of ["the commits since its snapshot take too long", "SQLite cannot write"]) {
+      it(`keeps a query woken ${how} when ${why}`, async () => {
+        const db = before();
+        db.rows.a = [{ id: 1, v: 0 }];
+        const base = provider(db);
+        let act = () => {};
+        const snapshots: SnapshotProvider = {
+          ...base,
+          queryTableSnapshot: async (def) => {
+            const snap = await base.queryTableSnapshot(def);
+            if (def.table === "a") act();
+            return snap;
+          },
+        };
+        // Ordered, so that what it publishes when it wakes is stored too.
+        const sql = "SELECT a.id, a.v, b.v AS b FROM a LEFT JOIN b ON b.id = a.id ORDER BY a.id";
+        let manager: LiveQueryManager;
+        let store: SqliteShapeLogStore;
+        let handle: string;
+        if (how === "by a client") {
+          store = new SqliteShapeLogStore(":memory:");
+          manager = new LiveQueryManager({ store, ...waits, snapshotProvider: snapshots });
+          manager.noteReplicatedPosition(10n);
+          await manager.getOrCreateQuery({ sql: ofC });
+          handle = (await manager.getOrCreateQuery({ sql })).instance.handle;
+          assert.equal(manager.hibernateQuery(handle), true);
+        } else {
+          ({ manager, store, handle } = await restartAsleep(sql, snapshots));
+        }
+        const stored = store.readChunkRaw(handle, "-1", 100).rawJsonItems.join();
+        const offset = store.getShapeMeta(handle)!.latestOffset;
+        db.rows.a = [{ id: 1, v: 5 }];
+        act = () => {
+          act = () => {};
+          for (const [xid, v] of [[20, 11], [21, 12]] as const) {
+            manager.applyTransaction({ xid, lsn: BigInt(xid), commitTimestampUs: 0n, changes: [{
+              kind: "update", relation: relations.b, keyRow: null, oldRow: { id: 1, v: v - 1 }, newRow: { id: 1, v }, unchangedToastColumns: new Set(),
+            }] });
+          }
+          db.lsn = 21n;
+          db.rows.b = [{ id: 1, v: 12 }];
+        };
+        const instance = manager.getByHandle(handle)!;
+        const { applyTransaction } = instance;
+        if (why === "SQLite cannot write") {
+          instance.applyTransaction = (tx, ...rest) => {
+            if (tx.xid === 21) throw diskFull();
+            applyTransaction.call(instance, tx, ...rest);
+          };
+        } else {
+          Object.assign(manager, { maxReplayMs: -1 });
+        }
+        if (how === "by a client") {
+          await assert.rejects(manager.getOrCreateQuery({ sql, handle }), /disk is full|Too many changes/);
+        } else {
+          manager.noteReplicatedPosition(10n);
+          await settle();
+        }
+        assert.equal(manager.getByHandle(handle), instance);
+        assert.equal(instance.isHibernated(), true);
+        assert.equal(store.isShapeRebuilding!(handle), true);
+        assert.equal(store.getShapeMeta(handle)!.latestOffset, offset);
+        assert.equal(store.readChunkRaw(handle, "-1", 100).rawJsonItems.join(), stored);
+
+        instance.applyTransaction = applyTransaction;
+        manager.noteReplicatedPosition(21n);
+        assert.equal((await manager.getOrCreateQuery({ sql, handle })).instance, instance);
+        assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 5, b: 12 }]);
+        assert.equal(store.isShapeRebuilding!(handle), false);
+        Object.assign(manager, { maxReplayMs: 500 });
+        manager.applyTransaction({ xid: 30, lsn: 30n, commitTimestampUs: 0n, changes: [{
+          kind: "update", relation: relations.b, keyRow: null, oldRow: { id: 1, v: 12 }, newRow: { id: 1, v: 13 }, unchangedToastColumns: new Set(),
+        }] });
+        assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: 1, v: 5, b: 13 }]);
+        manager.close();
+      });
+    }
+  }
 
   it("keeps a sleeping query when SQLite cannot write while it wakes", async () => {
     const base = provider(before());
