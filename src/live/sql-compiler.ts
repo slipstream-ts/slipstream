@@ -90,10 +90,12 @@ import {
 import {
   columnNumberKind,
   commonNumberKind,
-  containsDivision,
-  DIVISION_SIGNATURE,
+  dependsOnNumberKinds,
+  NUMBER_KINDS_SIGNATURE,
   mergedNumberKind,
+  knownNumberKind,
   numberKindOf,
+  outputKindOf,
   rowFunctionNumberKind,
   sublinkNumberKind,
 } from "./number-kinds.ts";
@@ -214,8 +216,8 @@ export interface CompiledLiveSqlCircuit {
   readonly hasOrderBy: boolean;
   /** Deterministic stateful operator signature for zero-resnapshot restart compatibility checks. */
   readonly planSignature: string;
-  /** Its state holds results of a division, or may: see `DIVISION_SIGNATURE`. */
-  readonly dividesNumbers: boolean;
+  /** Its state may hold values that depend on the kinds of numbers: see `NUMBER_KINDS_SIGNATURE`. */
+  readonly dependsOnKinds: boolean;
   /** `true` when any `GROUP BY` / global aggregate uses `O(log U)` B-tree `min` or `max`. */
   readonly usesAlgebraicExtrema: boolean;
   /** `true` when any `ORDER BY ... LIMIT/OFFSET` operator uses `ivm_topk_entries` sort keys. */
@@ -683,7 +685,7 @@ export function compileLiveSqlCircuit(options: {
     });
   }
 
-  const dividesNumbers = containsDivision(parsed.stmt);
+  const dependsOnKinds = dependsOnNumberKinds(parsed.stmt);
   const unitInput = graph.newInput<KeyValue<string, TupleValues>>();
 
   const rootDomain: DomainContext = {
@@ -991,8 +993,8 @@ export function compileLiveSqlCircuit(options: {
     // that sends every kept row its sort key.
     planSignature:
       `v5:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}` +
-      (dividesNumbers ? `;${DIVISION_SIGNATURE}` : ""),
-    dividesNumbers,
+      (dependsOnKinds ? `;${NUMBER_KINDS_SIGNATURE}` : ""),
+    dependsOnKinds,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
@@ -1765,8 +1767,8 @@ function projectedNumberKind(
   ctx: EvalContext
 ): ColumnSlot["numberKind"] {
   return target.fromStarSlotIndex !== undefined
-    ? ctx.layout.slots[target.fromStarSlotIndex]?.numberKind
-    : numberKindOf(target.expr, ctx);
+    ? knownNumberKind(ctx.layout.slots[target.fromStarSlotIndex]?.numberKind)
+    : outputKindOf(target.expr, ctx);
 }
 
 function inferProjectedColumnType(
@@ -1849,14 +1851,14 @@ function compileWithClause(
         curEnv
       );
       nextCtes.set(cteName, {
-        name: cteName,
+        name: cte.ctename ?? "",
         colAliases,
         stmt: cteStmt,
         uncorrelated: recRel,
       });
     } else {
       nextCtes.set(cteName, {
-        name: cteName,
+        name: cte.ctename ?? "",
         colAliases,
         stmt: cteStmt,
       });
@@ -2374,14 +2376,22 @@ function compileValuesStmt(
     outerSlotMap.set(corrKeys[c]!, colCount + c);
   }
 
+  const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
+  const domainSlotMap = new Map<string, number>();
+  for (let c = 0; c < corrKeys.length; c++) {
+    domainSlotMap.set(corrKeys[c]!, c);
+  }
+  const domainCtx: EvalContext = {
+    layout: domainEvalLayout,
+    params: env.params,
+    outerSlotMap: domainSlotMap,
+  };
+
   const slots: ColumnSlot[] = colNames.map((name, idx) => ({
     tableAlias: `__select_${idx}__`,
     name,
     index: idx,
-    numberKind: commonNumberKind(rowsNodes.map((row) => row[idx]!), {
-      layout: new RowLayout([], { parent: env.domain.outerLayout }),
-      params: env.params,
-    }),
+    numberKind: commonNumberKind(rowsNodes.map((row) => row[idx]!), domainCtx),
   }));
   for (let c = 0; c < corrKeys.length; c++) {
     slots.push({
@@ -2395,16 +2405,6 @@ function compileValuesStmt(
   const layout = new RowLayout(slots, { parent: env.domain.outerLayout });
 
   // Evaluate each VALUES row against the domain stream `[corrKey, corrTuple]`
-  const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
-  const domainSlotMap = new Map<string, number>();
-  for (let c = 0; c < corrKeys.length; c++) {
-    domainSlotMap.set(corrKeys[c]!, c);
-  }
-  const domainCtx: EvalContext = {
-    layout: domainEvalLayout,
-    params: env.params,
-    outerSlotMap: domainSlotMap,
-  };
 
   let combined: ScopedStream | null = null;
   for (const rowExprs of rowsNodes) {
@@ -2564,6 +2564,11 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
       cteRel = cteEntry.uncorrelated;
     } else {
       cteRel = compileSelectStmt(cteEntry.stmt, env, false);
+    }
+    // CTEs are kept by lower-cased name, so this can be another one than Postgres reads.
+    if (cteEntry.name !== relname) {
+      const slots = cteRel.layout.slots.map((s) => ({ ...s, numberKind: undefined }));
+      cteRel = { ...cteRel, layout: new RowLayout(slots, { parent: cteRel.layout.parent }) };
     }
     return reAliasRelation(cteRel, aliasName, colAliases ?? cteEntry.colAliases);
   }
@@ -3487,12 +3492,12 @@ function combineStreamsWithJoin(
           eq: equiPairs.map((p) =>
             normalizeLocalAstForSharedSig(p.rightExpr, right.layout)
           ),
-          ...(containsDivision([
+          ...(dependsOnNumberKinds([
             ...(rightPush?.astConjuncts ?? []),
             ...rightPreFilters,
             ...equiPairs.map((p) => p.rightExpr),
           ])
-            ? { div: [DIVISION_SIGNATURE, ...rightRelation.columns.map((c) => columnNumberKind(c) ?? null)] }
+            ? { kinds: [NUMBER_KINDS_SIGNATURE, ...rightRelation.columns.map((c) => columnNumberKind(c) ?? null)] }
             : {}),
         });
         const sigHash = createHash("sha256")

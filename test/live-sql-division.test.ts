@@ -136,6 +136,20 @@ describe("live SQL divides by type, not by value", () => {
     // NULLIF(int4, int8) is an int4, so its sum is an int8.
     ["SELECT sum(nullif(i, 0::bigint)) / 2 AS z FROM t WHERE id = 4", ["3"]],
     ["SELECT count(*) AS c FROM t WHERE 1 / 2 = 0", ["4"]],
+    // Integer constants that are not decimal.
+    ["SELECT id FROM t WHERE 0x80000001 / 2 = 1073741824 AND id = 1", ["1"]],
+    // A NULL or quoted constant takes the type of the other arm.
+    ["SELECT id FROM (SELECT id, f AS x, f / 2 AS h FROM t UNION ALL SELECT 0, NULL, NULL) q WHERE x / 2 = h AND id = 4", ["4"]],
+    ["SELECT id FROM (SELECT id, f AS x, f / 2 AS h FROM t UNION ALL SELECT 0, '1', '1') q WHERE x / 2 = h AND id = 4", ["4"]],
+    ["SELECT id FROM t WHERE (coalesce(ARRAY[i], ARRAY[f]))[1] / 2 = f / 2 AND id = 4", ["4"]],
+    // Names that differ only by case.
+    [`SELECT (SELECT "X".v / 2 FROM (SELECT 7.0 AS v) x) AS z FROM (SELECT 7 AS v) "X"`, ["3"]],
+    [`WITH "X" AS (SELECT 7 AS v), x AS (SELECT 7.0 AS v) SELECT v / 2 AS z FROM "X"`, ["3"]],
+    ["SELECT id FROM t WHERE (ARRAY[f / 2, 2.5]::int[])[2] = 3 AND id = 4", ["4"]],
+    // Halves of a float8 are rounded to the even integer, those of a numeric away from zero.
+    ["SELECT id FROM t WHERE 1 / (3 - ((f - 2) / 2)::int) > 0 AND id = 4", ["4"]],
+    ["SELECT ((f - 2) / 2)::int AS a, round((f - 2) / 2) AS b, ((f - 2) / 2)::int8 AS c FROM t WHERE id = 4", ["2|2|2"]],
+    ["SELECT ((2 - f) / 2)::int AS a, (5.0 / 2)::int AS b, (-5.0 / 2)::int AS c, round(-5.0 / 2) AS d FROM t WHERE id = 4", ["-2|3|-3|-3"]],
   ];
   it("leaves the divisions that were right as they were", async () => {
     for (const [sql, expected] of same) assert.deepEqual(comparable(await answer(server, sql)), expected, sql);
@@ -203,9 +217,9 @@ describe("answers stored before division went by type", () => {
         const handle = instance.handle;
         const ivm = old.manager.getIvmStore();
         const state = ivm.getQueryState(handle)!;
-        assert.match(state.planSignature ?? "", /div:types-1$/);
+        assert.match(state.planSignature ?? "", /number-kinds-1$/);
         const { planSignature, ...unsigned } = state;
-        const before = kind === "unsigned" ? "" : planSignature!.replace(/;?div:types-1$/, "");
+        const before = kind === "unsigned" ? "" : planSignature!.replace(/;?number-kinds-1$/, "");
         ivm.saveQueryState({ ...unsigned, ...(before ? { planSignature: before } : {}) });
         old.close();
 
@@ -224,7 +238,7 @@ describe("answers stored before division went by type", () => {
           const rows = restored.getCurrentOrderedRows();
           assert.ok(rows.some((r) => JSON.stringify(r) === JSON.stringify(right)), JSON.stringify(rows));
           assert.ok(!rows.some((r) => JSON.stringify(r) === JSON.stringify(wrong)));
-          assert.match(upgraded.manager.getIvmStore().getQueryState(handle)?.planSignature ?? "", /div:types-1$/);
+          assert.match(upgraded.manager.getIvmStore().getQueryState(handle)?.planSignature ?? "", /number-kinds-1$/);
         } finally {
           upgraded.close();
         }

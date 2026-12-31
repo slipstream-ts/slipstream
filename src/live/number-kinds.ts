@@ -1,12 +1,12 @@
 /**
- * Which expressions are surely fractional numbers in Postgres.
+ * What kind of number an expression surely is in Postgres.
  *
- * Postgres picks the division operator from the SQL types of the operands: `7 / 2` is 3, and
- * `f / 2` is 3.5 for a `float8` column that holds 7. The evaluator holds both as the JS number
- * 7, so it asks here. Layout slots carry the kind of their column, and names are looked up in
+ * Postgres picks an operator from the SQL types of its operands: `7 / 2` is 3, and `f / 2` is
+ * 3.5 for a `float8` column that holds 7. Rounded to an integer, a float8 2.5 is 2 and a
+ * numeric 2.5 is 3. The evaluator holds all of them as JS numbers, so it asks here. Layout slots carry the kind of their column, and names are looked up in
  * the layout the expression is evaluated against, as for its value.
  *
- * Whatever is not certain has no kind, and its division goes by the values as before.
+ * Whatever is not certain has no kind, and is calculated by its value alone.
  */
 
 import type { A_Const, A_Expr, FuncCall, Node, SelectStmt, TypeName } from "libpg-query";
@@ -15,14 +15,21 @@ import { extractPgString, extractQualifiedNameLast, extractStringList } from "./
 import type { EvalContext, RowLayout } from "./sql-evaluator.ts";
 
 /** `int8` is apart from the shorter integers because its sum is a numeric. */
-type Scalar = "int" | "int8" | "fractional";
+type Scalar = "int" | "int8" | "numeric" | "float";
 export type NumberKind = Scalar | `${Scalar}[]`;
-/** `untyped` is a quoted constant, NULL or a parameter: it takes the type it is used with. */
-type Kind = NumberKind | "untyped" | undefined;
+/**
+ * `untyped` is a quoted constant, NULL or a parameter: it takes the type it is used with. As a
+ * column it still does in an arm of a set operation, and is a text to everything else.
+ */
+export type ColumnKind = NumberKind | "untyped";
+type Kind = ColumnKind | undefined;
+
+/** A pair of kinds is converted to the later one. */
+const CONVERSION_ORDER: readonly Scalar[] = ["int", "int8", "numeric", "float"];
 
 const KIND_OF_TYPE = new Map<string, Scalar>([
   ["int2", "int"], ["int4", "int"], ["int8", "int8"],
-  ["float4", "fractional"], ["float8", "fractional"], ["numeric", "fractional"],
+  ["float4", "float"], ["float8", "float"], ["numeric", "numeric"],
 ]);
 
 export function columnNumberKind(column: RelationColumn): NumberKind | undefined {
@@ -45,10 +52,12 @@ function constantKind(constant: A_Const): Kind {
   if (constant.fval === undefined) return undefined;
   // An integer constant beyond int4 is parsed as a "float" too.
   const text = constant.fval.fval ?? "";
-  if (!/^-?\d+$/.test(text)) return "fractional";
+  if (/^-?[\d_]*(\.[\d_]*)?(e[+-]?[\d_]+)?$/i.test(text) && /[.e]/i.test(text)) return "numeric";
+  // Not 0x80000001 and the like, which are integers too.
+  if (!/^-?\d+$/.test(text)) return undefined;
   const value = BigInt(text);
   if (BigInt.asIntN(32, value) === value) return "int";
-  return BigInt.asIntN(64, value) === value ? "int8" : "fractional";
+  return BigInt.asIntN(64, value) === value ? "int8" : "numeric";
 }
 
 /** The kind Postgres converts operands or branches of these kinds to. */
@@ -57,9 +66,14 @@ function commonKind(kinds: readonly Kind[]): Kind {
   for (const kind of kinds) {
     if (kind === undefined) return undefined;
     if (kind === "untyped" || kind === common) continue;
-    if (common === "untyped") common = kind;
-    else if (kind.endsWith("[]") || common.endsWith("[]")) return undefined;
-    else common = kind === "fractional" || common === "fractional" ? "fractional" : "int8";
+    if (common === "untyped") {
+      common = kind;
+    } else if (isScalar(kind) && isScalar(common)) {
+      if (CONVERSION_ORDER.indexOf(kind) > CONVERSION_ORDER.indexOf(common)) common = kind;
+    } else {
+      common = arrayOf(commonKind([elementOf(kind), elementOf(common)]));
+      if (common === undefined) return undefined;
+    }
   }
   return common;
 }
@@ -76,26 +90,35 @@ const INT4_FUNCTIONS = new Set([
   "array_length", "array_position", "cardinality", "num_nulls", "num_nonnulls", "ntile",
 ]);
 const INT8_FUNCTIONS = new Set(["count", "row_number", "rank", "dense_rank"]);
-/** Double precision or numeric for every number: `ceil(int4)` is a double precision. */
+/** Of numerics a numeric, else a float: `ceil(int4)` is a double precision. */
 const FRACTIONAL_OF_NUMBER = new Set([
-  "avg", "ceil", "ceiling", "floor", "round", "trunc", "sign", "sqrt", "power", "pow", "exp",
+  "ceil", "ceiling", "floor", "round", "trunc", "sign", "sqrt", "power", "pow", "exp",
   "ln", "log", "log10",
 ]);
-const FRACTIONAL_FUNCTIONS = new Set(["extract", "date_part", "percent_rank", "cume_dist"]);
+const FLOAT_FUNCTIONS = new Set(["date_part", "percent_rank", "cume_dist"]);
+const fractionOf = (kind: Kind): Kind =>
+  isScalar(kind) ? (kind === "numeric" ? "numeric" : "float") : undefined;
 
 function functionKind(call: FuncCall, kindOf: (node: Node | undefined) => Kind): Kind {
-  const name = extractQualifiedNameLast(call.funcname).toLowerCase();
+  const names = extractStringList(call.funcname);
+  if (names.length > 1 && names[0] !== "pg_catalog") return undefined;
+  const name = (names[names.length - 1] ?? "").toLowerCase();
   if (INT4_FUNCTIONS.has(name)) return "int";
   if (INT8_FUNCTIONS.has(name)) return "int8";
-  if (FRACTIONAL_FUNCTIONS.has(name)) return "fractional";
+  if (FLOAT_FUNCTIONS.has(name)) return "float";
+  if (name === "extract") return "numeric";
   const args = call.args ?? [];
-  // Of an interval, avg() is an interval too, so the argument has to be a number.
-  if (FRACTIONAL_OF_NUMBER.has(name)) return isScalar(kindOf(args[0])) ? "fractional" : undefined;
+  if (FRACTIONAL_OF_NUMBER.has(name)) return fractionOf(commonKind(args.map(kindOf)));
   switch (name) {
+    case "avg": {
+      // Of an interval it is an interval, so the argument has to be a number.
+      const kind = kindOf(args[0]);
+      return isScalar(kind) ? (kind === "float" ? "float" : "numeric") : undefined;
+    }
     case "sum": {
       const kind = kindOf(args[0]);
       if (!isScalar(kind)) return undefined;
-      return kind === "int" ? "int8" : "fractional";
+      return kind === "int" ? "int8" : kind === "int8" ? "numeric" : kind;
     }
     case "abs":
     case "min":
@@ -130,17 +153,21 @@ function operatorKind(expr: A_Expr, kindOf: (node: Node | undefined) => Kind): K
   if (!["+", "-", "*", "/", "%", "&", "|", "#", "^"].includes(op)) return undefined;
   const common = commonKind([kindOf(expr.lexpr), kindOf(expr.rexpr)]);
   if (!isScalar(common)) return undefined;
-  return op === "^" ? "fractional" : common;
+  return op === "^" ? fractionOf(common) : common;
 }
 
 function columnKind(fields: readonly Node[] | undefined, layout: RowLayout): Kind {
   const name = extractPgString(fields?.[fields.length - 1]);
   if (name === null) return undefined;
-  const resolved = layout.resolve(extractPgString(fields?.[fields.length - 2]) ?? undefined, name);
+  const qualifier = extractPgString(fields?.[fields.length - 2]);
+  const resolved = layout.resolve(qualifier ?? undefined, name);
   if (resolved.kind !== "local" && resolved.kind !== "outer") return undefined;
   let scope: RowLayout | undefined = layout;
   for (let d = resolved.kind === "outer" ? resolved.outerDepth : 0; d > 0; d--) scope = scope?.parent;
-  return scope?.slots[resolved.index]?.numberKind;
+  const slot = scope?.slots[resolved.index];
+  // A name found by ignoring its case can be another column than the one Postgres reads.
+  if (slot?.name !== name || (qualifier !== null && slot.tableAlias !== qualifier)) return undefined;
+  return known(slot.numberKind);
 }
 
 /** Kinds of operator expressions, so that a chain of them is walked once. */
@@ -159,7 +186,7 @@ function knownOperatorKind(expr: A_Expr, ctx: EvalContext): Kind {
 function kindOf(node: Node | undefined, ctx: EvalContext): Kind {
   if (!node) return undefined;
   const slot = ctx.sublinkSlotMap?.get(node);
-  if (slot !== undefined) return ctx.layout.slots[slot]?.numberKind;
+  if (slot !== undefined) return known(ctx.layout.slots[slot]?.numberKind);
   const inner = (n: Node | undefined) => kindOf(n, ctx);
   if ("A_Const" in node && node.A_Const) return constantKind(node.A_Const);
   if ("ParamRef" in node) return "untyped";
@@ -190,6 +217,15 @@ export function numberKindOf(node: Node | undefined, ctx: EvalContext): NumberKi
   return known(kindOf(node, ctx));
 }
 
+/** The kind of a column that a query gives. */
+export function outputKindOf(node: Node, ctx: EvalContext): ColumnKind | undefined {
+  return kindOf(node, ctx);
+}
+
+export function knownNumberKind(kind: ColumnKind | undefined): NumberKind | undefined {
+  return known(kind);
+}
+
 /** The kind of a column that holds the values of all these expressions. */
 export function commonNumberKind(nodes: readonly Node[], ctx: EvalContext): NumberKind | undefined {
   return known(commonKind(nodes.map((node) => kindOf(node, ctx))));
@@ -197,8 +233,8 @@ export function commonNumberKind(nodes: readonly Node[], ctx: EvalContext): Numb
 
 /** The kind of a column merged from two. */
 export function mergedNumberKind(
-  a: NumberKind | undefined,
-  b: NumberKind | undefined
+  a: ColumnKind | undefined,
+  b: ColumnKind | undefined
 ): NumberKind | undefined {
   return known(commonKind([a, b]));
 }
@@ -216,25 +252,59 @@ export function rowFunctionNumberKind(
 /** The kind of the value a subquery stands for in an expression. */
 export function sublinkNumberKind(
   type: string | undefined,
-  column: NumberKind | undefined
+  column: ColumnKind | undefined
 ): NumberKind | undefined {
-  if (type === "EXPR_SUBLINK") return column;
+  if (type === "EXPR_SUBLINK") return known(column);
   return type === "ARRAY_SUBLINK" ? known(arrayOf(column)) : undefined;
 }
 
 /** Whether a division, evaluated in `ctx`, is surely one of floats or numerics. */
 export function dividesFractions(division: A_Expr, ctx: EvalContext): boolean {
-  return knownOperatorKind(division, ctx) === "fractional";
+  const kind = knownOperatorKind(division, ctx);
+  return kind === "numeric" || kind === "float";
+}
+
+/** Rounds the value of `node` to an integer the way Postgres does for its type. */
+export function roundingOf(node: Node | undefined, ctx: EvalContext): (n: number) => number {
+  let kind = kindOf(node, ctx);
+  if (node && "A_ArrayExpr" in node) {
+    // Postgres casts the elements of ARRAY[...] each by its own type, so they have to agree.
+    const kinds = new Set((node.A_ArrayExpr?.elements ?? []).map((element) => kindOf(element, ctx)));
+    kind = kinds.size === 1 ? [...kinds][0] : undefined;
+  }
+  const scalar = elementOf(kind) ?? kind;
+  return scalar === "float" ? roundHalfToEven : scalar === "numeric" ? roundHalfAwayFromZero : Math.round;
+}
+
+function roundHalfToEven(n: number): number {
+  const rounded = Math.round(n);
+  return Math.abs(n % 1) === 0.5 && rounded % 2 !== 0 ? rounded - 1 : rounded;
+}
+
+function roundHalfAwayFromZero(n: number): number {
+  return Math.sign(n) * Math.round(Math.abs(n));
 }
 
 /**
- * Part of the identity of stored state that holds results of a division: before it was there,
- * floats that held whole numbers were divided as integers, and such state has to be rebuilt.
+ * Part of the identity of stored state whose values depend on the kinds of numbers. Before it
+ * was there, floats that held whole numbers were divided as integers and every half was
+ * rounded up, so such state has to be rebuilt.
  */
-export const DIVISION_SIGNATURE = "div:types-1";
+export const NUMBER_KINDS_SIGNATURE = "number-kinds-1";
 
-export function containsDivision(node: SelectStmt | Node | readonly Node[] | null | undefined): boolean {
+export function dependsOnNumberKinds(node: SelectStmt | Node | readonly Node[] | null | undefined): boolean {
   if (!node || typeof node !== "object") return false;
   if ("A_Expr" in node && node.A_Expr && extractQualifiedNameLast(node.A_Expr.name) === "/") return true;
-  return Object.values(node).some((child) => containsDivision(child as Node));
+  if ("FuncCall" in node && node.FuncCall) {
+    if (extractQualifiedNameLast(node.FuncCall.funcname).toLowerCase() === "round") return true;
+  }
+  if ("TypeCast" in node && node.TypeCast) {
+    const { arg, typeName } = node.TypeCast;
+    const isWhole =
+      arg &&
+      (("A_Const" in arg && arg.A_Const?.fval === undefined) ||
+        ("FuncCall" in arg && extractQualifiedNameLast(arg.FuncCall?.funcname) === "count"));
+    if (!isWhole && /^(int[248]?|oid)$/.test(extractQualifiedNameLast(typeName?.names))) return true;
+  }
+  return Object.values(node).some((child) => dependsOnNumberKinds(child as Node));
 }

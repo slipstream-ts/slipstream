@@ -60,7 +60,7 @@ import {
   type EvalContext,
   type TupleValues,
 } from "./sql-evaluator.ts";
-import { columnNumberKind, containsDivision, DIVISION_SIGNATURE } from "./number-kinds.ts";
+import { columnNumberKind, dependsOnNumberKinds, NUMBER_KINDS_SIGNATURE } from "./number-kinds.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
 
 export interface RawEqualityCandidate {
@@ -98,7 +98,7 @@ export interface StatelessLinearPlan {
   readonly relation: RelationInfo;
   readonly columns: readonly CompiledColumnMeta[];
   readonly pkColumns: readonly string[];
-  /** Set for a query that divides, see `DIVISION_SIGNATURE`. */
+  /** Set for a query whose values depend on the kinds of numbers, see `NUMBER_KINDS_SIGNATURE`. */
   readonly planSignature?: string;
   /** Evaluates `WHERE` + `SELECT` on a coerced base row (`O(1)` RAM, zero stored state). */
   evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null;
@@ -433,7 +433,7 @@ export function tryCompileStatelessLinearQuery(options: {
     relation,
     columns: outputColumns,
     pkColumns,
-    ...(containsDivision(stmt) ? { planSignature: DIVISION_SIGNATURE } : {}),
+    ...(dependsOnNumberKinds(stmt) ? { planSignature: NUMBER_KINDS_SIGNATURE } : {}),
 
     evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null {
       const pkKey = computePkRowKey(coercedBaseRow);
