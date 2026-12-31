@@ -19,6 +19,7 @@ import {
   type SnapshotProvider,
 } from "../src/index.ts";
 import { LiveSqlValidationError } from "../src/live/pg-ast.ts";
+import { PgNumeric } from "../src/where/numeric.ts";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import {
@@ -28,6 +29,7 @@ import {
   regexTest,
 } from "../src/live/safe-regex.ts";
 import {
+  approxValueBytes,
   chargeBuiltValue,
   chargeEvalSteps,
   DEFAULT_LIVE_EVAL_LIMITS,
@@ -397,14 +399,71 @@ function inMemoryUsers(): SnapshotProvider {
     { id: 2, name: "Bob" },
     { id: 3, name: "Cara" },
   ];
+  // Stored values over the limit for built values: an array of 1.2 MB and a text of 1.1 MB.
+  const docs: RelationInfo = {
+    oid: 7002,
+    schema: "public",
+    table: "docs",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "parts", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
+      { name: "body", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      { name: "doc", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+      { name: "list", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+    ],
+  };
+  const docRows: RowData[] = [
+    {
+      id: 1,
+      parts: ["x".repeat(600_000), "y".repeat(600_000)],
+      body: "z".repeat(1_100_000),
+      // jsonb documents of 1.2 MB: an object with one large member, and an array of two.
+      doc: JSON.stringify({ drop: 1, keep: "k".repeat(1_200_000) }),
+      list: JSON.stringify(["x".repeat(600_000), "y".repeat(600_000), "small"]),
+    },
+  ];
   return {
-    getRelationInfo: async (_schema, table) => (table === "users" ? users : null),
+    getRelationInfo: async (_schema, table) => (table === "users" ? users : table === "docs" ? docs : null),
     queryTableSnapshot: async (def) => {
       if (def.table === "users") return { relation: users, lsn: 10n, rows: [...rows] };
+      if (def.table === "docs") return { relation: docs, lsn: 10n, rows: [...docRows] };
       throw new Error(`Relation "${def.schema}.${def.table}" does not exist`);
     },
   };
 }
+
+describe("the size of an exact number is the size of its digits", () => {
+  it("counts a decimal that was computed like one that was read", () => {
+    const read = PgNumeric.parse("9".repeat(60_000))!;
+    const computed = read.add(PgNumeric.parse("0")!);
+    assert.ok(approxValueBytes(read) >= 60_000);
+    // A computed decimal holds its digits in one BigInt, not as text.
+    assert.ok(approxValueBytes(computed) >= 60_000, String(approxValueBytes(computed)));
+    assert.ok(approxValueBytes([computed, { a: computed }]) >= 120_000);
+    assert.ok(approxValueBytes(PgNumeric.parse("1.50")!.add(PgNumeric.parse("1")!)) < 64);
+  });
+
+  it("counts the zeros a small decimal prints after its decimal point", () => {
+    // One digit of coefficient, a thousand digits of text.
+    const read = PgNumeric.parse("1e-1000")!;
+    const computed = read.add(PgNumeric.parse("0")!);
+    assert.equal(computed.toString().length, 1002);
+    assert.ok(approxValueBytes(read) >= 1000, String(approxValueBytes(read)));
+    assert.ok(approxValueBytes(computed) >= 1000, String(approxValueBytes(computed)));
+    assert.ok(approxValueBytes(PgNumeric.parse(`0.${"0".repeat(999)}1`)!) >= 1000);
+    assert.ok(approxValueBytes([computed, { a: computed }]) >= 2000);
+    // A product adds the scales: 2,000 zeros from two factors of one digit each.
+    assert.ok(approxValueBytes(read.mul(read)) >= 2000);
+    assert.ok(approxValueBytes(PgNumeric.parse("0.05")!) < 64);
+  });
+
+  it("counts a wide integer inside a document by its digits, and an int8 as before", () => {
+    assert.equal(approxValueBytes(9007199254740993n), 16);
+    assert.ok(approxValueBytes(10n ** 50_000n) >= 50_000);
+    assert.ok(approxValueBytes(-(10n ** 50_000n)) >= 50_000);
+  });
+});
 
 describe("one /v1/query request cannot take the server down", () => {
   let server: RunningSlipstreamServer;
@@ -480,6 +539,34 @@ describe("one /v1/query request cannot take the server down", () => {
     assert.ok(res.body.includes('"n":600000'), res.body);
   });
 
+  it("answers || of arrays, bytea and JSON text under the limit", async () => {
+    const res = await query(
+      "select array_length(ARRAY[repeat('x', 400000)] || ARRAY[repeat('y', 400000)], 1) as a, " +
+        "length(repeat('x', 200000)::bytea || repeat('y', 200000)::bytea) as b, " +
+        "length(to_json(repeat('x', 400000)) || repeat('y', 400000)) as j"
+    );
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"a":2') && res.body.includes('"b":400000') && res.body.includes('"j":800002'), res.body);
+  });
+
+  it("answers a NULL array beside a stored array or element under the limit", async () => {
+    const res = await query(
+      "select array_length(parts[1:1] || NULL::text[], 1) as a, array_length(NULL::text[] || parts[2:2], 1) as b, " +
+        "array_length(NULL::text[] || left(body, 500000), 1) as c, array_length(ARRAY[parts[1], 'k'], 1) as d from docs"
+    );
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"a":1') && res.body.includes('"b":1') && res.body.includes('"c":1') && res.body.includes('"d":2'), res.body);
+  });
+
+  it("answers jsonb - a name or an index when what is left is under the limit", async () => {
+    const res = await query(
+      "select (doc - 'keep')::text as a, length((list - 0)::text) as b, length((list - 9)::text) as c, " +
+        "length((doc - 'absent')::text) > 1200000 as d from docs"
+    );
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"a":"{\\"drop\\": 1}"') && res.body.includes('"b":600013') && res.body.includes('"c":1200017') && res.body.includes('"d":true'), res.body);
+  });
+
   it("returns the string unchanged from replace() with an empty search string, like PostgreSQL", async () => {
     const res = await query("select replace('abc', '', 'x') as a, replace('', '', 'y') as b");
     assert.equal(res.status, 200, res.body);
@@ -511,7 +598,33 @@ describe("one /v1/query request cannot take the server down", () => {
     ["lpad() to 200 million characters", "select length(lpad('', 200000000, 'a')) as n", /lpad\(\) would build/],
     ["string_agg over 100,000 rows", "select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
     ["array_agg over 100,000 rows", "select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_/],
+    ["array_agg of computed 60,000-digit decimals", "select array_agg(n + 0) as s from (select repeat('9', 60000)::numeric as n from generate_series(1, 20) g) q", /array_agg\(\) would build/],
+    ["array_agg of 1,100 decimals of 1,000 zeros each", "select array_agg(1e-1000 + 0) as s from generate_series(1, 1100) g", /array_agg\(\) would build/],
+    ["jsonb_agg of 1,100 decimals of 1,000 zeros each", "select jsonb_agg(n * 1) as s from (select 1e-1000::numeric as n from generate_series(1, 1100) g) q", /jsonb_agg\(\) would build/],
+    ["string_agg of 1,100 decimals of 1,000 zeros each", "select length(string_agg((1e-1000 + g)::text, ',')) as n from generate_series(1, 1100) g", /string_agg\(\) would build/],
+    ["jsonb_agg of computed 60,000-digit decimals", "select jsonb_agg(n * 1) as s from (select repeat('9', 60000)::numeric as n from generate_series(1, 20) g) q", /jsonb_agg\(\) would build/],
     ["recursive CTE doubling a string", "with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget/],
+    // Every form of || is charged before it builds: arrays, bytea and the text of a JSON value.
+    ["array || array of two 600 kB strings", "select array_length(ARRAY[repeat('x', 600000)] || ARRAY[repeat('y', 600000)], 1) as n", /the \|\| operator would build/],
+    ["array || a 600 kB element", "select array_length(ARRAY[repeat('x', 600000)] || repeat('y', 600000), 1) as n", /the \|\| operator would build/],
+    ["a 600 kB element || array", "select array_length(repeat('y', 600000) || ARRAY[repeat('x', 600000)], 1) as n", /the \|\| operator would build/],
+    ["bytea || bytea of 300 kB each", "select length(repeat('x', 300000)::bytea || repeat('y', 300000)::bytea) as n", /the \|\| operator would build/],
+    ["the text of a json value || 600 kB of text", "select length(to_json(repeat('x', 600000)) || repeat('y', 600000)) as n", /the \|\| operator would build/],
+    ["recursive CTE doubling an array", "with recursive t(a) as (select ARRAY[repeat('a', 1000)] union all select a || a from t) select array_length(a, 1) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget/],
+    // A NULL array beside an array or an element adds nothing, and the result is still a new array.
+    ["a stored 1.2 MB array || a NULL array", "select array_length(parts || NULL::text[], 1) as n from docs", /the \|\| operator would build/],
+    ["a NULL array || a stored 1.2 MB array", "select array_length(NULL::text[] || parts, 1) as n from docs", /the \|\| operator would build/],
+    ["a NULL array || a stored 1.1 MB element", "select array_length(NULL::text[] || body, 1) as n from docs", /the \|\| operator would build/],
+    ["a stored 1.1 MB element || a NULL array", "select array_length(body || NULL::text[], 1) as n from docs", /the \|\| operator would build/],
+    // What jsonb - text, text[] or integer leaves is a new value too.
+    ["a stored 1.2 MB jsonb object - a small member", "select length((doc - 'drop')::text) as n from docs", /the - operator would build/],
+    ["a stored 1.2 MB jsonb object - an array of names", "select length((doc - ARRAY['drop', 'other'])::text) as n from docs", /the - operator would build/],
+    ["a stored 1.2 MB jsonb array - a small string", "select length((list - 'small')::text) as n from docs", /the - operator would build/],
+    ["a stored 1.2 MB jsonb array - its last element", "select length((list - 2)::text) as n from docs", /the - operator would build/],
+    ["jsonb_build_array of a stored 1.1 MB text", "select length(jsonb_build_array(body)::text) as n from docs", /would build/],
+    ["jsonb_build_object of a stored 1.1 MB text", "select length(jsonb_build_object('k', body)::text) as n from docs", /would build/],
+    ["ARRAY[] of two 600 kB strings", "select array_length(ARRAY[repeat('x', 600000), repeat('y', 600000)], 1) as n", /ARRAY\[\] would build/],
+    ["recursive CTE nesting an array in itself", "with recursive t(n, a) as (select 1, ARRAY['a'] union all select n + 1, ARRAY[a, a] from t where n < 40) select max(n) as n from t", /would build|SLIPSTREAM_LIVE_MAX_|budget|array dimensions/],
     ["LIKE with many wildcards over 100,000 rows", `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, /SLIPSTREAM_LIVE_MAX_/],
     ["window over 100,000 rows", "select g, sum(g) over (order by g) as s from generate_series(1, 100000) g", /SLIPSTREAM_LIVE_MAX_EVAL_MS/],
     ["a 100,000-item IN list", `select id from users where id in (${Array.from({ length: 100000 }, (_, i) => i).join(",")})`, /SLIPSTREAM_LIVE_MAX_SQL_BYTES/],

@@ -48,8 +48,10 @@ import {
   type ParsedLiveSelect,
 } from "./pg-ast.ts";
 import type { CompiledColumnMeta, TableSchemaCatalog } from "./sql-compiler.ts";
+import { SqlInterval, SqlTimestamp } from "./sql-values.ts";
 import {
   canonicalValueKey,
+  checkConstantOperands,
   evalSqlExpr,
   evalSqlPredicate,
   findColumnIndex,
@@ -89,7 +91,17 @@ export interface StatelessLinearOutputRow {
   readonly tupleKey: string;
 }
 
+/**
+ * Version of what a stateless query stores: its row keys and the JSON of its rows. Stored with
+ * the query; state written under another version (or none) is reconciled against a fresh
+ * snapshot on restart instead of being trusted. v2: numeric, float and bigint key values are
+ * keyed by their exact decimal text (`0.1` was the key text of a double before).
+ */
+export const STATELESS_PLAN_SIGNATURE = "stateless:v2";
+
 export interface StatelessLinearPlan {
+  /** `STATELESS_PLAN_SIGNATURE` of the build that compiled the plan. */
+  readonly planSignature: string;
   readonly inputColumns?: readonly string[];
   readonly schema: string;
   readonly table: string;
@@ -223,6 +235,7 @@ export function tryCompileStatelessLinearQuery(options: {
     name: c.name,
     index: idx,
     typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    collation: c.collation,
   }));
   const innerLayout = new RowLayout(innerSlots);
 
@@ -253,6 +266,7 @@ export function tryCompileStatelessLinearQuery(options: {
           name: `__hidden_${idx}`,
           index: idx,
           typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    collation: c.collation,
           hiddenFromStar: true,
           internal: true,
         };
@@ -262,6 +276,7 @@ export function tryCompileStatelessLinearQuery(options: {
         name: colAliases?.[k] ?? c.name,
         index: idx,
         typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    collation: c.collation,
       };
     });
     starSlots = projectedRelIndices.map((relIdx) => slots[relIdx]!);
@@ -274,6 +289,7 @@ export function tryCompileStatelessLinearQuery(options: {
       name: colAliases?.[idx] ?? c.name,
       index: idx,
       typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    collation: c.collation,
     }));
     starSlots = slots;
   }
@@ -375,13 +391,20 @@ export function tryCompileStatelessLinearQuery(options: {
     }
   }
 
+  // A constant the engine cannot read beside a uuid, time, bytea or array column is refused
+  // here, when the query is created, and not on the first row that reaches it.
+  checkConstantOperands(stmt.whereClause, layout, options.params);
+  checkConstantOperands(innerWhereNode, innerLayout, options.params);
+  const textOrder = { databaseDefault: relation.defaultCollation };
   const innerEvalCtx: EvalContext = {
     layout: innerLayout,
     params: options.params,
+    textOrder,
   };
   const evalCtx: EvalContext = {
     layout,
     params: options.params,
+    textOrder,
   };
   const whereNode = stmt.whereClause;
   // A date or timestamp constant the evaluator cannot read is refused when the query is
@@ -411,7 +434,10 @@ export function tryCompileStatelessLinearQuery(options: {
       const col = pkColumns[i]!;
       const v = getOwn(row, col);
       if (v === undefined || v === null) return null;
-      parts.push(canonicalValueKey(v));
+      // Row keys outlive a restart: a date/time key stays keyed by its text, as before.
+      parts.push(
+        canonicalValueKey(v instanceof SqlTimestamp || v instanceof SqlInterval ? v.toString() : v)
+      );
     }
     return `live/g/${hashLiveRowKeyShort(parts.join("|"))}`;
   }
@@ -419,6 +445,7 @@ export function tryCompileStatelessLinearQuery(options: {
   const projection = snapshotProjection(options.parsed);
   const inputs = projection && [...new Set([...projection.targets, ...projection.filters])];
   return {
+    planSignature: STATELESS_PLAN_SIGNATURE,
     inputColumns: inputs?.every(name => relCols.some(c => c.name === name)) ? inputs : undefined,
     schema,
     table: relname,
@@ -447,8 +474,7 @@ export function tryCompileStatelessLinearQuery(options: {
           item.directSlotIndex !== undefined
             ? tuple[item.directSlotIndex]
             : evalSqlExpr(item.expr, tuple, evalCtx);
-        const isScalarJson =
-          item.typeName === "json" || item.typeName === "jsonb";
+        const isScalarJson = item.typeName === "json" ? "json" : item.typeName === "jsonb";
         outTuple[i] = normalizeOutputValue(rawVal, false, false);
         setOwn(outRow, item.name, normalizeOutputValue(rawVal, isScalarJson, true));
       }
@@ -899,10 +925,15 @@ export function compileTableRowGate(
     tableAlias: relation.table,
     name: c.name,
     index: idx,
-    typeName: c.typeName,
+    typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    collation: c.collation,
   }));
   const layout = new RowLayout(slots);
-  const evalCtx: EvalContext = { layout, params };
+  const evalCtx: EvalContext = {
+    layout,
+    params,
+    textOrder: { databaseDefault: relation.defaultCollation },
+  };
 
   return (coercedRow: RowData): boolean => {
     const tuple = new Array<unknown>(relCols.length);
@@ -1570,8 +1601,20 @@ function deparsePushableSqlExpr(
   }
 
   if ("A_Const" in node && node.A_Const) {
+    // A decimal constant goes to Postgres as written: a double would lose its digits.
+    const rawDecimal = (node.A_Const as { fval?: { fval?: string } }).fval?.fval;
+    if (typeof rawDecimal === "string" && /^-?[0-9.]+(?:[eE][+-]?[0-9]+)?$/.test(rawDecimal)) {
+      // In brackets when negative, so that a cast or operator written after it applies to the
+      // negative constant, as it did in the query.
+      return rawDecimal.startsWith("-") ? `(${rawDecimal})` : rawDecimal;
+    }
     const val = decodeAConst(node.A_Const);
     if (val === null || val === undefined) return "NULL";
+    if ((node.A_Const as { bsval?: unknown }).bsval !== undefined && typeof val === "string") {
+      // A bit string constant stays one: as a quoted literal it would be read as whatever
+      // stands beside it.
+      return `B'${val}'`;
+    }
     if (typeof val === "boolean") return val ? "TRUE" : "FALSE";
     if (typeof val === "number") {
       if (!Number.isFinite(val)) return null;
@@ -1654,8 +1697,17 @@ function deparsePushableSqlExpr(
     if (!tName || !SAFE_PUSHABLE_CAST_TYPES.has(tName)) return null;
     const inner = deparsePushableSqlExpr(tc.arg, queryParams, outParams);
     if (inner === null) return null;
-    const pgType = tName === "int4" ? "integer" : tName === "int8" ? "bigint" : tName === "int2" ? "smallint" : tName === "bpchar" ? "char" : tName;
-    return `(${inner})::${pgType}`;
+    // `numeric(8,0)` rounds and `varchar(3)` cuts: without its modifiers the cast is another
+    // cast, and Postgres would keep other rows than the engine does. The parser has already
+    // written `char` as `bpchar(1)`, so `bpchar` goes out under its own name.
+    const typmods: number[] = [];
+    for (const mod of tc.typeName?.typmods ?? []) {
+      const ival = "A_Const" in mod ? (mod.A_Const as { ival?: { ival?: number } } | undefined)?.ival : undefined;
+      if (!ival) return null;
+      typmods.push(ival.ival ?? 0);
+    }
+    const pgType = tName === "int4" ? "integer" : tName === "int8" ? "bigint" : tName === "int2" ? "smallint" : tName;
+    return `(${inner})::${pgType}${typmods.length > 0 ? `(${typmods.join(",")})` : ""}`;
   }
 
   if ("CoalesceExpr" in node && node.CoalesceExpr) {

@@ -74,6 +74,18 @@ const controlRel: RelationInfo = {
   columns: [column("id", "int4", 23, 0), column("v", "int4", 23)],
 };
 
+/**
+ * A table of plain integers. A subquery shape on it uses the index that shapes share, also
+ * where a table with a JSON column (`t`) keeps its own copy of the rows for their text.
+ */
+const pRel: RelationInfo = {
+  oid: 5004,
+  schema: "public",
+  table: "p",
+  replicaIdentity: "f",
+  columns: [column("id", "int4", 23, 0), column("i", "int4", 23)],
+};
+
 const tRow = (id: number, i: number, over: RowData = {}): RowData => ({
   id: String(id),
   i: String(i),
@@ -122,6 +134,7 @@ async function startEngine(): Promise<Engine> {
       "public.t": { relation: tRel, rows: [tRow(1, 5), tRow(2, 5)] },
       "public.o": { relation: oRel, rows: [{ id: "1" }, { id: "2" }, { id: "3" }] },
       "public.c": { relation: controlRel, rows: [{ id: "1", v: "0" }] },
+      "public.p": { relation: pRel, rows: [{ id: "1", i: "5" }, { id: "2", i: "5" }] },
     }),
     onQueryError: (handle: string, err: Error) => errors.push({ handle, message: err.message }),
   });
@@ -176,6 +189,11 @@ const changeRow1 = (over: RowData): CommittedTransaction["changes"][number] => (
   keyRow: { id: "1" },
   newRow: tRow(1, 5, over),
   unchangedToastColumns: new Set(),
+});
+const pInsert = (id: number): CommittedTransaction["changes"][number] => ({
+  kind: "insert",
+  relation: pRel,
+  newRow: { id: String(id), i: "0" },
 });
 const controlInsert = (id: number): CommittedTransaction["changes"][number] => ({
   kind: "insert",
@@ -331,14 +349,15 @@ describe("issue 321: a filter that fails for one row (engine)", () => {
   it("contains any error from the check of a row, not only the known ones", async () => {
     const engine = await startEngine();
     try {
-      const sql = "SELECT o.id FROM o JOIN t ON o.id = t.id WHERE t.i + 2147483647 > 0";
+      const sql = "SELECT o.id FROM o JOIN t ON o.id = t.id WHERE t.i + 2147483642 > 0";
       const first = await ask(engine.handler, `${queryPath(sql)}&offset=-1`);
       assert.equal(first.status, 200, first.text);
       const control = await ask(engine.handler, `${shapePath("c")}&offset=-1`);
 
       // An evaluator that follows Postgres raises "integer out of range" here once
-      // `i` is 1. This engine may compute a value instead, so the error is put in by
-      // hand: whatever the check of a row throws must stay with its own queries.
+      // `i` is 6 (the rows start with 5). An engine may compute a value instead, so the
+      // error is also put in by hand: whatever the check of a row throws must stay with
+      // its own queries.
       const shared = (
         engine.manager as unknown as {
           activeSharedJoins: Map<string, { tableKey: string; rowGate: unknown }>;
@@ -352,7 +371,7 @@ describe("issue 321: a filter that fails for one row (engine)", () => {
         };
       }
 
-      await engine.manager.applyTransaction(tx([changeRow1({ i: "1" }), controlInsert(2)]));
+      await engine.manager.applyTransaction(tx([changeRow1({ i: "6" }), controlInsert(2)]));
 
       const controlNext = await ask(engine.handler, follow(shapePath("c"), control));
       assert.equal(controlNext.status, 200, controlNext.text);
@@ -375,7 +394,7 @@ describe("issue 321: a filter that fails for one row (engine)", () => {
     try {
       const shape = await ask(
         engine.handler,
-        `${shapePath("t", "(i < 100) AND id IN (SELECT id FROM o)")}&offset=-1`
+        `${shapePath("p", "(i < 100) AND id IN (SELECT id FROM o)")}&offset=-1`
       );
       assert.equal(shape.status, 200, shape.text);
       const control = await ask(engine.handler, `${shapePath("c")}&offset=-1`);
@@ -388,7 +407,7 @@ describe("issue 321: a filter that fails for one row (engine)", () => {
       ivmStore.getSharedKeySubscribers = () => {
         throw new Error("unexpected engine fault");
       };
-      const commit = tx([zeroRow(3), controlInsert(2)]);
+      const commit = tx([pInsert(3), controlInsert(2)]);
       try {
         await assert.rejects(
           async () => engine.manager.applyTransaction(commit),
@@ -404,7 +423,7 @@ describe("issue 321: a filter that fails for one row (engine)", () => {
       // The shape on the shared join starts over. The other table lost nothing.
       const shapeNext = await ask(
         engine.handler,
-        follow(shapePath("t", "(i < 100) AND id IN (SELECT id FROM o)"), shape)
+        follow(shapePath("p", "(i < 100) AND id IN (SELECT id FROM o)"), shape)
       );
       assert.equal(shapeNext.status, 409, shapeNext.text);
       const controlNext = await ask(engine.handler, follow(shapePath("c"), control));
@@ -414,10 +433,10 @@ describe("issue 321: a filter that fails for one row (engine)", () => {
       // Replication goes on for the table of the shared join as well.
       const again = await ask(
         engine.handler,
-        `${shapePath("t", "(i < 100) AND id IN (SELECT id FROM o)")}&offset=-1`
+        `${shapePath("p", "(i < 100) AND id IN (SELECT id FROM o)")}&offset=-1`
       );
       assert.equal(again.status, 200, again.text);
-      await engine.manager.applyTransaction(tx([zeroRow(4), controlInsert(7)]));
+      await engine.manager.applyTransaction(tx([pInsert(4), controlInsert(7)]));
       const controlLater = await ask(engine.handler, follow(shapePath("c"), controlNext));
       assert.match(controlLater.text, /"v":"7"/);
     } finally {
