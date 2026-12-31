@@ -25,6 +25,9 @@ const pairs = (s: State) =>
   [...s.a.values()].flatMap((a) => [...s.b.values()].filter((b) => b.k === a.k).map((b) => [a, b] as const));
 const num = (v: unknown) => v as number;
 
+/** No commit leaves such a pair behind. A query that divides by zero on one saw a mix. */
+const forbidden = (s: State) => pairs(s).some(([a, b]) => a.f === 2 && b.f === 2);
+
 /** The queries, and what each returns, as sorted strings. */
 const queries: Record<string, (s: State) => unknown[][]> = {
   "SELECT a.id AS x, b.id AS y, b.f AS z FROM a JOIN b ON b.k = a.k":
@@ -40,6 +43,14 @@ const queries: Record<string, (s: State) => unknown[][]> = {
       const sum = own.reduce((n, b) => n + num(b.f), 0);
       return own.length && sum < 1000 ? [[a.id, sum]] : [];
     }),
+  "SELECT a.id AS x, b.id AS y, 0.5::float8 / (4 - a.f * b.f) AS z FROM a JOIN b ON b.k = a.k":
+    (s) => pairs(s).map(([a, b]) => [a.id, b.id, 0.5 / (4 - num(a.f) * num(b.f))]),
+  "SELECT a.id AS x, b.id AS y, 0.5::float8 / (4 - a.f * b.f) AS z FROM a FULL JOIN b ON b.k = a.k":
+    (s) => [
+      ...pairs(s).map(([a, b]) => [a.id, b.id, 0.5 / (4 - num(a.f) * num(b.f))]),
+      ...[...s.a.values()].filter((a) => ![...s.b.values()].some((b) => b.k === a.k)).map((a) => [a.id, null, null]),
+      ...[...s.b.values()].filter((b) => ![...s.a.values()].some((a) => a.k === b.k)).map((b) => [null, b.id, null]),
+    ],
   "SELECT a.id AS x, a.f AS y FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k)":
     (s) => [...s.a.values()].filter((a) => [...s.b.values()].some((b) => b.k === a.k)).map((a) => [a.id, a.f]),
   "SELECT a.id AS x, b.id AS y FROM a JOIN b ON b.k > a.k":
@@ -74,7 +85,7 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
   const wal: CommittedTransaction[] = [];
   const store = new SqliteShapeLogStore(":memory:");
 
-  const commit = () => {
+  const commit = (): void => {
     const next = copy(history.at(-1)!);
     const changes: WalChange[] = [];
     const row = (id: number): RowData => ({ id, k: rnd(3), f: [0.5, 0.25, 2][rnd(3)]! });
@@ -98,6 +109,7 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
         changes.push({ kind: "update", relation: relations[t], keyRow: null, oldRow: old, newRow: next[t].get(id)!, unchangedToastColumns: new Set() });
       }
     }
+    if (forbidden(next)) return commit();
     history.push(next);
     const [xid] = running.splice(rnd(running.length), 1, nextXid++);
     wal.push({ xid: Number(xid), lsn: BigInt(10 * (wal.length + 1)), commitTimestampUs: 0n, changes });
@@ -166,7 +178,8 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
   const open = new Map<string, string>();
   try {
     // Without one snapshot for all, only a query with a single table of its own is exact.
-    const sqls = Object.keys(queries).filter((sql) => options.together || !/EXISTS|b\.k >/.test(sql));
+    const sqls = Object.keys(queries).filter((sql) =>
+      (options.together || !/EXISTS|FULL|b\.k >/.test(sql)) && !(options.noWait && sql.includes(" / ")));
     for (let round = 0; round < 3; round++) {
       await Promise.all(sqls.map(async (sql) => {
         if (rnd(3) === 0) return;

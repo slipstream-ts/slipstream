@@ -2879,6 +2879,33 @@ function buildDeltaMap<K, V>(
   return map;
 }
 
+/**
+ * What a join sends on. When one step changes both sides of a key, a changed row also meets
+ * the other side as it was, and a second entry takes that pair back. The two have to cancel
+ * here: such a pair never existed, and an expression can fail on it, or a float sum lose
+ * digits to it that taking it back does not restore.
+ */
+function withoutCancelledPairs<K, V>(
+  results: Array<[KeyValue<K, V>, number]>,
+  deltaA: ReadonlyMap<string, unknown>,
+  deltaB: ReadonlyMap<string, unknown>
+): Array<[KeyValue<K, V>, number]> {
+  const [few, many] = deltaA.size < deltaB.size ? [deltaA, deltaB] : [deltaB, deltaA];
+  let both = false;
+  for (const key of few.keys()) {
+    if (many.has(key)) {
+      both = true;
+      break;
+    }
+  }
+  if (!both) return results;
+  const kept: Array<[KeyValue<K, V>, number]> = [];
+  for (const { rawKey, entries } of buildDeltaMapFromItems(results).values()) {
+    for (const { value, mult } of entries.values()) kept.push([[rawKey, value], mult]);
+  }
+  return kept;
+}
+
 /** The change on each side joins the other side's changes exactly once.
  * Shared joins supply their uncommitted overlay, including earlier waves. */
 function appendJoinCrossTerm<K, A, B>(
@@ -3101,8 +3128,9 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
           store.commitSharedDeltaMap(sharedRightHandle, deltaB);
         }
 
-        if (results.length > 0) {
-          outStream.writer.sendData(new MultiSet(results));
+        const sent = withoutCancelledPairs(results, deltaA, uncommittedExtOverlay);
+        if (sent.length > 0) {
+          outStream.writer.sendData(new MultiSet(sent));
         }
       },
     };
@@ -3306,8 +3334,9 @@ export function createSqliteJoinOperator<K, V1, V2>(
           }
         }
 
-        if (results.length > 0) {
-          outStream.writer.sendData(new MultiSet(results));
+        const sent = withoutCancelledPairs(results, deltaA, deltaB);
+        if (sent.length > 0) {
+          outStream.writer.sendData(new MultiSet(sent));
         }
       },
     };
@@ -3496,8 +3525,9 @@ export function createBoundedInMemoryJoinOperator<K, V1, V2>(
           }
         }
 
-        if (results.length > 0) {
-          outStream.writer.sendData(new MultiSet(results));
+        const sent = withoutCancelledPairs(results, deltaA, deltaB);
+        if (sent.length > 0) {
+          outStream.writer.sendData(new MultiSet(sent));
         }
       },
     };

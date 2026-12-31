@@ -2053,7 +2053,8 @@ export class LiveQueryInstance {
     this.persistQueryMetaToIvmStore(this.globalLastSeenLsn);
     this.completePendingPurgeRebaseIfNeeded();
     this.refreshAutoCompactBaseline();
-    this.touch();
+    // Not `touch()`: nobody may have asked for it, see `awaitingReconnect`.
+    this.lastAccessedAtMs = Date.now();
   }
 
   // ==========================================================================

@@ -2540,13 +2540,15 @@ export class LiveQueryManager {
 
   /**
    * Loads the queries restored asleep, one after the other, now that replication runs. One
-   * that fails stays asleep until it is asked for.
+   * that fails, or is over `maxActiveQueries`, stays asleep until it is asked for.
    */
   private async wakeRestoredQueries(): Promise<void> {
     for (const handle of this.asleepSinceRestart.splice(0)) {
       const inst = this.byHandle.get(handle);
       if (this.closed || !inst?.isRestoredAsleep()) continue;
-      await this.wakeHibernatedInstance(inst).catch(() => {});
+      // Never in place of a query that somebody asked for.
+      if (this.maxActiveQueries && this.awakeInstances().length >= this.maxActiveQueries) return;
+      await this.wakeHibernatedInstance(inst, false).catch(() => {});
     }
   }
 
@@ -3011,6 +3013,10 @@ export class LiveQueryManager {
   // Internal Lifecycle, Streaming Snapshot Pushdown & Fault Isolation
   // ==========================================================================
 
+  private awakeInstances(): LiveQueryInstance[] {
+    return [...this.byHandle.values()].filter((inst) => !inst.isHibernated() && !inst.isInvalidated());
+  }
+
   private enforceMaxActiveQueries(exemptHandle?: string): void {
     if (
       this.maxActiveQueries === undefined ||
@@ -3020,12 +3026,7 @@ export class LiveQueryManager {
       return;
     }
 
-    const awake: LiveQueryInstance[] = [];
-    for (const inst of this.byHandle.values()) {
-      if (!inst.isHibernated() && !inst.isInvalidated()) {
-        awake.push(inst);
-      }
-    }
+    const awake = this.awakeInstances();
     if (awake.length <= this.maxActiveQueries) return;
 
     // Sort idle candidates oldest-accessed first
@@ -3074,9 +3075,10 @@ export class LiveQueryManager {
     return ok;
   }
 
-  private async wakeHibernatedInstance(inst: LiveQueryInstance): Promise<void> {
+  /** `asked`: by a client. Otherwise it still counts as unused since the restart. */
+  private async wakeHibernatedInstance(inst: LiveQueryInstance, asked = true): Promise<void> {
     if (!inst.isHibernated() || inst.isInvalidated()) return;
-    inst.touch();
+    if (asked) inst.touch();
 
     // Instant 0-query wake for clean stateless queries!
     if (inst.tryWakeCleanStatelessHibernation()) {

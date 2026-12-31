@@ -259,7 +259,7 @@ describe("a query whose tables were read at different points in time", () => {
   }
 
   /** A server that stops with `sql` asleep, and the one that follows it. */
-  const restartAsleep = async (sql: string, snapshotProvider: SnapshotProvider, shape = false) => {
+  const restartAsleep = async (sql: string, snapshotProvider: SnapshotProvider, shape = false, options = {}) => {
     const store = new SqliteShapeLogStore(":memory:");
     const first = new LiveQueryManager({ store, snapshotProvider });
     const { instance } = shape
@@ -269,7 +269,7 @@ describe("a query whose tables were read at different points in time", () => {
     assert.equal(first.hibernateQuery(handle), true);
     first.close();
     store.setLastAppliedLsn(10n);
-    const manager = new LiveQueryManager({ store, rehydrateMode: "persisted", snapshotProvider, replicationCatchUpWaitMs: 200 });
+    const manager = new LiveQueryManager({ store, rehydrateMode: "persisted", snapshotProvider, replicationCatchUpWaitMs: 200, ...options });
     await manager.ensureRehydrated();
     return { store, manager, handle };
   };
@@ -721,6 +721,61 @@ describe("a query whose tables were read at different points in time", () => {
     const { inFlightLoads } = manager as unknown as { inFlightLoads: Map<string, unknown> };
     assert.equal(inFlightLoads.size, 0);
     assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 0);
+    manager.close();
+  });
+
+  for (const when of ["while it loads", "afterwards"]) {
+    it(`joins no row with one that the same commit deletes, ${when}`, async () => {
+      const store = new SqliteShapeLogStore(":memory:");
+      const base = provider({ lsn: 10n, rows: { a: [{ id: 2, v: 0 }], b: [{ id: 1, v: 10 }, { id: 2, v: 9 }], c: [] } });
+      let armed = false;
+      const manager: LiveQueryManager = new LiveQueryManager({ store, ...waits, snapshotProvider: {
+        ...base,
+        queryTableSnapshot: async (def) => {
+          const snap = await base.queryTableSnapshot(def);
+          if (armed && def.table === "a") manager.applyTransaction(swap);
+          return snap;
+        },
+      } });
+      manager.noteReplicatedPosition(10n);
+      await manager.getOrCreateQuery({ sql: ofC });
+      armed = when === "while it loads";
+      const sums = "SUM(CASE WHEN b.v = 10 THEN 1e16::float8 ELSE 0.5::float8 END) AS s, SUM(10 / (10 - b.v)) AS q";
+      const open = [];
+      // A shared copy, two private indexes, and the null rows of an outer join.
+      for (const from of ["a JOIN b ON b.id = a.id", "b JOIN a ON b.id = a.id", "a LEFT JOIN b ON b.id = a.id AND a.v < 5"]) {
+        open.push((await manager.getOrCreateQuery({ sql: `SELECT a.v, ${sums} FROM ${from} WHERE b.v IS NOT NULL GROUP BY a.v` })).instance);
+        if (armed) break;
+      }
+      if (!armed) manager.applyTransaction(swap);
+      for (const instance of open) {
+        assert.deepEqual(instance.getCurrentOrderedRows().map((r) => [Number(r.s), Number(r.q)]), [[0.5, 10]]);
+        assert.deepEqual(sent(store, instance.handle), ["insert"]);
+      }
+      manager.close();
+    });
+  }
+
+  it("counts a query as unused after a restart until a client asks, though it is loaded", async () => {
+    const { manager, handle } = await restartAsleep(ofC, provider(before()));
+    manager.noteReplicatedPosition(10n);
+    await settle();
+    const instance = manager.getByHandle(handle)!;
+    assert.equal(instance.isHibernated(), false);
+    assert.equal(instance.awaitingReconnect, true);
+    await manager.getOrCreateQuery({ sql: ofC, handle });
+    assert.equal(instance.awaitingReconnect, false);
+    manager.close();
+  });
+
+  it("loads no query by itself that is over maxActiveQueries", async () => {
+    const { manager, handle } = await restartAsleep(ofC, provider(before()), false, { maxActiveQueries: 1 });
+    const other = (await manager.getOrCreateQuery({ sql: "SELECT id FROM a" })).instance;
+    manager.noteReplicatedPosition(10n);
+    await settle();
+    assert.equal(other.isHibernated(), false);
+    assert.equal(manager.getByHandle(handle)!.isHibernated(), true);
+    assert.equal((await manager.getOrCreateQuery({ sql: ofC, handle })).instance.getCurrentOrderedRows().length, 1);
     manager.close();
   });
 });
