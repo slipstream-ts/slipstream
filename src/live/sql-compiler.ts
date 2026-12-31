@@ -599,6 +599,8 @@ interface CompilerEnv extends OperatorBackend {
   readonly domain: DomainContext;
   readonly ivmBinding?: SqliteCircuitStateBinding;
   readonly physicalTableOccurrences: ReadonlyMap<string, number>;
+  /** How many tables the query reads. Names of CTEs, which the map above has too, are none. */
+  readonly physicalTableCount: number;
   readonly sharedRightTables: Map<string, SharedRightTableDescriptor>;
   readonly chargeWork: (units: number) => void;
 }
@@ -710,6 +712,7 @@ export function compileLiveSqlCircuit(options: {
     domain: rootDomain,
     ivmBinding: ivmState,
     physicalTableOccurrences,
+    physicalTableCount: parsed.baseTables.length,
     sharedRightTables,
     chargeWork,
   };
@@ -2051,6 +2054,7 @@ function evaluateOneRecursiveStep(
       corrKeys: [],
     },
     physicalTableOccurrences: parentEnv.physicalTableOccurrences,
+    physicalTableCount: parentEnv.physicalTableCount,
     sharedRightTables: new Map(),
     chargeWork: parentEnv.chargeWork,
   };
@@ -3396,7 +3400,7 @@ function combineStreamsWithJoin(
         1 &&
       !env.sharedRightTables.has(right.directBaseTable.tableKey) &&
       // One table stays the query's own: its snapshot is what the shared ones are lined up with.
-      env.sharedRightTables.size + 1 < env.physicalTableOccurrences.size &&
+      env.sharedRightTables.size + 1 < env.physicalTableCount &&
       equiPairs.every(
         (p) => !p.nullMatchesNull && !containsParamRef(p.rightExpr)
       ) &&

@@ -477,11 +477,10 @@ interface InFlightLoad {
   readonly inst: LiveQueryInstance;
   readonly walBuf: BoundedSnapshotWalBuffer;
   error: Error | null;
-  /**
-   * Set once rows are read: the snapshot the query's own tables are read in. From then on
-   * the query sees its shared tables as of that snapshot too (`moveSharedView`).
-   */
+  /** Set once rows are read: the snapshot the query's own tables are read in. */
   snapshot?: TableSnapshotMeta;
+  /** From then on the query sees its shared tables as of `snapshot` too (`moveSharedView`). */
+  started: boolean;
 }
 
 interface WalBufferCoordinator {
@@ -2499,12 +2498,15 @@ export class LiveQueryManager {
       buf.push(tx, coercedCache);
     }
     for (const [load, deltas] of sharedForLoads) {
-      load.walBuf.push(tx, coercedCache, deltas);
-      if (!load.snapshot || load.error || load.walBuf.isOverflowed()) continue;
-      const { inst, snapshot } = load;
+      // What the snapshot shows is not replayed. Buffering it could fill the buffer while a
+      // busy table's copy catches up with the snapshot.
+      const later = !load.snapshot || isMissingFrom(tx, load.snapshot);
+      load.walBuf.push(tx, coercedCache, later ? deltas : undefined);
+      if (!load.started || load.error || load.walBuf.isOverflowed()) continue;
+      const { inst } = load;
       try {
         this.ivmStore.runInTransaction(() => {
-          if (isMissingFrom(tx, snapshot)) inst.moveSharedView(deltas, -1);
+          if (later) inst.moveSharedView(deltas, -1);
           // Only without a wait for replication. The rows read so far have joined without it.
           else inst.foldSharedChanges(deltas);
         });
@@ -3901,7 +3903,7 @@ export class LiveQueryManager {
     this.store.setShapeRebuilding?.(inst.handle, true);
 
     const load: InFlightLoad = {
-      inst, walBuf: preSnapshotWalBuf, error: null,
+      inst, walBuf: preSnapshotWalBuf, error: null, started: false,
     };
     /** After every wait: whether this load may go on. */
     const check = (): void => {
@@ -4047,13 +4049,19 @@ export class LiveQueryManager {
       const boundShared: SharedRightJoinEntry[] = [];
       for (const [tKey, desc] of sharedDescs) {
         const snap = loaded?.get(tKey);
-        const entry = await (snap
+        let entry = await (snap
           ? this.populateSharedRightJoinFromLoadedSnapshot(
               desc, pushdowns.get(tKey), snap, preSnapshotWalBuf, epoch
             )
           : this.ensureSharedRightJoinPopulated(desc, pushdowns.get(tKey)));
-        check();
+        // Another query that waited for this copy was given up first and released it.
+        if (!snap && this.activeSharedJoins.get(desc.sharedHandle) !== entry) {
+          check();
+          entry = await this.ensureSharedRightJoinPopulated(desc, pushdowns.get(tKey));
+        }
+        // Bound before the check: only a bound copy is released when this load is given up.
         this.bindHandleToSharedJoin(inst.handle, entry);
+        check();
         boundShared.push(entry);
       }
       this.checkSharedJoins(boundShared);
@@ -4067,7 +4075,7 @@ export class LiveQueryManager {
       const onRows = async (index: number, rows: RowData[], meta: TableSnapshotMeta) => {
         if (batchCount++ > 0) await yieldToEventLoop();
         check();
-        if (sharedDescs.size > 0 && !load.snapshot) {
+        if (sharedDescs.size > 0 && !load.started) {
           await this.viewSharedTablesAsOf(load, meta, boundShared, check);
         }
         const { schema, table } = own[index]!;
@@ -4083,7 +4091,7 @@ export class LiveQueryManager {
         own.map((qt) => loaded?.get(`${qt.schema}.${qt.table}`))
       );
       check();
-      if (sharedDescs.size > 0 && !load.snapshot && ownMetas[0]) {
+      if (sharedDescs.size > 0 && !load.started && ownMetas[0]) {
         await this.viewSharedTablesAsOf(load, ownMetas[0], boundShared, check);
       }
       for (const [index, { schema, table }] of own.entries()) {
@@ -4142,8 +4150,9 @@ export class LiveQueryManager {
 
   /**
    * From here on `load` sees its shared tables as of `snapshot`, in which its own rows are
-   * read, while the shared copies go on with replication for their other queries. No
-   * operator is ever run on rows of two different moments.
+   * read, while the shared copies go on with replication for their other queries. So with
+   * `replicationCatchUpWaitMs` and a provider that reads all tables in one snapshot, no
+   * operator is run on rows of two different moments.
    */
   private async viewSharedTablesAsOf(
     load: InFlightLoad,
@@ -4151,6 +4160,7 @@ export class LiveQueryManager {
     entries: readonly SharedRightJoinEntry[],
     check: () => void
   ): Promise<void> {
+    load.snapshot = snapshot;
     // The copies have to hold everything the snapshot shows; taking back the rest is easy.
     await this.waitForReplication(
       [snapshot, ...entries.map(({ snapshotLsn: lsn, pgSnapshot }) => ({ lsn, pgSnapshot }))],
@@ -4164,7 +4174,7 @@ export class LiveQueryManager {
         });
       });
     });
-    load.snapshot = snapshot;
+    load.started = true;
   }
 
   // ==========================================================================
@@ -4210,8 +4220,8 @@ export class LiveQueryManager {
 
   /**
    * `resetAllQueries` or `resetAllShapes` ran since `epoch` was read. A reset of all
-   * queries disposed the buffer that held the commits arriving during a snapshot and deleted what the snapshot had stored so far, so
-   * whatever that snapshot was building has missed commits and must not be registered:
+   * queries disposed the buffer that held the commits arriving during a snapshot and
+   * deleted what the snapshot had stored so far, so whatever that snapshot was building has missed commits and must not be registered:
    * another query could pick it up before its creator notices (issue 297).
    */
   private throwIfSupersededSince(epoch: number): void {

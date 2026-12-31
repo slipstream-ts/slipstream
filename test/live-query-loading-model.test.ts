@@ -49,6 +49,10 @@ const queries: Record<string, (s: State) => unknown[][]> = {
       const own = [...s.b.values()].filter((b) => b.k === 1);
       return own.length ? own.map((b) => [1, b.id, b.f]) : [[1, null, null]];
     },
+  "WITH c AS (SELECT 1 AS i) SELECT c.i AS x, b.id AS y, b.f AS z FROM c JOIN b ON b.k = c.i":
+    (s) => [...s.b.values()].filter((b) => b.k === 1).map((b) => [1, b.id, b.f]),
+  "WITH c AS (SELECT 1 AS i) SELECT a.id AS x, b.id AS y FROM c JOIN b ON b.k = c.i JOIN a ON a.k = c.i":
+    (s) => pairs(s).filter(([a]) => a.k === 1).map(([a, b]) => [a.id, b.id]),
   "SELECT a.id AS x, b.id AS y FROM (SELECT 1 AS i) c JOIN b ON b.k = c.i JOIN a ON a.k = c.i":
     (s) => pairs(s).filter(([a]) => a.k === 1).map(([a, b]) => [a.id, b.id]),
 };
@@ -160,21 +164,24 @@ async function run(seed: number, options: { pg: boolean; together: boolean; spil
     }
   })();
   const open = new Map<string, string>();
-  // Without one snapshot for all, only a query with a single table of its own is exact.
-  const sqls = Object.keys(queries).filter((sql) => options.together || !/EXISTS|b\.k >/.test(sql));
-  for (let round = 0; round < 3; round++) {
-    await Promise.all(sqls.map(async (sql) => {
-      if (rnd(3) === 0) return;
-      const { instance } = await manager.getOrCreateQuery({ sql });
-      open.set(sql, instance.handle);
-    }));
-    await step();
-    for (const handle of open.values()) if (rnd(2)) manager.hibernateQuery(handle);
+  try {
+    // Without one snapshot for all, only a query with a single table of its own is exact.
+    const sqls = Object.keys(queries).filter((sql) => options.together || !/EXISTS|b\.k >/.test(sql));
+    for (let round = 0; round < 3; round++) {
+      await Promise.all(sqls.map(async (sql) => {
+        if (rnd(3) === 0) return;
+        const { instance } = await manager.getOrCreateQuery({ sql });
+        open.set(sql, instance.handle);
+      }));
+      await step();
+      for (const handle of open.values()) if (rnd(2)) manager.hibernateQuery(handle);
+    }
+    for (const sql of open.keys()) await manager.getOrCreateQuery({ sql });
+    for (let n = 5; n > 0; n--) commit();
+    while (applied < wal.length) await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    stop = true;
   }
-  for (const sql of open.keys()) await manager.getOrCreateQuery({ sql });
-  for (let n = 5; n > 0; n--) commit();
-  while (applied < wal.length) await new Promise((resolve) => setImmediate(resolve));
-  stop = true;
   await pump;
 
   for (const [sql, handle] of open) {
