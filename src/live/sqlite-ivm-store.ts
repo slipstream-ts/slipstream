@@ -757,6 +757,7 @@ interface IvmPreparedStmts {
   addIndexEntryDelta: StatementSync;
   deleteIndexEntry: StatementSync;
   scanIndexEntriesByKey: StatementSync;
+  scanRewoundEntriesByKey: StatementSync;
   deleteIndexEntriesByHandle: StatementSync;
 
   getIndexPresence: StatementSync;
@@ -1000,6 +1001,16 @@ export class SqliteIvmStateStore {
       scanIndexEntriesByKey: this.db.prepare(`
         SELECT val_hash, val_json, mult FROM ivm_index_entries
         WHERE handle = ? AND index_id = ? AND idx_key = ?
+      `),
+      // In the order of scanIndexEntriesByKey, which float sums depend on.
+      scanRewoundEntriesByKey: this.db.prepare(`
+        SELECT val_hash, val_json, SUM(mult) AS mult FROM (
+          SELECT val_hash, val_json, mult FROM ivm_index_entries
+          WHERE handle = ? AND index_id = ? AND idx_key = ?
+          UNION ALL
+          SELECT val_hash, val_json, mult FROM ivm_index_entries
+          WHERE handle = ? AND index_id = ? AND idx_key = ?
+        ) GROUP BY val_hash ORDER BY val_hash
       `),
       deleteIndexEntriesByHandle: this.db.prepare(`
         DELETE FROM ivm_index_entries WHERE handle = ?
@@ -1578,12 +1589,13 @@ export class SqliteIvmStateStore {
   public getIndexEntries<V>(
     handle: string,
     indexId: number,
-    idxKey: string
+    idxKey: string,
+    /** Another index with changes to this one, to read it as it is with them. */
+    changes?: { handle: string; indexId: number }
   ): Array<{ valHash: string; valJson: string; value: V; mult: number }> {
-    const rows = this.stmts.scanIndexEntriesByKey.all(
-      handle,
-      indexId,
-      idxKey
+    const rows = (changes
+      ? this.stmts.scanRewoundEntriesByKey.all(handle, indexId, idxKey, changes.handle, changes.indexId, idxKey)
+      : this.stmts.scanIndexEntriesByKey.all(handle, indexId, idxKey)
     ) as Array<{ val_hash: string; val_json: string; mult: number }>;
     const out: Array<{
       valHash: string;
@@ -3001,19 +3013,11 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
   const EMPTY_DELTA_MAP: ReadonlyMap<string, DeltaBucket<K, V2>> = new Map();
 
   const sharedEntries = (idxKey: string) => {
-    const live = store.getIndexEntries<V2>(sharedRightHandle, 0, idxKey);
     const rewind = rewindIndexId();
-    if (rewind === undefined) return live;
-    const changes = store.getIndexEntries<V2>(queryHandle, rewind, idxKey);
-    if (changes.length === 0) return live;
-    const byHash = new Map(live.map((entry) => [entry.valHash, entry]));
-    for (const change of changes) {
-      const mult = (byHash.get(change.valHash)?.mult ?? 0) + change.mult;
-      if (mult === 0) byHash.delete(change.valHash);
-      else byHash.set(change.valHash, { ...change, mult });
-    }
-    // In the order of the index, as if read back then: float sums depend on it.
-    return [...byHash.values()].sort((x, y) => (x.valHash < y.valHash ? -1 : 1));
+    return store.getIndexEntries<V2>(
+      sharedRightHandle, 0, idxKey,
+      rewind === undefined ? undefined : { handle: queryHandle, indexId: rewind }
+    );
   };
   const sharedMultiplicity = (idxKey: string): number => {
     const live = store.getIndexConsolidatedMultiplicity(sharedRightHandle, 0, idxKey);

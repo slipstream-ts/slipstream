@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
+import { SqliteIvmStateStore } from "../src/live/sqlite-ivm-store.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { CommittedTransaction, RelationInfo, RowData, SnapshotProvider } from "../src/types.ts";
 
@@ -872,5 +873,22 @@ describe("a query whose tables were read at different points in time", () => {
       }
       assert.deepEqual(results[0], results[1], `rows ${gone} deleted`);
     }
+  });
+
+  it("reads a rewound index in the order of the index, whatever characters its rows have", () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const ivm = new SqliteIvmStateStore(store.getSharedSqliteHandle());
+    // JavaScript sorts the emoji before U+FF5E, SQLite after it.
+    const all = ["a", "\u{1F600}", "\uFF5E", "z", "é"].map((text) => JSON.stringify([text]));
+    for (const json of all) ivm.addIndexEntryEncoded("before", 0, "k", json, json, 1, false);
+    for (const json of all.slice(0, 2)) ivm.addIndexEntryEncoded("now", 0, "k", json, json, 1, false);
+    ivm.addIndexEntryEncoded("now", 0, "k", '["new"]', '["new"]', 1, false);
+    for (const json of all.slice(2)) ivm.addIndexEntryEncoded("query", 5, "k", json, json, 1, false);
+    ivm.addIndexEntryEncoded("query", 5, "k", '["new"]', '["new"]', -1, false);
+    assert.deepEqual(
+      ivm.getIndexEntries("now", 0, "k", { handle: "query", indexId: 5 }),
+      ivm.getIndexEntries("before", 0, "k")
+    );
+    store.close();
   });
 });
