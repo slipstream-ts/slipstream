@@ -3196,6 +3196,17 @@ export class LiveQueryManager {
     await wakePromise;
   }
 
+  /**
+   * After commits could not be applied to a loading `inst`. Neither a full disk nor many
+   * writes are the query's fault: one that was asleep stays so. A new one has no followers yet.
+   */
+  private dropIfAtFault(inst: LiveQueryInstance, err: unknown): void {
+    if (this.byHandle.get(inst.handle) !== inst) return;
+    if (inst.isHibernated() &&
+        (isStorageWriteError(err) || err instanceof SnapshotWalBufferOverflowError)) return;
+    this.isolateQueryError(inst, err instanceof Error ? err : new Error(String(err)));
+  }
+
   /** Removes what a failed load of `inst` stored, but not what a newer query on its handle did. */
   private discardLoad(inst: LiveQueryInstance): void {
     if ((this.byHandle.get(inst.handle) ?? inst) !== inst) return;
@@ -3937,7 +3948,7 @@ export class LiveQueryManager {
           this.replayBufferedWalOnInstance(inst, preSnapshotWalBuf, load);
         }
       } catch (err) {
-        load.error = err instanceof Error ? err : new Error(String(err));
+        this.dropIfAtFault(inst, err);
         throw err;
       }
       onReady();
@@ -4128,12 +4139,7 @@ export class LiveQueryManager {
       load.error ??= err instanceof Error ? err : new Error(String(err));
       if (this.inFlightLoads.get(inst.handle) === load) this.inFlightLoads.delete(inst.handle);
       this.discardLoad(inst);
-      // Neither a full disk nor many writes are the query's fault: one that was asleep stays so.
-      const keep = inst.isHibernated() &&
-        (isStorageWriteError(failed) || failed instanceof SnapshotWalBufferOverflowError);
-      if (failed && !keep && this.byHandle.get(inst.handle) === inst) {
-        this.isolateQueryError(inst, failed);
-      }
+      if (failed) this.dropIfAtFault(inst, failed);
       throw err;
     }
     return metas;

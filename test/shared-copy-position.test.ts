@@ -943,6 +943,7 @@ describe("a query whose tables were read at different points in time", () => {
         assert.equal(instance.isHibernated(), true);
         assert.equal(store.isShapeRebuilding!(handle), true);
         assert.equal(store.getShapeMeta(handle)!.latestOffset, offset);
+        assert.equal(instance.getLatestOffset(), offset);
         assert.equal(store.readChunkRaw(handle, "-1", 100).rawJsonItems.join(), stored);
 
         instance.applyTransaction = applyTransaction;
@@ -958,6 +959,47 @@ describe("a query whose tables were read at different points in time", () => {
         manager.close();
       });
     }
+  }
+
+  for (const streamed of [true, false]) {
+    it(`drops a query of one table that fails on a commit while it wakes${streamed ? ", read as a stream" : ""}`, async () => {
+      const db = before();
+      const base = provider(db);
+      const failed: string[] = [];
+      let act = () => {};
+      const manager = new LiveQueryManager({
+        store: new SqliteShapeLogStore(":memory:"),
+        onQueryError: (handle) => failed.push(handle),
+        snapshotProvider: {
+          ...base,
+          queryTableSnapshot: async (def) => {
+            const snap = await base.queryTableSnapshot(def);
+            act();
+            return snap;
+          },
+          ...(streamed ? {
+            queryTableSnapshotStream: async (def, onRows) => {
+              const snap = await base.queryTableSnapshot(def);
+              await onRows(snap.rows, snap);
+              act();
+              return snap;
+            },
+          } : {}),
+        },
+      });
+      const sql = "SELECT SUM(v) AS n FROM b";
+      const { instance } = await manager.getOrCreateQuery({ sql });
+      assert.equal(manager.hibernateQuery(instance.handle), true);
+      act = () => {
+        act = () => {};
+        manager.applyTransaction(insert("b", 2, 20n));
+        instance.applyTransaction = () => { throw new Error("broken"); };
+      };
+      await assert.rejects(manager.getOrCreateQuery({ sql, handle: instance.handle }), /broken/);
+      assert.equal(manager.getByHandle(instance.handle), undefined);
+      assert.deepEqual(failed, [instance.handle]);
+      manager.close();
+    });
   }
 
   it("keeps a sleeping query when SQLite cannot write while it wakes", async () => {
