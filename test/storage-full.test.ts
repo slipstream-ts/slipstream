@@ -144,7 +144,7 @@ describe("a live query that cannot be stored answers 503", () => {
     }
   });
 
-  it("drops a waking query whose buffered changes cannot be stored, instead of keeping it without them", async () => {
+  it("leaves a waking query asleep when its buffered changes cannot be stored, instead of going on without them", async () => {
     const rows: Record<string, RowData[]> = {
       posts: [{ id: 1, org_id: 10 }],
       comments: [{ id: 1, post_id: 1 }],
@@ -197,6 +197,7 @@ describe("a live query that cannot be stored answers 503", () => {
         commitTimestampUs: 30n,
         changes: [{ kind: "insert", relation: postsRel, newRow: { id: 2, org_id: 10 } }],
       });
+      const storedOffset = store.getShapeMeta(handle)!.latestOffset;
       const realApply = inst.applyTransaction.bind(inst);
       inst.applyTransaction = (() => {
         throw sqliteError(13, "database or disk is full");
@@ -209,11 +210,21 @@ describe("a live query that cannot be stored answers 503", () => {
       inst.applyTransaction = realApply;
 
       // Postgres will not send commit 30 again, so the query must not carry on without it.
-      assert.equal(inst.isInvalidated(), true, "the query kept running without commit 30");
-      assert.equal(mgr.getByHandle(handle), undefined);
+      // It sleeps, with nothing stored of the wake, and reads its tables again when asked.
+      assert.equal(mgr.getByHandle(handle), inst);
+      assert.equal(inst.isHibernated(), true, "the query kept running without commit 30");
+      assert.equal(inst.isDirtyWhileHibernated(), true);
+      assert.equal(store.getShapeMeta(handle)!.latestOffset, storedOffset);
       hold = undefined;
+      rows.posts!.push({ id: 2, org_id: 10 });
       const again = await server.handler(new Request(queryUrl(`&handle=${handle}&offset=${offset}`)));
-      assert.notEqual(again.status, 200, "the old handle must not be served as if complete");
+      const changes = await again.text();
+      assert.equal(again.status, 200, changes);
+      assert.equal(again.headers.get("electric-handle"), handle);
+      const values = (JSON.parse(changes) as Array<{ value?: Record<string, unknown>; headers: { operation?: string } }>)
+        .filter((m) => m.headers.operation)
+        .map((m) => [m.headers.operation, Number(m.value!.id), Number(m.value!.cnt)]);
+      assert.deepEqual(values.sort(), [["insert", 2, 0], ["update", 1, 2]]);
     } finally {
       await server.stop();
       store.close();

@@ -173,10 +173,10 @@ it("answers a table that is rewritten during every read attempt as retryable", a
   };
   const internals = provider as unknown as {
     captureSnapshotContext: () => Promise<{ lsn: bigint }>;
-    beginTableSnapshot: (c: typeof client, schema: string, table: string) => Promise<unknown>;
+    beginTableSnapshot: (c: typeof client, tables: Array<{ schema: string; table: string }>) => Promise<unknown>;
   };
   internals.captureSnapshotContext = async () => ({ lsn: 1n });
-  await assert.rejects(internals.beginTableSnapshot(client, "public", "t"), (err: Error) => {
+  await assert.rejects(internals.beginTableSnapshot(client, [{ schema: "public", table: "t" }]), (err: Error) => {
     assert.match(err.message, /rewritten during every attempt/);
     // Also as the plain `Error` that crosses the snapshot worker.
     return isTransientDatabaseError(err) && isTransientDatabaseError(new Error(err.message));

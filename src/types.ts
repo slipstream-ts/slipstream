@@ -384,6 +384,12 @@ export type PgCanonicalizeResult =
   | { ok: true; text: string | null }
   | { ok: false; error: string };
 
+/** One table of a snapshot that covers several. */
+export interface SnapshotTableRequest {
+  def: ShapeDefinition;
+  knownRelation?: RelationInfo;
+}
+
 export interface SnapshotProvider {
   /** One upgrade probe for persisted snapshots that predate WAL insert bounds. */
   getRestoreHorizon?(): Promise<{ lsn: bigint; xid: bigint }>;
@@ -397,6 +403,20 @@ export interface SnapshotProvider {
     batchSize?: number,
     knownRelation?: RelationInfo
   ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }>;
+  /**
+   * Reads several tables as of one snapshot, one after the other. `onRowsBatch` gets the
+   * table's index in `tables`; all results carry the same `lsn` and `pgSnapshot`. Without
+   * it the tables of a query are read one by one, each at its own moment.
+   */
+  queryTablesSnapshotStream?(
+    tables: readonly SnapshotTableRequest[],
+    onRowsBatch: (
+      index: number,
+      rows: RowData[],
+      meta: { relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }
+    ) => void | Promise<void>,
+    batchSize?: number
+  ): Promise<Array<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }>>;
   querySubsetSnapshot?(
     def: ShapeDefinition,
     subset: SubsetParams,

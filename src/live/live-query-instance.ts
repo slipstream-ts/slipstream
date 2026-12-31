@@ -27,7 +27,7 @@ import {
 } from "../offset.ts";
 import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
 import { getOwn, hasOwn, setOwn } from "../own-keys.ts";
-import { formatPgSnapshotWire, isVisibleInSnapshot } from "../pg/xid.ts";
+import { formatPgSnapshotWire, isMissingFrom } from "../pg/xid.ts";
 import type {
   CompactionOptions,
   CompactionStats,
@@ -420,8 +420,6 @@ const EMPTY_SHARED_RIGHT_TABLES: ReadonlyMap<
   string,
   SharedRightTableDescriptor
 > = new Map();
-const EMPTY_TABLE_DELTAS: ReadonlyMap<string, Array<[RowData, number]>> =
-  new Map();
 
 export const SORT_KEY_SUFFIX = ":sort-keys-v1";
 
@@ -630,7 +628,9 @@ export class LiveQueryInstance {
   }
 
   public shouldInvalidateOnTruncate(tx: CommittedTransaction): boolean {
-    if (!this.shapeConfig) return false;
+    // Not loaded since the restart: its snapshot shows the truncate, or it is replayed after
+    // it. Either way the difference is sent as deletes, as for any write while it was down.
+    if (!this.shapeConfig || this.restoredAsleep) return false;
     for (const change of tx.changes) {
       if (change.kind !== "truncate") continue;
       for (const rel of change.relations) {
@@ -812,19 +812,94 @@ export class LiveQueryInstance {
   }
 
   /**
-   * Advances an in-flight Phase-2 streaming snapshot circuit by `A_ingested_so_far ⋈ ΔB`
-   * synchronously during `LiveQueryManager.applyTransaction` (while `(sharedHandle, 0)` still
-   * holds `B_old`), so WAL ingestion NEVER waits on private-table PostgreSQL snapshot I/O!
+   * While this query loads, its join operators read each shared table through a private
+   * index holding what takes the shared copy back to the query's snapshot: the copy itself
+   * serves other queries and keeps moving. Empty once the query has caught up.
    */
-  public applyInFlightSharedJoinDeltas(
-    lsn: bigint,
-    externalSharedDeltas: ExternalSharedDeltaMap
-  ): void {
-    if (this.invalidated || !this.circuit) return;
-    if (lsn > this.streamingMaxSnapLsn) {
-      this.streamingMaxSnapLsn = lsn;
+  private readonly rewindIndexes = new Map<string, number>();
+
+  /** Fixes that view, after `goBack` has moved it with `moveSharedView`, and starts the operators. */
+  public startOnSharedTables(goBack?: () => void): void {
+    for (const { sharedHandle } of this.getSharedRightTables().values()) {
+      // Operators count their indexes up from zero.
+      this.rewindIndexes.set(sharedHandle, -1 - this.rewindIndexes.size);
     }
-    this.circuit.pushTableDeltas(EMPTY_TABLE_DELTAS, externalSharedDeltas);
+    goBack?.();
+    runWithEvalLimits(this.evalLimits, () => this.circuit?.start());
+  }
+
+  /**
+   * Takes shared changes into the state of a query that has not published yet: a commit that
+   * the snapshot shows, but replication had not delivered when the view was fixed.
+   */
+  public foldSharedChanges(deltas: ExternalSharedDeltaMap): void {
+    // Operators read the shared tables from before the changes they are given.
+    this.moveSharedView(deltas, -1);
+    withAmbientLiveEvalLimits(this.evalLimits, () =>
+      this.circuit?.pushTableDeltas(new Map(), deltas)
+    );
+    this.moveSharedView(deltas, 1);
+  }
+
+  /** Moves this query's view of its shared tables by `deltas`, forwards or back. */
+  public moveSharedView(deltas: ExternalSharedDeltaMap, sign: 1 | -1): void {
+    for (const [sharedHandle, delta] of deltas) {
+      const indexId = this.rewindIndexes.get(sharedHandle);
+      if (indexId === undefined) continue;
+      this.ivmStore.commitSharedDeltaMap(sharedHandle, delta, { handle: this.handle, indexId, sign });
+    }
+  }
+
+  /**
+   * Runs `replay`, which applies the commits that arrived while the query loaded. No
+   * client has read their entries yet, so none may be folded away until it is done.
+   */
+  public catchUp(replay: () => void): void {
+    if (this.autoCompactThreshold <= 0) {
+      replay();
+    } else {
+      const due = this.nextAutoCompactAt;
+      const count = this.store.getEntryCount(this.handle);
+      this.nextAutoCompactAt = Infinity;
+      replay();
+      const now = this.store.getEntryCount(this.handle);
+      this.nextAutoCompactAt = now > count ? Math.max(due, now + this.autoCompactKeepTail) : due;
+    }
+    this.rewindIndexes.clear();
+  }
+
+  /** Stored, but not loaded since the restart (`restoreAsleep`). */
+  private restoredAsleep = false;
+
+  public isRestoredAsleep(): boolean {
+    return this.restoredAsleep;
+  }
+
+  /**
+   * `publish` ends the load of a stored query, in one store transaction. If it fails nothing
+   * of it is stored, and the query is asleep as before: the next wake reads its tables again.
+   */
+  public wakeOrStayAsleep(publish: () => void): void {
+    const { hibernated, restoredAsleep } = this;
+    const point = this.captureRollbackPoint();
+    try {
+      this.store.transaction(publish);
+    } catch (err) {
+      this.circuit = point.circuit;
+      this.discardRolledBackApply(point);
+      this.hibernated = hibernated;
+      this.dirtyWhileHibernated = true;
+      this.restoredAsleep = restoredAsleep;
+      throw err;
+    }
+  }
+
+  /** After a load that failed: asleep as before, holding nothing. */
+  public releaseFailedWake(): void {
+    this.circuit = null;
+    this.positions = undefined;
+    this.statelessPlan = null;
+    this.rewindIndexes.clear();
   }
 
   private activeStreamCount = 0;
@@ -1287,6 +1362,7 @@ export class LiveQueryInstance {
     this.streamingIsRehydrate = isRehydrate;
     this.streamingOpIdx = 0;
     this.streamingMaxSnapLsn = 0n;
+    this.rewindIndexes.clear();
     this.ivmStore.clearQueryOperatorScratch(this.handle);
 
     const catalog = this.buildCatalogAndFences(tableMetas);
@@ -1331,9 +1407,12 @@ export class LiveQueryInstance {
           handle: this.handle,
           rehydrateExistingState: false,
           enableSharedRightJoin: this.enableSharedRightJoin,
+          startLater: true,
+          rewindIndexId: (sharedHandle) => this.rewindIndexes.get(sharedHandle),
           pushdowns: this.pushdownByTable,
         },
       });
+      if (this.circuit.sharedRightTables.size === 0) this.circuit.start();
       this.columns = this.circuit.columns;
     }
 
@@ -1891,6 +1970,30 @@ export class LiveQueryInstance {
   }
 
   /**
+   * Takes up a stored query that has to be loaded again, without loading it: it is
+   * registered asleep, and loads as any other wake does once replication runs.
+   */
+  public restoreAsleep(relations: readonly RelationInfo[]): boolean {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta) return false;
+    this.buildCatalogAndFences(new Map(
+      relations.map((relation) => [`${relation.schema}.${relation.table}`, { relation, lsn: 0n }])
+    ));
+    this.executionMode = "dbsp";
+    this.snapshotEndOffset = meta.snapshotEndOffset ?? LAST_SNAPSHOT_OFFSET;
+    this.latestOffset = meta.latestOffset;
+    this.minValidOffset = meta.minValidOffset;
+    const storeLsn = this.store.getLastAppliedLsn();
+    this.globalLastSeenLsn = storeLsn > meta.snapshotLsn ? storeLsn : meta.snapshotLsn;
+    this.hibernated = true;
+    this.dirtyWhileHibernated = true;
+    this.restoredAsleep = true;
+    this.initialized = true;
+    this.touch();
+    return true;
+  }
+
+  /**
    * Rehydrates an existing persisted `LiveQueryInstance` (e.g. after hibernation wake
    * or snapshot-only restart without a WAL slot) by streaming fresh base-table snapshots
    * and diffing against `ShapeLogStore`'s persisted `shape_rows` without changing `handle`!
@@ -1900,10 +2003,8 @@ export class LiveQueryInstance {
     seenStatelessKeys: ReadonlySet<string>
   ): void {
     const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) {
-      this.completeStreamingInit();
-      return;
-    }
+    // Deleted while it loaded. Publishing would store it again.
+    if (!meta) throw new Error("The stored query is gone");
 
     const maxSnapLsn =
       this.streamingMaxSnapLsn > meta.snapshotLsn
@@ -1914,6 +2015,7 @@ export class LiveQueryInstance {
     this.latestOffset = meta.latestOffset;
     this.minValidOffset = meta.minValidOffset;
     this.globalLastSeenLsn = maxSnapLsn;
+    this.restoredAsleep = false;
 
     const parsedLatest = parseConcreteOffset(this.latestOffset);
     const catchupTxOffset =
@@ -1970,7 +2072,8 @@ export class LiveQueryInstance {
     this.persistQueryMetaToIvmStore(this.globalLastSeenLsn);
     this.completePendingPurgeRebaseIfNeeded();
     this.refreshAutoCompactBaseline();
-    this.touch();
+    // Not `touch()`: nobody may have asked for it, see `awaitingReconnect`.
+    this.lastAccessedAtMs = Date.now();
   }
 
   // ==========================================================================
@@ -3075,17 +3178,8 @@ export class LiveQueryInstance {
     return { row: coercedPartial, wasStored: false };
   }
 
-  private shouldApplyTxToFence(
-    tx: CommittedTransaction,
-    fence: TableFence
-  ): boolean {
-    if (fence.pgSnapshot && tx.xid > 0) {
-      return !isVisibleInSnapshot(tx.xid, fence.pgSnapshot, tx.lsn);
-    }
-    if (fence.snapshotLsn > 0n && tx.lsn > 0n) {
-      return tx.lsn > fence.snapshotLsn;
-    }
-    return true;
+  private shouldApplyTxToFence(tx: CommittedTransaction, fence: TableFence): boolean {
+    return isMissingFrom(tx, { lsn: fence.snapshotLsn, pgSnapshot: fence.pgSnapshot });
   }
 
   private buildOutputSchema(): void {

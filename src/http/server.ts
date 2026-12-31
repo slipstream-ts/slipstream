@@ -413,6 +413,7 @@ export async function startServer(
     maxConcurrentSnapshots: config.maxConcurrentSnapshots,
     snapshotQueueWaitMs: config.snapshotQueueWaitMs,
     maxQueuedSnapshots: config.maxQueuedSnapshots,
+    replicationCatchUpWaitMs: config.databaseUrl ? 10_000 : 0,
     ...liveQueryLimits,
     maxQueryWorkBudget: config.maxQueryWorkBudget,
     chunkBytesThreshold,
@@ -2463,9 +2464,12 @@ async function runReplicationWithReconnect(opts: {
             );
           }
         },
-        onStreamPosition: verifier
-          ? (walEnd) => verifier.onStreamPosition(walEnd)
-          : undefined,
+        onStreamPosition: async (walEnd) => {
+          await verifier?.onStreamPosition(walEnd);
+          if (!verifier || verifier.isVerified) {
+            opts.liveQueryManager.noteReplicatedPosition(walEnd);
+          }
+        },
         onSchemaChange: (evt) => {
           const report = relationGuard ? relationGuard.onSchemaChange(evt) : evt;
           if (report) applySchemaChange(report);

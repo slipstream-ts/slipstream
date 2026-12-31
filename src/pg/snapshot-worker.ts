@@ -17,6 +17,7 @@ import type {
   RowData,
   ShapeDefinition,
   SnapshotProvider,
+  SnapshotTableRequest,
   SubsetParams,
   SubsetSnapshotResult,
   TableSnapshot,
@@ -40,10 +41,9 @@ type WorkerRpcRequest =
   | {
       id: number;
       databaseUrl: string;
-      action: "queryTableSnapshotStream";
-      def: ShapeDefinition;
+      action: "queryTablesSnapshotStream";
+      tables: readonly SnapshotTableRequest[];
       batchSize: number;
-      knownRelation?: RelationInfo;
       visibility?: SnapshotVisibilityRequirement;
     }
   | {
@@ -71,12 +71,6 @@ type WorkerRpcRequest =
       action: "getRelationInfo";
       schema: string;
       table: string;
-    }
-  | {
-      id: number;
-      databaseUrl: string;
-      action: "getRelationInfoByOid";
-      oid: number;
     };
 
 type WorkerControlMessage =
@@ -122,8 +116,7 @@ type SnapshotMetaPayload = {
 };
 
 type WorkerRpcResponse =
-  | { id: number; type: "meta"; meta: SnapshotMetaPayload }
-  | { id: number; type: "batch"; rows: RowData[] }
+  | { id: number; type: "batch"; index: number; rows: RowData[]; /** With a table's first batch. */ meta?: SnapshotMetaPayload }
   | { id: number; type: "done"; result: unknown }
   | {
       id: number;
@@ -198,8 +191,8 @@ if (!isMainThread && parentPort && threadSettings?.slipstreamSnapshotWorker) {
           } satisfies WorkerRpcResponse);
           break;
         }
-        case "queryTableSnapshotStream": {
-          let sentMeta = false;
+        case "queryTablesSnapshotStream": {
+          let sentMetaOf = -1;
           const creditState: StreamCreditState = {
             credits: MAX_INFLIGHT_STREAM_BATCHES,
             aborted: false,
@@ -207,9 +200,9 @@ if (!isMainThread && parentPort && threadSettings?.slipstreamSnapshotWorker) {
           };
           streamCredits.set(req.id, creditState);
           try {
-            const meta = await provider.queryTableSnapshotStream(
-              req.def,
-              async (rows, batchMeta) => {
+            const metas = await provider.queryTablesSnapshotStream(
+              req.tables,
+              async (index, rows, meta) => {
                 while (creditState.credits <= 0 && !creditState.aborted) {
                   await new Promise<void>((resolve) => {
                     creditState.wake = resolve;
@@ -219,28 +212,22 @@ if (!isMainThread && parentPort && threadSettings?.slipstreamSnapshotWorker) {
                   throw new StreamAbortedByMainError();
                 }
                 creditState.credits--;
-                if (!sentMeta) {
-                  sentMeta = true;
-                  port.postMessage({
-                    id: req.id,
-                    type: "meta",
-                    meta: batchMeta,
-                  } satisfies WorkerRpcResponse);
-                }
                 port.postMessage({
                   id: req.id,
                   type: "batch",
+                  index,
                   rows,
+                  ...(index !== sentMetaOf ? { meta } : {}),
                 } satisfies WorkerRpcResponse);
+                sentMetaOf = index;
               },
               req.batchSize,
-              req.knownRelation,
               req.visibility
             );
             port.postMessage({
               id: req.id,
               type: "done",
-              result: meta,
+              result: metas,
             } satisfies WorkerRpcResponse);
           } finally {
             streamCredits.delete(req.id);
@@ -285,15 +272,6 @@ if (!isMainThread && parentPort && threadSettings?.slipstreamSnapshotWorker) {
           } satisfies WorkerRpcResponse);
           break;
         }
-        case "getRelationInfoByOid": {
-          const result = await provider.getRelationInfoByOid(req.oid);
-          port.postMessage({
-            id: req.id,
-            type: "done",
-            result,
-          } satisfies WorkerRpcResponse);
-          break;
-        }
       }
     } catch (err) {
       const e = err instanceof Error ? err : new Error(String(err));
@@ -315,7 +293,7 @@ if (!isMainThread && parentPort && threadSettings?.slipstreamSnapshotWorker) {
 interface PendingCall {
   isStream: boolean;
   meta?: SnapshotMetaPayload;
-  onBatch?: (rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>;
+  onBatch?: (index: number, rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>;
   batchChain: Promise<void>;
   aborted?: boolean;
   batchError?: Error;
@@ -447,22 +425,33 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     batchSize = 2000,
     knownRelation?: RelationInfo
   ): Promise<SnapshotMetaPayload> {
+    const [meta] = await this.queryTablesSnapshotStream(
+      [{ def, knownRelation }],
+      (_index, rows, batchMeta) => onRowsBatch(rows, batchMeta),
+      batchSize
+    );
+    return meta!;
+  }
+
+  async queryTablesSnapshotStream(
+    tables: readonly SnapshotTableRequest[],
+    onRowsBatch: (
+      index: number,
+      rows: RowData[],
+      meta: SnapshotMetaPayload
+    ) => void | Promise<void>,
+    batchSize = 2000
+  ): Promise<SnapshotMetaPayload[]> {
     if (this.workerUnsupported || this.closed) {
-      return this.fallback.queryTableSnapshotStream(
-        def,
-        onRowsBatch,
-        batchSize,
-        knownRelation
-      );
+      return this.fallback.queryTablesSnapshotStream(tables, onRowsBatch, batchSize);
     }
-    return this.dispatch<SnapshotMetaPayload>(
+    return this.dispatch<SnapshotMetaPayload[]>(
       {
         id: this.nextReqId++,
         databaseUrl: this.databaseUrl,
-        action: "queryTableSnapshotStream",
-        def,
+        action: "queryTablesSnapshotStream",
+        tables,
         batchSize,
-        knownRelation,
       },
       onRowsBatch
     );
@@ -538,16 +527,12 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     return this.fallback.canonicalizeValues(requests);
   }
 
-  async getRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
-    if (this.workerUnsupported || this.closed) {
-      return this.fallback.getRelationInfoByOid(oid);
-    }
-    return this.dispatch<RelationInfo | null>({
-      id: this.nextReqId++,
-      databaseUrl: this.databaseUrl,
-      action: "getRelationInfoByOid",
-      oid,
-    });
+  /**
+   * Asked while a commit is applied. Never by way of the pool: every connection there may
+   * belong to a snapshot that waits for that very commit.
+   */
+  getRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
+    return this.fallback.getRelationInfoByOid(oid);
   }
 
   async close(): Promise<void> {
@@ -610,15 +595,11 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           const pending = slot.inflight.get(msg.id);
           if (!pending) return;
 
-          if (msg.type === "meta") {
-            pending.meta = msg.meta;
-            if (msg.meta.pgSnapshot) {
-              pending.gate?.confirm(msg.meta.pgSnapshot);
-            }
-            return;
-          }
-
           if (msg.type === "batch") {
+            if (msg.meta) {
+              pending.meta = msg.meta;
+              if (msg.meta.pgSnapshot) pending.gate?.confirm(msg.meta.pgSnapshot);
+            }
             if (pending.aborted) return;
             if (pending.onBatch && pending.meta) {
               const fn = pending.onBatch;
@@ -638,7 +619,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
                   for (const slice of slices) {
                     await this.turns.yieldIfDue();
                     if (pending.aborted) return;
-                    await fn(slice, batchMeta);
+                    await fn(msg.index, slice, batchMeta);
                   }
                   if (
                     !this.closed &&
@@ -706,8 +687,10 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
                 )
             );
           } else {
+            // Several tables read together share one snapshot.
+            const first = Array.isArray(msg.result) ? msg.result[0] : msg.result;
             const snapshotOfResult = (
-              msg.result as { pgSnapshot?: PgSnapshot } | null | undefined
+              first as { pgSnapshot?: PgSnapshot } | null | undefined
             )?.pgSnapshot;
             if (snapshotOfResult) {
               pending.gate?.confirm(snapshotOfResult);
@@ -776,13 +759,13 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
 
   private dispatch<T>(
     req: WorkerRpcRequest,
-    onBatch?: (rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>
+    onBatch?: (index: number, rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       this.queue.push({
         req,
         call: {
-          isStream: req.action === "queryTableSnapshotStream",
+          isStream: req.action === "queryTablesSnapshotStream",
           onBatch,
           batchChain: Promise.resolve(),
           resolve: resolve as (v: unknown) => void,
@@ -812,7 +795,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
       // buffer, and the worker takes the snapshot only after it receives the message.
       call.gate = this.fallback.commitVisibility;
       const visibility =
-        req.action === "getRelationInfo" || req.action === "getRelationInfoByOid"
+        req.action === "getRelationInfo"
           ? undefined
           : call.gate.requirement(req.action === "queryRows");
       call.visibilityWaitMs = visibility?.maxWaitMs;
@@ -839,21 +822,14 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     switch (req.action) {
       case "queryTableSnapshot":
         return this.fallback.queryTableSnapshot(req.def);
-      case "queryTableSnapshotStream":
-        return this.fallback.queryTableSnapshotStream(
-          req.def,
-          onBatch!,
-          req.batchSize,
-          req.knownRelation
-        );
+      case "queryTablesSnapshotStream":
+        return this.fallback.queryTablesSnapshotStream(req.tables, onBatch!, req.batchSize);
       case "querySubsetSnapshot":
         return this.fallback.querySubsetSnapshot(req.def, req.subset, req.knownRelation);
       case "queryRows":
         return this.fallback.queryRows(req.schema, req.table, req.where, req.params);
       case "getRelationInfo":
         return this.fallback.getRelationInfo(req.schema, req.table);
-      case "getRelationInfoByOid":
-        return this.fallback.getRelationInfoByOid(req.oid);
     }
   }
 }

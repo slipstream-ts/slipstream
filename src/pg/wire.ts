@@ -24,6 +24,7 @@ import type {
   RowData,
   ShapeDefinition,
   SnapshotProvider,
+  SnapshotTableRequest,
   SubsetParams,
   SubsetSnapshotResult,
   TableSnapshot,
@@ -63,6 +64,8 @@ export const PG_DISPLAY_SETTINGS = [
   "SET extra_float_digits = 1",
   "SET IntervalStyle = 'iso_8601'",
 ];
+
+const MULTI_TABLE_LOCK_WAIT_MS = 400;
 
 /**
  * Lifts the role's or database's own timeouts for the rest of the transaction. A table's
@@ -1710,6 +1713,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     this.closed = true;
     const pool = this.pool;
     this.pool = null;
+    await this.lookups?.close();
     if (pool) {
       await pool.end().catch(() => {});
     }
@@ -1742,8 +1746,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
         const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
           client,
-          def.schema,
-          def.table,
+          [def],
           visibility
         );
         await client.query(LIFT_READ_TIMEOUTS);
@@ -1786,55 +1789,69 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     knownRelation?: RelationInfo,
     visibility?: SnapshotVisibilityRequirement
   ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }> {
-    if (this.streamFactory) {
-      const snap = await this.queryTableSnapshot(def, visibility);
-      const meta = {
-        relation: snap.relation,
-        lsn: snap.lsn,
-        pgSnapshot: snap.pgSnapshot,
-      };
-      for (let i = 0; i < snap.rows.length; i += batchSize) {
-        await onRowsBatch(snap.rows.slice(i, i + batchSize), meta);
-      }
-      return meta;
-    }
+    const [meta] = await this.queryTablesSnapshotStream(
+      [{ def, knownRelation }],
+      (_index, rows, batchMeta) => onRowsBatch(rows, batchMeta),
+      batchSize,
+      visibility
+    );
+    return meta!;
+  }
 
+  /** Reads all `tables` in one transaction, so that every row is as of the same snapshot. */
+  async queryTablesSnapshotStream(
+    tables: readonly SnapshotTableRequest[],
+    onRowsBatch: (
+      index: number,
+      rows: RowData[],
+      meta: { relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }
+    ) => void | Promise<void>,
+    batchSize = 2000,
+    visibility?: SnapshotVisibilityRequirement
+  ): Promise<Array<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }>> {
     return this.withClient(async (client) => {
-      const relation =
-        knownRelation ??
-        (await this.fetchRelationMetadata(client, def.schema, def.table));
-      if (!relation) {
-        throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
+      const relations: RelationInfo[] = [];
+      for (const { def, knownRelation } of tables) {
+        const relation =
+          (!this.streamFactory && knownRelation) ||
+          (await this.fetchRelationMetadata(client, def.schema, def.table));
+        if (!relation) {
+          throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
+        }
+        relations.push(relation);
       }
 
       const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
         client,
-        def.schema,
-        def.table,
+        tables.map((t) => t.def),
         visibility
       );
       await client.query(LIFT_READ_TIMEOUTS);
-      const meta = { relation, lsn, pgSnapshot };
 
-      let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
-      let bindParams: unknown[] = [];
-      if (def.where) {
-        selectSql += ` WHERE ${def.where}`;
-        bindParams = buildOrderedParamList(def.params, def.where);
+      const metas = relations.map((relation) => ({ relation, lsn, pgSnapshot }));
+      for (const [index, { def }] of tables.entries()) {
+        const relation = relations[index]!;
+        let selectSql = `SELECT ${this.snapshotSelect(def, relation)} FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
+        let bindParams: unknown[] = [];
+        if (def.where) {
+          selectSql += ` WHERE ${def.where}`;
+          bindParams = buildOrderedParamList(def.params, def.where);
+        }
+        const deliver = async (rawBatch: Array<Record<string, string | null>>) => {
+          await onRowsBatch(index, this.normalizeResultRows(relation, rawBatch), metas[index]!);
+        };
+        if (this.streamFactory) {
+          const rows = (await client.queryParams(selectSql, bindParams))[0]?.rows ?? [];
+          for (let i = 0; i < rows.length; i += batchSize) {
+            await deliver(rows.slice(i, i + batchSize));
+          }
+        } else {
+          await client.queryPortalBatches(selectSql, bindParams, batchSize, deliver);
+        }
       }
 
-      await client.queryPortalBatches(
-        selectSql,
-        bindParams,
-        batchSize,
-        async (rawBatch) => {
-          const normalized = this.normalizeResultRows(relation, rawBatch);
-          await onRowsBatch(normalized, meta);
-        }
-      );
-
       await client.query("COMMIT");
-      return meta;
+      return metas;
     });
   }
 
@@ -1854,8 +1871,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
       const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
         client,
-        def.schema,
-        def.table,
+        [def],
         visibility
       );
 
@@ -1928,8 +1944,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       // invisible commit.
       const { lsn, pgSnapshot } = await this.beginVisibleTableSnapshot(
         client,
-        schema,
-        table,
+        [{ schema, table }],
         visibility ?? this.commitVisibility.requirement(true)
       );
 
@@ -1972,7 +1987,19 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     );
   }
 
+  /**
+   * On a connection of its own. Replication asks while it applies a commit, and every other
+   * connection may belong to a snapshot that waits for that commit.
+   */
   async getRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
+    if (this.closed) return this.readRelationInfoByOid(oid);
+    this.lookups ??= new PostgresSnapshotProvider(this.databaseUrl, this.streamFactory, 1);
+    return this.lookups.readRelationInfoByOid(oid);
+  }
+
+  private lookups?: PostgresSnapshotProvider;
+
+  private async readRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
     return this.withClient(async (client) => {
       const relSql = `
         SELECT c.oid, n.nspname AS schema_name, c.relname AS rel_name, c.relreplident, c.relkind
@@ -2005,8 +2032,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
    */
   private async beginVisibleTableSnapshot(
     client: PostgresWireClient,
-    schema: string,
-    table: string,
+    tables: ReadonlyArray<{ schema: string; table: string }>,
     visibility?: SnapshotVisibilityRequirement
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     const gate = this.commitVisibility;
@@ -2016,7 +2042,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     let waitingSince: number | undefined;
     let delayMs = 1;
     for (;;) {
-      const context = await this.beginTableSnapshot(client, schema, table);
+      const context = await this.beginTableSnapshot(client, tables);
       const { pgSnapshot } = context;
       if (!pgSnapshot) return context;
       gate.confirm(pgSnapshot);
@@ -2039,8 +2065,8 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   }
 
   /**
-   * Opens the `REPEATABLE READ` transaction a table is read in and returns its snapshot,
-   * with the table locked since before the snapshot was taken.
+   * Opens the `REPEATABLE READ` transaction `tables` are read in and returns its snapshot,
+   * with the tables locked since before the snapshot was taken.
    *
    * TRUNCATE is not MVCC-safe: when one commits after the snapshot is taken and before the
    * table is first read, the table looks empty, although the snapshot says the TRUNCATE is
@@ -2049,48 +2075,63 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
    */
   private async beginTableSnapshot(
     client: PostgresWireClient,
-    schema: string,
-    table: string
+    tables: ReadonlyArray<{ schema: string; table: string }>
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     // Without a limit a request on a table that is already published waits for as long as another
     // session keeps it locked, and holds a connection. 55P03 is answered 503 with Retry-After.
-    const begin = `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '${this.snapshotLockTimeoutMs}ms'`;
-    const name = `${quoteIdent(schema)}.${quoteIdent(table)}`;
-    // Not in one query string with LOCK: when that failed, the pool would not see that a
-    // transaction is open and hand the connection out again without rolling it back.
-    await client.query(begin);
-    try {
-      await client.query(`LOCK TABLE ${name} IN ACCESS SHARE MODE`);
-      return await this.captureSnapshotContext(client);
-    } catch (err) {
-      // A role that may read columns but not the table (`GRANT SELECT (a, b)`) cannot lock it.
-      if (!(err instanceof PostgresQueryError) || err.code !== "42501") throw err;
-    }
-
-    // Then only a statement that already has a snapshot takes the lock. Under the lock, compare
-    // the data files the snapshot knows with the current ones: TRUNCATE gives a table a new one.
-    const relation = quoteLiteral(name);
-    for (let attempt = 0; attempt < 5; attempt++) {
-      await client.query("ROLLBACK");
+    // With several tables, a migration can wait for one while this waits for another. Let go
+    // well before Postgres looks for a deadlock (after 1 s) and may abort the migration.
+    const lockWaitMs = tables.length > 1
+      ? Math.min(MULTI_TABLE_LOCK_WAIT_MS, this.snapshotLockTimeoutMs)
+      : this.snapshotLockTimeoutMs;
+    const deadline = performance.now() + this.snapshotLockTimeoutMs;
+    const begin = `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '${lockWaitMs}ms'`;
+    const names = tables.map((t) => `${quoteIdent(t.schema)}.${quoteIdent(t.table)}`).sort();
+    const roots = names.map((name) => `SELECT ${quoteLiteral(name)}::regclass::oid`).join(" UNION ");
+    let mayLock = true;
+    for (let attempt = 0; attempt < 5;) {
+      // Not in one query string with LOCK: when that failed, the pool would not see that a
+      // transaction is open and hand the connection out again without rolling it back.
       await client.query(begin);
-      const context = await this.captureSnapshotContext(client);
-      await client.query(`SELECT 1 FROM ${name} LIMIT 0`);
-      const replaced = await client.query(`
-        WITH RECURSIVE tree(oid) AS (
-          SELECT ${relation}::regclass::oid
-          UNION
-          SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN tree t ON i.inhparent = t.oid
-        )
-        SELECT 1 FROM tree JOIN pg_catalog.pg_class c USING (oid)
-        WHERE c.relkind IN ('r', 'm')
-          AND c.relfilenode IS DISTINCT FROM pg_catalog.pg_relation_filenode(c.oid)
-        LIMIT 1`);
-      if (!replaced[0]?.rows.length) return context;
+      try {
+        if (mayLock) {
+          await client.query(`LOCK TABLE ${names.join(", ")} IN ACCESS SHARE MODE`);
+          return await this.captureSnapshotContext(client);
+        }
+        // Then only a statement that already has a snapshot takes the lock. Under the lock,
+        // compare the data files the snapshot knows with the current ones: TRUNCATE gives a
+        // table a new one.
+        const context = await this.captureSnapshotContext(client);
+        for (const name of names) await client.query(`SELECT 1 FROM ${name} LIMIT 0`);
+        const replaced = await client.query(`
+          WITH RECURSIVE tree(oid) AS (
+            (${roots})
+            UNION
+            SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN tree t ON i.inhparent = t.oid
+          )
+          SELECT 1 FROM tree JOIN pg_catalog.pg_class c USING (oid)
+          WHERE c.relkind IN ('r', 'm')
+            AND c.relfilenode IS DISTINCT FROM pg_catalog.pg_relation_filenode(c.oid)
+          LIMIT 1`);
+        if (!replaced[0]?.rows.length) return context;
+        attempt++;
+      } catch (err) {
+        if (!(err instanceof PostgresQueryError)) throw err;
+        if (mayLock && err.code === "42501") {
+          // A role that may read columns but not the table (`GRANT SELECT (a, b)`) cannot lock it.
+          mayLock = false;
+        } else if (err.code === "55P03" && performance.now() + lockWaitMs <= deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        } else {
+          throw err;
+        }
+      }
+      await client.query("ROLLBACK");
     }
     // As a serialization failure, so that it is answered 503 with Retry-After.
     throw new PostgresQueryError({
       C: "40001",
-      M: `Table ${name} was truncated or rewritten during every attempt to read it`,
+      M: `Table ${names.join(" or ")} was truncated or rewritten during every attempt to read it`,
     });
   }
 
