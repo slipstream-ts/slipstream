@@ -1012,7 +1012,7 @@ export class SqliteIvmStateStore {
           UNION ALL
           SELECT val_hash, val_json, mult FROM ivm_index_entries
           WHERE handle = ? AND index_id = ? AND idx_key = ?
-        ) GROUP BY val_hash ORDER BY val_hash
+        ) GROUP BY val_hash HAVING SUM(mult) <> 0 ORDER BY val_hash
       `),
       deleteIndexEntriesByHandle: this.db.prepare(`
         DELETE FROM ivm_index_entries WHERE handle = ?

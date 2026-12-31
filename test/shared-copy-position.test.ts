@@ -810,7 +810,7 @@ describe("a query whose tables were read at different points in time", () => {
       const started = new Promise<void>((resolve) => { reading = resolve; });
       const base = provider(before());
       const reported: string[] = [];
-      const { manager, handle } = await restartAsleep(ofC, {
+      const { manager, store, handle } = await restartAsleep(ofC, {
         ...base,
         queryTableSnapshot: async (def) => {
           if (armed && def.table === "c") { reading(); await gate; }
@@ -828,7 +828,12 @@ describe("a query whose tables were read at different points in time", () => {
       const other = (await manager.getOrCreateQuery({ sql: "SELECT id FROM a" })).instance;
       const instance = manager.getByHandle(handle)!;
       if (broken) {
-        instance.hibernate = () => { throw diskFull(); };
+        const { db } = store as unknown as { db: { exec(sql: string): void } };
+        const hibernate = instance.hibernate.bind(instance);
+        instance.hibernate = () => {
+          db.exec("CREATE TEMP TRIGGER full BEFORE DELETE ON ivm_index_entries BEGIN SELECT RAISE(ABORT, 'full'); END");
+          try { return hibernate(); } catch { throw diskFull(); } finally { db.exec("DROP TRIGGER full"); }
+        };
       }
       open();
       await woken;
@@ -842,13 +847,13 @@ describe("a query whose tables were read at different points in time", () => {
     });
   }
 
-  it("gives up on a load that the commits since its snapshot give too much work, though its result stays the same", async () => {
+  it("gives up on a load when the commits since its snapshot take too long to apply", async () => {
     const rows = { a: Array.from({ length: 100 }, (_, i) => ({ id: i, v: 1 })), b: [{ id: 1, v: 0 }], c: [{ id: 1, v: 0 }] };
     const base = provider({ lsn: 10n, rows });
     let commits = 0;
     let lsn = 20;
     const store = new SqliteShapeLogStore(":memory:");
-    const manager: LiveQueryManager = new LiveQueryManager({ store, ...waits, maxQueryWorkBudget: 1000, snapshotProvider: {
+    const manager: LiveQueryManager = new LiveQueryManager({ store, ...waits, snapshotProvider: {
       ...base,
       queryTableSnapshot: async (def) => {
         const snap = await base.queryTableSnapshot(def);
@@ -863,13 +868,15 @@ describe("a query whose tables were read at different points in time", () => {
     manager.noteReplicatedPosition(10n);
     await manager.getOrCreateQuery({ sql: ofC });
     const sql = "SELECT COUNT(*) AS n FROM a JOIN b ON b.id = a.v";
-    commits = 50;
+    Object.assign(manager, { maxReplayMs: -1 }); // Any time at all is too long.
+    commits = 2;
     await assert.rejects(manager.getOrCreateQuery({ sql }), (err: { statusCode?: number; message: string }) =>
       err.statusCode === 503 && /Too many changes to the query's rows/.test(err.message));
-    rows.b = [{ id: 1, v: 50 }];
-    commits = 2;
+    rows.b = [{ id: 1, v: 2 }];
+    commits = 1; // But one commit always gets through.
     const { instance } = await manager.getOrCreateQuery({ sql });
     assert.equal(Number(instance.getCurrentOrderedRows()[0]!.n), 100);
+    assert.equal(manager.getInFlightWalBufferStats().totalBufferedBytes, 0);
     manager.close();
   });
 

@@ -105,11 +105,7 @@ import {
   type CompiledRowGate,
   type TablePushdownPredicate,
 } from "./predicate-pushdown.ts";
-import {
-  DEFAULT_MAX_QUERY_WORK_UNITS,
-  type ExternalSharedDeltaMap,
-  type SharedRightTableDescriptor,
-} from "./sql-compiler.ts";
+import type { ExternalSharedDeltaMap, SharedRightTableDescriptor } from "./sql-compiler.ts";
 import {
   canonicalValueKey,
   findColumnIndex,
@@ -329,13 +325,6 @@ const DEFAULT_SNAPSHOT_BATCH_SIZE = 2000;
 const DEFAULT_LIVE_AUTO_COMPACT_THRESHOLD = 5000;
 const DEFAULT_LIVE_AUTO_COMPACT_KEEP_TAIL = 1000;
 const DEFAULT_SNAPSHOT_WAL_SPILL_BYTES = 64 * 1024;
-/**
- * Log entries that the commits from while a query loaded may add in one go. A small write to
- * a table that many rows join with adds many, and nothing else runs meanwhile.
- */
-const MAX_REPLAYED_ENTRIES = 200_000;
-/** The same for its work, in budgets of one commit: an aggregate can take in a lot and store nothing. */
-const MAX_REPLAYED_WORK_BUDGETS = 2;
 const GLOBAL_IN_MEMORY_WAL_SPILL_CAP_BYTES = 2 * 1024 * 1024;
 const DEFAULT_DISK_MAX_SNAPSHOT_WAL_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MEM_MAX_SNAPSHOT_WAL_BYTES = 8 * 1024 * 1024;
@@ -4567,6 +4556,12 @@ export class LiveQueryManager {
     }
   }
 
+  /**
+   * How long the commits from while a query loaded may take to apply. They are applied in one
+   * go, and nothing else runs meanwhile. A small write can be a lot of work, in many ways.
+   */
+  private readonly maxReplayMs = 500;
+
   private replayBufferedWalOnInstance(
     inst: LiveQueryInstance,
     walBuf: BoundedSnapshotWalBuffer,
@@ -4581,24 +4576,21 @@ export class LiveQueryManager {
       inst.catchUp(() => {
         if (!walBuf.hasEntries()) return;
         this.ivmStore.runInLazyBatch(() => {
-          const entries = this.store.getEntryCount(inst.handle);
-          const work = inst.workDone();
-          const maxWork = MAX_REPLAYED_WORK_BUDGETS * (this.maxQueryWorkBudget ?? DEFAULT_MAX_QUERY_WORK_UNITS);
+          const startedAt = performance.now();
+          let applied = 0;
           walBuf.forEachTransaction((tx) => {
             const shared =
               load.snapshot && isMissingFrom(tx, load.snapshot) ? tx.shared : undefined;
             if (!shared && tx.changes.length === 0) return;
-            // As for a live commit: the operators read the shared tables from before it.
-            inst.applyTransaction(tx, undefined, shared);
-            if (shared) inst.moveSharedView(shared, 1);
-            if (
-              this.store.getEntryCount(inst.handle) - entries > MAX_REPLAYED_ENTRIES ||
-              (maxWork > 0 && inst.workDone() - work > maxWork)
-            ) {
+            // One commit always gets through, as it would have to once the query is loaded.
+            if (applied++ > 0 && performance.now() - startedAt > this.maxReplayMs) {
               throw new SnapshotWalBufferOverflowError(
                 "Too many changes to the query's rows while it loaded; retry shortly"
               );
             }
+            // As for a live commit: the operators read the shared tables from before it.
+            inst.applyTransaction(tx, undefined, shared);
+            if (shared) inst.moveSharedView(shared, 1);
           });
         });
       });
