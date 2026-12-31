@@ -87,6 +87,7 @@ import {
   type TupleValues,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
+import { typeDivisions } from "./division-types.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
 import {
   createBoundedInMemoryJoinOperator,
@@ -671,6 +672,12 @@ export function compileLiveSqlCircuit(options: {
     });
   }
 
+  const hasTypedDivision = typeDivisions(parsed.stmt, {
+    getRelation: (schema, table) => options.catalog.getRelation(schema, table),
+    defaultSchema,
+    params,
+  });
+
   const unitInput = graph.newInput<KeyValue<string, TupleValues>>();
 
   const rootDomain: DomainContext = {
@@ -976,7 +983,11 @@ export function compileLiveSqlCircuit(options: {
     // The suffix marks stored logs whose ordered rows carry `sort_key` and not the
     // `op_position` of before #304: state saved without it is rebuilt at restart, and
     // that sends every kept row its sort key.
-    planSignature: `v5:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}`,
+    // `div:types-1` marks state computed since division goes by the operands' SQL types: state
+    // saved before that can hold rows and groups this engine no longer computes.
+    planSignature:
+      `v5:${planRecorder.tokens.join(";")}${outSortKey ? ";order:sort-key-1" : ""}` +
+      (hasTypedDivision ? ";div:types-1" : ""),
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,

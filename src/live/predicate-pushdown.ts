@@ -60,6 +60,7 @@ import {
   type EvalContext,
   type TupleValues,
 } from "./sql-evaluator.ts";
+import { typeDivisions, typeDivisionsOfTableConditions } from "./division-types.ts";
 import { checkTemporalConstants } from "./temporal-constants.ts";
 
 export interface RawEqualityCandidate {
@@ -97,6 +98,11 @@ export interface StatelessLinearPlan {
   readonly relation: RelationInfo;
   readonly columns: readonly CompiledColumnMeta[];
   readonly pkColumns: readonly string[];
+  /**
+   * Set where the stored log can hold answers of an engine before this one, which then has to
+   * be rebuilt at restart: a query that divides (division goes by SQL types since then).
+   */
+  readonly planSignature?: string;
   /** Evaluates `WHERE` + `SELECT` on a coerced base row (`O(1)` RAM, zero stored state). */
   evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null;
   /** Computes the exact deterministic output `ChangeMessage.key` from a partial `oldRow` / `keyRow` containing PK columns. */
@@ -390,6 +396,11 @@ export function tryCompileStatelessLinearQuery(options: {
     checkTemporalConstants(whereNode, layout, options.params);
     checkTemporalConstants(innerWhereNode, innerLayout, options.params);
   }
+  const hasTypedDivision = typeDivisions(stmt, {
+    getRelation: (s, t) => options.catalog.getRelation(s, t),
+    defaultSchema,
+    params: options.params,
+  });
   const relCols = relation.columns;
   const outputColumns: CompiledColumnMeta[] = expanded.map((e) => ({
     name: e.name,
@@ -426,6 +437,7 @@ export function tryCompileStatelessLinearQuery(options: {
     relation,
     columns: outputColumns,
     pkColumns,
+    ...(hasTypedDivision ? { planSignature: "div:types-1" } : {}),
 
     evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null {
       const pkKey = computePkRowKey(coercedBaseRow);
@@ -894,6 +906,7 @@ export function compileTableRowGate(
     return refs.every((r) => colNamesLower.has(r.column.toLowerCase()));
   });
   if (validConjuncts.length === 0) return null;
+  typeDivisionsOfTableConditions(validConjuncts, relation, params);
 
   const slots: ColumnSlot[] = relCols.map((c, idx) => ({
     tableAlias: relation.table,

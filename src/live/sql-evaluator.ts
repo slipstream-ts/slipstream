@@ -24,6 +24,7 @@ import {
 } from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
 import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
+import { divisionKindOf, type DivisionKind } from "./division-types.ts";
 import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
   decodeAConst,
@@ -1652,7 +1653,25 @@ function evalAExpr(
       return false;
     }
   }
+  if (opName === "/") {
+    const kind = divisionKindOf(expr);
+    if (kind && l !== null && l !== undefined && r !== null && r !== undefined) {
+      return divide(kind, l, r);
+    }
+  }
   return evalBinaryOperator(opName, l, r);
+}
+
+/** Division by the operator Postgres picks for the operands' types, not by their values. */
+function divide(kind: DivisionKind, l: unknown, r: unknown): number | bigint {
+  if (typeof l === "bigint" && typeof r === "bigint" && kind === "integer") {
+    return evalNumericOp("/", l, r) as bigint;
+  }
+  const nl = operandNumber(l);
+  const nr = operandNumber(r);
+  if (nr === 0) throw new LiveSqlValidationError("division by zero");
+  // `+ 0` turns -0 into 0: an integer has no negative zero.
+  return kind === "integer" ? Math.trunc(nl / nr) + 0 : nl / nr;
 }
 
 /** Whether all non-NULL values are numbers, all are strings, all booleans, or all timestamps. */
