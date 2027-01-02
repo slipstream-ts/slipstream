@@ -1857,6 +1857,21 @@ export function findTypeProblems(
       return;
     }
     const types = operands.map((o) => info(o).type);
+    // `js = 'x'::sometype` on a jsonb[] column: the evaluator would read the value as an array
+    // literal, although it is a value of another type (or, for a type that does not exist, of
+    // none). An untyped constant is read as the array it is compared with.
+    const array = operands.find(
+      (o) => isArrayNode(o, colMap) && isOpaqueType(arrayElementInfo(o, colMap).type)
+    );
+    const scalar =
+      array && operands.find((o) => !isArrayNode(o, colMap) && info(o).type !== "unknown");
+    if (array && scalar) {
+      const elem = typeLabel(arrayElementInfo(array, colMap).type);
+      report(
+        `${what} between ${elem}[] and a value that is not an array is not supported in where clauses. Cast the other side to ${elem}[].`
+      );
+      return;
+    }
     if (domain === "other") {
       const opaque = types.find(isOpaqueType);
       const mismatch = opaque && types.find((t) => t !== opaque && t !== "unknown");
