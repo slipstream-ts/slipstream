@@ -44,7 +44,10 @@ describe("published type declarations", { skip: "bun" in process.versions, concu
     fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ name, type: "module" }));
     fs.writeFileSync(path.join(app, "app.ts"), source);
     const args = ["--noEmit", "--strict", "--skipLibCheck", "false", "--target", "es2022"];
-    args.push("--module", "nodenext", "--lib", "es2023,dom,dom.iterable,dom.asynciterable", "app.ts");
+    args.push("--module", "nodenext", "--lib", "es2023,dom,dom.iterable,dom.asynciterable");
+    // Since TypeScript 6, an app has to name the global type packages it uses.
+    if (installed.includes("@types/node")) args.push("--types", "node");
+    args.push("app.ts");
     return run(process.execPath, [TSC, ...args], { cwd: app }).then(
       () => "",
       (error: { stdout: string; stderr: string }) => error.stdout + error.stderr
