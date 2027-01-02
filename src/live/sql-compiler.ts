@@ -302,6 +302,11 @@ interface CompiledRelation {
    * of one type it orders the way the comparator does.
    */
   readonly outputSortKey?: (tuple: TupleValues) => string;
+  /**
+   * Set for the subquery of `ARRAY(SELECT ... ORDER BY ...)`: the slot of each tuple that
+   * holds its sort key (`encodeRowSortKey`), because the array is built from a multiset (#369).
+   */
+  readonly orderSlot?: number;
   /** Present when this relation is an unaliased-column root scan of a single physical base table. */
   readonly directBaseTable?: {
     readonly tableKey: string;
@@ -325,8 +330,10 @@ interface OperatorBackend {
     KeyValue<K, V1>,
     KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
   >;
+  /** `planTag` marks a plan whose saved input rows have another form, so that older state is rebuilt. */
   opReduce<K, V1, V2>(
-    fn: (values: Array<[V1, number]>) => Array<[V2, number]>
+    fn: (values: Array<[V1, number]>) => Array<[V2, number]>,
+    planTag?: string
   ): PipedOperator<KeyValue<K, V1>, KeyValue<K, V2>>;
   opDistinct<K, V>(
     by: (item: KeyValue<K, V>) => unknown
@@ -501,9 +508,9 @@ function createSqliteOperatorBackend(
         chargeWork
       );
     },
-    opReduce(fn) {
+    opReduce(fn, planTag) {
       const id = ++opCounter;
-      planRecorder.tokens.push(`R${id}`);
+      planRecorder.tokens.push(planTag ? `R${id}:${planTag}` : `R${id}`);
       return createSqliteReduceOperator(
         binding.store,
         binding.handle,
@@ -1210,7 +1217,9 @@ export function compileLiveSqlCircuit(options: {
 function compileSelectStmt(
   stmt: SelectStmt,
   baseEnv: CompilerEnv,
-  isRootQuery = false
+  isRootQuery = false,
+  /** Keep the place of each row in the `ORDER BY` of a nested query (`CompiledRelation.orderSlot`). */
+  keepOrder = false
 ): CompiledRelation {
   // 1. Register CTEs (`WITH` / `WITH RECURSIVE`)
   let env = baseEnv;
@@ -1224,17 +1233,17 @@ function compileSelectStmt(
 
   // 2. Handle Set Operations (`UNION`, `INTERSECT`, `EXCEPT` `[ALL]`)
   if (stmt.op && stmt.op !== "SETOP_NONE") {
-    return compileSetOperation(stmt, env, isRootQuery);
+    return compileSetOperation(stmt, env, isRootQuery, keepOrder);
   }
 
   // 3. Handle `VALUES (...)` queries (`SelectStmt.valuesLists`)
   if (stmt.valuesLists && stmt.valuesLists.length > 0) {
-    return compileValuesStmt(stmt, env, isRootQuery);
+    return compileValuesStmt(stmt, env, isRootQuery, keepOrder);
   }
 
   // 4. Compile `FROM` clause
   return compileSelectFrom(
-    stmt, compileFromClause(stmt.fromClause, env), env, isRootQuery ? "root" : "nested"
+    stmt, compileFromClause(stmt.fromClause, env), env, isRootQuery ? "root" : "nested", keepOrder
   );
 }
 
@@ -1242,7 +1251,8 @@ function compileSelectFrom(
   stmt: SelectStmt,
   current: CompiledRelation,
   env: CompilerEnv,
-  mode: "root" | "nested" | "correlatedJoin"
+  mode: "root" | "nested" | "correlatedJoin",
+  keepOrder = false
 ): CompiledRelation {
   const isRootQuery = mode === "root";
   // The indexed correlated join historically uses first-seen DISTINCT ON
@@ -1690,6 +1700,10 @@ function compileSelectFrom(
   const corrEntries = [...current.outerSlotMap.entries()];
   const keepCorrInOutput = !isRootQuery && corrEntries.length > 0;
   const finalWidth = projCount + (keepCorrInOutput ? corrEntries.length : 0);
+  const orderKey =
+    keepOrder && resolvedSortNodes.length > 0
+      ? buildTupleSortKeyEncoder(resolvedSortNodes, combinedCtx)
+      : null;
   const nextOuterSlotMap = new Map<string, number>();
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1708,6 +1722,7 @@ function compileSelectFrom(
           out[projCount + c] = tuple[corrEntries[c]![1]];
         }
       }
+      if (orderKey) out.push(orderKey(tuple));
       return [corrKey, out] as KeyValue<string, TupleValues>;
     })
   );
@@ -1729,6 +1744,7 @@ function compileSelectFrom(
       });
     }
   }
+  if (orderKey) outSlots.push(orderKeySlot(finalWidth));
 
   return {
     stream: projectedStream,
@@ -1739,6 +1755,41 @@ function compileSelectFrom(
       typeName: outSlots[idx]!.typeName ?? "text",
     })),
     ...(correlatedJoin ? {} : { semanticKeyIndices: projectedSemanticIndices }),
+    ...(orderKey ? { orderSlot: finalWidth } : {}),
+  };
+}
+
+function orderKeySlot(index: number): ColumnSlot {
+  return {
+    tableAlias: "",
+    name: "__order",
+    index,
+    hiddenFromStar: true,
+    internal: true,
+  };
+}
+
+/** Adds the slot of `CompiledRelation.orderSlot` to a set operation or a `VALUES` list. */
+function withOrderSlot(
+  rel: CompiledRelation,
+  sortNodes: readonly Node[],
+  ctx: EvalContext
+): CompiledRelation {
+  const orderKey = buildTupleSortKeyEncoder(sortNodes, ctx);
+  const orderSlot = rel.layout.width;
+  return {
+    ...rel,
+    stream: rel.stream.pipe(
+      map(([corrKey, tuple]) => {
+        const out = tuple.slice(0, orderSlot);
+        out[orderSlot] = orderKey(tuple);
+        return [corrKey, out] as KeyValue<string, TupleValues>;
+      })
+    ),
+    layout: new RowLayout([...rel.layout.slots, orderKeySlot(orderSlot)], {
+      parent: rel.layout.parent,
+    }),
+    orderSlot,
   };
 }
 
@@ -2137,7 +2188,8 @@ function collectReferencedBaseTablesInStmt(
 function compileSetOperation(
   stmt: SelectStmt,
   env: CompilerEnv,
-  isRootQuery: boolean
+  isRootQuery: boolean,
+  keepOrder: boolean
 ): CompiledRelation {
   if (!stmt.larg || !stmt.rarg) {
     throw new LiveSqlValidationError("Malformed set operation SELECT statement");
@@ -2244,7 +2296,11 @@ function compileSetOperation(
     stmt.limitOffset
   ) {
     const ctx: EvalContext = {
-      layout: resultRel.layout,
+      // `resolveSortClauseOrdinals` names an output column `__select_<n>__`.
+      layout: buildProjectionAwareLayout(
+        resultRel.layout,
+        resultRel.outputColumns.map((c, index) => ({ name: c.name, index }))
+      ),
       params: env.params,
       outerSlotMap: resultRel.outerSlotMap,
     };
@@ -2278,6 +2334,9 @@ function compileSetOperation(
         outputComparator: sortCmp,
         outputSortKey: buildTupleSortKeyEncoder(resolvedSort, ctx),
       };
+    }
+    if (keepOrder && sortCmp) {
+      resultRel = withOrderSlot(resultRel, resolvedSort, ctx);
     }
   }
 
@@ -2316,7 +2375,8 @@ function buildTupleSortKeyEncoder(
 function compileValuesStmt(
   stmt: SelectStmt,
   env: CompilerEnv,
-  isRootQuery: boolean
+  isRootQuery: boolean,
+  keepOrder: boolean
 ): CompiledRelation {
   const rowsNodes = (stmt.valuesLists ?? []).map((rowNode) => {
     if (Array.isArray(rowNode)) return rowNode as Node[];
@@ -2426,6 +2486,9 @@ function compileValuesStmt(
         outputComparator: sortCmp,
         outputSortKey: buildTupleSortKeyEncoder(resolvedSort, ctx),
       };
+    }
+    if (keepOrder && sortCmp) {
+      resultRel = withOrderSlot(resultRel, resolvedSort, ctx);
     }
   }
 
@@ -4027,7 +4090,9 @@ function attachExpressionSublinks(
           corrKeys: [],
         },
       };
-      const subCompiled = compileSelectStmt(subStmt, uncorrEnv, false);
+      const subCompiled = compileSelectStmt(
+        subStmt, uncorrEnv, false, sl.subLinkType === "ARRAY_SUBLINK"
+      );
       const summaryStream = summarizeSubqueryStream(
         subCompiled,
         sl.subLinkType ?? "EXPR_SUBLINK",
@@ -4115,7 +4180,9 @@ function attachExpressionSublinks(
       },
     };
 
-    const subCompiled = compileCorrelatedSelectOptimized(subStmt, subEnv);
+    const subCompiled = compileCorrelatedSelectOptimized(
+      subStmt, subEnv, sl.subLinkType === "ARRAY_SUBLINK"
+    );
     const summaryByDomainKey = summarizeSubqueryStream(
       subCompiled,
       sl.subLinkType ?? "EXPR_SUBLINK",
@@ -4177,7 +4244,8 @@ function attachExpressionSublinks(
  */
 function compileCorrelatedSelectOptimized(
   stmt: SelectStmt,
-  env: CompilerEnv
+  env: CompilerEnv,
+  keepOrder: boolean
 ): CompiledRelation {
   if (
     (!stmt.op || stmt.op === "SETOP_NONE") &&
@@ -4304,14 +4372,15 @@ function compileCorrelatedSelectOptimized(
             { ...stmt, whereClause: buildAndNode(remainingConjuncts) ?? undefined },
             reAliasRelation(fastRel, aliasName),
             env,
-            "correlatedJoin"
+            "correlatedJoin",
+            keepOrder
           );
         }
       }
     }
   }
 
-  return compileSelectStmt(stmt, env, false);
+  return compileSelectStmt(stmt, env, false, keepOrder);
 }
 
 function matchSimpleInnerOuterEquality(
@@ -4416,6 +4485,7 @@ function summarizeSubqueryStream(
 
   const colCount = subRel.outputColumns.length;
   const interner = new TupleInterner<SublinkRuntimeValue>();
+  const orderSlot = subRel.orderSlot;
 
   return subRel.stream.pipe(
     env.opReduce((entries) => {
@@ -4458,7 +4528,10 @@ function summarizeSubqueryStream(
         );
       } else if (subLinkType === "ARRAY_SUBLINK") {
         const vals: unknown[] = [];
-        for (const [tup, mult] of entries) {
+        // The entries come in no order that means anything to the query (#369).
+        const ordered =
+          orderSlot === undefined ? entries : sortByOrderSlot(entries, orderSlot);
+        for (const [tup, mult] of ordered) {
           if (mult <= 0) continue;
           const v =
             colCount > 1
@@ -4514,8 +4587,23 @@ function summarizeSubqueryStream(
 
       interner.sweep(mark);
       return [[summary, 1]];
-    })
+    }, orderSlot === undefined ? undefined : "order")
   );
+}
+
+/** The rows by their sort key; rows with equal keys by their values, so that the result is stable. */
+function sortByOrderSlot(
+  entries: ReadonlyArray<[TupleValues, number]>,
+  orderSlot: number
+): Array<[TupleValues, number]> {
+  return [...entries].sort(([a], [b]) => {
+    const ka = a[orderSlot] as string;
+    const kb = b[orderSlot] as string;
+    if (ka !== kb) return ka < kb ? -1 : 1;
+    const ta = canonicalTupleKey(a);
+    const tb = canonicalTupleKey(b);
+    return ta < tb ? -1 : ta > tb ? 1 : 0;
+  });
 }
 
 /**
@@ -5533,6 +5621,15 @@ function buildProjectionAwareLayout(
 
   projectedAliases.forEach((p, ordinal0) => {
     const lower = p.name.toLowerCase();
+    // A `VALUES` list already names its columns `__select_<n>__`: a second slot would be ambiguous.
+    if (
+      preLayout.slots.some(
+        (s) =>
+          s.tableAlias === `__select_${ordinal0}__` && s.name === p.name && s.index === p.index
+      )
+    ) {
+      return;
+    }
     if (!existingUnqualified.has(lower) && aliasCounts.get(lower) === 1) {
       slots.push({
         tableAlias: `__select_${ordinal0}__`,
