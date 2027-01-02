@@ -41,6 +41,13 @@ export const TODOS_RELATION: RelationInfo = {
       pkIndex: 0,
     },
     {
+      name: "list_id",
+      typeOid: 25,
+      typeName: "text",
+      typeMod: -1,
+      isKey: false,
+    },
+    {
       name: "title",
       typeOid: 25,
       typeName: "text",
@@ -80,6 +87,7 @@ export const TODOS_RELATION: RelationInfo = {
 
 const ALL_TODO_COLUMNS: Array<{ name: keyof SqliteTodoRow; typeOid: number }> = [
   { name: "id", typeOid: 25 },
+  { name: "list_id", typeOid: 25 },
   { name: "title", typeOid: 25 },
   { name: "completed", typeOid: 16 },
   { name: "priority", typeOid: 25 },
@@ -89,6 +97,7 @@ const ALL_TODO_COLUMNS: Array<{ name: keyof SqliteTodoRow; typeOid: number }> = 
 
 const COL_TYPE_MAP: Record<string, number> = {
   id: 25,
+  list_id: 25,
   title: 25,
   completed: 16,
   priority: 25,
@@ -170,6 +179,7 @@ function encodeDataRow(values: Array<string | null>): Buffer {
 
 interface SqliteTodoRow {
   id: string;
+  list_id: string;
   title: string;
   completed: number;
   priority: string;
@@ -180,6 +190,7 @@ interface SqliteTodoRow {
 function toRowData(row: SqliteTodoRow): RowData {
   return {
     id: row.id,
+    list_id: row.list_id,
     title: row.title,
     completed: row.completed === 1 ? "true" : "false",
     priority: row.priority,
@@ -192,6 +203,8 @@ function formatColWireValue(row: SqliteTodoRow, colName: string): string | null 
   switch (colName) {
     case "id":
       return row.id;
+    case "list_id":
+      return row.list_id;
     case "title":
       return row.title;
     case "completed":
@@ -414,6 +427,13 @@ function filterRowsByWhere(
     return rows.filter((r) => r.id === targetId);
   }
 
+  const listIdEqMatch =
+    /^(?:(?:"?public"?\.)?"?todos"?\.)?"?list_id"?\s*=\s*\$(\d+)$/i.exec(w);
+  if (listIdEqMatch) {
+    const targetListId = String(params[Number(listIdEqMatch[1]!) - 1] ?? "");
+    return rows.filter((r) => r.list_id === targetListId);
+  }
+
   const inMatch =
     /^(?:(?:"?public"?\.)?"?todos"?\.)?"?id"?\s+IN\s*\(([^)]*)\)$/i.exec(w);
   if (inMatch) {
@@ -487,6 +507,7 @@ export class EmbeddedTodosPgServer {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS todos (
         id TEXT PRIMARY KEY,
+        list_id TEXT NOT NULL DEFAULT 'default',
         title TEXT NOT NULL,
         completed INTEGER NOT NULL DEFAULT 0,
         priority TEXT NOT NULL DEFAULT 'medium',
@@ -605,7 +626,7 @@ export class EmbeddedTodosPgServer {
   private selectAllRows(dir: "ASC" | "DESC" = "DESC"): SqliteTodoRow[] {
     return this.db
       .prepare(
-        `SELECT id, title, completed, priority, tag, created_at FROM todos ORDER BY created_at ${dir}`
+        `SELECT id, list_id, title, completed, priority, tag, created_at FROM todos ORDER BY created_at ${dir}`
       )
       .all() as unknown as SqliteTodoRow[];
   }
@@ -613,7 +634,7 @@ export class EmbeddedTodosPgServer {
   private selectRowById(id: string): SqliteTodoRow | undefined {
     return this.db
       .prepare(
-        "SELECT id, title, completed, priority, tag, created_at FROM todos WHERE id = ?"
+        "SELECT id, list_id, title, completed, priority, tag, created_at FROM todos WHERE id = ?"
       )
       .get(id) as unknown as SqliteTodoRow | undefined;
   }
@@ -899,7 +920,7 @@ export class EmbeddedTodosPgServer {
       return { columns: null, rows: [], tag: "OK" };
     }
 
-    if (/^(?:DO\s+\$\$|CREATE\s+TYPE|CREATE\s+TABLE)/i.test(normalized)) {
+    if (/^(?:DO\s+\$\$|CREATE\s+TYPE|CREATE\s+TABLE|ALTER\s+TABLE|CREATE\s+INDEX)/i.test(normalized)) {
       return { columns: null, rows: [], tag: "OK" };
     }
 
@@ -925,16 +946,27 @@ export class EmbeddedTodosPgServer {
       };
     }
 
-    // COUNT(*) queries from Prisma (`SELECT COUNT(*) AS "_count$_all" FROM ...`)
+    // COUNT(*) queries from Prisma (`SELECT COUNT(*) AS "_count$_all" FROM ... [WHERE ...]`)
     if (/^SELECT\s+COUNT\(/i.test(normalized)) {
       return this.runRead(getConnTx, () => {
         const cols = this.describeSql(normalized)!;
-        const row = this.db
-          .prepare("SELECT COUNT(*) AS count FROM todos")
-          .get() as { count: number };
+        const tailMatch = /\bFROM\s+(?:"?public"?\.)?"?todos"?(.*)$/i.exec(
+          normalized
+        );
+        const tail = tailMatch?.[1] ?? "";
+        let matched = this.selectAllRows();
+        if (/\bWHERE\b/i.test(tail)) {
+          const whereMatch =
+            /\bWHERE\s+(.+?)(?:\s+ORDER\s+BY\b|\s+LIMIT\b|\s+OFFSET\b|$)/i.exec(
+              tail
+            );
+          if (whereMatch) {
+            matched = filterRowsByWhere(matched, whereMatch[1]!, params);
+          }
+        }
         return {
           columns: cols,
-          rows: [[String(row.count)]],
+          rows: [[String(matched.length)]],
           tag: "SELECT 1",
         };
       });
@@ -1006,10 +1038,10 @@ export class EmbeddedTodosPgServer {
           ? splitTopLevel(colsParen.content).map((c) =>
               c.replace(/"/g, "").trim().toLowerCase()
             )
-          : ["id", "title", "completed", "priority", "tag", "created_at"];
+          : ["id", "list_id", "title", "completed", "priority", "tag", "created_at"];
         const valTokens = valsParen
           ? splitTopLevel(valsParen.content)
-          : ["$1", "$2", "$3", "$4", "$5", "$6"];
+          : ["$1", "$2", "$3", "$4", "$5", "$6", "$7"];
 
         const record: Record<string, string | null> = {};
         for (let i = 0; i < colNames.length; i++) {
@@ -1027,6 +1059,7 @@ export class EmbeddedTodosPgServer {
 
         const inserted: SqliteTodoRow = {
           id: String(record.id ?? crypto.randomUUID()),
+          list_id: String(record.list_id ?? "default"),
           title: String(record.title ?? ""),
           completed: parseBoolParam(record.completed),
           priority: String(record.priority ?? "medium"),
@@ -1036,10 +1069,11 @@ export class EmbeddedTodosPgServer {
 
         this.db
           .prepare(
-            "INSERT INTO todos (id, title, completed, priority, tag, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+            "INSERT INTO todos (id, list_id, title, completed, priority, tag, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
           )
           .run(
             inserted.id,
+            inserted.list_id,
             inserted.title,
             inserted.completed,
             inserted.priority,
@@ -1131,6 +1165,8 @@ export class EmbeddedTodosPgServer {
 
           if (col === "title" && val !== null && val !== undefined) {
             after.title = String(val);
+          } else if (col === "list_id" && val !== null && val !== undefined) {
+            after.list_id = String(val);
           } else if (col === "completed") {
             after.completed = parseBoolParam(val);
           } else if (col === "priority" && val !== null && val !== undefined) {
@@ -1144,9 +1180,10 @@ export class EmbeddedTodosPgServer {
 
         this.db
           .prepare(
-            "UPDATE todos SET title = ?, completed = ?, priority = ?, tag = ?, created_at = ? WHERE id = ?"
+            "UPDATE todos SET list_id = ?, title = ?, completed = ?, priority = ?, tag = ?, created_at = ? WHERE id = ?"
           )
           .run(
+            after.list_id,
             after.title,
             after.completed,
             after.priority,
