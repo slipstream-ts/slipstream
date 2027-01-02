@@ -4,9 +4,12 @@ name: Extended tests & benchmarks
 # free for public repositories. Fork PRs are excluded via job-level `if` guards below.
 # The fast suites (typecheck, npm test, bun test) live in ci.yml.
 #
-# - pull_request: quick fuzz + fault suites, and an A/B benchmark of the PR against its base
-#   (posted to the job summary; informational, never blocks).
-# - nightly (schedule): 20x fuzz, 12-round fault injection, full benchmark, 30-minute soak.
+# - pull_request: quick fuzz + fault suites, the black-box security suite, the browser tests
+#   (headless Chromium), a deploy onto the storage the base left, the performance gate (stored
+#   baselines; blocks), and an A/B benchmark of the PR against its base (posted to the job
+#   summary; informational, never blocks).
+# - nightly (schedule): 20x fuzz, 12-round fault injection, security suite with 20x fuzz,
+#   full benchmark, 30-minute soak.
 # - workflow_dispatch: run any of the above by hand, e.g. a 2-hour soak.
 
 on:
@@ -54,7 +57,7 @@ jobs:
             -p 127.0.0.1::5432 postgres:17 \
             -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
           port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
-          for i in $(seq 1 60); do docker exec "$name" pg_isready -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
       - run: npm run test:setup
@@ -68,6 +71,198 @@ jobs:
         run: |
           if [ "$NIGHTLY" = "true" ]; then export FAULT_ROUNDS=12; fi
           npm run test:fault
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
+
+  # The suite takes about 25 minutes in one job, so it runs as three parts of about the same
+  # length, each on a runner of its own: every third file, in name order.
+  security:
+    name: Security (black-box attacks, part ${{ matrix.part }} of 3)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: jog
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}-${{ matrix.part }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50 \
+            -c max_prepared_transactions=10
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+
+      # Starts the real server and attacks it over TCP: authentication, row and column
+      # scoping, injection, resource exhaustion. Known gaps are reported as todo; the
+      # resource scorecard goes to the job summary. See test/security/README.md.
+      - name: Security suite
+        run: |
+          if [ "$NIGHTLY" = "true" ]; then export SECURITY_FUZZ_SCALE=20; fi
+          files=$(LC_ALL=C ls test/security/*.security.ts | awk -v part=${{ matrix.part }} 'NR % 3 == part % 3')
+          echo "$files" | wc -l
+          [ -n "$files" ]
+          SECURITY_REPORT="$GITHUB_STEP_SUMMARY" node --test --test-concurrency=1 $files
+
+      # Known vulnerabilities in what ships: the runtime dependencies, high severity and up.
+      # Development-only packages never run in the server and are left out.
+      - name: Dependency audit
+        if: always()
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
+
+  browser:
+    name: Browser tests (headless Chromium)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: jog
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install
+
+      # Playwright is tooling for this job only: it is not in package.json and never ships.
+      # The browser download is kept in the Actions cache between runs.
+      - name: Restore the browser download
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-1.63.0-chromium-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Playwright and its Chromium
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium || npx playwright install chromium
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+
+      # The packaged client and the dashboard in a real browser. The Security job skips these
+      # two files (no browser there); here a missing browser is a failure, not a skip.
+      - name: Browser tests
+        env:
+          SECURITY_REQUIRE_BROWSER: "1"
+        run: |
+          node --test --test-concurrency=1 \
+            test/security/real-browser.security.ts test/security/dashboard-browser.security.ts
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
+
+  upgrade:
+    name: Deploy onto the previous release's storage
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: jog
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install
+
+      # The release to upgrade from: the base of a pull request; otherwise this branch as it
+      # was a week ago, which is what a deployment that is updated weekly still runs.
+      - name: Check out the release to upgrade from
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch origin "${{ github.base_ref }}"
+            from=$(git rev-parse "origin/${{ github.base_ref }}")
+          else
+            from=$(git rev-list -1 --before="7 days ago" HEAD)
+            # Not from before the single-engine rewrite (December 11): a deploy cannot be
+            # taken back across it, live query clients would keep rows twice.
+            floor=7f96228839266e70d862b27abaf3dd3655ffcfc8
+            if [ -z "$from" ] || ! git merge-base --is-ancestor "$floor" "$from"; then from=$floor; fi
+          fi
+          git worktree add --detach "$RUNNER_TEMP/upgrade-from" "$from"
+          (cd "$RUNNER_TEMP/upgrade-from" && npm install)
+          echo "SECURITY_UPGRADE_FROM=$RUNNER_TEMP/upgrade-from" >> "$GITHUB_ENV"
+          echo "Upgrade from $(git log -1 --format='%h (%ad) %s' --date=short "$from")" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+
+      # Starts that release, lets clients follow shapes and live queries, stops it, and starts
+      # this code on the storage it left; also as a rolling deploy, and as a deploy that is
+      # taken back. Fails when a server does not start, a client is made to start over, or a
+      # client holds other rows than Postgres. The Security job skips this file (it has no
+      # second checkout).
+      - name: Upgrade in place
+        run: node --test --test-concurrency=1 test/security/upgrade.security.ts test/security/client-versions.security.ts
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
+
+  perf-gate:
+    name: Performance gate (stored baselines)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: jog
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+
+      # Fails when a cost went up against test/perf/baselines.json: statements sent to
+      # Postgres (exact), CPU, memory and disk (budgets), and scaling ratios. Unlike the
+      # A/B benchmark below, this one blocks. See test/perf/README.md.
+      - name: Performance gate
+        run: PERF_REPORT="$GITHUB_STEP_SUMMARY" npm run test:perf
 
       - name: Stop Postgres
         if: always()
@@ -95,7 +290,7 @@ jobs:
             -p 127.0.0.1::5432 postgres:17 \
             -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
           port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
-          for i in $(seq 1 60); do docker exec "$name" pg_isready -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
       - run: npm run test:setup

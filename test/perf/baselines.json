@@ -1,0 +1,436 @@
+{
+  "_calibration": {
+    "value": 139,
+    "unit": "ms",
+    "kind": "budget",
+    "note": "CPU time of test/perf/calibrate.ts on the machine that recorded these baselines; times below are in that machine's milliseconds"
+  },
+  "client.query.first_sync.cpu_ms_per_1000_rows": {
+    "value": 4.4,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "CPU of the application's process to read 40,000 rows into the client, per 1,000 rows"
+  },
+  "client.query.update.cpu_ms": {
+    "value": 2.25,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "CPU of the application's process to show one changed row to one subscriber while the client holds 40,000 rows"
+  },
+  "client.shape.first_sync.cpu_ms_per_1000_rows": {
+    "value": 4.61,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "CPU of the application's process to read 40,000 rows into the client, per 1,000 rows"
+  },
+  "client.shape.update.cpu_ms": {
+    "value": 5.57,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "CPU of the application's process to show one changed row to one subscriber while the client holds 40,000 rows"
+  },
+  "https.h1.cpu_ms_per_tx": {
+    "value": 2.73,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction with 120 long-polling clients over HTTP/1.1 and TLS, one connection each; the same load over plain HTTP is sustained.cpu_ms_per_tx"
+  },
+  "https.h1.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while replicating 600 transactions to 120 clients over HTTP/1.1 and TLS, one connection each"
+  },
+  "https.h2.cpu_ms_per_tx": {
+    "value": 2.86,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction with 120 long-polling clients over one HTTP/2 connection; the same load over plain HTTP is sustained.cpu_ms_per_tx"
+  },
+  "https.h2.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while replicating 600 transactions to 120 clients over one HTTP/2 connection"
+  },
+  "https.handshake.cpu_ms": {
+    "value": 0.669,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU for one new TLS connection (full handshake, ECDSA P-256 certificate) and one small request"
+  },
+  "idle.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "in 12 s with 51 shapes and no client"
+  },
+  "large_tx.unwanted.cpu_ms_per_1k_rows": {
+    "value": 3.26,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per 1,000 rows of a transaction that no shape wants"
+  },
+  "large_tx.unwanted.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while 300,000 rows that no shape wants pass through"
+  },
+  "large_tx.wanted.cpu_ms_per_1k_rows": {
+    "value": 17.5,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per 1,000 rows of one transaction, every row wanted by one shape and delivered to one client"
+  },
+  "large_tx.wanted.disk_bytes_per_row": {
+    "value": 1946,
+    "unit": "bytes",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "growth of the storage directory per row of about 170 bytes (log entry plus the write-ahead file)"
+  },
+  "live.fanout.cpu_ms_per_1k_deliveries": {
+    "value": 11.4,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "live.fanout.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "live.parked.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "query.aggregate.first.cpu_ms": {
+    "value": 139,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "query.aggregate.first.peak_rss_mb": {
+    "value": 8.69,
+    "unit": "MB",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "query.aggregate.first.statements": {
+    "value": 12,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "query.filter.first.cpu_ms": {
+    "value": 151,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "query.filter.first.peak_rss_mb": {
+    "value": 37.1,
+    "unit": "MB",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "query.filter.first.statements": {
+    "value": 23,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "query.join.first.cpu_ms": {
+    "value": 463,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "query.join.first.peak_rss_mb": {
+    "value": 26.9,
+    "unit": "MB",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "query.join.first.statements": {
+    "value": 33,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "query.live.cpu_ms_per_1k_changes": {
+    "value": 426,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1.5,
+    "note": "one inserted row, three live queries"
+  },
+  "query.live.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "incremental maintenance must not go back to Postgres"
+  },
+  "query.repeat.cpu_ms_per_round": {
+    "value": 13.6,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "all three queries read once from offset -1"
+  },
+  "query.repeat.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "query.restart.crash.statements": {
+    "value": 11,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 live queries"
+  },
+  "query.restart.deploy.statements": {
+    "value": 11,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 live queries"
+  },
+  "query.sustained.burst.cpu_ms_per_tx": {
+    "value": 1.87,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 2,
+    "note": "server CPU per transaction when writes arrive as fast as Postgres commits them"
+  },
+  "query.sustained.cpu_ms_per_tx": {
+    "value": 4.88,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction (3 to 5 changes, 43 live queries, 120 clients); 1000 divided by this is the transactions a second one core carries"
+  },
+  "query.sustained.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while keeping 43 live queries current through 800 transactions"
+  },
+  "restart.crash.cpu_ms_to_healthy": {
+    "value": 539,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "restart.crash.statements": {
+    "value": 11,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 shapes"
+  },
+  "restart.deploy.cpu_ms_to_healthy": {
+    "value": 590,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "restart.deploy.statements": {
+    "value": 11,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 shapes"
+  },
+  "restart.stream.crash.cpu_ms_to_healthy": {
+    "value": 461,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "restart.stream.crash.statements": {
+    "value": 11,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 shapes"
+  },
+  "restart.stream.deploy.cpu_ms_to_healthy": {
+    "value": 424,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "restart.stream.deploy.statements": {
+    "value": 11,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 shapes"
+  },
+  "shape.filtered.cpu_ms_per_shape": {
+    "value": 12.2,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "shape.filtered.statements_per_shape": {
+    "value": 10,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "a second shape on a known table must not repeat publication setup"
+  },
+  "shape.first_sync.cpu_ms_per_1k_rows": {
+    "value": 21.7,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "shape.first_sync.disk_bytes_per_row": {
+    "value": 1576,
+    "unit": "bytes",
+    "kind": "budget",
+    "tolerance": 0.15
+  },
+  "shape.first_sync.peak_rss_mb": {
+    "value": 86.8,
+    "unit": "MB",
+    "kind": "budget",
+    "tolerance": 0.6
+  },
+  "shape.first_sync.response_bytes_per_row": {
+    "value": 303,
+    "unit": "bytes",
+    "kind": "budget",
+    "tolerance": 0.05
+  },
+  "shape.first_sync.statements": {
+    "value": 34,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to create one shape and snapshot it"
+  },
+  "shape.repeat_sync.cpu_ms_per_1k_rows": {
+    "value": 3.6,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "shape.repeat_sync.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "subquery.bulk_flip.cpu_ms": {
+    "value": 402,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.bulk_flip.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "25 shapes gain rows, 25 lose them"
+  },
+  "subquery.child_writes.cpu_ms_per_tx": {
+    "value": 0.513,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.child_writes.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "a child row is matched against the parents the server already knows"
+  },
+  "subquery.create.cpu_ms_per_shape": {
+    "value": 16.6,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.create.statements": {
+    "value": 726,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to create and snapshot 50 shapes with a subquery on a second table"
+  },
+  "subquery.move_in.cpu_ms_per_parent": {
+    "value": 1.61,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.move_in.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "100 parents activated one by one, each in one shape"
+  },
+  "subquery.move_out.cpu_ms_per_parent": {
+    "value": 0.391,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.move_out.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "subquery.parent_other_column.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "sustained.cpu_ms_per_tx": {
+    "value": 2.58,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction (3 changes, about 13 long-poll answers); 1000 divided by this is the transactions a second one core carries"
+  },
+  "sustained.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while replicating 800 transactions to 120 clients"
+  },
+  "sustained.stream.cpu_ms_per_tx": {
+    "value": 1.51,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction (3 changes, delivered to about 13 streaming clients); 1000 divided by this is the transactions a second one core carries"
+  },
+  "sustained.stream.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while replicating 800 transactions to 120 streaming clients"
+  },
+  "wal.ingest.cpu_ms_per_1k_changes": {
+    "value": 88.1,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "wal.ingest.disk_bytes_per_change": {
+    "value": 2466,
+    "unit": "bytes",
+    "kind": "budget",
+    "tolerance": 0.3,
+    "note": "each change is stored for the unfiltered shape and for one tenant shape"
+  },
+  "wal.ingest.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "changes arrive on the replication stream; ingest must not query"
+  }
+}
