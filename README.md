@@ -9,6 +9,8 @@ Real-time Postgres sync for TypeScript. Write a SQL query and your app stays up 
 
 **[Documentation](https://slipstream-ts.com/docs)** · [Quickstart](https://slipstream-ts.com/docs/quickstart) · [npm](https://www.npmjs.com/package/slipstream-ts)
 
+Built by [Alec Watts](https://github.com/alec-watts).
+
 > Slipstream is in early development. Until 1.0, a minor release such as 0.2.0 can include breaking changes.
 
 - **Live SQL.** Joins, aggregates, ordering and limits, updated as rows change.

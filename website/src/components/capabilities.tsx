@@ -11,8 +11,8 @@ const CAPABILITIES = [
   },
   {
     code: "03",
-    title: "Zero-Downtime Deploys",
-    body: "Graceful connection draining and built-in node:sqlite state persistence let you roll out deploys cleanly without dropping live clients or forcing full re-downloads.",
+    title: "Resumable Deploys",
+    body: "Graceful connection draining and built-in node:sqlite state persistence let clients reconnect after a deploy and resume where they left off, without a full re-download.",
   },
   {
     code: "04",

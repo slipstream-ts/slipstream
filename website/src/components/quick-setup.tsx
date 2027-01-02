@@ -168,7 +168,7 @@ export function QuickSetup() {
                   <code className="bg-[#eff2f6] px-1 py-0.5 font-mono text-[13px] text-[#0b222c]">
                     /data
                   </code>{" "}
-                  volume for zero-downtime deploys and restarts. Run{" "}
+                  volume so clients resume where they left off after a deploy. Run{" "}
                   <code className="bg-[#eff2f6] px-1 py-0.5 font-mono text-[13px] text-[#0b222c]">
                     npm run deploy
                   </code>{" "}
