@@ -21,8 +21,10 @@ import { LiveSqlValidationError } from "./pg-ast.ts";
 
 export interface LiveEvalLimits {
   /**
-   * Longest one synchronous evaluation slice may run, in milliseconds. While it runs no
-   * other request is served. `0` disables. Env: `SLIPSTREAM_LIVE_MAX_EVAL_MS` (default 500).
+   * Most CPU time one synchronous evaluation slice may use, in milliseconds. While it
+   * runs no other request is served. Time during which the server was not running, because
+   * the machine was busy with something else, does not count (#373). `0` disables.
+   * Env: `SLIPSTREAM_LIVE_MAX_EVAL_MS` (default 500).
    */
   readonly maxEvalMs: number;
   /**
@@ -67,9 +69,33 @@ export function resolveLiveEvalLimits(
   };
 }
 
+/**
+ * CPU time used so far, in milliseconds, by the thread that evaluates queries.
+ *
+ * Runtimes without a per-thread reading fall back to that of the whole process, which also
+ * counts garbage collector and snapshot worker threads. A slice is only ever stopped once
+ * its elapsed time is over the limit too, so the fallback is at worst as strict as a plain
+ * deadline.
+ */
+const cpuTimeMs: () => number = (() => {
+  const total = (u: NodeJS.CpuUsage): number => (u.user + u.system) / 1000;
+  try {
+    total(process.threadCpuUsage());
+    return () => total(process.threadCpuUsage());
+  } catch {
+    return () => total(process.cpuUsage());
+  }
+})();
+
 interface Guard {
   readonly limits: LiveEvalLimits;
-  readonly deadline: number;
+  /** `cpuTimeMs()` when the slice began, or null until its first clock check. */
+  cpuStart: number | null;
+  /**
+   * `performance.now()` before which the slice cannot have used up its CPU time. Moves on
+   * when it passes and the slice turns out to have been waiting for a CPU.
+   */
+  nextCpuCheck: number;
   built: number;
   ticks: number;
 }
@@ -83,13 +109,18 @@ let ambientLimits: LiveEvalLimits = DEFAULT_LIVE_EVAL_LIMITS;
 
 /**
  * Runs `fn` as one guarded evaluation slice. Nested calls join the outer slice, so the
- * deadline is the outer one's.
+ * time limit is the outer one's.
  */
 export function runWithEvalLimits<T>(limits: LiveEvalLimits, fn: () => T): T {
   if (active) return fn();
+  return runSlice(limits, limits.maxEvalMs > 0 ? cpuTimeMs() : null, fn);
+}
+
+function runSlice<T>(limits: LiveEvalLimits, cpuStart: number | null, fn: () => T): T {
   active = {
     limits,
-    deadline: limits.maxEvalMs > 0 ? performance.now() + limits.maxEvalMs : Infinity,
+    cpuStart,
+    nextCpuCheck: performance.now() + limits.maxEvalMs,
     built: 0,
     ticks: 0,
   };
@@ -106,9 +137,12 @@ export function runWithEvalLimits<T>(limits: LiveEvalLimits, fn: () => T): T {
  * single operations whose cost is not linear in their input, such as a global
  * `regexp_replace` that looks for the longest match at every position, so that one
  * value cannot stall the event loop on the WAL path either.
+ *
+ * Most such operations end before their first clock check, so the CPU clock is first read
+ * there: reading it for every value would nearly double the cost of a short match.
  */
 export function runInEvalSlice<T>(fn: () => T): T {
-  return runWithEvalLimits(ambientLimits, fn);
+  return active ? fn() : runSlice(ambientLimits, null, fn);
 }
 
 /**
@@ -139,13 +173,34 @@ export class LiveQueryLimitError extends LiveSqlValidationError {
 function overTime(guard: Guard): never {
   throw new LiveQueryLimitError(
     "maxEvalMs",
-    `Query exceeded the evaluation time limit of ${guard.limits.maxEvalMs} ms (SLIPSTREAM_LIVE_MAX_EVAL_MS); add filters, a LIMIT or simpler expressions`
+    `Query exceeded the evaluation time limit of ${guard.limits.maxEvalMs} ms of CPU time (SLIPSTREAM_LIVE_MAX_EVAL_MS); add filters, a LIMIT or simpler expressions`
   );
 }
 
 /**
+ * Throws once the slice has used more CPU time than it may.
+ *
+ * The limit is on CPU time, not on elapsed time: on a machine that is busy with other work
+ * (Postgres beside the server, a backup, neighbours on a shared core) the same query takes
+ * several times as long, and refusing it would end a live query that is well within its
+ * limit on an idle machine, because clients take a 400 as final (#373).
+ *
+ * A thread cannot use CPU time faster than time passes, so the CPU clock (a system call) is
+ * read only when enough time has passed for the limit to be reachable.
+ */
+function checkTime(guard: Guard): void {
+  if (guard.limits.maxEvalMs <= 0) return;
+  guard.cpuStart ??= cpuTimeMs();
+  const now = performance.now();
+  if (now <= guard.nextCpuCheck) return;
+  const leftMs = guard.limits.maxEvalMs - (cpuTimeMs() - guard.cpuStart);
+  if (leftMs < 0) overTime(guard);
+  guard.nextCpuCheck = now + leftMs;
+}
+
+/**
  * Counts `steps` units of work against the current slice and throws once the slice is
- * past its deadline. Cheap enough to call per expression node.
+ * over its time limit. Cheap enough to call per expression node.
  */
 export function chargeEvalSteps(steps = 1): void {
   const guard = active;
@@ -153,7 +208,7 @@ export function chargeEvalSteps(steps = 1): void {
   guard.ticks += steps;
   if (guard.ticks < STEPS_PER_CLOCK_CHECK) return;
   guard.ticks = 0;
-  if (performance.now() > guard.deadline) overTime(guard);
+  checkTime(guard);
 }
 
 /**

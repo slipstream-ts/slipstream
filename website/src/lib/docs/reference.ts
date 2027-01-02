@@ -231,7 +231,7 @@ export const REFERENCE_GROUP: DocGroup = {
             [
               "`SLIPSTREAM_LIVE_MAX_EVAL_MS`",
               "`500`",
-              "Time budget in milliseconds for one synchronous evaluation step. The evaluator checks periodically and returns 400 when over budget (`0` disables).",
+              "CPU time in milliseconds that one synchronous evaluation step may use. The evaluator checks periodically and returns 400 when over budget (`0` disables). Time spent waiting for a CPU on a busy machine does not count.",
             ],
             [
               "`SLIPSTREAM_LIVE_MAX_VALUE_BYTES`",

@@ -32,9 +32,15 @@ import {
   chargeEvalSteps,
   DEFAULT_LIVE_EVAL_LIMITS,
   LiveQueryLimitError,
+  runInEvalSlice,
   runWithEvalLimits,
   withAmbientLiveEvalLimits,
 } from "../src/live/eval-limits.ts";
+
+/** Keeps this thread off the CPU, as other programs do on a busy machine. */
+function withoutCpu(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 
 describe("live SQL regular expressions never backtrack", () => {
   const a40b = `${"a".repeat(40)}b`;
@@ -350,6 +356,50 @@ describe("live SQL evaluation limits", () => {
     assert.ok(performance.now() - started < 500);
   });
 
+  it("does not count time during which the server was not running (#373)", () => {
+    const limits = { maxEvalMs: 300, maxValueBytes: 0, maxBuiltBytes: 0 };
+    const started = performance.now();
+    // Every wait ends in a check of the time limit; together they take twice the limit.
+    const answer = runWithEvalLimits(limits, () => {
+      for (let i = 0; i < 6; i++) {
+        withoutCpu(100);
+        chargeEvalSteps(100_000);
+      }
+      return "answered";
+    });
+    assert.equal(answer, "answered");
+    assert.ok(performance.now() - started >= 550);
+  });
+
+  it("does not count such time for a WAL change's regular expression either", () => {
+    const limits = { maxEvalMs: 300, maxValueBytes: 0, maxBuiltBytes: 0 };
+    const answer = withAmbientLiveEvalLimits(limits, () =>
+      runInEvalSlice(() => {
+        for (let i = 0; i < 6; i++) {
+          withoutCpu(100);
+          chargeEvalSteps(100_000);
+        }
+        return "answered";
+      })
+    );
+    assert.equal(answer, "answered");
+  });
+
+  it("still stops a slice that uses up its CPU time after waiting for a CPU", () => {
+    const limits = { maxEvalMs: 100, maxValueBytes: 0, maxBuiltBytes: 0 };
+    const cpuBefore = process.cpuUsage();
+    assert.throws(
+      () =>
+        runWithEvalLimits(limits, () => {
+          withoutCpu(300);
+          for (;;) chargeEvalSteps(64);
+        }),
+      (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxEvalMs"
+    );
+    const used = process.cpuUsage(cpuBefore);
+    assert.ok((used.user + used.system) / 1000 < 1_000);
+  });
+
   it("refuses an oversized value before building it, and caps what one slice builds", () => {
     const limits = { maxEvalMs: 0, maxValueBytes: 1024, maxBuiltBytes: 4096 };
     runWithEvalLimits(limits, () => chargeBuiltValue(1024, "repeat()"));
@@ -538,5 +588,54 @@ describe("one /v1/query request cannot take the server down", () => {
     assert.equal(res.status, 200);
     const again = await query("select count(*) as n from users");
     assert.equal(again.status, 200, again.body);
+  });
+});
+
+describe("/v1/query on a busy machine (#373)", () => {
+  it("answers a query whose evaluation was kept waiting for longer than the time limit", async () => {
+    const jobs: RelationInfo = {
+      oid: 7002,
+      schema: "public",
+      table: "jobs",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "label", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+    const rows: RowData[] = Array.from({ length: 1_000 }, (_, i) => ({ id: i, label: `job ${i % 97}` }));
+    // Reading this row stands for the operating system giving the CPU to another program.
+    let waitedMs = 0;
+    Object.defineProperty(rows[0], "label", {
+      enumerable: true,
+      get() {
+        if (waitedMs === 0) {
+          waitedMs = DEFAULT_LIVE_EVAL_LIMITS.maxEvalMs + 200;
+          withoutCpu(waitedMs);
+        }
+        return "job 0";
+      },
+    });
+    const server = await startServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider: {
+        getRelationInfo: async (_schema, table) => (table === "jobs" ? jobs : null),
+        queryTableSnapshot: async () => ({ relation: jobs, lsn: 10n, rows }),
+      },
+    });
+    try {
+      const res = await fetch(`${server.url}/v1/query?offset=-1`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sql: "select label, count(*) as n from jobs group by label" }),
+      });
+      const body = await res.text();
+      assert.ok(waitedMs > 0, "the evaluation read the row that waits");
+      assert.equal(res.status, 200, body);
+      assert.equal(JSON.parse(body).filter((m: { value?: unknown }) => m.value).length, 97);
+    } finally {
+      await server.stop();
+    }
   });
 });
