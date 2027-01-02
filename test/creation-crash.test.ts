@@ -53,7 +53,7 @@ async function withDbDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 
 /** Runs the child until it kills itself. Returns what it printed before that. */
 function crash(args: string[]): string {
-  const child = spawnSync(process.execPath, [CHILD, ...args], {
+  const child = spawnSync(process.execPath, [...process.execArgv, CHILD, ...args], {
     encoding: "utf8",
     timeout: 60_000,
   });

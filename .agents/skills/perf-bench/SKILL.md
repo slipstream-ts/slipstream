@@ -65,6 +65,6 @@ npm run bench:edge -- --eval cdn --target-url https://cf.example  # request coll
 
 1. Capture baseline (`bench:ab` for micro/SQLite changes, or `perf-parity.yml` on `jog-max` for E2E/Elixir parity).
 2. Change **one** subsystem at a time; keep all `AGENTS.md` protocol invariants intact.
-3. Verify `npm run typecheck`, `npm test`, and `npm run test:bun`.
+3. Verify with `npm run check`.
 4. Re-measure with `bench:ab` (or `perf-parity.yml`) — keep only if median improves beyond noise (`compare.ts`) **and** all SLO gates pass (100% convergence, 0 anomalies, non-growing WAL lag, flat `RssAnon`).
 5. Paste the before/after Markdown table in the PR description.

@@ -16,24 +16,9 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { PostgresWireClient } from "../src/pg/wire.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
-const PG_URL =
-  process.env.DATABASE_URL ??
-  "postgresql://postgres:password@127.0.0.1:5432/electric";
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), "../src/cli.ts");
-
-async function pgReachable(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const sock = net.createConnection({ host: "127.0.0.1", port: 5432 });
-    const done = (ok: boolean) => {
-      sock.destroy();
-      resolve(ok);
-    };
-    sock.setTimeout(600, () => done(false));
-    sock.once("connect", () => done(true));
-    sock.once("error", () => done(false));
-  });
-}
 
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -48,7 +33,7 @@ async function freePort(): Promise<number> {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const pgAvailable = await pgReachable();
+const pgAvailable = await probeLivePostgres();
 
 describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvailable }, () => {
   const tag = Date.now().toString(36);
@@ -65,7 +50,7 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
     const proc = spawn(process.execPath, [CLI], {
       env: {
         ...process.env,
-        DATABASE_URL: PG_URL,
+        DATABASE_URL: LIVE_PG_URL,
         SLIPSTREAM_INSECURE: "true",
         HOST: "127.0.0.1",
         PORT: String(port),
@@ -110,7 +95,7 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
   }
 
   before(async () => {
-    admin = PostgresWireClient.fromUrl(PG_URL, false);
+    admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
     await admin.connect();
     await admin.query(`CREATE SCHEMA "${schema}"`);
     dir = mkdtempSync(path.join(tmpdir(), "slipstream-ts-restart-"));

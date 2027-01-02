@@ -1,27 +1,14 @@
 import assert from "node:assert/strict";
-import net from "node:net";
 import { describe, it } from "node:test";
 import { WorkerSnapshotProvider } from "../src/pg/snapshot-worker.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
-const PG_URL =
-  process.env.DATABASE_URL ??
-  "postgresql://postgres:password@127.0.0.1:5432/electric";
-
-const pgAvailable = await new Promise<boolean>((resolve) => {
-  const sock = net.createConnection({ host: "127.0.0.1", port: 5432 });
-  const done = (ok: boolean) => {
-    sock.destroy();
-    resolve(ok);
-  };
-  sock.setTimeout(600, () => done(false));
-  sock.once("connect", () => done(true));
-  sock.once("error", () => done(false));
-});
+const pgAvailable = await probeLivePostgres();
 
 describe("snapshot worker pool", { skip: !pgAvailable }, () => {
   it("stops idle workers and starts a new one for the next request", async () => {
     const provider = new WorkerSnapshotProvider({
-      databaseUrl: PG_URL,
+      databaseUrl: LIVE_PG_URL,
       poolSize: 1,
       idleTimeoutMs: 100,
     });
@@ -46,7 +33,7 @@ describe("snapshot worker pool", { skip: !pgAvailable }, () => {
 });
 
 it("captures the WAL insert bound alongside worker snapshot visibility", { skip: !pgAvailable }, async () => {
-  const provider = new WorkerSnapshotProvider({ databaseUrl: PG_URL, poolSize: 1 });
+  const provider = new WorkerSnapshotProvider({ databaseUrl: LIVE_PG_URL, poolSize: 1 });
   try {
     const snap = await provider.queryTableSnapshot({
       schema: "pg_catalog", table: "pg_class", where: "oid = 1259", replica: "default",
